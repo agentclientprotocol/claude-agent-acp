@@ -106,11 +106,11 @@ export async function readHistoryAcrossCompactions(
   messages: SessionMessage[],
   logger?: ResumeLogger,
   dir?: string,
-  snapshot?: SessionStoreEntry[],
+  snapshot?: SessionStoreEntry[] | (() => Promise<SessionStoreEntry[]>),
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
-    const records = snapshot ?? (await loadFullSessionHistory(sessionId, dir));
+    const records = typeof snapshot === "function" ? await snapshot() : snapshot ?? (await loadFullSessionHistory(sessionId, dir));
     const positions = recordPositions(records);
     const entries = records.map((entry) =>
       linkCompactBoundary(entry, positions, sessionId, logger),
@@ -122,7 +122,7 @@ export async function readHistoryAcrossCompactions(
       });
     // `_session/read` gives `messages` with the branches of each model reply,
     // and passes its records: the history before it gets them too.
-    const history = snapshot
+    const history = Array.isArray(snapshot)
       ? await withReplyBranches(entries, await read(entries), read)
       : await read(entries);
     const leaf = messages.at(-1)?.uuid;
