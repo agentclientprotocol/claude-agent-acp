@@ -15489,6 +15489,7 @@ describe("logout", () => {
         "diffPatch",
         "planFile",
         "backgroundSubagents",
+        "historyTail",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
@@ -15513,6 +15514,7 @@ describe("logout", () => {
         "diffPatch",
         "planFile",
         "backgroundSubagents",
+        "historyTail",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
