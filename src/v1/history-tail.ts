@@ -1,11 +1,12 @@
 import { RequestError, type SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import type { AcpSessionNotification } from "../acp-subagents.js";
 import { isSessionId } from "../paths.js";
 import { findTranscript } from "../resumed-session.js";
+import type { HeldSession } from "./session-writers.js";
 import { ChangedMetaFilter } from "./tool-calls/changed-meta-filter.js";
 
 /**
@@ -22,6 +23,18 @@ const CURSOR_VERSION = 2;
 const TURN_SCAN_BYTES = 512 * 1024;
 
 /**
+ * The `limit` of a request that sets none. A big session gives 80 MB of
+ * updates, and one message of that size blocks the client while it parses.
+ */
+export const DEFAULT_HISTORY_TAIL_LIMIT = 2000;
+
+/** How many paged reads {@link HistoryTails} keeps at one time. */
+const PAGED_READS = 4;
+
+/** How long {@link HistoryTails} keeps a paged read that gets no next page. */
+const PAGED_READ_IDLE_MS = 5 * 60 * 1000;
+
+/**
  * Where a client is in the history of one stored session.
  *
  * `s` holds, for each session of the replay (the root session and each child
@@ -30,12 +43,15 @@ const TURN_SCAN_BYTES = 512 * 1024;
  * of the record, or `#<n>` for the n-th record of the replay without one.
  * `sig` is the size and time of the transcript files when the history was
  * read whole. `turnOpen` is the {@link HistoryTailResponse.turnOpen} of that
- * read. A client keeps the cursor as it is and sends it back.
+ * read. `p` names the paged read of an answer with `more`, so the next page
+ * comes from the same replay. A client keeps the cursor as it is and sends it
+ * back.
  */
 export type HistoryCursor = {
   v: typeof CURSOR_VERSION;
   sig?: string;
   turnOpen?: boolean;
+  p?: string;
   s: Record<string, [count: number, record: string]>;
 };
 
@@ -45,13 +61,21 @@ export type HistoryTailRequest = {
   cwd: string;
   /** No cursor reads the whole history. */
   cursor?: unknown;
-  /** The most updates one answer carries, rounded up to the end of a record. */
+  /** The most updates one answer carries, rounded up to the end of a record.
+   *  {@link DEFAULT_HISTORY_TAIL_LIMIT} when it is not set. */
   limit?: number;
   _meta?: Record<string, unknown> | null;
 };
 
 export type HistoryTailResponse =
-  | { status: "unchanged"; cursor: HistoryCursor; turnOpen: boolean; updates: [] }
+  | {
+      status: "unchanged";
+      cursor: HistoryCursor;
+      turnOpen: boolean;
+      updates: [];
+      /** Set when another live process holds the session. */
+      held?: HeldSession;
+    }
   | { status: "rewritten"; updates: [] }
   | {
       status: "ok";
@@ -62,6 +86,9 @@ export type HistoryTailResponse =
       /** Whether the last turn of the root session has no end record yet.
        *  Only in the last answer of a read. */
       turnOpen?: boolean;
+      /** Set when another live process holds the session. Only in the last
+       *  answer of a read. */
+      held?: HeldSession;
     };
 
 export function parseHistoryTailRequest(value: unknown): HistoryTailRequest {
@@ -118,7 +145,38 @@ type RecordedHistory = {
   trailer: AcpSessionNotification[];
   signature?: string;
   turnOpen: boolean;
+  /** What the client gets of each update, made by the first answer (see {@link sentUpdates}). */
+  sent?: SentUpdates;
 };
+
+/** The updates of a {@link RecordedHistory} as a client gets them: null for an update that the `_meta` filter drops. */
+type SentUpdates = {
+  filterMeta: boolean;
+  body: Map<RecordedUpdate, AcpSessionNotification | null>;
+  trailer: AcpSessionNotification[];
+};
+
+/**
+ * The updates of `history` after the `_meta` filter of the wire of a load,
+ * when `filterMeta`. The filter runs one time for each recorded replay, not
+ * one time for each page: each answer cuts from the same result.
+ */
+function sentUpdates(history: RecordedHistory, filterMeta: boolean): SentUpdates {
+  if (history.sent?.filterMeta === filterMeta) return history.sent;
+  const filter = filterMeta ? new ChangedMetaFilter() : undefined;
+  const sent = (notification: AcpSessionNotification): AcpSessionNotification | null => {
+    if (!filter) return notification;
+    const update = filter.apply(notification.update as SessionNotification["update"]);
+    return update ? ({ ...notification, update } as AcpSessionNotification) : null;
+  };
+  const body = new Map<RecordedUpdate, AcpSessionNotification | null>();
+  for (const recorded of history.body) body.set(recorded, sent(recorded.notification));
+  const trailer = history.trailer
+    .map(sent)
+    .filter((notification) => notification !== null) as AcpSessionNotification[];
+  history.sent = { filterMeta, body, trailer };
+  return history.sent;
+}
 
 /**
  * A {@link ReplaySink} that counts the updates of each session by record.
@@ -223,18 +281,7 @@ export function historyTailAnswer(
     if (last < 0) return { status: "rewritten", updates: [] };
     starts.set(sessionId, last + 1);
   }
-  const filter = filterMeta ? new ChangedMetaFilter() : undefined;
-  const sent = new Map<RecordedUpdate, AcpSessionNotification | null>();
-  for (const recorded of history.body) {
-    const update = filter
-      ? filter.apply(recorded.notification.update as SessionNotification["update"])
-      : recorded.notification.update;
-    sent.set(
-      recorded,
-      update ? ({ ...recorded.notification, update } as AcpSessionNotification) : null,
-    );
-  }
-
+  const sent = sentUpdates(history, filterMeta);
   const order = [
     ...(history.sessions.has(rootSessionId) ? [rootSessionId] : []),
     ...[...history.sessions.keys()].filter((sessionId) => sessionId !== rootSessionId),
@@ -253,18 +300,13 @@ export function historyTailAnswer(
         if (previous) positions[sessionId] = [index, previous.record];
         return { status: "ok", cursor: { v: CURSOR_VERSION, s: positions }, updates, more: true };
       }
-      const notification = sent.get(item);
+      const notification = sent.body.get(item);
       if (notification) updates.push(notification);
       count++;
     }
     positions[sessionId] = [recorded.length, recorded.at(-1)!.record];
   }
-  for (const notification of history.trailer) {
-    const update = filter
-      ? filter.apply(notification.update as SessionNotification["update"])
-      : notification.update;
-    if (update) updates.push({ ...notification, update } as AcpSessionNotification);
-  }
+  for (const notification of sent.trailer) updates.push(notification);
   return {
     status: "ok",
     cursor: {
@@ -388,23 +430,31 @@ async function rootTurnOpen(file: string): Promise<boolean> {
 /**
  * The `_session/history_tail` reads of one connection.
  *
- * A read with `limit` keeps the recorded replay of its session until its last
- * answer, so the next answers do not replay the whole history again. The
- * kept replay serves only a read of the same session, `cwd` and transcript
- * signature, so it gives the answer that a new replay would give.
+ * A read whose answer has `more` keeps its recorded replay until its last
+ * answer, so the next pages do not replay the whole history again. The
+ * cursor of each page names the kept replay (`p`). The next page comes from
+ * that replay also when the transcript changed since: the last answer then
+ * holds the signature of the old files, and the next tail sees the change.
+ * It keeps one replay for each session, {@link PAGED_READS} at most, and
+ * drops one that gets no page for {@link PAGED_READ_IDLE_MS}.
  */
 export class HistoryTails {
-  private paged?: { key: string; history: RecordedHistory };
+  private readonly paged = new Map<
+    string,
+    { id: string; history: RecordedHistory; timer: ReturnType<typeof setTimeout> }
+  >();
 
   /**
    * @param replay runs the replay of a `session/load` of the session into `sink`.
    * @param filterMeta whether the client gets only the changed `_meta` keys of a tool call update.
+   * @param held tells whether another live process holds the session, for the last answer.
    */
   async read(
     params: HistoryTailRequest,
     replay: (sink: ReplaySink) => Promise<void>,
     filterMeta: boolean,
     variant: string,
+    held: () => Promise<HeldSession | undefined>,
   ): Promise<HistoryTailResponse> {
     const state = await transcriptState(params.sessionId);
     if (!state) {
@@ -417,19 +467,24 @@ export class HistoryTails {
       cursor.sig === state.signature &&
       cursorPositions(cursor)
     ) {
-      return {
-        status: "unchanged",
-        cursor: cursor as HistoryCursor,
-        turnOpen: cursor.turnOpen === true,
-        updates: [],
-      };
+      return withHeld(
+        {
+          status: "unchanged",
+          cursor: cursor as HistoryCursor,
+          turnOpen: cursor.turnOpen === true,
+          updates: [],
+        },
+        await held(),
+      );
     }
-    const key =
-      state.signature === undefined
-        ? undefined
-        : JSON.stringify([params.sessionId, params.cwd, variant, state.signature]);
-    let history = key !== undefined && this.paged?.key === key ? this.paged.history : undefined;
-    this.paged = undefined;
+    const key = JSON.stringify([params.sessionId, params.cwd, variant]);
+    const kept = this.paged.get(key);
+    if (kept) {
+      clearTimeout(kept.timer);
+      this.paged.delete(key);
+    }
+    let history =
+      kept && typeof cursor?.p === "string" && cursor.p === kept.id ? kept.history : undefined;
     if (!history) {
       const recorder = new HistoryRecorder(state);
       await replay(recorder);
@@ -439,12 +494,36 @@ export class HistoryTails {
       history,
       params.sessionId,
       params.cursor,
-      params.limit,
+      params.limit ?? DEFAULT_HISTORY_TAIL_LIMIT,
       filterMeta,
     );
-    if (answer.status === "ok" && answer.more && key !== undefined) {
-      this.paged = { key, history };
-    }
-    return answer;
+    if (answer.status !== "ok") return answer;
+    if (!answer.more) return withHeld(answer, await held());
+    const id = randomBytes(6).toString("base64url");
+    this.keep(key, id, history);
+    return { ...answer, cursor: { ...answer.cursor, p: id } };
   }
+
+  private keep(key: string, id: string, history: RecordedHistory): void {
+    for (const [oldKey, old] of this.paged) {
+      if (this.paged.size < PAGED_READS) break;
+      clearTimeout(old.timer);
+      this.paged.delete(oldKey);
+    }
+    const timer = setTimeout(() => {
+      if (this.paged.get(key)?.id === id) this.paged.delete(key);
+    }, PAGED_READ_IDLE_MS);
+    timer.unref?.();
+    this.paged.set(key, { id, history, timer });
+  }
+
+  /** Drops every kept replay. */
+  dispose(): void {
+    for (const { timer } of this.paged.values()) clearTimeout(timer);
+    this.paged.clear();
+  }
+}
+
+function withHeld<T extends HistoryTailResponse>(answer: T, held: HeldSession | undefined): T {
+  return held ? { ...answer, held } : answer;
 }

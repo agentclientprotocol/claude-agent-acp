@@ -15490,6 +15490,7 @@ describe("logout", () => {
         "planFile",
         "backgroundSubagents",
         "historyTail",
+        "sessionWriterGuard",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
@@ -15515,6 +15516,7 @@ describe("logout", () => {
         "planFile",
         "backgroundSubagents",
         "historyTail",
+        "sessionWriterGuard",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });

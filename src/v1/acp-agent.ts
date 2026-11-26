@@ -150,6 +150,7 @@ import {
   AIR_HISTORY_CURSOR_KEY,
   AIR_HISTORY_TAIL_CAPABILITY,
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
+  AIR_SESSION_WRITER_GUARD_CAPABILITY,
   clientSupportsAirCapability,
   withAirMeta,
 } from "../air-extension.js";
@@ -163,6 +164,7 @@ import {
   type HistoryTailResponse,
   type ReplaySink,
 } from "./history-tail.js";
+import { defaultSessionWriters } from "./session-writers.js";
 import * as sessionIndex from "./session-index.js";
 import type {
   BatchGetSessionsRequest,
@@ -1793,6 +1795,8 @@ export class ClaudeAcpAgent {
     Map<string, { model: string; sent: ModelEntry }>
   >();
   private readonly historyTails = new HistoryTails();
+  /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
+  private readonly sessionWriters = defaultSessionWriters();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -2043,6 +2047,7 @@ export class ClaudeAcpAgent {
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
                 AIR_HISTORY_TAIL_CAPABILITY,
+                AIR_SESSION_WRITER_GUARD_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
                   request.clientCapabilities,
@@ -2326,6 +2331,7 @@ export class ClaudeAcpAgent {
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
     const initial = initialConfigOptions(params.configOptions);
     while (this.providerUpdate) await this.providerUpdate;
+    await this.assertSoleWriter(params.sessionId);
     const result = await this.withInitialConfigOptions(
       await this.getOrCreateSession(params),
       initial,
@@ -2339,6 +2345,7 @@ export class ClaudeAcpAgent {
     const timing = new SessionTiming(this.logger, "load", params.sessionId);
     const initial = initialConfigOptions(params.configOptions);
     while (this.providerUpdate) await this.providerUpdate;
+    await this.assertSoleWriter(params.sessionId);
     let result: NewSessionResponse;
     if (this.sessions[params.sessionId]) {
       const sink = await this.loadReplaySink(params.sessionId);
@@ -2372,11 +2379,32 @@ export class ClaudeAcpAgent {
       (sink) => this.replaySessionHistory(params.sessionId, undefined, pending, sink),
       this.toolCallCapabilities.air.client,
       String(pending.state.forwardSubagentText),
+      () =>
+        this.sessionWriters.held(params.sessionId, Object.hasOwn(this.sessions, params.sessionId)),
     );
     this.logger.log(
       `[session/history_tail] sessionId=${params.sessionId} status=${answer.status} updates=${answer.updates.length}${answer.status === "ok" && answer.more ? " more=true" : ""} durationMs=${Math.round(performance.now() - startedAt)}`,
     );
     return answer;
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, refuses a second writer
+   * of the session: another live process holds it (see
+   * `SessionWriters.assertWritable`). A client that did not declare it loads
+   * and prompts such a session as before.
+   */
+  private async assertSoleWriter(sessionId: string): Promise<void> {
+    if (!this.guardsWriters()) return;
+    await this.sessionWriters.assertWritable(sessionId, Object.hasOwn(this.sessions, sessionId));
+  }
+
+  /** Whether the client declared `sessionWriterGuard`. */
+  private guardsWriters(): boolean {
+    return clientSupportsAirCapability(
+      this.clientCapabilities,
+      AIR_SESSION_WRITER_GUARD_CAPABILITY,
+    );
   }
 
   /** The replay state of a replay that runs before its session record exists. */
@@ -2715,6 +2743,21 @@ export class ClaudeAcpAgent {
     let session = this.sessions[params.sessionId];
     if (!session) {
       throw RequestError.sessionNotFound(params.sessionId);
+    }
+    // Only a client with the guard awaits here (see the remote control
+    // command below for why a prompt does not await without a reason).
+    if (this.guardsWriters()) {
+      try {
+        await this.sessionWriters.assertWritable(params.sessionId, true);
+      } catch (error) {
+        // Another process resumed the session while this agent runs it. That
+        // process is the newer act of the user, and the agent cannot close it,
+        // so the agent closes its own Claude Code process.
+        await this.teardownSession(params.sessionId);
+        throw error;
+      }
+      session = this.sessions[params.sessionId];
+      if (!session) throw RequestError.sessionNotFound(params.sessionId);
     }
     // The one re-read per user prompt, fired here and never awaited: a prompt
     // must not wait on a CLI process, and its result is pushed on change
@@ -8358,6 +8401,7 @@ export class ClaudeAcpAgent {
   /** Tear down all active sessions. Called when the ACP connection closes. */
   async dispose(): Promise<void> {
     this.sessionIndex.dispose();
+    this.historyTails.dispose();
     await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
   }
 

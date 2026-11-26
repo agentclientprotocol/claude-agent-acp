@@ -70,6 +70,14 @@ export const AIR_LOAD_REPLAY_END_CAPABILITY = "loadReplayEnd";
  * cursor of a load in the load replay end (see {@link AIR_HISTORY_CURSOR_KEY}).
  */
 export const AIR_HISTORY_TAIL_CAPABILITY = "historyTail";
+/**
+ * The agent refuses a second writer of a session: `session/load`,
+ * `session/resume` and `session/prompt` fail with `data.reason`
+ * `thread_active_writer` when another live Claude Code process holds the
+ * session. The agent advertises it; only a client that declares it gets the
+ * refusals.
+ */
+export const AIR_SESSION_WRITER_GUARD_CAPABILITY = "sessionWriterGuard";
 
 /** The `_meta.jetbrains.air` keys that the ACP tool call contract defines. */
 export const AIR_COMMAND_TITLE_KEY = "commandTitle";

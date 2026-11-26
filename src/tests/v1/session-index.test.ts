@@ -290,6 +290,7 @@ describe("sessionIndex negotiation", () => {
     "planFile",
     "backgroundSubagents",
     "historyTail",
+    "sessionWriterGuard",
   ];
 
   it("is advertised with sessionArchive and sessionRename only to an AIR client that declares it", async () => {

@@ -33,6 +33,7 @@ It describes only this adapter.
 - [Question custom answers](#question-custom-answers)
 - [Load replay end](#load-replay-end)
 - [History tail](#history-tail)
+- [Session writers](#session-writers)
 - [Session fork point](#session-fork-point)
 - [Session rewind](#session-rewind)
 - [Presentation hints](#presentation-hints)
@@ -131,7 +132,8 @@ The `initialize` response of an AIR client carries the agent side of the extensi
           "diffPatch",
           "planFile",
           "backgroundSubagents",
-          "historyTail"
+          "historyTail",
+          "sessionWriterGuard"
         ],
         "goal": {
           "version": 1,
@@ -184,6 +186,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made.               | [List response](#list-response)                         |
 | `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                                    | [Session rewind](#session-rewind)                       |
 | `historyTail`            | yes                 | Adds the cursor of the replayed history to the load replay end. The agent serves `_session/history_tail` to every AIR client. | [History tail](#history-tail)                           |
+| `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.                   | [Session writers](#session-writers)                     |
 | `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                                           | [Load replay end](#load-replay-end)                     |
 | `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                                          | [Tool call contract](#tool-call-contract)               |
 
@@ -1879,7 +1882,7 @@ Request:
 - `sessionId` is required. A session with no transcript in any project is `-32002`.
 - `cwd` is required and must be an absolute path. The tool calls of the history render against it, as in a load.
 - `cursor` is optional. No cursor reads the whole history. The client sends back a cursor of an earlier answer or of a load replay end as it is.
-- `limit` is optional and must be a positive integer. An answer then holds about `limit` updates: it ends at the end of a transcript record.
+- `limit` is optional and must be a positive integer. An answer holds about `limit` updates: it ends at the end of a transcript record. Without `limit`, the agent uses 2000.
 - `_meta` is read as in `session/load`, for `claudeCode.options.forwardSubagentText`.
 
 Answer:
@@ -1894,15 +1897,65 @@ Answer:
 ```
 
 - `ok`: `updates` holds the `session/update` notifications that the replay of a `session/load` sends after the cursor, with the same converter and the same `_meta` filter. The updates of the root session come first, then the updates of each child session of a subagent, in replay order. The subagent states come last, in each last answer, also when no record changed.
-- With `more: true`, more updates follow: the client asks again with the new `cursor`. Only the last answer has the subagent states and `turnOpen`.
+- With `more: true`, more updates follow: the client asks again with the new `cursor`. Only the last answer has the subagent states, `turnOpen` and `held`.
+- `held` tells that another live process holds the session (see [Session writers](#session-writers)): `{ "entrypoint": "cli", "status": "busy" }`. Both fields come from the live registry of Claude Code and can be absent. No `held` field means that no other process holds the session. A session that this agent process runs is never `held`.
 - `turnOpen` tells whether the last turn of the root session has no `turn_duration` record yet. A turn that the user interrupted has no such record, so it stays open.
-- `unchanged`: no transcript file of the session changed since the read of the whole history that gave the cursor. The answer has the same `cursor` and no updates.
+- `unchanged`: no transcript file of the session changed since the read of the whole history that gave the cursor. The answer has the same `cursor`, no updates, and `held` as in `ok`. The agent reads the live registry for each `unchanged` answer, because the cursor does not cover the registry.
 - `rewritten`: the cursor names a record that the history no longer holds in its session, or it is not a cursor of this version. This happens after a rewind or an edit of a record. The answer has no updates and no cursor. The client reads again with no cursor and replaces the transcript.
 - The tail sends no `session/update` and no load replay end.
 
 The cursor names, for each session of the replay, the transcript record of the last update that the client has.
 A record keeps its place when the transcript grows, so the cursor of a load that read a growing transcript stays valid.
 The results of parallel tool calls are kept: the transcript reader of the Claude Agent SDK chooses the records, not a walk of `parentUuid` links.
+
+The agent keeps the replay of a paged read until its last page, so a page does not replay the whole history again.
+The pages of one read come from the same replay, also when the transcript changes between two pages.
+The last page then has the signature of the old files, so the next tail with its cursor reads the change.
+The agent keeps one paged read for each session, four at most, and drops a paged read that gets no page for 5 minutes.
+A page cursor of a dropped read still works: the agent replays the history again and continues at the records of the cursor.
+The first page waits for the replay of the whole history, the subagents included.
+
+## Session writers
+
+Each Claude Code process writes a record in its live registry, `<config>/sessions/<pid>.json`, with the id of its session.
+Two processes that write one transcript damage it. So the agent tells and guards the writers of a session by this registry.
+
+A record is live when all of these are true:
+
+- The file name is `<pid>.json`, and the record has this `pid` and a `sessionId`.
+- The record has no `pidDomain`, or the pid domain of this machine.
+- The process is alive: `kill(pid, 0)` succeeds or fails with `EPERM`.
+- The recorded `procStart` equals the start time of the process from `ps`. A reused pid then does not count.
+- A record older than 24 hours counts only when its `procStart` matches.
+
+The registry has no parent pid. So the agent tells its own Claude Code process by the session: a session that this agent process runs has the record of its own process.
+
+- **Held**: a live record has the session, and this agent process does not run it. `_session/history_tail` then has `held`.
+- The agent advertises `sessionWriterGuard`. A client that declares it gets these refusals:
+  - `session/load` and `session/resume` of a session that this agent process does not run, when one live record has the session;
+  - `session/load`, `session/resume` and `session/prompt` of a session that this agent process runs, when more than one live record has the session. A refused prompt also closes the Claude Code process of the agent: the other process is the newer act of the user.
+- A client that does not declare `sessionWriterGuard` loads and prompts a held session as before.
+
+The refusal has the form that the Codex adapter uses for the same case:
+
+```json
+{
+  "code": -32600,
+  "message": "This Claude session is in use by another Claude Code process. Close it there, or continue the session there.",
+  "data": {
+    "reason": "thread_active_writer",
+    "sessionId": "…",
+    "held": { "entrypoint": "cli", "status": "busy" },
+    "details": "session … already has an active writer"
+  }
+}
+```
+
+Known gaps:
+
+- A Claude Code version that writes no registry record is never held.
+- A turn that runs when the other process starts goes on to its end. The next prompt gets the refusal.
+- After an IDE crash, the Claude Code process of that IDE can live on. Its session is held until the process ends.
 
 ## Session fork point
 

@@ -1,0 +1,92 @@
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
+import { LiveSessionRegistry, bySession, type LiveRecord } from "../session-index/live-registry.js";
+
+/**
+ * Another live process holds the session: a Claude Code process in a terminal,
+ * in another IDE, or one that outlived the IDE that started it. The fields
+ * come from its record in the live registry.
+ */
+export type HeldSession = {
+  /** How the process started, such as `cli` or `sdk-ts`. */
+  entrypoint?: string;
+  /** What the process does, such as `busy` or `idle`. */
+  status?: string;
+};
+
+/**
+ * The `data.reason` of the error that refuses a second writer. The Codex
+ * adapter gives the same reason, so the AIR client reads both alike.
+ */
+export const SESSION_HELD_REASON = "thread_active_writer";
+
+/**
+ * The writers of a stored session, by the live registry of Claude Code (see
+ * {@link LiveSessionRegistry}). Each Claude Code process writes a record
+ * there with the id of its session. The registry has no parent pid, so
+ * "this agent runs the session" comes from the agent, not from the record.
+ */
+export class SessionWriters {
+  constructor(private readonly registry: Pick<LiveSessionRegistry, "recordsOf">) {}
+
+  /** The live records of `sessionId`. A registry that cannot be read has none. */
+  private records(sessionId: string): Promise<LiveRecord[]> {
+    return this.registry.recordsOf(sessionId).catch(() => []);
+  }
+
+  /**
+   * Whether another live process holds `sessionId`. A session that this
+   * agent runs (`runsHere`) is never held here: the record of its own Claude
+   * Code process is in the registry too.
+   */
+  async held(sessionId: string, runsHere: boolean): Promise<HeldSession | undefined> {
+    if (runsHere) return undefined;
+    return heldBy(await this.records(sessionId));
+  }
+
+  /**
+   * Refuses a second writer of `sessionId`. A session that this agent does
+   * not run is refused when one live record has it. A session that this
+   * agent runs is refused when more than one live record has it: its own
+   * Claude Code process has one. A Claude Code version that writes no record
+   * is never refused.
+   */
+  async assertWritable(sessionId: string, runsHere: boolean): Promise<void> {
+    const records = await this.records(sessionId);
+    if (records.length > (runsHere ? 1 : 0)) {
+      throw sessionHeldError(sessionId, heldBy(records)!);
+    }
+  }
+}
+
+/** The newest of `records`, as a {@link HeldSession}, or undefined when there is none. */
+function heldBy(records: LiveRecord[]): HeldSession | undefined {
+  const record = [...bySession(records).values()][0];
+  if (!record) return undefined;
+  return {
+    ...(record.entrypoint !== undefined ? { entrypoint: record.entrypoint } : {}),
+    ...(record.status !== undefined ? { status: record.status } : {}),
+  };
+}
+
+/**
+ * The refusal of a second writer. It has the form of the Codex adapter:
+ * code -32600, `data.reason` {@link SESSION_HELD_REASON}, and the text
+ * "already has an active writer" in `data.details`.
+ */
+export function sessionHeldError(sessionId: string, held: HeldSession): RequestError {
+  return new RequestError(
+    -32600,
+    "This Claude session is in use by another Claude Code process. Close it there, or continue the session there.",
+    {
+      reason: SESSION_HELD_REASON,
+      sessionId,
+      held,
+      details: `session ${sessionId} already has an active writer`,
+    },
+  );
+}
+
+/** The writers of the default registry, `<config>/sessions`. */
+export function defaultSessionWriters(): SessionWriters {
+  return new SessionWriters(new LiveSessionRegistry());
+}

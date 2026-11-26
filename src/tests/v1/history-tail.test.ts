@@ -4,6 +4,7 @@ import {
   type ClientCapabilities,
   type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
+import { execFileSync, spawnSync } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,11 +13,13 @@ import type { AcpClient } from "../../acp-client.js";
 import type { AcpSessionNotification } from "../../acp-subagents.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import {
+  DEFAULT_HISTORY_TAIL_LIMIT,
   parseHistoryTailRequest,
   type HistoryTailResponse,
   type ReplaySink,
 } from "../../v1/history-tail.js";
 import { initializeClient } from "../helpers.js";
+import { mockSessionState } from "./session-doubles.js";
 
 vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@anthropic-ai/claude-agent-sdk")>();
@@ -164,12 +167,64 @@ describe("_session/history_tail", () => {
       (update as any).toolCallId ?? (update as any).content?.text ?? (update as any).state,
     ]);
 
+  /** The start time of `pid` as the CLI records it in the live registry. */
+  const processStart = (pid: number) =>
+    execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+    })
+      .toString()
+      .trim();
+  /** Writes the live registry record of `pid` for `target`, as Claude Code writes it. */
+  const register = (pid: number, extra: Record<string, unknown> = {}, target = sessionId) =>
+    writeFile(
+      path.join(configDir, "sessions", `${pid}.json`),
+      JSON.stringify({
+        pid,
+        sessionId: target,
+        cwd,
+        kind: "interactive",
+        entrypoint: "cli",
+        status: "busy",
+        procStart: "procStart" in extra ? extra.procStart : processStart(pid),
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+        ...extra,
+      }),
+    );
+  /** A pid of a process that ended. */
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+  const newAgent = async (capabilities: string[]) => {
+    await agent.dispose();
+    agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) =>
+          updates.push(update as AcpSessionNotification),
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await initializeClient(agent, {
+      _meta: { jetbrains: { air: { version: 1, capabilities } } },
+    } as ClientCapabilities);
+  };
+  /** Pages with `limit` from `cursor` until the last one. */
+  const pagesFrom = async (cursor: unknown, limit: number, between?: () => Promise<void>) => {
+    const pages: Extract<HistoryTailResponse, { status: "ok" }>[] = [];
+    do {
+      const page = await tail(cursor, limit);
+      pages.push(page);
+      cursor = page.cursor;
+      if (page.more) await between?.();
+    } while (pages.at(-1)!.more && pages.length < 50);
+    return pages;
+  };
+
   beforeEach(async () => {
     configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-history-tail-"));
     originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = configDir;
     projectDir = path.join(configDir, "projects", "-tmp-proj");
     await mkdir(path.join(projectDir, sessionId, "subagents"), { recursive: true });
+    await mkdir(path.join(configDir, "sessions"));
     await writeFile(transcript(), lines(firstTurn));
     await writeFile(childTranscript(), lines(childRecords));
     await writeFile(
@@ -371,6 +426,195 @@ describe("_session/history_tail", () => {
         false,
       );
     }
+  });
+
+  it("keeps the replay of a paged read until its last page, also when the transcript grows", async () => {
+    await appendFile(transcript(), lines(parallelCalls));
+    const whole = await tail();
+    const replays = vi.spyOn(agent as any, "replaySessionHistory");
+
+    let grown = false;
+    const pages = await pagesFrom(undefined, 2, async () => {
+      if (grown) return;
+      grown = true;
+      await appendFile(transcript(), lines(parallelResults));
+    });
+
+    expect(grown).toBe(true);
+    expect(replays).toHaveBeenCalledTimes(1);
+    // The pages give the history of the files of the first page, and the
+    // signature of those files.
+    expect(pages.flatMap((page) => page.updates)).toEqual(whole.updates);
+    expect(pages.at(-1)!.cursor).toEqual(whole.cursor);
+    // So the next tail sees the change.
+    const delta = await tail(pages.at(-1)!.cursor);
+    expect(delta.status).toBe("ok");
+    expect(summary(delta.updates).slice(0, 3)).toEqual([
+      ["root", "tool_call_update", "toolu_A"],
+      ["root", "tool_call_update", "toolu_B"],
+      ["root", "agent_message_chunk", "Read both."],
+    ]);
+  });
+
+  it("keeps one paged read for each session", async () => {
+    const other = "66666666-6666-4666-8666-666666666666";
+    await writeFile(
+      path.join(projectDir, `${other}.jsonl`),
+      lines([...firstTurn, ...parallelCalls].map((record) => ({ ...record, sessionId: other }))),
+    );
+    const replays = vi.spyOn(agent as any, "replaySessionHistory");
+    const page = (target: string, cursor: unknown) =>
+      agent.historyTail({ sessionId: target, cwd, cursor, limit: 1 }) as Promise<
+        Extract<HistoryTailResponse, { status: "ok" }>
+      >;
+
+    let first = await page(sessionId, undefined);
+    let second = await page(other, undefined);
+    while (first.more || second.more) {
+      if (first.more) first = await page(sessionId, first.cursor);
+      if (second.more) second = await page(other, second.cursor);
+    }
+
+    expect(replays).toHaveBeenCalledTimes(2);
+  });
+
+  it("cuts a read with no limit into pages of the default limit", async () => {
+    const many = Array.from({ length: DEFAULT_HISTORY_TAIL_LIMIT + 5 }, (_, i) =>
+      user(`p${i}`, i === 0 ? "t1" : `p${i - 1}`, `Prompt ${i}`),
+    );
+    await appendFile(transcript(), lines(many));
+
+    const first = await tail();
+    expect(first.more).toBe(true);
+    expect(first.updates.length).toBe(DEFAULT_HISTORY_TAIL_LIMIT);
+    const rest = await pagesFrom(first.cursor, DEFAULT_HISTORY_TAIL_LIMIT);
+    expect(rest.at(-1)!.more).toBeUndefined();
+  });
+
+  describe("held", () => {
+    it("tells the live process of another client in the last page and in unchanged", async () => {
+      await register(process.pid);
+      const held = { entrypoint: "cli", status: "busy" };
+
+      const pages = await pagesFrom(undefined, 2);
+      expect(pages.length).toBeGreaterThan(1);
+      for (const page of pages.slice(0, -1)) expect(page.held).toBeUndefined();
+      expect(pages.at(-1)!.held).toEqual(held);
+      expect(await agent.historyTail({ sessionId, cwd, cursor: pages.at(-1)!.cursor })).toEqual({
+        status: "unchanged",
+        cursor: pages.at(-1)!.cursor,
+        turnOpen: false,
+        updates: [],
+        held,
+      });
+    });
+
+    it.each([
+      ["a dead pid", async () => register(deadPid(), { procStart: "Thu Jan  1 00:00:00 2026" })],
+      [
+        "a reused pid",
+        async () => register(process.pid, { procStart: "Thu Jan  1 00:00:00 2026" }),
+      ],
+      ["a record of another session", async () => register(process.pid, {}, "other-session")],
+      ["a record of another pid domain", async () => register(process.pid, { pidDomain: "x" })],
+    ])("is absent for %s", async (_name, record) => {
+      await record();
+      const answer = await tail();
+      expect(answer.status).toBe("ok");
+      expect(answer.held).toBeUndefined();
+    });
+
+    it("is absent for a session that this agent runs: the record is of its own Claude Code process", async () => {
+      await register(process.pid, { entrypoint: "sdk-ts" });
+      (agent as any).sessions[sessionId] = mockSessionState({}, agent, sessionId);
+      try {
+        const answer = await tail();
+        expect(answer.held).toBeUndefined();
+      } finally {
+        delete (agent as any).sessions[sessionId];
+      }
+    });
+  });
+
+  describe("the writer guard", () => {
+    const load = () => agent.loadSession({ sessionId, cwd, mcpServers: [] });
+    const resume = () => agent.resumeSession({ sessionId, cwd, mcpServers: [] });
+    /** The session start of a load and a resume, which the guard comes before. */
+    const stubStart = () => {
+      const started = new Error("the session starts");
+      return [
+        vi.spyOn(agent as any, "createSessionWhileReplaying").mockRejectedValue(started),
+        vi.spyOn(agent as any, "getOrCreateSession").mockRejectedValue(started),
+      ];
+    };
+    const refusal = {
+      code: -32600,
+      data: {
+        reason: "thread_active_writer",
+        sessionId,
+        held: { entrypoint: "cli", status: "busy" },
+        details: `session ${sessionId} already has an active writer`,
+      },
+    };
+
+    it("refuses a load and a resume of a held session for a client that declared it", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
+      await register(process.pid);
+      const starts = stubStart();
+
+      await expect(load()).rejects.toMatchObject(refusal);
+      await expect(resume()).rejects.toMatchObject(refusal);
+      for (const start of starts) expect(start).not.toHaveBeenCalled();
+    });
+
+    it("starts a held session for a client that did not declare it", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail"]);
+      await register(process.pid);
+      stubStart();
+
+      await expect(load()).rejects.toThrow("the session starts");
+      await expect(resume()).rejects.toThrow("the session starts");
+    });
+
+    it("starts a free session for a client that declared it", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
+      await register(deadPid(), { procStart: "Thu Jan  1 00:00:00 2026" });
+      stubStart();
+
+      await expect(load()).rejects.toThrow("the session starts");
+    });
+
+    it("refuses a prompt and closes its own Claude Code process when a second process resumed the session", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
+      const sessions = (agent as any).sessions;
+      sessions[sessionId] = mockSessionState({}, agent, sessionId);
+      const teardown = vi
+        .spyOn(agent as any, "teardownSession")
+        .mockImplementation(async (id: unknown) => {
+          delete sessions[id as string];
+        });
+      // The record of its own Claude Code process: the session is not held.
+      await register(process.pid, { entrypoint: "sdk-ts", status: "idle" });
+      await expect(
+        (agent as any).assertSoleWriter(sessionId) as Promise<void>,
+      ).resolves.toBeUndefined();
+
+      // A terminal resumed the session.
+      const terminal = await mkdtemp(path.join(os.tmpdir(), "claude-acp-terminal-"));
+      const child = (await import("node:child_process")).spawn("sleep", ["30"], { cwd: terminal });
+      try {
+        await new Promise((resolve) => child.once("spawn", resolve));
+        await register(child.pid!, { statusUpdatedAt: Date.now() + 1000 });
+        await expect(
+          agent.prompt({ sessionId, prompt: [{ type: "text", text: "Hi" }] }),
+        ).rejects.toMatchObject(refusal);
+        expect(teardown).toHaveBeenCalledWith(sessionId);
+        expect(sessions[sessionId]).toBeUndefined();
+      } finally {
+        child.kill();
+        await rm(terminal, { recursive: true, force: true });
+      }
+    });
   });
 
   it.each([
