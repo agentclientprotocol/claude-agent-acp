@@ -28,6 +28,7 @@ import {
   toAcpAuthStatus,
 } from "./auth-status.js";
 import { claudeCliPath } from "./claude-cli.js";
+import { forgetKnownModels } from "./known-models.js";
 import {
   claudeAuthRefusal,
   isClaudeEnterprisePlan,
@@ -110,6 +111,8 @@ export class AuthStatusReporter {
       return;
     }
     if (!sameAuthStatus(this.current, next)) {
+      // The built-in models of Claude Code can depend on the account.
+      if (this.current) forgetKnownModels();
       this.current = next;
       // Older clients still get the actual identity, including one the guard refused.
       void Promise.resolve()
@@ -156,9 +159,10 @@ export class AuthStatusReporter {
     return this.acpStatus;
   }
 
-  /** A login or a logout: any probe already running read the world before it. */
+  /** A login or a logout: any probe already running read the world before it, and so did the probes of the known models. */
   changed(): void {
     this.epoch += 1;
+    forgetKnownModels();
   }
 
   /**

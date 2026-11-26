@@ -484,9 +484,63 @@ describe("ACP protocol routing", () => {
     // The core lists only the AIR extensions that v2 does not cover (see
     // "ACP v2" in docs/air-extensions.md).
     const air = (response._meta as any)?.jetbrains?.air;
-    expect(air.capabilities).toEqual(["agentFileChangeReport", "recommendedValue"]);
+    expect(air.capabilities).toEqual(["agentFileChangeReport", "recommendedValue", "knownModels"]);
     expect(air.capabilities).not.toContain("asyncTasks");
     expect(air).not.toHaveProperty("goal");
+  });
+
+  it("answers _providers/models without a session from a probe of Claude Code", async () => {
+    sdk.initializationResult = async () => {
+      const options = sdk.queryOptions.at(-1)!;
+      const picker = (options.settings as { modelPicker?: { options: { model: string }[] } })
+        ?.modelPicker;
+      // The built-in rows, then a row for each picker row.
+      return {
+        models: [
+          { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default" },
+          { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus" },
+          ...(picker?.options ?? []).map(({ model }) => ({
+            value: model,
+            displayName:
+              model === "claude-opus-5-5" || model === "anthropic/claude-opus-5.5"
+                ? "Opus 5.5"
+                : model === "anthropic/claude-opus-4.8"
+                  ? "Opus 4.8"
+                  : model,
+          })),
+        ],
+      };
+    };
+    const { app, authUpdate } = v2Client();
+    const { answer, invalid } = await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent, {
+        _meta: { jetbrains: { air: { version: 1, capabilities: [] } } },
+      });
+      await authUpdate(1);
+      const answer = await agent.request("_providers/models", {
+        candidateModels: ["anthropic/claude-opus-5.5", "anthropic/claude-opus-4.8", "gpt-6"],
+        apiType: "anthropic",
+      });
+      const invalid = await agent.request("_providers/models", { candidateModels: "gpt-6" }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      return { answer, invalid };
+    });
+
+    expect(answer).toEqual({
+      knownModels: [
+        { id: "claude-opus-5-5", name: "Opus 5.5" },
+        // No built-in model has the name of Opus 4.8, so the candidate is a known model itself.
+        { id: "anthropic/claude-opus-4.8", name: "Opus 4.8" },
+      ],
+      knownCandidates: [
+        { id: "anthropic/claude-opus-5.5", name: "Opus 5.5", knownId: "claude-opus-5-5" },
+        { id: "anthropic/claude-opus-4.8", name: "Opus 4.8", knownId: "anthropic/claude-opus-4.8" },
+      ],
+    });
+    expect(invalid).toMatchObject({ code: -32602 });
+    expect(sdk.queryOptions.at(-1)).toMatchObject({ settingSources: [], persistSession: false });
   });
 
   it("negotiates a v2 client down to v1 when limited to v1", async () => {
