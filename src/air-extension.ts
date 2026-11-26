@@ -71,6 +71,13 @@ export const AIR_LOAD_REPLAY_END_CAPABILITY = "loadReplayEnd";
  */
 export const AIR_HISTORY_TAIL_CAPABILITY = "historyTail";
 /**
+ * `_session/history_tail` with no `child` reads no subagent transcript: the
+ * client asks for the history of one subagent with `child`. The agent
+ * advertises it and answers `child` for every AIR client. A client that does
+ * not declare it gets the history of each subagent in the root answer.
+ */
+export const AIR_LAZY_SUBAGENT_HISTORY_CAPABILITY = "lazySubagentHistory";
+/**
  * The agent refuses a second writer of a session: `session/load`,
  * `session/resume` and `session/prompt` fail with `data.reason`
  * `thread_active_writer` when another live Claude Code process holds the

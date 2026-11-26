@@ -290,6 +290,7 @@ describe("sessionIndex negotiation", () => {
     "planFile",
     "backgroundSubagents",
     "historyTail",
+    "lazySubagentHistory",
     "sessionWriterGuard",
   ];
 

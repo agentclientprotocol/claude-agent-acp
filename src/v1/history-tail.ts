@@ -6,6 +6,11 @@ import path from "node:path";
 import type { AcpSessionNotification } from "../acp-subagents.js";
 import { isSessionId } from "../paths.js";
 import { findTranscript } from "../resumed-session.js";
+import {
+  readSubagentMessages,
+  subagentHistory,
+  type SubagentHistory,
+} from "../subagent-history.js";
 import type { HeldSession } from "./session-writers.js";
 import { ChangedMetaFilter } from "./tool-calls/changed-meta-filter.js";
 
@@ -44,7 +49,9 @@ const PAGED_READ_IDLE_MS = 5 * 60 * 1000;
  * `sig` is the size and time of the transcript files when the history was
  * read whole. `turnOpen` is the {@link HistoryTailResponse.turnOpen} of that
  * read. `p` names the paged read of an answer with `more`, so the next page
- * comes from the same replay. A client keeps the cursor as it is and sends it
+ * comes from the same replay. `t` holds a short hash of each subagent state
+ * that a read with {@link LazySubagents} sent, so the next read sends only
+ * the states that changed. A client keeps the cursor as it is and sends it
  * back.
  */
 export type HistoryCursor = {
@@ -52,8 +59,33 @@ export type HistoryCursor = {
   sig?: string;
   turnOpen?: boolean;
   p?: string;
+  t?: string;
   s: Record<string, [count: number, record: string]>;
 };
+
+/** The length of one hash of a subagent state in {@link HistoryCursor.t}. */
+const STATE_HASH_LENGTH = 8;
+
+/** The part of the id of a child session of the replay before the launch tool use id. */
+const REPLAY_CHILD_INFIX = ":replay-subagent:";
+
+/**
+ * A replay that reads no subagent transcript. The replay still announces each
+ * subagent that a transcript it reads launched, and sends its state at the
+ * end. With `child`, the replay reads only the transcript of the subagent
+ * that the tool use `launchId` launched: `messages` are its records.
+ */
+export type LazySubagents = {
+  child?: { launchId: string; messages: SessionMessage[] };
+};
+
+/** The launch tool use id of the replay child session `child` of `sessionId`, or undefined. */
+export function replayChildLaunchId(sessionId: string, child: string): string | undefined {
+  const prefix = `${sessionId}${REPLAY_CHILD_INFIX}`;
+  return child.startsWith(prefix) && child.length > prefix.length
+    ? child.slice(prefix.length)
+    : undefined;
+}
 
 export type HistoryTailRequest = {
   sessionId: string;
@@ -64,6 +96,9 @@ export type HistoryTailRequest = {
   /** The most updates one answer carries, rounded up to the end of a record.
    *  {@link DEFAULT_HISTORY_TAIL_LIMIT} when it is not set. */
   limit?: number;
+  /** The child session of a subagent, as `subagent_spawned` names it: the
+   *  answer then holds the history of that subagent only. */
+  child?: string;
   _meta?: Record<string, unknown> | null;
 };
 
@@ -110,6 +145,16 @@ export function parseHistoryTailRequest(value: unknown): HistoryTailRequest {
     !(typeof params.limit === "number" && Number.isInteger(params.limit) && params.limit > 0)
   ) {
     throw RequestError.invalidParams(undefined, "history tail limit must be a positive integer");
+  }
+  if (
+    params.child !== undefined &&
+    (typeof params.child !== "string" ||
+      replayChildLaunchId(params.sessionId, params.child) === undefined)
+  ) {
+    throw RequestError.invalidParams(
+      undefined,
+      "history tail child must name a subagent session of the session",
+    );
   }
   return params as HistoryTailRequest;
 }
@@ -263,6 +308,13 @@ export class HistoryRecorder implements ReplaySink {
  * one session, and the trailer, `sig` and `turnOpen` come only with the last
  * answer. With `filterMeta`, the tool call updates pass a fresh
  * {@link ChangedMetaFilter} over the whole history, as on the wire of a load.
+ *
+ * With `lazy`, the replay read no subagent transcript (see
+ * {@link LazySubagents}). A session of the cursor that the replay does not
+ * have is then a subagent whose history comes on request: the answer drops
+ * it from the cursor. The root session of the cursor must still be there.
+ * The last answer also leaves out each subagent state whose hash is in the
+ * `t` of the cursor, and its cursor holds the hashes of all states in `t`.
  */
 export function historyTailAnswer(
   history: RecordedHistory,
@@ -270,17 +322,22 @@ export function historyTailAnswer(
   cursor: unknown,
   limit: number | undefined,
   filterMeta: boolean,
+  lazy = false,
 ): HistoryTailResponse {
-  const known = cursor === undefined ? {} : cursorPositions(cursor);
-  if (!known) return { status: "rewritten", updates: [] };
+  const requested = cursor === undefined ? {} : cursorPositions(cursor);
+  if (!requested) return { status: "rewritten", updates: [] };
+  const known: HistoryCursor["s"] = {};
   // The index of the first update of each session that the client lacks.
   const starts = new Map<string, number>();
-  for (const [sessionId, [, record]] of Object.entries(known)) {
+  for (const [sessionId, position] of Object.entries(requested)) {
     const updates = history.sessions.get(sessionId);
-    const last = updates?.findLastIndex((update) => update.record === record) ?? -1;
+    if (!updates && lazy && sessionId !== rootSessionId) continue;
+    const last = updates?.findLastIndex((update) => update.record === position[1]) ?? -1;
     if (last < 0) return { status: "rewritten", updates: [] };
+    known[sessionId] = position;
     starts.set(sessionId, last + 1);
   }
+  const sentStates = lazy ? sentStateHashes(cursor) : undefined;
   const sent = sentUpdates(history, filterMeta);
   const order = [
     ...(history.sessions.has(rootSessionId) ? [rootSessionId] : []),
@@ -298,7 +355,17 @@ export function historyTailAnswer(
       if (limit !== undefined && count >= limit && item.record !== previous?.record) {
         // A session that this answer did not reach keeps the position of the request.
         if (previous) positions[sessionId] = [index, previous.record];
-        return { status: "ok", cursor: { v: CURSOR_VERSION, s: positions }, updates, more: true };
+        return {
+          status: "ok",
+          // A page keeps the state hashes of the request for the last page.
+          cursor: {
+            v: CURSOR_VERSION,
+            ...(sentStates !== undefined ? { t: sentStates.join("") } : {}),
+            s: positions,
+          },
+          updates,
+          more: true,
+        };
       }
       const notification = sent.body.get(item);
       if (notification) updates.push(notification);
@@ -306,18 +373,47 @@ export function historyTailAnswer(
     }
     positions[sessionId] = [recorded.length, recorded.at(-1)!.record];
   }
-  for (const notification of sent.trailer) updates.push(notification);
+  const stateHashes: string[] = [];
+  for (const notification of sent.trailer) {
+    if (!lazy) {
+      updates.push(notification);
+      continue;
+    }
+    const hash = stateHash(notification);
+    stateHashes.push(hash);
+    if (!sentStates?.includes(hash)) updates.push(notification);
+  }
   return {
     status: "ok",
     cursor: {
       v: CURSOR_VERSION,
       ...(history.signature !== undefined ? { sig: history.signature } : {}),
       turnOpen: history.turnOpen,
+      ...(lazy ? { t: stateHashes.join("") } : {}),
       s: positions,
     },
     updates,
     turnOpen: history.turnOpen,
   };
+}
+
+/** The short hash of a subagent state update, for {@link HistoryCursor.t}. */
+function stateHash(notification: AcpSessionNotification): string {
+  return createHash("sha256")
+    .update(JSON.stringify(notification))
+    .digest("base64url")
+    .slice(0, STATE_HASH_LENGTH);
+}
+
+/** The state hashes of the `t` of `cursor`; empty when it has none. */
+function sentStateHashes(cursor: unknown): string[] {
+  const hashes = (cursor as Partial<HistoryCursor> | undefined)?.t;
+  if (typeof hashes !== "string") return [];
+  const list: string[] = [];
+  for (let start = 0; start + STATE_HASH_LENGTH <= hashes.length; start += STATE_HASH_LENGTH) {
+    list.push(hashes.slice(start, start + STATE_HASH_LENGTH));
+  }
+  return list;
 }
 
 /** The positions of a cursor that a client sent back, or undefined when it is not a cursor of this version. */
@@ -353,27 +449,57 @@ export type TranscriptState = {
  *
  * Read it before the history: a transcript that grows between the two reads
  * then has another signature than the one in the cursor, and the next tail
- * reads it again.
+ * reads it again. Without `withSubagents`, the signature covers the root
+ * transcript only, and the state reads nothing of the subagent transcripts.
  */
-export async function transcriptState(sessionId: string): Promise<TranscriptState | undefined> {
+export async function transcriptState(
+  sessionId: string,
+  withSubagents = true,
+): Promise<TranscriptState | undefined> {
   if (!isSessionId(sessionId)) return undefined;
   const file = await findTranscript(sessionId);
   if (!file) return undefined;
   const [signature, turnOpen] = await Promise.all([
-    transcriptSignature(file, sessionId),
+    transcriptSignature(file, sessionId, withSubagents),
     rootTurnOpen(file),
   ]);
   return { signature, turnOpen };
 }
 
-async function transcriptSignature(file: string, sessionId: string): Promise<string | undefined> {
+/**
+ * The state of the subagent transcript `file`, for a read of one subagent
+ * (see {@link LazySubagents}). An undefined `file` is a subagent with no
+ * transcript yet. `turnOpen` is always false: the state of the subagent in
+ * the root answer tells whether it runs.
+ */
+export async function subagentTranscriptState(file: string | undefined): Promise<TranscriptState> {
+  let part = "none";
+  if (file) {
+    try {
+      const entry = await stat(file);
+      part = `${path.basename(file)}:${entry.size}:${entry.mtimeMs}`;
+    } catch {
+      part = `${path.basename(file)}:none`;
+    }
+  }
+  return {
+    signature: createHash("sha256").update(part).digest("base64url").slice(0, 22),
+    turnOpen: false,
+  };
+}
+
+async function transcriptSignature(
+  file: string,
+  sessionId: string,
+  withSubagents: boolean,
+): Promise<string | undefined> {
   try {
     const main = await stat(file);
     const parts = [`${main.size}:${main.mtimeMs}`];
     const subagents = path.join(path.dirname(file), sessionId, "subagents");
     let names: string[] = [];
     try {
-      names = (await readdir(subagents)).sort();
+      if (withSubagents) names = (await readdir(subagents)).sort();
     } catch {
       // No subagent transcripts.
     }
@@ -427,6 +553,72 @@ async function rootTurnOpen(file: string): Promise<boolean> {
   return turnOpen;
 }
 
+/** The history that one `_session/history_tail` request reads. */
+export type HistorySource = {
+  /** The session whose updates come first: the root session, or the child session of a read of one subagent. */
+  rootSessionId: string;
+  /** Whether the replay reads no subagent transcript (see {@link LazySubagents}). */
+  lazy: boolean;
+  /** The state of the files that the replay reads; undefined when the session has no transcript. */
+  state(): Promise<TranscriptState | undefined>;
+  /** Runs the replay into `sink`. */
+  replay(sink: ReplaySink): Promise<void>;
+};
+
+/** Runs the replay of a `session/load` of the session into `sink`, with `lazy` when it is set. */
+export type HistoryReplay = (sink: ReplaySink, lazy?: LazySubagents) => Promise<void>;
+
+/** The history of the root session; with `lazy`, without the subagent transcripts. */
+export function rootHistorySource(
+  sessionId: string,
+  lazy: boolean,
+  replay: HistoryReplay,
+): HistorySource {
+  return {
+    rootSessionId: sessionId,
+    lazy,
+    state: () => transcriptState(sessionId, !lazy),
+    replay: (sink) => replay(sink, lazy ? {} : undefined),
+  };
+}
+
+/**
+ * The history of the subagent of the replay child session `child`: the
+ * records of its own transcript only, without the root transcript and
+ * without the transcripts of the subagents that it launched. A subagent
+ * with no metadata or no transcript has an empty history.
+ */
+export function subagentHistorySource(
+  sessionId: string,
+  child: string,
+  replay: HistoryReplay,
+  logger: { error(...args: unknown[]): void },
+): HistorySource {
+  const launchId = replayChildLaunchId(sessionId, child)!;
+  let found: { history: SubagentHistory; agentId?: string } | undefined;
+  return {
+    rootSessionId: child,
+    lazy: true,
+    state: async () => {
+      if (!isSessionId(sessionId) || !(await findTranscript(sessionId))) return undefined;
+      const history = await subagentHistory(sessionId);
+      const agentId = history.agents.get(launchId)?.agentId;
+      found = { history, agentId };
+      return subagentTranscriptState(
+        agentId && history.directory
+          ? path.join(history.directory, `agent-${agentId}.jsonl`)
+          : undefined,
+      );
+    },
+    replay: async (sink) => {
+      const messages = found?.agentId
+        ? await readSubagentMessages(sessionId, found.agentId, found.history, logger)
+        : [];
+      await replay(sink, { child: { launchId, messages } });
+    },
+  };
+}
+
 /**
  * The `_session/history_tail` reads of one connection.
  *
@@ -445,18 +637,18 @@ export class HistoryTails {
   >();
 
   /**
-   * @param replay runs the replay of a `session/load` of the session into `sink`.
+   * @param source the history that the request reads.
    * @param filterMeta whether the client gets only the changed `_meta` keys of a tool call update.
    * @param held tells whether another live process holds the session, for the last answer.
    */
   async read(
     params: HistoryTailRequest,
-    replay: (sink: ReplaySink) => Promise<void>,
+    source: HistorySource,
     filterMeta: boolean,
     variant: string,
     held: () => Promise<HeldSession | undefined>,
   ): Promise<HistoryTailResponse> {
-    const state = await transcriptState(params.sessionId);
+    const state = await source.state();
     if (!state) {
       throw RequestError.resourceNotFound(params.sessionId);
     }
@@ -477,7 +669,13 @@ export class HistoryTails {
         await held(),
       );
     }
-    const key = JSON.stringify([params.sessionId, params.cwd, variant]);
+    const key = JSON.stringify([
+      params.sessionId,
+      params.cwd,
+      variant,
+      source.lazy,
+      source.rootSessionId,
+    ]);
     const kept = this.paged.get(key);
     if (kept) {
       clearTimeout(kept.timer);
@@ -487,15 +685,16 @@ export class HistoryTails {
       kept && typeof cursor?.p === "string" && cursor.p === kept.id ? kept.history : undefined;
     if (!history) {
       const recorder = new HistoryRecorder(state);
-      await replay(recorder);
+      await source.replay(recorder);
       history = recorder.recorded();
     }
     const answer = historyTailAnswer(
       history,
-      params.sessionId,
+      source.rootSessionId,
       params.cursor,
       params.limit ?? DEFAULT_HISTORY_TAIL_LIMIT,
       filterMeta,
+      source.lazy,
     );
     if (answer.status !== "ok") return answer;
     if (!answer.more) return withHeld(answer, await held());

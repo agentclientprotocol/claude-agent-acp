@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { query } from "@anthropic-ai/claude-agent-sdk";
+import { getSubagentMessages, query } from "@anthropic-ai/claude-agent-sdk";
 import type { AcpClient } from "../../acp-client.js";
 import type { AcpSessionNotification } from "../../acp-subagents.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
@@ -25,11 +25,34 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@anthropic-ai/claude-agent-sdk")>();
   return {
     ...actual,
+    getSubagentMessages: vi.fn(actual.getSubagentMessages),
     query: vi.fn(() => {
       throw new Error("A history tail must not start Claude Code");
     }),
   };
 });
+
+const { fsPaths, watchedFs } = vi.hoisted(() => {
+  /** The first argument of each file system call of the agent: the paths it reads. */
+  const fsPaths: string[] = [];
+  /** `module` with each function recording its first argument in `fsPaths`. */
+  const watchedFs = <T extends object>(module: T): T => {
+    const watched: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(module)) {
+      watched[name] =
+        typeof value === "function" && /^[a-z]/.test(name)
+          ? (...args: unknown[]) => {
+              fsPaths.push(String(args[0]));
+              return (value as (...args: unknown[]) => unknown)(...args);
+            }
+          : value;
+    }
+    return { ...watched, default: watched } as T;
+  };
+  return { fsPaths, watchedFs };
+});
+vi.mock("node:fs/promises", async (importOriginal) => watchedFs(await importOriginal<object>()));
+vi.mock("node:fs", async (importOriginal) => watchedFs(await importOriginal<object>()));
 
 const sessionId = "44444444-4444-4444-8444-444444444444";
 const cwd = "/tmp/proj";
@@ -489,6 +512,268 @@ describe("_session/history_tail", () => {
     expect(first.updates.length).toBe(DEFAULT_HISTORY_TAIL_LIMIT);
     const rest = await pagesFrom(first.cursor, DEFAULT_HISTORY_TAIL_LIMIT);
     expect(rest.at(-1)!.more).toBeUndefined();
+  });
+
+  describe("lazy subagent history", () => {
+    const lazyCapabilities = ["nativeSubagentSessions", "historyTail", "lazySubagentHistory"];
+    const childTail = (cursor?: unknown, limit?: number) =>
+      agent.historyTail({ sessionId, cwd, cursor, limit, child }) as Promise<
+        Extract<HistoryTailResponse, { status: "ok" }>
+      >;
+    const childRecord = (uuid: string, parentUuid: string, text: string) => ({
+      ...childBase,
+      type: "assistant",
+      uuid,
+      parentUuid,
+      message: {
+        id: `m-${uuid}`,
+        role: "assistant",
+        model: "claude-haiku-4-5",
+        content: [{ type: "text", text }],
+      },
+    });
+    const only = (list: AcpSessionNotification[], target: string) =>
+      list.filter((u) => u.sessionId === target);
+
+    beforeEach(async () => {
+      await appendFile(transcript(), lines([...parallelCalls, ...parallelResults]));
+    });
+
+    it("advertises lazySubagentHistory to an AIR client", async () => {
+      const response = await agent.initialize({
+        protocolVersion: 1,
+        clientCapabilities: {
+          _meta: { jetbrains: { air: { version: 1, capabilities: lazyCapabilities } } },
+        } as ClientCapabilities,
+      });
+      expect((response._meta as any).jetbrains.air.capabilities).toContain("lazySubagentHistory");
+    });
+
+    it("reads no subagent file for the root, and keeps the row of each subagent", async () => {
+      fsPaths.length = 0;
+      const inline = await tail();
+      // The watch sees the subagent files that an inline read reads.
+      expect(fsPaths.some((file) => file.includes(`${sessionId}${path.sep}subagents`))).toBe(true);
+      await newAgent(lazyCapabilities);
+      fsPaths.length = 0;
+      vi.mocked(getSubagentMessages).mockClear();
+
+      const lazy = await tail();
+
+      expect(fsPaths.length).toBeGreaterThan(0);
+      // The rewind point of the session is no subagent file: each read of the history cuts at it.
+      expect(
+        fsPaths.filter(
+          (file) =>
+            file.includes(`${sessionId}${path.sep}`) && path.basename(file) !== "rewind.json",
+        ),
+      ).toEqual([]);
+      expect(getSubagentMessages).not.toHaveBeenCalled();
+      // The root updates, the `subagent_spawned` row and the state are those of the inline read.
+      expect(lazy.updates).toEqual(inline.updates.filter((u) => u.sessionId !== child));
+      expect(summary(lazy.updates).filter(([, kind]) => kind.startsWith("subagent"))).toEqual([
+        ["root", "subagent_spawned", undefined],
+        ["root", "subagent_state_update", "completed"],
+      ]);
+      expect(Object.keys(lazy.cursor.s)).toEqual([sessionId]);
+    });
+
+    it("gives the history of one subagent on request, as the inline read gives it", async () => {
+      const inline = await tail();
+      await newAgent(lazyCapabilities);
+
+      const body = await childTail();
+
+      expect(body.status).toBe("ok");
+      expect(body.updates).toEqual(only(inline.updates, child));
+      expect(summary(body.updates)).toEqual([
+        ["child", "user_message_chunk", "Look around"],
+        ["child", "config_option_update", undefined],
+        ["child", "agent_message_chunk", "Child report."],
+      ]);
+      expect(body.cursor.s).toEqual({ [child]: [3, "c2"] });
+      expect(body.turnOpen).toBe(false);
+    });
+
+    it("follows a subagent with its own cursor: unchanged, ok after growth, rewritten after a rewrite", async () => {
+      await newAgent(lazyCapabilities);
+      const root = await tail();
+      const body = await childTail();
+
+      expect(await childTail(body.cursor)).toEqual({
+        status: "unchanged",
+        cursor: body.cursor,
+        turnOpen: false,
+        updates: [],
+      });
+      // A growth of the subagent leaves the root unchanged.
+      await appendFile(childTranscript(), lines([childRecord("c3", "c2", "More.")]));
+      expect((await tail(root.cursor)).status).toBe("unchanged");
+
+      const delta = await childTail(body.cursor);
+      expect(summary(delta.updates)).toEqual([["child", "agent_message_chunk", "More."]]);
+      expect(delta.cursor.s).toEqual({ [child]: [4, "c3"] });
+
+      await writeFile(
+        childTranscript(),
+        lines([childRecords[0]!, childRecord("c9", "c1", "Another report.")]),
+      );
+      expect(await childTail(delta.cursor)).toEqual({ status: "rewritten", updates: [] });
+    });
+
+    it("sends a subagent state again only when it changed", async () => {
+      await writeFile(transcript(), lines(firstTurn.slice(0, 2)));
+      await newAgent(lazyCapabilities);
+      const running = await tail();
+      expect(summary(running.updates).at(-1)).toEqual([
+        "root",
+        "subagent_state_update",
+        "disconnected",
+      ]);
+
+      await appendFile(transcript(), lines([user("u3", "a1", "Go on")]));
+      const same = await tail(running.cursor);
+      expect(summary(same.updates)).toEqual([["root", "user_message_chunk", "Go on"]]);
+
+      await appendFile(transcript(), lines([user("u2", "u3", result("toolu_agent", "Done."))]));
+      const done = await tail(same.cursor);
+      expect(summary(done.updates).at(-1)).toEqual(["root", "subagent_state_update", "completed"]);
+    });
+
+    it("drops the subagent sessions of a cursor of an inline read, and keeps the root position", async () => {
+      const inline = await tail();
+      expect(Object.keys(inline.cursor.s)).toContain(child);
+      await newAgent(lazyCapabilities);
+      await appendFile(transcript(), lines([user("u5", "a5", "Next")]));
+
+      const delta = await tail(inline.cursor);
+
+      expect(summary(only(delta.updates, sessionId)).slice(0, 1)).toEqual([
+        ["root", "user_message_chunk", "Next"],
+      ]);
+      expect(Object.keys(delta.cursor.s)).toEqual([sessionId]);
+    });
+
+    it("gives an empty history for a subagent with no transcript, and refuses a child of another session", async () => {
+      await newAgent(lazyCapabilities);
+      const missing = await agent.historyTail({
+        sessionId,
+        cwd,
+        child: `${sessionId}:replay-subagent:toolu_none`,
+      });
+      expect(missing).toMatchObject({ status: "ok", updates: [] });
+      expect(() =>
+        parseHistoryTailRequest({ sessionId, cwd, child: "other:replay-subagent:toolu_agent" }),
+      ).toThrow(RequestError);
+    });
+
+    it("reads the subagent file in a project folder whose name is not that of the recorded cwd", async () => {
+      const moved = path.join(configDir, "projects", "-moved-proj");
+      await rm(moved, { recursive: true, force: true });
+      execFileSync("/bin/mv", [projectDir, moved]);
+      projectDir = moved;
+      await newAgent(lazyCapabilities);
+      vi.mocked(getSubagentMessages).mockClear();
+
+      const body = await childTail();
+
+      expect(summary(body.updates).map(([, kind]) => kind)).toEqual([
+        "user_message_chunk",
+        "config_option_update",
+        "agent_message_chunk",
+      ]);
+      expect(vi.mocked(getSubagentMessages).mock.calls[0]?.[2]).toEqual({ dir: "/moved/proj" });
+    });
+
+    it("gives the row and the state of a subagent that the subagent launched, and its history on its own request", async () => {
+      const nested = `${sessionId}:replay-subagent:toolu_nested`;
+      await writeFile(
+        childTranscript(),
+        lines([
+          childRecords[0]!,
+          {
+            ...childBase,
+            type: "assistant",
+            uuid: "c2",
+            parentUuid: "c1",
+            message: {
+              id: "m3",
+              role: "assistant",
+              model: "claude-haiku-4-5",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "toolu_nested",
+                  name: "Agent",
+                  input: { description: "Dig" },
+                },
+              ],
+            },
+          },
+          {
+            ...childBase,
+            type: "user",
+            uuid: "c3",
+            parentUuid: "c2",
+            message: { role: "user", content: result("toolu_nested", "Dug.") },
+          },
+          childRecord("c4", "c3", "Child report."),
+        ]),
+      );
+      const subagents = path.join(projectDir, sessionId, "subagents");
+      await writeFile(
+        path.join(subagents, "agent-def456.jsonl"),
+        lines([
+          {
+            ...childBase,
+            agentId: "def456",
+            type: "user",
+            uuid: "n1",
+            parentUuid: null,
+            message: { role: "user", content: "Dig here" },
+          },
+        ]),
+      );
+      await writeFile(
+        path.join(subagents, "agent-def456.meta.json"),
+        JSON.stringify({
+          agentType: "general-purpose",
+          description: "Dig",
+          toolUseId: "toolu_nested",
+        }),
+      );
+      const inline = await tail();
+      await newAgent(lazyCapabilities);
+
+      const root = await tail();
+      const body = await childTail();
+      const nestedBody = await agent.historyTail({ sessionId, cwd, child: nested });
+
+      expect(only(root.updates, child)).toEqual([]);
+      expect(body.updates).toEqual(only(inline.updates, child));
+      expect(
+        body.updates
+          .filter((u) => u.update.sessionUpdate.startsWith("subagent"))
+          .map((u) => [u.update.sessionUpdate, (u.update as any).subagentSessionId]),
+      ).toEqual([
+        ["subagent_spawned", nested],
+        ["subagent_state_update", nested],
+      ]);
+      expect(only(body.updates, nested)).toEqual([]);
+      expect(nestedBody.updates).toEqual(only(inline.updates, nested));
+      expect(nestedBody.updates.length).toBeGreaterThan(0);
+    });
+
+    it("refuses a child read for a client without native subagent sessions", async () => {
+      await newAgent(["historyTail", "lazySubagentHistory"]);
+      await expect(childTail()).rejects.toThrow(RequestError);
+    });
+
+    it("gives the subagent history inline to a client that did not declare it", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail"]);
+      const answer = await tail();
+      expect(only(answer.updates, child).length).toBe(3);
+    });
   });
 
   describe("held", () => {

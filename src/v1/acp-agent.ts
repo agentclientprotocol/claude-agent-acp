@@ -149,6 +149,7 @@ import {
   AIR_LOAD_REPLAY_END_KEY,
   AIR_HISTORY_CURSOR_KEY,
   AIR_HISTORY_TAIL_CAPABILITY,
+  AIR_LAZY_SUBAGENT_HISTORY_CAPABILITY,
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
   AIR_SESSION_WRITER_GUARD_CAPABILITY,
   clientSupportsAirCapability,
@@ -159,9 +160,13 @@ import {
   HistoryRecorder,
   HistoryTails,
   parseHistoryTailRequest,
+  rootHistorySource,
+  subagentHistorySource,
   transcriptState,
+  type HistorySource,
   type HistoryTailRequest,
   type HistoryTailResponse,
+  type LazySubagents,
   type ReplaySink,
 } from "./history-tail.js";
 import { defaultSessionWriters } from "./session-writers.js";
@@ -2047,6 +2052,7 @@ export class ClaudeAcpAgent {
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
                 AIR_HISTORY_TAIL_CAPABILITY,
+                AIR_LAZY_SUBAGENT_HISTORY_CAPABILITY,
                 AIR_SESSION_WRITER_GUARD_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
@@ -2370,20 +2376,43 @@ export class ClaudeAcpAgent {
    * gives, after the record cursor of the request (see
    * `historyTailAnswer`). It reads the transcript files, sends no
    * update, and starts no Claude Code process and no session.
+   *
+   * For a client with native subagent sessions in the AIR form, `child`
+   * reads the history of one subagent, and a client that declared
+   * `lazySubagentHistory` gets a root answer that reads no subagent
+   * transcript (see `LazySubagents`).
    */
   async historyTail(params: HistoryTailRequest): Promise<HistoryTailResponse> {
     const startedAt = performance.now();
     const pending = this.pendingReplay(params.cwd, params._meta);
+    const airForm = subagentForm(this.clientCapabilities) === "air";
+    const replay = (sink: ReplaySink, lazy?: LazySubagents) =>
+      this.replaySessionHistory(params.sessionId, undefined, pending, sink, lazy);
+    let source: HistorySource;
+    if (params.child !== undefined) {
+      if (!airForm) {
+        throw RequestError.invalidParams(
+          undefined,
+          "history tail child needs native subagent sessions",
+        );
+      }
+      source = subagentHistorySource(params.sessionId, params.child, replay, this.logger);
+    } else {
+      const lazy =
+        airForm &&
+        clientSupportsAirCapability(this.clientCapabilities, AIR_LAZY_SUBAGENT_HISTORY_CAPABILITY);
+      source = rootHistorySource(params.sessionId, lazy, replay);
+    }
     const answer = await this.historyTails.read(
       params,
-      (sink) => this.replaySessionHistory(params.sessionId, undefined, pending, sink),
+      source,
       this.toolCallCapabilities.air.client,
       String(pending.state.forwardSubagentText),
       () =>
         this.sessionWriters.held(params.sessionId, Object.hasOwn(this.sessions, params.sessionId)),
     );
     this.logger.log(
-      `[session/history_tail] sessionId=${params.sessionId} status=${answer.status} updates=${answer.updates.length}${answer.status === "ok" && answer.more ? " more=true" : ""} durationMs=${Math.round(performance.now() - startedAt)}`,
+      `[session/history_tail] sessionId=${params.sessionId}${params.child !== undefined ? " child=true" : source.lazy ? " lazy=true" : ""} status=${answer.status} updates=${answer.updates.length}${answer.status === "ok" && answer.more ? " more=true" : ""} durationMs=${Math.round(performance.now() - startedAt)}`,
     );
     return answer;
   }
@@ -8533,11 +8562,17 @@ export class ClaudeAcpAgent {
     return { configOptions: session.configOptions };
   }
 
+  /**
+   * Replays the history of `sessionId`. With `lazy` (AIR's form only), it
+   * reads no subagent transcript; with `lazy.child`, it replays the records
+   * of that one subagent instead of the root transcript (see `LazySubagents`).
+   */
   private async replaySessionHistory(
     sessionId: string,
     resumedMessages?: SessionMessage[],
     pending?: PendingReplay,
     sink?: ReplaySink,
+    lazy?: LazySubagents,
   ): Promise<void> {
     const replayStartedAt = performance.now();
     const toolUseCache: ToolUseCache = {};
@@ -8549,12 +8584,17 @@ export class ClaudeAcpAgent {
       sink ? sink.sessionUpdate(notification) : this.client.sessionUpdate(notification);
     // A load replays the messages before each compaction too, unless reading them fails.
     // The rewind cut comes first: the dropped turns get no replay and no cursor.
-    const current = await cutAtRewindPoint(
-      sessionId,
-      resumedMessages ?? (await getSessionMessages(sessionId)),
-      this.logger,
-    );
-    const messages = await readHistoryAcrossCompactions(sessionId, current, this.logger);
+    // A subagent read on request replays the transcript of the child as it is.
+    const current = lazy?.child
+      ? lazy.child.messages
+      : await cutAtRewindPoint(
+          sessionId,
+          resumedMessages ?? (await getSessionMessages(sessionId)),
+          this.logger,
+        );
+    const messages = lazy?.child
+      ? current
+      : await readHistoryAcrossCompactions(sessionId, current, this.logger);
     // A cursor whose resume point a compaction left out cannot be rewound to.
     const currentUuids = new Set(current.map((message) => message.uuid));
     const historyLoadedAt = performance.now();
@@ -8690,6 +8730,19 @@ export class ClaudeAcpAgent {
       }
     };
     if (nativeReplayEnabled) registerLaunches(messages);
+    // The read of one subagent: the root answer announced it and sends its state.
+    const shownChildSessionId = lazy?.child
+      ? `${sessionId}:replay-subagent:${lazy.child.launchId}`
+      : undefined;
+    if (lazy?.child && shownChildSessionId) {
+      replayChildren.set(lazy.child.launchId, {
+        sessionId: shownChildSessionId,
+        name: "",
+        task: "",
+        reconstructable: true,
+        announced: true,
+      });
+    }
 
     const announceReplayChild = async (
       parentToolUseId: string,
@@ -8737,9 +8790,10 @@ export class ClaudeAcpAgent {
       return child.sessionId;
     };
 
-    // Only a history with an Agent or Task launch has subagent transcripts to read.
+    // Only a history with an Agent or Task launch has subagent transcripts to
+    // read. A lazy replay reads none, so each launch gets no history here.
     const subagents =
-      nativeReplayEnabled && replayChildren.size > 0
+      nativeReplayEnabled && replayChildren.size > 0 && !lazy
         ? await subagentHistory(sessionId)
         : { agents: new Map() };
     const airReplay = nativeReplayEnabled ? new ReplayTranscript(subagents) : undefined;
@@ -9095,7 +9149,7 @@ export class ClaudeAcpAgent {
       // state from the launch tool_result. Missing results and malformed or
       // orphan lineage use the draft protocol's deterministic disconnected state.
       for (const child of [...replayChildren.values()].reverse()) {
-        if (!child.announced) continue;
+        if (!child.announced || child.sessionId === shownChildSessionId) continue;
         const parentSessionId = child.parentToolUseId
           ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
           : sessionId;

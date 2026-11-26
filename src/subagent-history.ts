@@ -40,6 +40,12 @@ export interface SubagentHistory {
    * it, the SDK reads a subagent transcript without a search of every project.
    */
   dir?: string;
+  /**
+   * The folder of the subagent transcripts, next to the session transcript.
+   * With it, the SDK reads a subagent transcript without a search also when
+   * the folder name is not that of `dir` (see {@link readSubagentMessages}).
+   */
+  directory?: string;
 }
 
 /**
@@ -98,7 +104,7 @@ export async function subagentHistory(sessionId: string): Promise<SubagentHistor
   // The folder name encodes the project directory, and the encoding loses
   // characters. The session info reads it back from the transcript.
   const dir = (await getSessionInfo(sessionId).catch(() => undefined))?.cwd;
-  return dir ? { agents, dir } : { agents };
+  return dir ? { agents, dir, directory } : { agents, directory };
 }
 
 /**
@@ -286,6 +292,13 @@ async function readLaunchIdsFromTranscript(
  * when it cannot be read. With the project directory, the SDK skips its
  * search of every project; a session opened from another directory falls
  * back to that search.
+ *
+ * The SDK finds the project folder by the name that Claude Code gives the
+ * project directory. When the folder of the session has another name (a
+ * moved or linked project), the SDK runs `git worktree list` and searches
+ * every project, which can take seconds for each subagent. The read then
+ * names a directory that has the name of the folder (see
+ * {@link folderDirectory}), and the SDK reads the file in that folder.
  */
 export async function readSubagentMessages(
   sessionId: string,
@@ -294,8 +307,14 @@ export async function readSubagentMessages(
   logger: { error(...args: unknown[]): void },
 ): Promise<SessionMessage[]> {
   try {
-    if (history.dir) {
-      const messages = await getSubagentMessages(sessionId, agentId, { dir: history.dir });
+    const dirs = new Set<string>();
+    const folder = history.directory ? folderDirectory(history.directory) : undefined;
+    if (folder && !(history.dir && projectFolderName(history.dir) === projectFolderName(folder))) {
+      dirs.add(folder);
+    }
+    if (history.dir) dirs.add(history.dir);
+    for (const dir of dirs) {
+      const messages = await getSubagentMessages(sessionId, agentId, { dir });
       if (messages.length > 0) return stripForkPrefix(messages);
     }
     return stripForkPrefix(await getSubagentMessages(sessionId, agentId));
@@ -303,6 +322,22 @@ export async function readSubagentMessages(
     logger.error(`Failed to read the history of subagent ${agentId}:`, error);
     return [];
   }
+}
+
+/** The name of the project folder that Claude Code gives the directory `dir`, for a short name. */
+function projectFolderName(dir: string): string {
+  return dir.replace(/[^a-zA-Z0-9]/g, "-");
+}
+
+/**
+ * A directory whose project folder name is the name of the project folder of
+ * the subagents folder `directory`, or undefined when no such absolute path
+ * exists. The name `-a-b` gives `/a/b`. The directory need not exist.
+ */
+function folderDirectory(directory: string): string | undefined {
+  const name = path.basename(path.dirname(path.dirname(directory)));
+  if (!/^-[a-zA-Z0-9-]*$/.test(name) || name.length > 200 || path.sep !== "/") return undefined;
+  return name.replace(/-/g, "/");
 }
 
 /** How Claude Code opens the directive message of a `subagent_type: "fork"` child. */

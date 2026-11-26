@@ -168,27 +168,28 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 
 ### Capabilities
 
-| Capability               | Advertised          | What the adapter does when the client declares it                                                                             | Section                                                 |
-| ------------------------ | ------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| `diffPatch`              | yes                 | Sends an exact Git patch in the diff block of an Edit or a Write.                                                             | [Diff patch](#diff-patch)                               |
-| `sessionFailure`         | yes                 | Sends warnings and errors as typed transcript records.                                                                        | [Session failure](#session-failure)                     |
-| `recommendedValue`       | yes                 | Replaces the `default` model and effort rows with concrete values and a recommendation.                                       | [Recommended config values](#recommended-config-values) |
-| `asyncTasks`             | yes                 | Publishes background work that is not a subagent as async tasks.                                                              | [Async tasks](#async-tasks)                             |
-| `agentFileChangeReport`  | yes                 | Accepts a report request on `session/prompt` and sends the changed file list.                                                 | [Agent file-change report](#agent-file-change-report)   |
-| `nativeSubagentSessions` | yes                 | Reports an Agent or Task subagent as a native ACP child session.                                                              | [Native subagent sessions](#native-subagent-sessions)   |
-| `planFile`               | yes                 | Sends the path of the plan file in place of the plan text of an ExitPlanMode.                                                 | [Plan file](#plan-file)                                 |
-| `backgroundSubagents`    | yes                 | Ends a prompt turn at its result while background subagents still run.                                                        | [Background subagents](#background-subagents)           |
-| `sessionIndex`           | on request          | Pages, orders and annotates `session/list`; adds rename, archive and a list subscription.                                     | [Session index](#session-index)                         |
-| `sessionBatchGet`        | with `sessionIndex` | Supports `_session/batch_get` for metadata of known session IDs.                                                              | [Batch get](#batch-get)                                 |
-| `sessionArchive`         | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/archive` and `_session/unarchive`.                  | [Archive](#archive)                                     |
-| `sessionRename`          | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/rename`.                                            | [Rename](#rename)                                       |
-| `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                                    | [List subscription](#list-subscription)                 |
-| `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made.               | [List response](#list-response)                         |
-| `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                                    | [Session rewind](#session-rewind)                       |
-| `historyTail`            | yes                 | Adds the cursor of the replayed history to the load replay end. The agent serves `_session/history_tail` to every AIR client. | [History tail](#history-tail)                           |
-| `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.                   | [Session writers](#session-writers)                     |
-| `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                                           | [Load replay end](#load-replay-end)                     |
-| `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                                          | [Tool call contract](#tool-call-contract)               |
+| Capability               | Advertised          | What the adapter does when the client declares it                                                                             | Section                                                     |
+| ------------------------ | ------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `diffPatch`              | yes                 | Sends an exact Git patch in the diff block of an Edit or a Write.                                                             | [Diff patch](#diff-patch)                                   |
+| `sessionFailure`         | yes                 | Sends warnings and errors as typed transcript records.                                                                        | [Session failure](#session-failure)                         |
+| `recommendedValue`       | yes                 | Replaces the `default` model and effort rows with concrete values and a recommendation.                                       | [Recommended config values](#recommended-config-values)     |
+| `asyncTasks`             | yes                 | Publishes background work that is not a subagent as async tasks.                                                              | [Async tasks](#async-tasks)                                 |
+| `agentFileChangeReport`  | yes                 | Accepts a report request on `session/prompt` and sends the changed file list.                                                 | [Agent file-change report](#agent-file-change-report)       |
+| `nativeSubagentSessions` | yes                 | Reports an Agent or Task subagent as a native ACP child session.                                                              | [Native subagent sessions](#native-subagent-sessions)       |
+| `planFile`               | yes                 | Sends the path of the plan file in place of the plan text of an ExitPlanMode.                                                 | [Plan file](#plan-file)                                     |
+| `backgroundSubagents`    | yes                 | Ends a prompt turn at its result while background subagents still run.                                                        | [Background subagents](#background-subagents)               |
+| `sessionIndex`           | on request          | Pages, orders and annotates `session/list`; adds rename, archive and a list subscription.                                     | [Session index](#session-index)                             |
+| `sessionBatchGet`        | with `sessionIndex` | Supports `_session/batch_get` for metadata of known session IDs.                                                              | [Batch get](#batch-get)                                     |
+| `sessionArchive`         | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/archive` and `_session/unarchive`.                  | [Archive](#archive)                                         |
+| `sessionRename`          | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/rename`.                                            | [Rename](#rename)                                           |
+| `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                                    | [List subscription](#list-subscription)                     |
+| `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made.               | [List response](#list-response)                             |
+| `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                                    | [Session rewind](#session-rewind)                           |
+| `historyTail`            | yes                 | Adds the cursor of the replayed history to the load replay end. The agent serves `_session/history_tail` to every AIR client. | [History tail](#history-tail)                               |
+| `lazySubagentHistory`    | yes                 | A `_session/history_tail` read reads no subagent transcript. The client asks for each subagent with `child`.                  | [Subagent history on request](#subagent-history-on-request) |
+| `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.                   | [Session writers](#session-writers)                         |
+| `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                                           | [Load replay end](#load-replay-end)                         |
+| `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                                          | [Tool call contract](#tool-call-contract)                   |
 
 The adapter ignores `planContentDelta`.
 Claude does not stream a plan, so the adapter never sends `contentDelta` (see [Plan file](#plan-file)).
@@ -1883,6 +1884,7 @@ Request:
 - `cwd` is required and must be an absolute path. The tool calls of the history render against it, as in a load.
 - `cursor` is optional. No cursor reads the whole history. The client sends back a cursor of an earlier answer or of a load replay end as it is.
 - `limit` is optional and must be a positive integer. An answer holds about `limit` updates: it ends at the end of a transcript record. Without `limit`, the agent uses 2000.
+- `child` is optional: a child session of a subagent, as `subagent_spawned` names it (`<sessionId>:replay-subagent:<launch tool use id>`). The answer then holds the history of that subagent only (see [Subagent history on request](#subagent-history-on-request)). Another value is `-32602`. A client without native subagent sessions gets `-32602` too.
 - `_meta` is read as in `session/load`, for `claudeCode.options.forwardSubagentText`.
 
 Answer:
@@ -1913,7 +1915,33 @@ The pages of one read come from the same replay, also when the transcript change
 The last page then has the signature of the old files, so the next tail with its cursor reads the change.
 The agent keeps one paged read for each session, four at most, and drops a paged read that gets no page for 5 minutes.
 A page cursor of a dropped read still works: the agent replays the history again and continues at the records of the cursor.
-The first page waits for the replay of the whole history, the subagents included.
+Without `lazySubagentHistory`, the first page waits for the replay of the whole history, the subagents included.
+
+### Subagent history on request
+
+The agent advertises `lazySubagentHistory` to every AIR client.
+For a client that declares it and has native subagent sessions, a read with no `child` reads no subagent transcript:
+
+- The answer holds the root updates. Each subagent still has its `subagent_spawned` row, in the session that launched it, and its `subagent_state_update` at the end. Both equal those of a read with the history of each subagent.
+- The updates of a child session come from a `child` read. The `config_option_update` with the model of a subagent is one of them.
+- The cursor names the root session only. A session of the cursor that the read does not have, such as a subagent of the cursor of a load replay end, is left out of the next cursor.
+- The signature of the cursor covers the root transcript only. A growth of a subagent transcript leaves the root `unchanged`.
+- The last answer sends a subagent state only when it changed since the cursor. The cursor holds a hash of 8 characters for each state in `t`. A cursor without `t` gets each state.
+
+A read with `child` replays the transcript of that one subagent, with the converter and the `_meta` filter of a load:
+
+- The updates of the child session equal those that a read with the history of each subagent gives it.
+- A subagent that the child launched gets its `subagent_spawned` row and its state in the child session. Its own history comes from its own `child` read.
+- The cursor, `unchanged`, `rewritten`, `more` and `held` work as for the root. The signature covers the transcript of that subagent only, so the client can follow a running subagent with its own cursor.
+- `turnOpen` is always `false`. The state of the subagent in the root answer tells whether it runs.
+- A subagent that has no metadata or no transcript yet answers `ok` with no updates.
+
+A client that does not declare `lazySubagentHistory` gets the history of each subagent in the root answer, as before.
+A `session/load` replays the history of each subagent for every client.
+
+The agent reads a subagent transcript in the folder of the session transcript.
+When the name of that folder is not the folder name of the recorded `cwd` (a moved or linked project), the SDK would search every project and run `git worktree list` for each subagent.
+The agent then gives the SDK a directory with the folder name, and the SDK reads the file there.
 
 ## Session writers
 
