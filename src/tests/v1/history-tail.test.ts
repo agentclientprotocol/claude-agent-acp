@@ -8,9 +8,15 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { getSubagentMessages, query } from "@anthropic-ai/claude-agent-sdk";
+import {
+  getSessionMessages,
+  getSubagentMessages,
+  importSessionToStore,
+  query,
+} from "@anthropic-ai/claude-agent-sdk";
 import type { AcpClient } from "../../acp-client.js";
 import type { AcpSessionNotification } from "../../acp-subagents.js";
+import { writeRewindPoint } from "../../session-rewind.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import {
   DEFAULT_HISTORY_TAIL_LIMIT,
@@ -25,7 +31,9 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@anthropic-ai/claude-agent-sdk")>();
   return {
     ...actual,
+    getSessionMessages: vi.fn(actual.getSessionMessages),
     getSubagentMessages: vi.fn(actual.getSubagentMessages),
+    importSessionToStore: vi.fn(actual.importSessionToStore),
     query: vi.fn(() => {
       throw new Error("A history tail must not start Claude Code");
     }),
@@ -426,6 +434,29 @@ describe("_session/history_tail", () => {
     });
   });
 
+  it("leaves out the turns that a pending rewind dropped, as a load does", async () => {
+    await appendFile(transcript(), lines([...parallelCalls, ...parallelResults]));
+    const before = await tail();
+    expect(summary(before.updates)).toContainEqual(["root", "tool_call", "toolu_A"]);
+
+    // The rewind records its cut in `rewind.json` and leaves the transcript as it is.
+    await writeRewindPoint(sessionId, { resumeSessionAt: "t1", droppedPromptUuid: "u3" });
+
+    expect(await agent.historyTail({ sessionId, cwd, cursor: before.cursor })).toEqual({
+      status: "rewritten",
+      updates: [],
+    });
+    const after = await tail();
+    const dropped = summary(after.updates).filter(([, , value]) =>
+      ["toolu_A", "toolu_B", "Read both", "Read both."].includes(value),
+    );
+    expect(dropped).toEqual([]);
+    expect(summary(after.updates)).toContainEqual(["root", "agent_message_chunk", "Explored."]);
+    // Each session gets the updates of a load of the cut history.
+    expect(bySession(after.updates)).toEqual(bySession((await loadReplay()).updates));
+    expect(await tail(after.cursor)).toEqual({ ...after, status: "unchanged", updates: [] });
+  });
+
   it("with a limit gives pages that end at a record, root first, and the trailer in the last page", async () => {
     await appendFile(transcript(), lines([...parallelCalls, ...parallelResults]));
     const whole = await tail();
@@ -453,8 +484,9 @@ describe("_session/history_tail", () => {
 
   it("keeps the replay of a paged read until its last page, also when the transcript grows", async () => {
     await appendFile(transcript(), lines(parallelCalls));
-    const whole = await tail();
     const replays = vi.spyOn(agent as any, "replaySessionHistory");
+    // The pages of the same files come from the replay of this read.
+    const whole = await tail();
 
     let grown = false;
     const pages = await pagesFrom(undefined, 2, async () => {
@@ -499,6 +531,81 @@ describe("_session/history_tail", () => {
     }
 
     expect(replays).toHaveBeenCalledTimes(2);
+  });
+
+  describe("kept transcripts and replays", () => {
+    /** The answer of a new agent, which keeps no transcript and no replay. */
+    const coldTail = async (cursor?: unknown) => {
+      const cold = new ClaudeAcpAgent({ sessionUpdate: async () => {} } as unknown as AcpClient, {
+        log: () => {},
+        error: () => {},
+      });
+      await initializeClient(cold, {
+        _meta: {
+          jetbrains: {
+            air: {
+              version: 1,
+              capabilities: ["nativeSubagentSessions", "loadReplayEnd", "historyTail"],
+            },
+          },
+        },
+      } as ClientCapabilities);
+      try {
+        return await cold.historyTail({ sessionId, cwd, cursor });
+      } finally {
+        await cold.dispose();
+      }
+    };
+    /** The SDK reads of the root transcript file: a read from kept records has a session store. */
+    const fileReads = () =>
+      vi.mocked(getSessionMessages).mock.calls.filter(([, options]) => !options?.sessionStore)
+        .length + vi.mocked(importSessionToStore).mock.calls.length;
+
+    it("reads a grown transcript from its kept records, and answers as a new agent", async () => {
+      const before = await tail();
+      vi.mocked(getSessionMessages).mockClear();
+      vi.mocked(importSessionToStore).mockClear();
+
+      await appendFile(transcript(), lines([...parallelCalls, ...parallelResults]));
+      const delta = await tail(before.cursor);
+
+      expect(fileReads()).toBe(0);
+      expect(delta).toEqual(await coldTail(before.cursor));
+      expect(await tail()).toEqual(await coldTail());
+    });
+
+    it("gives the records before a line that the writer has not ended, and the line after its end", async () => {
+      const before = await tail();
+      const text = lines(parallelCalls);
+      await appendFile(transcript(), text.slice(0, -40));
+      const first = await tail(before.cursor);
+      expect(summary(first.updates)).toEqual([
+        ["root", "user_message_chunk", "Read both"],
+        ["root", "tool_call", "toolu_A"],
+        ["root", "subagent_state_update", "completed"],
+      ]);
+
+      await appendFile(transcript(), text.slice(-40));
+      const second = await tail(first.cursor);
+      expect(summary(second.updates)).toEqual([
+        ["root", "tool_call", "toolu_B"],
+        ["root", "subagent_state_update", "completed"],
+      ]);
+      expect(second).toEqual(await coldTail(first.cursor));
+    });
+
+    it("answers a read of the same files from the kept replay, until the session closes", async () => {
+      const first = await tail();
+      const replays = vi.spyOn(agent as any, "replaySessionHistory");
+      expect(await tail()).toEqual(first);
+      // A cursor of other files, such as one from another client of the session.
+      expect((await tail({ ...first.cursor, sig: "other" })).status).toBe("ok");
+      expect(replays).not.toHaveBeenCalled();
+
+      await agent.closeSession({ sessionId });
+      expect(await tail()).toEqual(first);
+      expect(replays).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("cuts a read with no limit into pages of the default limit", async () => {
@@ -547,6 +654,29 @@ describe("_session/history_tail", () => {
         } as ClientCapabilities,
       });
       expect((response._meta as any).jetbrains.air.capabilities).toContain("lazySubagentHistory");
+    });
+
+    it("leaves out the turns that a pending rewind dropped in a lazy root read", async () => {
+      await newAgent(lazyCapabilities);
+      const before = await tail();
+      expect(summary(before.updates)).toContainEqual(["root", "tool_call", "toolu_A"]);
+
+      await writeRewindPoint(sessionId, { resumeSessionAt: "t1", droppedPromptUuid: "u3" });
+      vi.mocked(getSubagentMessages).mockClear();
+
+      expect(await agent.historyTail({ sessionId, cwd, cursor: before.cursor })).toEqual({
+        status: "rewritten",
+        updates: [],
+      });
+      const after = await tail();
+      expect(getSubagentMessages).not.toHaveBeenCalled();
+      const kept = summary(after.updates);
+      expect(kept.filter(([, , value]) => ["toolu_A", "toolu_B"].includes(value))).toEqual([]);
+      // The subagent of the kept turn keeps its row and its state.
+      expect(kept.filter(([, kind]) => String(kind).startsWith("subagent"))).toEqual([
+        ["root", "subagent_spawned", undefined],
+        ["root", "subagent_state_update", "completed"],
+      ]);
     });
 
     it("reads no subagent file for the root, and keeps the row of each subagent", async () => {

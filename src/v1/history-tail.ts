@@ -1,11 +1,17 @@
 import { RequestError, type SessionNotification } from "@agentclientprotocol/sdk/unstable";
-import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
+import {
+  getSessionMessages,
+  type SessionMessage,
+  type SessionStoreEntry,
+} from "@anthropic-ai/claude-agent-sdk";
 import { createHash, randomBytes } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import type { AcpSessionNotification } from "../acp-subagents.js";
 import { isSessionId } from "../paths.js";
-import { findTranscript } from "../resumed-session.js";
+import { findTranscript, readHistoryAcrossCompactions } from "../resumed-session.js";
+import { cutAtRewindPoint } from "../session-rewind.js";
+import { entriesStore, TranscriptEntries } from "../transcript-entries.js";
 import {
   readSubagentMessages,
   subagentHistory,
@@ -33,11 +39,11 @@ const TURN_SCAN_BYTES = 512 * 1024;
  */
 export const DEFAULT_HISTORY_TAIL_LIMIT = 2000;
 
-/** How many paged reads {@link HistoryTails} keeps at one time. */
-const PAGED_READS = 4;
+/** How many recorded replays {@link HistoryTails} keeps at one time. */
+const KEPT_REPLAYS = 4;
 
-/** How long {@link HistoryTails} keeps a paged read that gets no next page. */
-const PAGED_READ_IDLE_MS = 5 * 60 * 1000;
+/** How long {@link HistoryTails} keeps a recorded replay that no read uses. */
+const KEPT_REPLAY_IDLE_MS = 5 * 60 * 1000;
 
 /**
  * Where a client is in the history of one stored session.
@@ -444,6 +450,16 @@ export type TranscriptState = {
 };
 
 /**
+ * The {@link TranscriptState} of a history source, with `turnOpen` read
+ * only on request: an answer `unchanged` needs the signature only, which
+ * reads no file content.
+ */
+export type SourceState = {
+  signature?: string;
+  turnOpen(): Promise<boolean>;
+};
+
+/**
  * The state of the transcript of `sessionId`, or undefined when no project
  * has a transcript of that id.
  *
@@ -456,14 +472,23 @@ export async function transcriptState(
   sessionId: string,
   withSubagents = true,
 ): Promise<TranscriptState | undefined> {
+  const state = await transcriptSourceState(sessionId, withSubagents);
+  return state && { signature: state.signature, turnOpen: await state.turnOpen() };
+}
+
+/** The {@link transcriptState} of `sessionId` with `turnOpen` on request, and the root transcript file. */
+async function transcriptSourceState(
+  sessionId: string,
+  withSubagents: boolean,
+): Promise<(SourceState & { file: string }) | undefined> {
   if (!isSessionId(sessionId)) return undefined;
   const file = await findTranscript(sessionId);
   if (!file) return undefined;
-  const [signature, turnOpen] = await Promise.all([
-    transcriptSignature(file, sessionId, withSubagents),
-    rootTurnOpen(file),
-  ]);
-  return { signature, turnOpen };
+  return {
+    file,
+    signature: await transcriptSignature(file, sessionId, withSubagents),
+    turnOpen: () => rootTurnOpen(file),
+  };
 }
 
 /**
@@ -496,6 +521,13 @@ async function transcriptSignature(
   try {
     const main = await stat(file);
     const parts = [`${main.size}:${main.mtimeMs}`];
+    // A rewind cuts the history in `rewind.json` and leaves the transcript as it is.
+    parts.push(
+      await stat(path.join(path.dirname(file), sessionId, "rewind.json")).then(
+        (entry) => `rewind:${entry.size}:${entry.mtimeMs}`,
+        () => "rewind:none",
+      ),
+    );
     const subagents = path.join(path.dirname(file), sessionId, "subagents");
     let names: string[] = [];
     try {
@@ -560,26 +592,78 @@ export type HistorySource = {
   /** Whether the replay reads no subagent transcript (see {@link LazySubagents}). */
   lazy: boolean;
   /** The state of the files that the replay reads; undefined when the session has no transcript. */
-  state(): Promise<TranscriptState | undefined>;
+  state(): Promise<SourceState | undefined>;
   /** Runs the replay into `sink`. */
   replay(sink: ReplaySink): Promise<void>;
 };
 
-/** Runs the replay of a `session/load` of the session into `sink`, with `lazy` when it is set. */
-export type HistoryReplay = (sink: ReplaySink, lazy?: LazySubagents) => Promise<void>;
+/**
+ * Runs the replay of a `session/load` of the session into `sink`, with
+ * `lazy` when it is set. `history` is the root history across compactions,
+ * when the caller read it already; without it, the replay reads it.
+ */
+export type HistoryReplay = (
+  sink: ReplaySink,
+  lazy?: LazySubagents,
+  history?: SessionMessage[],
+) => Promise<void>;
 
-/** The history of the root session; with `lazy`, without the subagent transcripts. */
+/**
+ * The history of the root session; with `lazy`, without the subagent
+ * transcripts. The root transcript comes from `transcripts`, so a read of a
+ * grown transcript parses only its new lines.
+ */
 export function rootHistorySource(
   sessionId: string,
   lazy: boolean,
   replay: HistoryReplay,
+  transcripts: TranscriptEntries,
+  logger: { log(...args: unknown[]): void; error(...args: unknown[]): void },
 ): HistorySource {
+  let file: string | undefined;
   return {
     rootSessionId: sessionId,
     lazy,
-    state: () => transcriptState(sessionId, !lazy),
-    replay: (sink) => replay(sink, lazy ? {} : undefined),
+    state: async () => {
+      const state = await transcriptSourceState(sessionId, !lazy);
+      file = state?.file;
+      return state;
+    },
+    replay: async (sink) =>
+      replay(
+        sink,
+        lazy ? {} : undefined,
+        file ? await storedHistory(sessionId, file, transcripts, logger) : undefined,
+      ),
   };
+}
+
+/**
+ * The messages of the transcript `file` of `sessionId` across compactions,
+ * as `readHistoryAcrossCompactions` gives them after `getSessionMessages`,
+ * from the records that `transcripts` keeps. Undefined when the file cannot
+ * be read: the replay then reads the history itself.
+ */
+async function storedHistory(
+  sessionId: string,
+  file: string,
+  transcripts: TranscriptEntries,
+  logger: { log(...args: unknown[]): void; error(...args: unknown[]): void },
+): Promise<SessionMessage[] | undefined> {
+  let entries: SessionStoreEntry[];
+  try {
+    entries = await transcripts.read(file);
+  } catch (error) {
+    logger.error(`Failed to read the transcript ${file}:`, error);
+    return undefined;
+  }
+  // The rewind cut comes first, as in a load: the dropped turns get no replay.
+  const messages = await cutAtRewindPoint(
+    sessionId,
+    await getSessionMessages(sessionId, { sessionStore: entriesStore(entries) }),
+    logger,
+  );
+  return readHistoryAcrossCompactions(sessionId, messages, logger, undefined, entries);
 }
 
 /**
@@ -604,11 +688,12 @@ export function subagentHistorySource(
       const history = await subagentHistory(sessionId);
       const agentId = history.agents.get(launchId)?.agentId;
       found = { history, agentId };
-      return subagentTranscriptState(
+      const { signature } = await subagentTranscriptState(
         agentId && history.directory
           ? path.join(history.directory, `agent-${agentId}.jsonl`)
           : undefined,
       );
+      return { signature, turnOpen: async () => false };
     },
     replay: async (sink) => {
       const messages = found?.agentId
@@ -622,19 +707,35 @@ export function subagentHistorySource(
 /**
  * The `_session/history_tail` reads of one connection.
  *
- * A read whose answer has `more` keeps its recorded replay until its last
- * answer, so the next pages do not replay the whole history again. The
- * cursor of each page names the kept replay (`p`). The next page comes from
- * that replay also when the transcript changed since: the last answer then
- * holds the signature of the old files, and the next tail sees the change.
- * It keeps one replay for each session, {@link PAGED_READS} at most, and
- * drops one that gets no page for {@link PAGED_READ_IDLE_MS}.
+ * Each read keeps its recorded replay. The cursor of a page with `more`
+ * names the kept replay (`p`), so the next pages do not replay the whole
+ * history again. The next page comes from that replay also when the
+ * transcript changed since: the last answer then holds the signature of the
+ * old files, and the next tail sees the change. A read with no `p` uses the
+ * kept replay when the files have its signature, which a replay of the same
+ * files gives again. It keeps one replay for each session, the history of a
+ * subagent and each request form apart, {@link KEPT_REPLAYS} at most, and
+ * drops one that no read uses for {@link KEPT_REPLAY_IDLE_MS}.
+ *
+ * The root transcripts come from one {@link TranscriptEntries}, so the
+ * replay of a grown transcript parses only its new lines.
  */
 export class HistoryTails {
-  private readonly paged = new Map<
+  private readonly kept = new Map<
     string,
     { id: string; history: RecordedHistory; timer: ReturnType<typeof setTimeout> }
   >();
+  private readonly transcripts = new TranscriptEntries();
+
+  /** The history of the root session (see {@link rootHistorySource}), with the transcripts of this connection. */
+  rootSource(
+    sessionId: string,
+    lazy: boolean,
+    replay: HistoryReplay,
+    logger: { log(...args: unknown[]): void; error(...args: unknown[]): void },
+  ): HistorySource {
+    return rootHistorySource(sessionId, lazy, replay, this.transcripts, logger);
+  }
 
   /**
    * @param source the history that the request reads.
@@ -676,18 +777,29 @@ export class HistoryTails {
       source.lazy,
       source.rootSessionId,
     ]);
-    const kept = this.paged.get(key);
+    const kept = this.kept.get(key);
     if (kept) {
       clearTimeout(kept.timer);
-      this.paged.delete(key);
+      this.kept.delete(key);
     }
-    let history =
-      kept && typeof cursor?.p === "string" && cursor.p === kept.id ? kept.history : undefined;
-    if (!history) {
-      const recorder = new HistoryRecorder(state);
+    let id: string;
+    let history: RecordedHistory;
+    if (
+      kept &&
+      ((typeof cursor?.p === "string" && cursor.p === kept.id) ||
+        (state.signature !== undefined && kept.history.signature === state.signature))
+    ) {
+      ({ id, history } = kept);
+    } else {
+      const recorder = new HistoryRecorder({
+        signature: state.signature,
+        turnOpen: await state.turnOpen(),
+      });
       await source.replay(recorder);
+      id = randomBytes(6).toString("base64url");
       history = recorder.recorded();
     }
+    this.keep(key, id, history);
     const answer = historyTailAnswer(
       history,
       source.rootSessionId,
@@ -698,28 +810,37 @@ export class HistoryTails {
     );
     if (answer.status !== "ok") return answer;
     if (!answer.more) return withHeld(answer, await held());
-    const id = randomBytes(6).toString("base64url");
-    this.keep(key, id, history);
     return { ...answer, cursor: { ...answer.cursor, p: id } };
   }
 
   private keep(key: string, id: string, history: RecordedHistory): void {
-    for (const [oldKey, old] of this.paged) {
-      if (this.paged.size < PAGED_READS) break;
+    for (const [oldKey, old] of this.kept) {
+      if (this.kept.size < KEPT_REPLAYS) break;
       clearTimeout(old.timer);
-      this.paged.delete(oldKey);
+      this.kept.delete(oldKey);
     }
     const timer = setTimeout(() => {
-      if (this.paged.get(key)?.id === id) this.paged.delete(key);
-    }, PAGED_READ_IDLE_MS);
+      if (this.kept.get(key)?.id === id) this.kept.delete(key);
+    }, KEPT_REPLAY_IDLE_MS);
     timer.unref?.();
-    this.paged.set(key, { id, history, timer });
+    this.kept.set(key, { id, history, timer });
   }
 
-  /** Drops every kept replay. */
+  /** Drops the kept replays and the kept transcript of `sessionId`. */
+  forget(sessionId: string): void {
+    for (const [key, { timer }] of this.kept) {
+      if ((JSON.parse(key) as unknown[])[0] !== sessionId) continue;
+      clearTimeout(timer);
+      this.kept.delete(key);
+    }
+    this.transcripts.forgetSession(sessionId);
+  }
+
+  /** Drops every kept replay and transcript. */
   dispose(): void {
-    for (const { timer } of this.paged.values()) clearTimeout(timer);
-    this.paged.clear();
+    for (const { timer } of this.kept.values()) clearTimeout(timer);
+    this.kept.clear();
+    this.transcripts.clear();
   }
 }
 

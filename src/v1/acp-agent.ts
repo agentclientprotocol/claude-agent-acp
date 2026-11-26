@@ -160,7 +160,6 @@ import {
   HistoryRecorder,
   HistoryTails,
   parseHistoryTailRequest,
-  rootHistorySource,
   subagentHistorySource,
   transcriptState,
   type HistorySource,
@@ -2386,8 +2385,8 @@ export class ClaudeAcpAgent {
     const startedAt = performance.now();
     const pending = this.pendingReplay(params.cwd, params._meta);
     const airForm = subagentForm(this.clientCapabilities) === "air";
-    const replay = (sink: ReplaySink, lazy?: LazySubagents) =>
-      this.replaySessionHistory(params.sessionId, undefined, pending, sink, lazy);
+    const replay = (sink: ReplaySink, lazy?: LazySubagents, history?: SessionMessage[]) =>
+      this.replaySessionHistory(params.sessionId, undefined, pending, sink, lazy, history);
     let source: HistorySource;
     if (params.child !== undefined) {
       if (!airForm) {
@@ -2401,7 +2400,7 @@ export class ClaudeAcpAgent {
       const lazy =
         airForm &&
         clientSupportsAirCapability(this.clientCapabilities, AIR_LAZY_SUBAGENT_HISTORY_CAPABILITY);
-      source = rootHistorySource(params.sessionId, lazy, replay);
+      source = this.historyTails.rootSource(params.sessionId, lazy, replay, this.logger);
     }
     const answer = await this.historyTails.read(
       params,
@@ -8450,6 +8449,7 @@ export class ClaudeAcpAgent {
 
   /** Idempotent: a session that is not loaded here is already closed. */
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    this.historyTails.forget(params.sessionId);
     await this.endSession(params.sessionId);
     return {};
   }
@@ -8566,6 +8566,8 @@ export class ClaudeAcpAgent {
    * Replays the history of `sessionId`. With `lazy` (AIR's form only), it
    * reads no subagent transcript; with `lazy.child`, it replays the records
    * of that one subagent instead of the root transcript (see `LazySubagents`).
+   * With `history`, the caller read the root history across compactions
+   * already, and the replay reads no root transcript.
    */
   private async replaySessionHistory(
     sessionId: string,
@@ -8573,6 +8575,7 @@ export class ClaudeAcpAgent {
     pending?: PendingReplay,
     sink?: ReplaySink,
     lazy?: LazySubagents,
+    history?: SessionMessage[],
   ): Promise<void> {
     const replayStartedAt = performance.now();
     const toolUseCache: ToolUseCache = {};
@@ -8585,16 +8588,19 @@ export class ClaudeAcpAgent {
     // A load replays the messages before each compaction too, unless reading them fails.
     // The rewind cut comes first: the dropped turns get no replay and no cursor.
     // A subagent read on request replays the transcript of the child as it is.
-    const current = lazy?.child
-      ? lazy.child.messages
-      : await cutAtRewindPoint(
-          sessionId,
-          resumedMessages ?? (await getSessionMessages(sessionId)),
-          this.logger,
-        );
-    const messages = lazy?.child
-      ? current
-      : await readHistoryAcrossCompactions(sessionId, current, this.logger);
+    // With `history`, the caller cut it at the rewind point and read it across compactions already.
+    const current =
+      lazy?.child?.messages ??
+      history ??
+      (await cutAtRewindPoint(
+        sessionId,
+        resumedMessages ?? (await getSessionMessages(sessionId)),
+        this.logger,
+      ));
+    const messages =
+      lazy?.child || history
+        ? current
+        : await readHistoryAcrossCompactions(sessionId, current, this.logger);
     // A cursor whose resume point a compaction left out cannot be rewound to.
     const currentUuids = new Set(current.map((message) => message.uuid));
     const historyLoadedAt = performance.now();

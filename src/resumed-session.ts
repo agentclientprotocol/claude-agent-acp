@@ -92,6 +92,8 @@ export async function readResumedSession(
  *
  * `dir` is the project directory of the first read: both reads then resolve
  * the same transcript file. Without it, all project directories are searched.
+ * With `entries`, the second read uses these records of the transcript (see
+ * {@link loadFullSessionHistory}) and reads no file.
  *
  * The preserved-message metadata of each boundary is dropped. With it,
  * `getSessionMessages` moves the messages that a compaction kept to after the
@@ -104,13 +106,16 @@ export async function readHistoryAcrossCompactions(
   messages: SessionMessage[],
   logger?: ResumeLogger,
   dir?: string,
+  entries?: SessionStoreEntry[],
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
-    const entries = (await loadFullSessionHistory(sessionId, dir)).map(linkCompactBoundary);
+    const linked = (entries ?? (await loadFullSessionHistory(sessionId, dir))).map(
+      linkCompactBoundary,
+    );
     const history = await getSessionMessages(sessionId, {
       dir,
-      sessionStore: { append: async () => {}, load: async () => entries },
+      sessionStore: { append: async () => {}, load: async () => linked },
     });
     const leaf = messages.at(-1)?.uuid;
     const end = history.findIndex((message) => message.uuid === leaf);

@@ -1910,12 +1910,21 @@ The cursor names, for each session of the replay, the transcript record of the l
 A record keeps its place when the transcript grows, so the cursor of a load that read a growing transcript stays valid.
 The results of parallel tool calls are kept: the transcript reader of the Claude Agent SDK chooses the records, not a walk of `parentUuid` links.
 
-The agent keeps the replay of a paged read until its last page, so a page does not replay the whole history again.
+The agent keeps the replay of each read, so a page does not replay the whole history again.
 The pages of one read come from the same replay, also when the transcript changes between two pages.
 The last page then has the signature of the old files, so the next tail with its cursor reads the change.
-The agent keeps one paged read for each session, four at most, and drops a paged read that gets no page for 5 minutes.
+A read whose files have the signature of the kept replay uses that replay too, such as a second read with no cursor.
+The agent keeps one replay for each session, four at most, and drops a replay that no read uses for 5 minutes.
 A page cursor of a dropped read still works: the agent replays the history again and continues at the records of the cursor.
 Without `lazySubagentHistory`, the first page waits for the replay of the whole history, the subagents included.
+
+The agent keeps the parsed records of the root transcript, so the replay of a grown transcript parses only the lines after the last full line that it read.
+A last line with no line feed is in the replay only when it parses. The next read reads it again.
+The agent parses the whole file again when the file is another file (another inode), is shorter, or has other bytes in the first or the last 4 KB of the part that it read.
+It keeps four transcripts and 128 MB of transcript lines at most.
+The agent drops the kept replays and the kept transcript of a session at `session/close` of that session, and all of them when the connection closes.
+Each replay still converts the whole history again: the converter of a load has state across the records, such as the open tool calls.
+An `unchanged` answer reads the size and the time of the files only.
 
 ### Subagent history on request
 
@@ -1925,7 +1934,7 @@ For a client that declares it and has native subagent sessions, a read with no `
 - The answer holds the root updates. Each subagent still has its `subagent_spawned` row, in the session that launched it, and its `subagent_state_update` at the end. Both equal those of a read with the history of each subagent.
 - The updates of a child session come from a `child` read. The `config_option_update` with the model of a subagent is one of them.
 - The cursor names the root session only. A session of the cursor that the read does not have, such as a subagent of the cursor of a load replay end, is left out of the next cursor.
-- The signature of the cursor covers the root transcript only. A growth of a subagent transcript leaves the root `unchanged`.
+- The signature of the cursor covers the root transcript and its `rewind.json` only. A growth of a subagent transcript leaves the root `unchanged`.
 - The last answer sends a subagent state only when it changed since the cursor. The cursor holds a hash of 8 characters for each state in `t`. A cursor without `t` gets each state.
 
 A read with `child` replays the transcript of that one subagent, with the converter and the `_meta` filter of a load:
@@ -2037,7 +2046,7 @@ The client keeps its own history then.
 - The adapter resumes the stored conversation of the session at the entry before the cursor's message (`resumeSessionAt`). The agent replaces its query with that resume and restores the model, mode, effort, agent and Fast mode as the user left them. Claude Code deletes nothing: the dropped entries stay in the transcript as an orphan branch, and the agent records the cut in `rewind.json` beside the session's `subagents/` directory before it replaces the query, and puts the file back as it was when the cut does not happen (`busy`, `backgroundWork` or `providerRefused` after the file was written). When putting it back fails, the request fails with an internal error instead of `rewound: false`: the rewind did not happen and its point could not be removed, so the next load of the session applies the cut. A failed cut then still resumes the conversation first, so the session can be prompted. A crash between the two leaves the point on disk: the next resume of the session applies the cut, and the client's next load replays the cut history.
 - A live prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity the client holds. After a rewind it is the entity the client held before the removed message; if the agent holds no such record, the next prompt gets no cursor. When a turn reports no entity (it was cancelled or failed before any output, or it was a slash command), the next prompt's cursor has the same `after <entity>` anchor as the previous prompt's cursor, with a different `cursorId`: the client uses the latest.
 - The cut also removes the cursors at and after it: the session no longer announces them, and a request that names one fails as an unknown cursor.
-- The cut holds until the next prompt stores a branch from it. Until then, the agent applies `rewind.json` wherever it reads or resumes the session: a `session/load` (v1) or `session/resume` with a replay (v2) replays the history before the cut, with its cursors only; a restart of the query, a later load or resume, and a v2 resume continue at the cut; `session/fork` copies the history before it, also without a `cursorId`, and rejects a `cursorId` or `jetbrains.air.fork` message from the removed part with `-32602`. The first resume after that prompt removes the file. `session/options` neither reads nor writes it. When the cut cannot be prepared (the stored history or `rewind.json` cannot be read, or `rewind.json` is not a valid record), the load, resume, replay or fork fails with an internal error instead of using the whole conversation, and the client can retry; the point stays on disk.
+- The cut holds until the next prompt stores a branch from it. Until then, the agent applies `rewind.json` wherever it reads or resumes the session: a `session/load` (v1) or `session/resume` with a replay (v2) replays the history before the cut, with its cursors only; `_session/history_tail` gives the history before the cut, and a new or changed `rewind.json` makes the next tail read the history again; a restart of the query, a later load or resume, and a v2 resume continue at the cut; `session/fork` copies the history before it, also without a `cursorId`, and rejects a `cursorId` or `jetbrains.air.fork` message from the removed part with `-32602`. The first resume after that prompt removes the file. `session/options` neither reads nor writes it. When the cut cannot be prepared (the stored history or `rewind.json` cannot be read, or `rewind.json` is not a valid record), the load, resume, replay or fork fails with an internal error instead of using the whole conversation, and the client can retry; the point stays on disk.
 - A rewind keeps the task list and the published session failures of the session. Its token totals start again, as they do after any restart of the query.
 - No file change is reverted. The files stay as the removed turns left them.
 - A prompt sent while the rewind runs waits for it, and runs on the rewound conversation.
