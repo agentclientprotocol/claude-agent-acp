@@ -18,7 +18,10 @@
 // - for a client that declared `lazySubagentHistory`, the root read plus the read of each subagent
 //   with `child` equals the whole read, for each session, and a same cursor answers `unchanged`;
 // - with lazy reads, a cut root read plus its tail equals the whole root and gives the same subagent
-//   states, and a cut subagent read plus its own tail equals the whole subagent.
+//   states, and a cut subagent read plus its own tail equals the whole subagent;
+// - a second lazy root read, and one after a new time of the root file, equal the first;
+// - with lazy reads, a root read of a copy cut by 1 line plus its tail equals the whole root, and
+//   the same cursor then answers `unchanged`.
 // It exits with 1 when a check fails.
 import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
@@ -504,6 +507,20 @@ try {
     async ({ tail, read }) => {
       const root = await read(undefined, undefined);
       const again = await tail(root.last.cursor);
+      // A read of the same files again, then of the same bytes with a new time: the agent replays
+      // its kept records of the transcript again, and the answer must not change.
+      const rootAgain = await read(undefined, undefined);
+      const now = new Date();
+      fs.utimesSync(rootFile, now, now);
+      const rootTouched = await read(undefined, undefined);
+      expect(
+        JSON.stringify(rootAgain.updates) === JSON.stringify(root.updates),
+        "L: a second root read equals the first",
+      );
+      expect(
+        JSON.stringify(rootTouched.updates) === JSON.stringify(root.updates),
+        "L: a root read after a new file time equals the first",
+      );
       // Each session as the lazy reads give it: the root read, then each child read in turn. A
       // child read holds its own session and the rows and states of the subagents that it launched.
       const got = bySession(root.updates);
@@ -539,6 +556,8 @@ try {
           cursorBytes: JSON.stringify(root.last.cursor).length,
         },
         sameRootCursor: { status: again.status, agentMs: again.agentMs },
+        rootAgain: pageTimes(rootAgain),
+        rootTouched: pageTimes(rootTouched),
         sessions: fullBy.size,
         sessionsEqual: equal,
         mismatches: bad.slice(0, 6),
@@ -600,6 +619,35 @@ try {
     { lazy: true },
   );
   console.log("M lazy tail after growth:", JSON.stringify(m));
+
+  // N: a lazy root read of a copy cut by 1 root line, then the tail after the growth, then the same
+  // cursor again.
+  writeCopy({ rootKeep: rootLines.length - 1 });
+  const n = await withAgent(
+    async ({ tail, read }) => {
+      const before = await read(undefined, undefined);
+      grow();
+      const delta = await read(before.last.cursor, undefined);
+      const same = await tail(delta.last.cursor);
+      const isState = (u) => u.includes('"subagent_state_update"');
+      const rootGot = [
+        ...(bySession(before.updates).get(S) ?? []),
+        ...(bySession(delta.updates).get(S) ?? []),
+      ].filter((u) => !isState(u));
+      const rootEqual =
+        JSON.stringify(rootGot) === JSON.stringify(fullBy.get(S).filter((u) => !isState(u)));
+      expect(rootEqual, "N: the cut lazy root read plus its tail equals the whole root");
+      expect(same.status === "unchanged", "N: the same cursor after the tail answers unchanged");
+      return {
+        cut: pageTimes(before),
+        tail: { status: delta.status, ...pageTimes(delta) },
+        unchanged: { status: same.status, agentMs: same.agentMs, clientMs: same.ms },
+        rootEqual,
+      };
+    },
+    { lazy: true },
+  );
+  console.log("N lazy tail after 1 line:", JSON.stringify(n));
 
   expect(a.sessionUpdatesSent === 0, "A: no session/update");
   expect(a.maxChildProcessesDuringTail === 0, "A: no Claude Code process during a tail");
