@@ -148,9 +148,11 @@ import {
   AIR_LOAD_REPLAY_END_CAPABILITY,
   AIR_LOAD_REPLAY_END_KEY,
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
+  AIR_SESSION_WRITER_GUARD_CAPABILITY,
   clientSupportsAirCapability,
   withAirMeta,
 } from "../air-extension.js";
+import { defaultSessionWriters } from "./session-writers.js";
 import * as sessionIndex from "./session-index.js";
 import type {
   BatchGetSessionsRequest,
@@ -1794,6 +1796,8 @@ export class ClaudeAcpAgent {
     string,
     Map<string, { model: string; sent: ModelEntry }>
   >();
+  /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
+  private readonly sessionWriters = defaultSessionWriters();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -2048,6 +2052,7 @@ export class ClaudeAcpAgent {
                 AIR_DIFF_PATCH_CAPABILITY,
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
+                AIR_SESSION_WRITER_GUARD_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
                   request.clientCapabilities,
@@ -2332,6 +2337,7 @@ export class ClaudeAcpAgent {
     return this.sessionReads.transition(params.sessionId, "open", async () => {
       const initial = initialConfigOptions(params.configOptions);
       while (this.providerUpdate) await this.providerUpdate;
+      await this.assertSoleWriter(params.sessionId);
       const result = await this.withInitialConfigOptions(
         await this.getOrCreateSession(params),
         initial,
@@ -2349,6 +2355,7 @@ export class ClaudeAcpAgent {
     const timing = new SessionTiming(this.logger, "load", params.sessionId);
     const initial = initialConfigOptions(params.configOptions);
     while (this.providerUpdate) await this.providerUpdate;
+    await this.assertSoleWriter(params.sessionId);
     let result: NewSessionResponse;
     if (this.sessions[params.sessionId]) {
       const resumedSession = await readResumedSession(params.sessionId, this.logger);
@@ -2379,6 +2386,25 @@ export class ClaudeAcpAgent {
       render: (sessionId, cwd, replay) =>
         this.replaySessionHistory(sessionId, undefined, this.pendingReplay(cwd), replay),
     });
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, refuses a second writer
+   * of the session: another live process holds it (see
+   * `SessionWriters.assertWritable`). A client that did not declare it loads
+   * and prompts such a session as before.
+   */
+  private async assertSoleWriter(sessionId: string): Promise<void> {
+    if (!this.guardsWriters()) return;
+    await this.sessionWriters.assertWritable(sessionId, Object.hasOwn(this.sessions, sessionId));
+  }
+
+  /** Whether the client declared `sessionWriterGuard`. */
+  private guardsWriters(): boolean {
+    return clientSupportsAirCapability(
+      this.clientCapabilities,
+      AIR_SESSION_WRITER_GUARD_CAPABILITY,
+    );
   }
 
   /**
@@ -2692,6 +2718,21 @@ export class ClaudeAcpAgent {
     let session = this.sessions[params.sessionId];
     if (!session) {
       throw RequestError.sessionNotFound(params.sessionId);
+    }
+    // Only a client with the guard awaits here (see the remote control
+    // command below for why a prompt does not await without a reason).
+    if (this.guardsWriters()) {
+      try {
+        await this.sessionWriters.assertWritable(params.sessionId, true);
+      } catch (error) {
+        // Another process resumed the session while this agent runs it. That
+        // process is the newer act of the user, and the agent cannot close it,
+        // so the agent closes its own Claude Code process.
+        await this.teardownSession(params.sessionId);
+        throw error;
+      }
+      session = this.sessions[params.sessionId];
+      if (!session) throw RequestError.sessionNotFound(params.sessionId);
     }
     // The one re-read per user prompt, fired here and never awaited: a prompt
     // must not wait on a CLI process, and its result is pushed on change

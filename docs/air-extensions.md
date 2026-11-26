@@ -32,6 +32,7 @@ It describes only this adapter.
 - [Context compaction](#context-compaction)
 - [Question custom answers](#question-custom-answers)
 - [Load replay end](#load-replay-end)
+- [Session writers](#session-writers)
 - [Session fork point](#session-fork-point)
 - [Session rewind](#session-rewind)
 - [Presentation hints](#presentation-hints)
@@ -129,7 +130,8 @@ The `initialize` response of an AIR client carries the agent side of the extensi
           "recommendedValue",
           "diffPatch",
           "planFile",
-          "backgroundSubagents"
+          "backgroundSubagents",
+          "sessionWriterGuard"
         ],
         "goal": {
           "version": 1,
@@ -181,6 +183,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                      | [List subscription](#list-subscription)                 |
 | `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made. | [List response](#list-response)                         |
 | `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                      | [Session rewind](#session-rewind)                       |
+| `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.     | [Session writers](#session-writers)                     |
 | `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                             | [Load replay end](#load-replay-end)                     |
 | `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                            | [Tool call contract](#tool-call-contract)               |
 
@@ -1857,6 +1860,48 @@ After the history replay of the loaded session, the agent then sends one more up
 - It does not come when the replay stops or fails. The replay stops when the CLI start fails during the replay.
 - It does not come for a live update, and it does not come to a client without the capability.
 - The `session/load` can still fail after it, for example when the CLI start fails after the replay. The event means that the recorded history arrived whole. The client decides what to do with the failed load.
+
+## Session writers
+
+Each Claude Code process writes a record in its live registry, `<config>/sessions/<pid>.json`, with the id of its session.
+Two processes that write one transcript damage it. So the agent tells and guards the writers of a session by this registry.
+
+A record is live when all of these are true:
+
+- The file name is `<pid>.json`, and the record has this `pid` and a `sessionId`.
+- The record has no `pidDomain`, or the pid domain of this machine.
+- The process is alive: `kill(pid, 0)` succeeds or fails with `EPERM`.
+- The recorded `procStart` equals the start time of the process from `ps`. A reused pid then does not count.
+- A record older than 24 hours counts only when its `procStart` matches.
+
+The registry has no parent pid. So the agent tells its own Claude Code process by the session: a session that this agent process runs has the record of its own process.
+
+- **Held**: a live record has the session, and this agent process does not run it.
+- The agent advertises `sessionWriterGuard`. A client that declares it gets these refusals:
+  - `session/load` and `session/resume` of a session that this agent process does not run, when one live record has the session;
+  - `session/load`, `session/resume` and `session/prompt` of a session that this agent process runs, when more than one live record has the session. A refused prompt also closes the Claude Code process of the agent: the other process is the newer act of the user.
+- A client that does not declare `sessionWriterGuard` loads and prompts a held session as before.
+
+The refusal has the form that the Codex adapter uses for the same case:
+
+```json
+{
+  "code": -32600,
+  "message": "This Claude session is in use by another Claude Code process. Close it there, or continue the session there.",
+  "data": {
+    "reason": "thread_active_writer",
+    "sessionId": "…",
+    "held": { "entrypoint": "cli", "status": "busy" },
+    "details": "session … already has an active writer"
+  }
+}
+```
+
+Known gaps:
+
+- A Claude Code version that writes no registry record is never held.
+- A turn that runs when the other process starts goes on to its end. The next prompt gets the refusal.
+- After an IDE crash, the Claude Code process of that IDE can live on. Its session is held until the process ends.
 
 ## Session fork point
 

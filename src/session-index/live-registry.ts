@@ -15,8 +15,10 @@
  *   so a reused pid does not count;
  * - a record older than 24 hours counts only when its `procStart` matches.
  *
- * A snapshot is cached for {@link SNAPSHOT_TTL_MS}. The records tell only the
- * `state` of a session list row; no operation is refused for them.
+ * A snapshot is cached for {@link SNAPSHOT_TTL_MS}. The records tell the
+ * `state` of a session list row, and {@link LiveSessionRegistry.recordsOf}
+ * tells the writers of one session to the writer guard (see
+ * `src/v1/session-writers.ts`).
  */
 
 import { execFile } from "node:child_process";
@@ -121,6 +123,8 @@ function defaultPidDomain(): Promise<string> {
 
 type RawRecord = Record<string, unknown>;
 
+type ReadFilesOptions = { recentStarts?: boolean; sessionId?: string };
+
 async function readRecord(file: string): Promise<RawRecord | undefined> {
   for (let attempt = 0; attempt < 2; attempt++) {
     let text: string;
@@ -180,15 +184,23 @@ export class LiveSessionRegistry {
     return snapshot;
   }
 
+  /**
+   * The live records of `sessionId` now, one for each process that holds it.
+   * It reads the registry again and does not use the snapshot cache.
+   */
+  recordsOf(sessionId: string): Promise<LiveRecord[]> {
+    return this.read({ sessionId, recentStarts: true });
+  }
+
   /** Every live record, several per session when several processes hold it. */
-  private async read(): Promise<LiveRecord[]> {
+  private async read(options: ReadFilesOptions = {}): Promise<LiveRecord[]> {
     let names: string[];
     try {
       names = await fs.readdir(this.dir());
     } catch {
       return [];
     }
-    return [...(await this.readFiles(names)).values()].filter(
+    return [...(await this.readFiles(names, options)).values()].filter(
       (record): record is LiveRecord => record !== undefined,
     );
   }
@@ -199,11 +211,12 @@ export class LiveSessionRegistry {
    * is not `<pid>.json` (a `.key` file, a temporary file) is never opened and
    * not in the result. The rules of {@link read} apply. `recentStarts` takes
    * a start time that `ps` gave in the last 10 s when it matches the record,
-   * so a record that changes often does not run `ps` each time.
+   * so a record that changes often does not run `ps` each time. `sessionId`
+   * keeps only the records of that session, and runs no `ps` for the others.
    */
   async readFiles(
     names: readonly string[],
-    options: { recentStarts?: boolean } = {},
+    options: ReadFilesOptions = {},
   ): Promise<Map<string, LiveRecord | undefined>> {
     const dir = this.dir();
     const result = new Map<string, LiveRecord | undefined>();
@@ -217,6 +230,7 @@ export class LiveSessionRegistry {
         const pid = Number(match[1]);
         const raw = await readRecord(path.join(dir, name));
         if (!raw || raw.pid !== pid || typeof raw.sessionId !== "string") return;
+        if (options.sessionId !== undefined && raw.sessionId !== options.sessionId) return;
         if (typeof raw.pidDomain === "string" && raw.pidDomain !== domain) return;
         if (!this.isAlive(pid)) return;
         candidates.push({ name, pid, raw });
