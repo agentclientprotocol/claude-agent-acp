@@ -14,7 +14,11 @@
 // - for each cut of the copy, the cut read plus the tail after the growth equals the whole read, for
 //   each session;
 // - no Claude Code process runs during a tail, and no file of the copy changes;
-// - `held` is set when a live process of the registry has the session, and absent without one.
+// - `held` is set when a live process of the registry has the session, and absent without one;
+// - for a client that declared `lazySubagentHistory`, the root read plus the read of each subagent
+//   with `child` equals the whole read, for each session, and a same cursor answers `unchanged`;
+// - with lazy reads, a cut root read plus its tail equals the whole root and gives the same subagent
+//   states, and a cut subagent read plus its own tail equals the whole subagent.
 // It exits with 1 when a check fails.
 import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
@@ -126,8 +130,9 @@ function copyHash() {
   return hash.digest("hex");
 }
 
-function clientCapabilities() {
+function clientCapabilities(lazy) {
   const air = [
+    ...(lazy ? ["lazySubagentHistory"] : []),
     "sessionFailure",
     "recommendedValue",
     "nativeSubagentSessions",
@@ -162,7 +167,7 @@ function clientCapabilities() {
 }
 
 /** Runs `body` against a new agent process. A tail request reports the time of the client and of the agent. */
-async function withAgent(body) {
+async function withAgent(body, { lazy = false } = {}) {
   const home = path.join(WORK, "home"),
     tmp = path.join(WORK, "tmp"),
     cwd = path.join(WORK, "work");
@@ -257,13 +262,13 @@ async function withAgent(body) {
   try {
     const init = await send("initialize", {
       protocolVersion: 1,
-      clientCapabilities: clientCapabilities(),
+      clientCapabilities: clientCapabilities(lazy),
       clientInfo: { name: "history-tail-check", version: "1" },
     });
     if (init.error) throw new Error(`initialize failed: ${init.error.code}`);
     // The agent runs one short `claude` process after `initialize`. Wait until it ends.
     for (let i = 0; i < 50 && children() > 0; i++) await new Promise((r) => setTimeout(r, 100));
-    const tail = async (cursor, limit) => {
+    const tail = async (cursor, limit, child) => {
       const before = agentTimes.length;
       const sampler = setInterval(
         () => (maxChildrenDuringTail = Math.max(maxChildrenDuringTail, children())),
@@ -275,6 +280,7 @@ async function withAgent(body) {
           cwd: args.cwd,
           ...(cursor ? { cursor } : {}),
           ...(limit ? { limit } : {}),
+          ...(child ? { child } : {}),
         });
         maxChildrenDuringTail = Math.max(maxChildrenDuringTail, children());
         // The agent logs the line before it answers.
@@ -287,11 +293,11 @@ async function withAgent(body) {
       }
     };
     /** Every page of one read, from `cursor` on. */
-    const read = async (cursor, limit) => {
+    const read = async (cursor, limit, child) => {
       const pages = [];
       const updates = [];
       for (;;) {
-        const page = await tail(cursor, limit);
+        const page = await tail(cursor, limit, child);
         pages.push(page);
         if (page.status !== "ok") return { status: page.status, pages, updates, last: page };
         for (const u of page.updates) updates.push(u);
@@ -482,6 +488,119 @@ try {
     expect(r.sessionUpdatesSent === 0, `${name}: no session/update`);
     expect(r.maxChildProcessesDuringTail === 0, `${name}: no Claude Code process during a tail`);
   }
+  // L: a client that declared `lazySubagentHistory`. The root read reads no subagent transcript; the
+  // history of each subagent comes with `child`. Together they equal the whole read, for each session.
+  const children = [...fullBy.keys()].filter((s) => s !== S);
+  const biggestChild = children.sort((x, y) => fullBy.get(y).length - fullBy.get(x).length)[0];
+  // The child session of the biggest subagent file, which the cuts shorten.
+  const biggestFileChild = (() => {
+    if (!biggestSub) return undefined;
+    const meta = path.join(srcSub, biggestSub.replace(/\.jsonl$/, ".meta.json"));
+    const toolUseId = fs.existsSync(meta) && parse(fs.readFileSync(meta, "utf8"))?.toolUseId;
+    return toolUseId ? `${S}:replay-subagent:${toolUseId}` : undefined;
+  })();
+  writeCopy({});
+  const l = await withAgent(
+    async ({ tail, read }) => {
+      const root = await read(undefined, undefined);
+      const again = await tail(root.last.cursor);
+      // Each session as the lazy reads give it: the root read, then each child read in turn. A
+      // child read holds its own session and the rows and states of the subagents that it launched.
+      const got = bySession(root.updates);
+      const bodies = new Map();
+      let bodyMs = 0;
+      for (const s of children) {
+        const body = await read(undefined, undefined, s);
+        bodies.set(s, body);
+        bodyMs += sum(body.pages.map((p) => p.agentMs));
+        for (const [target, list] of bySession(body.updates))
+          got.set(target, [...(got.get(target) ?? []), ...list]);
+      }
+      let equal = 0;
+      const bad = [];
+      for (const [s, F] of fullBy) {
+        const list = got.get(s) ?? [];
+        if (JSON.stringify(list) === JSON.stringify(F)) equal++;
+        else {
+          const first = list.findIndex((u, i) => u !== F[i]);
+          bad.push({ root: s === S, full: F.length, got: list.length, firstDiff: first });
+        }
+      }
+      const extra = [...got.keys()].filter((s) => !fullBy.has(s)).length;
+      expect(extra === 0, "L: the lazy reads have no session that the whole read lacks");
+      expect(bad.length === 0, "L: the lazy root read plus each child read equals the whole read");
+      expect(again.status === "unchanged", "L: the same root cursor answers unchanged");
+      const big = bodies.get(biggestChild);
+      const bigAgain = await tail(big.last.cursor, undefined, biggestChild);
+      expect(bigAgain.status === "unchanged", "L: the same child cursor answers unchanged");
+      return {
+        root: {
+          ...pageTimes(root),
+          cursorBytes: JSON.stringify(root.last.cursor).length,
+        },
+        sameRootCursor: { status: again.status, agentMs: again.agentMs },
+        sessions: fullBy.size,
+        sessionsEqual: equal,
+        mismatches: bad.slice(0, 6),
+        allChildBodiesAgentMs: bodyMs,
+        biggestChild: {
+          ...pageTimes(big),
+          sameCursor: { status: bigAgain.status, agentMs: bigAgain.agentMs },
+        },
+      };
+    },
+    { lazy: true },
+  );
+  console.log("L lazy subagents, whole copy:", JSON.stringify(l));
+  expect(l.sessionUpdatesSent === 0, "L: no session/update");
+  expect(l.maxChildProcessesDuringTail === 0, "L: no Claude Code process during a tail");
+
+  // M: a lazy root read of a copy cut by 30 root lines, then a tail after the growth. And the
+  // biggest subagent cut by 200 lines, then its own tail after the growth.
+  writeCopy({ rootKeep: rootLines.length - 30, subDrop: 200 });
+  const grown = biggestFileChild ?? biggestChild;
+  const m = await withAgent(
+    async ({ read }) => {
+      const before = await read(undefined, undefined);
+      const childBefore = await read(undefined, undefined, grown);
+      grow();
+      const delta = await read(before.last.cursor, undefined);
+      const childDelta = await read(childBefore.last.cursor, undefined, grown);
+      const isState = (u) => u.includes('"subagent_state_update"');
+      const whole = (list, s) => bySession(list).get(s) ?? [];
+      const rootGot = [...whole(before.updates, S), ...whole(delta.updates, S)];
+      const rootEqual =
+        JSON.stringify(rootGot.filter((u) => !isState(u))) ===
+        JSON.stringify(fullBy.get(S).filter((u) => !isState(u)));
+      // The client keeps the last state of each subagent: the tail sends only the states that changed.
+      const lastStates = (list) => {
+        const states = new Map();
+        for (const u of list.filter(isState)) states.set(JSON.parse(u).update.subagentSessionId, u);
+        return JSON.stringify([...states].sort());
+      };
+      const statesEqual = lastStates(rootGot) === lastStates(fullBy.get(S));
+      const childGot = [...whole(childBefore.updates, grown), ...whole(childDelta.updates, grown)];
+      const childEqual = JSON.stringify(childGot) === JSON.stringify(fullBy.get(grown));
+      expect(rootEqual, "M: the cut lazy root read plus its tail equals the whole root");
+      expect(statesEqual, "M: the subagent states after the tail equal those of the whole read");
+      expect(childEqual, "M: the cut child read plus its tail equals the whole child");
+      expect(childDelta.status === "ok", "M: the tail of the grown child answers ok");
+      return {
+        cut: pageTimes(before),
+        tail: { status: delta.status, ...pageTimes(delta) },
+        tailStates: delta.updates.filter((u) => u.update.sessionUpdate === "subagent_state_update")
+          .length,
+        rootEqual,
+        statesEqual,
+        childCut: pageTimes(childBefore),
+        childTail: { status: childDelta.status, ...pageTimes(childDelta) },
+        childEqual,
+      };
+    },
+    { lazy: true },
+  );
+  console.log("M lazy tail after growth:", JSON.stringify(m));
+
   expect(a.sessionUpdatesSent === 0, "A: no session/update");
   expect(a.maxChildProcessesDuringTail === 0, "A: no Claude Code process during a tail");
 } finally {
