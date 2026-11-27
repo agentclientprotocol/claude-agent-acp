@@ -547,9 +547,21 @@ try {
       expect(extra === 0, "L: the lazy reads have no session that the whole read lacks");
       expect(bad.length === 0, "L: the lazy root read plus each child read equals the whole read");
       expect(again.status === "unchanged", "L: the same root cursor answers unchanged");
-      const big = bodies.get(biggestChild);
-      const bigAgain = await tail(big.last.cursor, undefined, biggestChild);
-      expect(bigAgain.status === "unchanged", "L: the same child cursor answers unchanged");
+      // A session with no subagent has no child cursor to ask again.
+      let biggest;
+      if (biggestChild === undefined) {
+        console.log(
+          "L: the session has no subagent, so the check of the same child cursor is skipped",
+        );
+      } else {
+        const big = bodies.get(biggestChild);
+        const bigAgain = await tail(big.last.cursor, undefined, biggestChild);
+        expect(bigAgain.status === "unchanged", "L: the same child cursor answers unchanged");
+        biggest = {
+          ...pageTimes(big),
+          sameCursor: { status: bigAgain.status, agentMs: bigAgain.agentMs },
+        };
+      }
       return {
         root: {
           ...pageTimes(root),
@@ -562,10 +574,7 @@ try {
         sessionsEqual: equal,
         mismatches: bad.slice(0, 6),
         allChildBodiesAgentMs: bodyMs,
-        biggestChild: {
-          ...pageTimes(big),
-          sameCursor: { status: bigAgain.status, agentMs: bigAgain.agentMs },
-        },
+        biggestChild: biggest,
       };
     },
     { lazy: true },
@@ -581,10 +590,13 @@ try {
   const m = await withAgent(
     async ({ read }) => {
       const before = await read(undefined, undefined);
-      const childBefore = await read(undefined, undefined, grown);
+      const childBefore = grown === undefined ? undefined : await read(undefined, undefined, grown);
       grow();
       const delta = await read(before.last.cursor, undefined);
-      const childDelta = await read(childBefore.last.cursor, undefined, grown);
+      const childDelta =
+        childBefore === undefined
+          ? undefined
+          : await read(childBefore.last.cursor, undefined, grown);
       const isState = (u) => u.includes('"subagent_state_update"');
       const whole = (list, s) => bySession(list).get(s) ?? [];
       const rootGot = [...whole(before.updates, S), ...whole(delta.updates, S)];
@@ -598,12 +610,21 @@ try {
         return JSON.stringify([...states].sort());
       };
       const statesEqual = lastStates(rootGot) === lastStates(fullBy.get(S));
-      const childGot = [...whole(childBefore.updates, grown), ...whole(childDelta.updates, grown)];
-      const childEqual = JSON.stringify(childGot) === JSON.stringify(fullBy.get(grown));
       expect(rootEqual, "M: the cut lazy root read plus its tail equals the whole root");
       expect(statesEqual, "M: the subagent states after the tail equal those of the whole read");
-      expect(childEqual, "M: the cut child read plus its tail equals the whole child");
-      expect(childDelta.status === "ok", "M: the tail of the grown child answers ok");
+      // A session with no subagent has no child to cut and to grow.
+      let childEqual;
+      if (childBefore === undefined) {
+        console.log("M: the session has no subagent, so the check of the grown child is skipped");
+      } else {
+        const childGot = [
+          ...whole(childBefore.updates, grown),
+          ...whole(childDelta.updates, grown),
+        ];
+        childEqual = JSON.stringify(childGot) === JSON.stringify(fullBy.get(grown));
+        expect(childEqual, "M: the cut child read plus its tail equals the whole child");
+        expect(childDelta.status === "ok", "M: the tail of the grown child answers ok");
+      }
       return {
         cut: pageTimes(before),
         tail: { status: delta.status, ...pageTimes(delta) },
@@ -611,8 +632,8 @@ try {
           .length,
         rootEqual,
         statesEqual,
-        childCut: pageTimes(childBefore),
-        childTail: { status: childDelta.status, ...pageTimes(childDelta) },
+        childCut: childBefore && pageTimes(childBefore),
+        childTail: childDelta && { status: childDelta.status, ...pageTimes(childDelta) },
         childEqual,
       };
     },
