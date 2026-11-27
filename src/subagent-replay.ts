@@ -697,6 +697,18 @@ export function replaySubagentTerminalState(
 }
 
 /**
+ * Whether the tool result `block` only tells that a background launch
+ * started. Claude Code answers such a launch at once with "Async agent
+ * launched", so the result is not the end of the child. Its task
+ * notification tells the end.
+ */
+export function isBackgroundLaunchResult(block: Record<string, unknown>): boolean {
+  return (
+    block.is_error !== true && /^\s*Async agent launched\b/.test(replayContentText(block.content))
+  );
+}
+
+/**
  * How `child`'s work ended: the state of its last task notification, else
  * `cancelled` for a child the user stopped, else the result of its foreground
  * launch, else `idle` with no stop reason.
