@@ -434,6 +434,74 @@ try {
   a.copyUnchanged = expect(copyHash() === hashBefore, "no file of the copy changes");
   console.log("A whole copy:", JSON.stringify(a));
 
+  // P: the end of each background subagent that the root launched. The whole read gives it at the
+  // record of each task notification that changes the state, and again in the trailer. A
+  // background subagent without a notification can still run in another process: it gets no state.
+  const p = (() => {
+    const launches = new Set();
+    const background = new Set();
+    const notified = new Map();
+    const stateOf = (status) =>
+      ({ completed: "completed", failed: "failed", stopped: "cancelled", killed: "cancelled" })[
+        status
+      ];
+    for (const line of rootLines) {
+      const r = parse(line);
+      if (!r || r.isSidechain) continue;
+      const content = r.message?.content;
+      const blocks = Array.isArray(content) ? content : [];
+      for (const b of blocks) {
+        if (b?.type === "tool_use" && (b.name === "Agent" || b.name === "Task")) launches.add(b.id);
+        if (b?.type === "tool_result" && b.is_error !== true) {
+          const text = Array.isArray(b.content)
+            ? b.content.map((c) => c?.text ?? "").join(" ")
+            : String(b.content ?? "");
+          if (/^\s*Async agent launched\b/.test(text)) background.add(b.tool_use_id);
+        }
+      }
+      // A notification comes as a user record, or, while a turn runs, as a queued command.
+      const queued = r.type === "attachment" && r.attachment?.type === "queued_command";
+      if (!queued && (r.type !== "user" || r.origin?.kind !== "task-notification")) continue;
+      const body = queued ? r.attachment.prompt : content;
+      const text =
+        typeof body === "string"
+          ? body
+          : (Array.isArray(body) ? body : []).map((c) => c?.text ?? "").join("\n");
+      if (!text.includes("<task-notification>")) continue;
+      const head = text.split("<result>")[0];
+      const id = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(head)?.[1];
+      const state = stateOf(/<status>([^<]+)<\/status>/.exec(head)?.[1]);
+      if (id && state) notified.set(id, [...(notified.get(id) ?? []), state]);
+    }
+    const sent = new Map();
+    for (const u of fullBy.get(S) ?? []) {
+      const update = JSON.parse(u).update;
+      if (update.sessionUpdate !== "subagent_state_update") continue;
+      sent.set(update.subagentSessionId, [
+        ...(sent.get(update.subagentSessionId) ?? []),
+        update.state,
+      ]);
+    }
+    let ended = 0,
+      running = 0;
+    const bad = [];
+    for (const id of background) {
+      if (!launches.has(id)) continue;
+      const got = sent.get(`${S}:replay-subagent:${id}`) ?? [];
+      const changes = (notified.get(id) ?? []).filter((s, i, list) => i === 0 || s !== list[i - 1]);
+      const want = changes.length === 0 ? [] : [...changes, changes.at(-1)];
+      if (changes.length === 0) running++;
+      else ended++;
+      if (JSON.stringify(got) !== JSON.stringify(want)) bad.push({ want, got });
+    }
+    expect(
+      bad.length === 0,
+      "P: each background subagent gets its end at each notification and in the trailer",
+    );
+    return { backgroundLaunches: ended + running, ended, running, mismatches: bad.slice(0, 6) };
+  })();
+  console.log("P background subagent ends:", JSON.stringify(p));
+
   const parallel = parallelCut();
   const cuts = [
     ["B cut 30 root lines", { rootKeep: rootLines.length - 30 }],

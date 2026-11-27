@@ -621,6 +621,93 @@ describe("_session/history_tail", () => {
     expect(rest.at(-1)!.more).toBeUndefined();
   });
 
+  describe("the end of a background subagent", () => {
+    const backgroundTurn = [
+      user("u1", null, "Explore it in the background"),
+      assistant("a1", "u1", "m1", [
+        {
+          type: "tool_use",
+          id: "toolu_agent",
+          name: "Agent",
+          input: { description: "Explore", run_in_background: true },
+        },
+      ]),
+      user("u2", "a1", [
+        {
+          type: "tool_result",
+          tool_use_id: "toolu_agent",
+          content: [{ type: "text", text: "Async agent launched successfully.\nagentId: abc123" }],
+        },
+      ]),
+      assistant("a2", "u2", "m2", [{ type: "text", text: "It runs." }]),
+      turnEnd("t1", "a2"),
+    ];
+    const notification = (status: string) => ({
+      ...user("n1", "t1", [
+        {
+          type: "text",
+          text:
+            "<task-notification>\n<task-id>abc123</task-id>\n" +
+            "<tool-use-id>toolu_agent</tool-use-id>\n" +
+            `<status>${status}</status>\n` +
+            '<summary>Agent "Explore" finished</summary>\n' +
+            "<result>Found it.</result>\n</task-notification>",
+        },
+      ]),
+      origin: { kind: "task-notification" },
+    });
+    const states = (list: AcpSessionNotification[]) =>
+      summary(list).filter(([, kind]) => kind.startsWith("subagent"));
+
+    it.each([
+      { status: "completed", state: "completed" },
+      { status: "failed", state: "failed" },
+      { status: "stopped", state: "cancelled" },
+    ])(
+      "gives no state while the child runs, then the $status end after the cursor",
+      async ({ status, state }) => {
+        await writeFile(transcript(), lines(backgroundTurn));
+        const running = await tail();
+        // Another process can still run the child, so the tail does not end it.
+        expect(states(running.updates)).toEqual([["root", "subagent_spawned", undefined]]);
+
+        await appendFile(transcript(), lines([notification(status)]));
+        const ended = await tail(running.cursor);
+
+        // The end comes at the notification record, then in the trailer.
+        expect(summary(ended.updates)).toEqual([
+          ["root", "subagent_state_update", state],
+          ["root", "subagent_state_update", state],
+        ]);
+        expect(ended.updates[0]!.update).toEqual({
+          sessionUpdate: "subagent_state_update",
+          subagentSessionId: child,
+          state,
+        });
+        expect(ended.cursor.s[sessionId]![1]).toBe("n1");
+      },
+    );
+
+    it("gives the end once to a lazy client, at the notification record", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "lazySubagentHistory"]);
+      await writeFile(transcript(), lines(backgroundTurn));
+      const running = await tail();
+      expect(states(running.updates)).toEqual([["root", "subagent_spawned", undefined]]);
+
+      await appendFile(transcript(), lines([notification("completed")]));
+      const ended = await tail(running.cursor);
+      expect(states(ended.updates)).toEqual([
+        ["root", "subagent_state_update", "completed"],
+        ["root", "subagent_state_update", "completed"],
+      ]);
+
+      await appendFile(transcript(), lines([user("u3", "n1", "Go on")]));
+      const after = await tail(ended.cursor);
+      // The trailer state did not change, so the lazy tail does not send it again.
+      expect(summary(after.updates)).toEqual([["root", "user_message_chunk", "Go on"]]);
+    });
+  });
+
   describe("lazy subagent history", () => {
     const lazyCapabilities = ["nativeSubagentSessions", "historyTail", "lazySubagentHistory"];
     const childTail = (cursor?: unknown, limit?: number) =>
