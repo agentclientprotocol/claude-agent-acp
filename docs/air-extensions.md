@@ -1921,12 +1921,23 @@ Each returned row adds an object at `_meta.jetbrains.air.transcriptTextSnapshot`
 }
 ```
 
-The agent reads the current saved conversation without opening the session.
+The agent reads the saved conversation from the transcript copy selected for
+the requested `cwd`, without opening the session.
 The roles are `user`, `assistant` and `compact_summary`. Message order follows
 the conversation. Tool payloads, reasoning and internal messages are excluded.
-The revision describes the returned snapshot. The agent omits a missing session,
-rejects a read that changed while in progress, and marks a projection partial
-when it reaches a size limit. An empty complete projection means the read
+Search applies the rewind point stored beside that copy: discarded messages are
+excluded even while their records remain in the transcript. The revision covers
+the selected transcript copy and its rewind point, including changes to the point
+before the next prompt or resume.
+
+Rewind recording and history replay locate the rewind point by session ID. When
+multiple transcript copies share that ID, they can use the point beside a
+different copy. Search can then disagree with replay, and a rewind recorded
+beside another copy does not change the search revision.
+
+The agent omits a missing session, rejects a read that changed while in progress,
+and marks a projection partial
+when it reaches a size limit or skips malformed JSON records. An empty complete projection means the read
 succeeded and found no searchable text. Ordinary batch and list calls still
 return only metadata.
 
@@ -2262,7 +2273,7 @@ The client keeps its own history then.
 - The adapter resumes the stored conversation of the session at the entry before the cursor's message (`resumeSessionAt`). The agent replaces its query with that resume and restores the model, mode, effort, agent and Fast mode as the user left them. Claude Code deletes nothing: the dropped entries stay in the transcript as an orphan branch, and the agent records the cut in `rewind.json` beside the session's `subagents/` directory before it replaces the query, and puts the file back as it was when the cut does not happen (`busy`, `backgroundWork` or `providerRefused` after the file was written). When putting it back fails, the request fails with an internal error instead of `rewound: false`: the rewind did not happen and its point could not be removed, so the next load of the session applies the cut. A failed cut then still resumes the conversation first, so the session can be prompted. A crash between the two leaves the point on disk: the next resume of the session applies the cut, and the client's next load replays the cut history.
 - A live prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity the client holds. After a rewind it is the entity the client held before the removed message; if the agent holds no such record, the next prompt gets no cursor. When a turn reports no entity (it was cancelled or failed before any output, or it was a slash command), the next prompt's cursor has the same `after <entity>` anchor as the previous prompt's cursor, with a different `cursorId`: the client uses the latest.
 - The cut also removes the cursors at and after it: the session no longer announces them, and a request that names one fails as an unknown cursor.
-- The cut holds until the next prompt stores a branch from it. Until then, the agent applies `rewind.json` wherever it reads or resumes the session: a `session/load` (v1) or `session/resume` with a replay (v2) replays the history before the cut, with its cursors only; a restart of the query, a later load or resume, and a v2 resume continue at the cut; `session/fork` copies the history before it, also without a `cursorId`, and rejects a `cursorId` or `jetbrains.air.fork` message from the removed part with `-32602`. The first resume after that prompt removes the file. `session/options` neither reads nor writes it. When the cut cannot be prepared (the stored history or `rewind.json` cannot be read, or `rewind.json` is not a valid record), the load, resume, replay or fork fails with an internal error instead of using the whole conversation, and the client can retry; the point stays on disk.
+- The cut holds until the next prompt stores a branch from it. Until then, the agent applies `rewind.json` wherever it reads or resumes the session: a `session/load` (v1) or `session/resume` with a replay (v2) replays the history before the cut, with its cursors only; a restart of the query, a later load or resume, and a v2 resume continue at the cut; `session/fork` copies the history before it, also without a `cursorId`, and rejects a `cursorId` or `jetbrains.air.fork` message from the removed part with `-32602`. The first resume after that prompt removes the file. `session/options` neither reads nor writes it. When the cut cannot be prepared (the stored history or `rewind.json` cannot be read, or `rewind.json` is not a valid record), the load, resume, replay or fork fails with an internal error instead of using the whole conversation; the point stays on disk. Repair a damaged `rewind.json` or its permissions before retrying.
 - A rewind keeps the task list and the published session failures of the session. Its token totals start again, as they do after any restart of the query.
 - No file change is reverted. The files stay as the removed turns left them.
 - A prompt sent while the rewind runs waits for it, and runs on the rewound conversation.

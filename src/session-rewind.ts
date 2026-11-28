@@ -295,7 +295,7 @@ export async function cutAtRewindPoint<M extends { uuid?: string | null }>(
   sessionId: string,
   stored: readonly M[],
   logger?: Logger,
-  options?: { transcript: string },
+  options?: { transcript: string } | string,
 ): Promise<M[]> {
   return activeSessionMessages(stored, await readRewindPoint(sessionId, logger, options));
 }
@@ -368,8 +368,11 @@ export type RewindPoint = {
 };
 
 /** `<projectDir>/<sessionId>/rewind.json`, beside the session's `subagents/`. */
-async function rewindPointFile(sessionId: string): Promise<string | undefined> {
-  const transcript = await findTranscript(sessionId);
+async function rewindPointFile(
+  sessionId: string,
+  transcriptPath?: string,
+): Promise<string | undefined> {
+  const transcript = transcriptPath ?? (await findTranscript(sessionId));
   return transcript && path.join(path.dirname(transcript), sessionId, "rewind.json");
 }
 
@@ -392,16 +395,17 @@ export async function writeRewindPoint(sessionId: string, point: RewindPoint): P
  * The last rewind of a session, or undefined for one that has none (no
  * `rewind.json`, ENOENT). A record that cannot be read (EACCES, EISDIR) or
  * parsed fails with an internal error: reading it as "no rewind" would show or
- * resume the dropped turns. The file stays, so the client can retry.
+ * resume the dropped turns. The file stays for repair.
+ * `transcriptPath` selects the sidecar of an already resolved transcript copy.
  */
 export async function readRewindPoint(
   sessionId: string,
   logger?: Logger,
-  options?: { transcript: string },
+  options?: { transcript: string } | string,
 ): Promise<RewindPoint | undefined> {
   try {
     const file = options
-      ? path.join(path.dirname(options.transcript), sessionId, "rewind.json")
+      ? path.join(path.dirname(typeof options === "string" ? options : options.transcript), sessionId, "rewind.json")
       : await rewindPointFile(sessionId);
     if (!file) return undefined;
     let point: Partial<RewindPoint>;
@@ -420,13 +424,13 @@ export async function readRewindPoint(
     if (options) {
       if (typeof (error as { path?: unknown } | null)?.path === "string") throw error;
       throw Object.assign(new Error("Failed to read the rewind point", { cause: error }), {
-        path: path.join(path.dirname(options.transcript), sessionId, "rewind.json"),
+        path: path.join(path.dirname(typeof options === "string" ? options : options.transcript), sessionId, "rewind.json"),
       });
     }
     logger?.error(`Failed to read the rewind point of session ${sessionId}:`, error);
     throw RequestError.internalError(
       undefined,
-      `Session ${sessionId} was rewound, but its rewind point cannot be read (${error instanceof Error ? error.message : String(error)}). Try again.`,
+      `Session ${sessionId} was rewound, but its rewind point cannot be read (${error instanceof Error ? error.message : String(error)}). Repair rewind.json or its permissions, then retry.`,
     );
   }
 }
