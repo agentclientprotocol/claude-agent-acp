@@ -157,6 +157,7 @@ The separate `_session/steering` request steers that turn.
 
 The v2 core (`src/v2/`) serves an AIR client only the extensions that ACP v2 does not cover.
 Its `initialize` response lists `agentFileChangeReport` and `recommendedValue`.
+It also serves [session index](#session-index) to clients that declare `sessionIndex`, including indexed lists, subscriptions, rename, archive and unarchive. The default v2 session list is unchanged for other clients.
 It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
 ACP v2 covers subagents, background work, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
@@ -1394,13 +1395,16 @@ The session index makes `session/list` a bounded, ordered page with row metadata
 ### Activation
 
 AIR declares `sessionIndex` in `_meta.jetbrains.air.capabilities`.
-Unlike the other capabilities, the agent advertises `sessionIndex` only to a client that declared it, and never under ACP v2.
-Exactly when it advertises `sessionIndex`, the agent also advertises `sessionBatchGet` (it supports `_session/batch_get`), `sessionArchive` (it supports `_session/archive` and `_session/unarchive`), `sessionRename` (it supports `_session/rename`), `sessionListSubscribe` (it supports `_session/list/subscribe` and `_session/list/unsubscribe`) and `sessionWorktrees` (rows carry `agentWorktree`, see [List response](#list-response)).
-The client does not declare these five; declaring them without `sessionIndex` enables nothing.
+The agent advertises `sessionIndex` only to a client that declared it, on ACP v1 and v2.
+Exactly when it advertises `sessionIndex`, the agent also advertises `sessionArchive` (it supports `_session/archive` and `_session/unarchive`), `sessionRename` (it supports `_session/rename`), `sessionListSubscribe` (it supports `_session/list/subscribe` and `_session/list/unsubscribe`) and `sessionWorktrees` (rows carry `agentWorktree`, see [List response](#list-response)). On ACP v1 it also advertises `sessionBatchGet` (it supports `_session/batch_get`).
+The client does not declare these capabilities; declaring them without `sessionIndex` enables nothing.
 Everything in this section applies only to such a client, except where [Delete and close](#delete-and-close) says otherwise.
 A client without the capability gets the `session/list` of before: the SDK `listSessions` call, pages of 1000 by file mtime, `offset:N` cursors, and no row `_meta`.
 It gets no new notification, and the adapter starts no watcher for it.
 The new methods answer it with `-32601`.
+Rename and unarchive are allowed while a turn is running on both protocols.
+
+On both protocols, archiving a session with a live query dispatches an interrupt without waiting for its acknowledgement, retitles that query, and closes the session.
 
 ### List request
 
@@ -1497,7 +1501,7 @@ Each row carries `_meta.jetbrains.air` with flat row fields of the RFDs. `archiv
 
 `_session/rename { "sessionId": "…", "title": "…" }` returns `{}`.
 
-ACP's `session/set_title` renames the same way for every client, on v1 and v2, without `sessionIndex`, and returns `{ "title": "…" }`: the title as `session/list` shows it to the client. On v1 an AIR client gets it without the archive prefix, and every other client, and every v2 client, with it.
+ACP's `session/set_title` renames the same way for every client, on v1 and v2, without requiring `sessionIndex`, and returns `{ "title": "…" }`: the title as `session/list` shows it to the client. An AIR v1 client and a v2 `sessionIndex` client get it without the archive prefix; other clients get the stored title with its prefix.
 
 - A blank title is `-32602`. The adapter collapses whitespace and keeps the first 200 characters, trimmed, as the CLI does. An `[archived] ` prefix of the requested title is dropped: a rename never changes the archive state.
 - The title is stored as the title records of [Archive](#archive): a `custom-title` and an `agent-name` record. An archived session keeps its `[archived] ` prefix (and the title is cut to 200 characters with it), so a rename does not unarchive it.
@@ -1551,7 +1555,7 @@ The archive state lives in the session title, in the format of AIR's own Claude 
 - A session without a transcript (unknown, deleted, or removed by the CLI cleanup) is `-32002`. Unarchive never brings back a deleted session.
   Only a new session that runs on this connection and has not finished a turn yet may have no transcript: it can be archived before the CLI writes one, and the CLI writes the title with it.
   A loaded session whose query ended, that finished a turn, or that was loaded, resumed or forked from history needs its transcript.
-- Rename, archive, unarchive and delete of one session run one at a time.
+- Transcript writes for rename, archive, unarchive and delete are serialized per session. These writes do not block prompt delivery, resume, fork or configuration requests.
 
 In all of the session index methods and in `session/delete`, a session id matches exactly: a transcript is the file named by the id as given.
 Loading an archived session does not unarchive it.
@@ -1709,10 +1713,10 @@ It is idempotent, and an unknown id also returns `{}`.
 
 `session/delete`:
 
-- a `sessionIndex` client: deletes every transcript of the session (empty ones too) and every `<sessionId>/` directory, also one left without a transcript by an earlier failed delete. Anything left behind fails the request. A session that runs here is closed first. As with the CLI, the session is deleted also when another Claude Code process has it open. An unknown session is `-32002`.
-- an AIR client without `sessionIndex`: archives the session instead of deleting it (the title records of [Archive](#archive)), because AIR uses delete for "Done" and can reopen the session. A session that runs here is closed first. The list hides archived sessions from such a client too: those whose custom title, as the SDK list reports it, is archived. A session without a transcript has nothing to archive, so the delete succeeds, as ACP asks of a session that does not exist.
+- a `sessionIndex` client: deletes every transcript of the session (empty ones too) and every `<sessionId>/` directory, also one left without a transcript by an earlier failed delete. Anything left behind fails the request. A session that runs here is closed first. As with the CLI, the session is deleted also when another Claude Code process has it open. The v2 handler preserves native v2 behavior: deleting a missing session succeeds, as ACP v2 requires. The v1 index retains its existing `-32002` response for an unknown session.
+- an AIR client without `sessionIndex` on v1: archives the session instead of deleting it (the title records of [Archive](#archive)), because AIR uses delete for "Done" and can reopen the session. A session that runs here is closed first. The list hides archived sessions from such a client too: those whose custom title, as the SDK list reports it, is archived. A session without a transcript has nothing to archive, so the delete succeeds, as ACP asks of a session that does not exist.
   A `sessionIndex` client sees such a session as archived (`archived: true`), as AIR's native Claude path does.
-- any other client: the SDK delete. A session without a transcript (unknown, deleted before, or
+- any other client, including v2 clients without `sessionIndex`: the SDK delete. A session without a transcript (unknown, deleted before, or
   never prompted) succeeds, as ACP asks.
 
 `session/close` of a session that is not loaded returns `{}` for every client.
