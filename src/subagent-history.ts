@@ -3,8 +3,8 @@ import {
   getSubagentMessages,
   type SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { createReadStream } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { constants, createReadStream } from "node:fs";
+import { access, lstat, open, readdir, readFile, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline";
 import { isNativeSubagentControlTool, type HistoricalSubagent } from "./native-subagents.js";
@@ -57,27 +57,62 @@ export interface SubagentHistory {
  * For a child that Claude Code placed elsewhere, it has `worktreePath`,
  * `inheritedWorktreePath` or `cwd`; then the child's working directory is the
  * `cwd` of its transcript's records. The ids are empty for a session without a local transcript.
+ *
+ * With `strict`, a failed lookup of the session transcript, a session with
+ * no transcript, and an I/O error of the folder or of a metadata file throw
+ * a {@link TranscriptReadError}. Without it, `onFailure` gets such an I/O
+ * error: a failed metadata file then leaves out only its subagent. A missing
+ * folder or metadata file is no error, and a damaged metadata file still
+ * leaves its subagent without history.
  */
-export async function subagentHistory(sessionId: string): Promise<SubagentHistory> {
+export async function subagentHistory(
+  sessionId: string,
+  {
+    strict = false,
+    onFailure,
+  }: { strict?: boolean; onFailure?: (error: TranscriptReadError) => void } = {},
+): Promise<SubagentHistory> {
   const agents = new Map<string, SubagentRecord>();
-  const transcript = await findTranscript(sessionId);
-  if (!transcript) return { agents };
+  const fail = (error: TranscriptReadError) => {
+    if (strict) throw error;
+    onFailure?.(error);
+  };
+  let transcript: string | undefined;
+  if (strict || onFailure) {
+    try {
+      transcript = await findTranscriptOrFail(sessionId);
+    } catch (error) {
+      fail(error as TranscriptReadError);
+      return { agents };
+    }
+  } else {
+    transcript = await findTranscript(sessionId);
+  }
+  if (!transcript) {
+    if (strict) throw new TranscriptReadError(`${sessionId}.jsonl`, new Error("no transcript"));
+    return { agents };
+  }
   const directory = subagentsDirectory(transcript, sessionId);
   let names: string[];
   try {
     names = await readdir(directory);
-  } catch {
+  } catch (error) {
+    if (!isMissing(error)) fail(new TranscriptReadError(directory, error));
     return { agents };
   }
   await Promise.all(
     names.map(async (name) => {
       const match = /^agent-(.+)\.meta\.json$/.exec(name);
       if (!match) return;
+      let metaText: string;
       try {
-        const meta = JSON.parse(await readFile(path.join(directory, name), "utf8")) as Record<
-          string,
-          unknown
-        > | null;
+        metaText = await readFile(path.join(directory, name), "utf8");
+      } catch (error) {
+        if (!isMissing(error)) fail(new TranscriptReadError(path.join(directory, name), error));
+        return;
+      }
+      try {
+        const meta = JSON.parse(metaText) as Record<string, unknown> | null;
         if (typeof meta?.toolUseId !== "string") return;
         const text = (value: unknown) => (typeof value === "string" ? value : undefined);
         const placement = [meta.cwd, meta.worktreePath, meta.inheritedWorktreePath]
@@ -105,6 +140,56 @@ export async function subagentHistory(sessionId: string): Promise<SubagentHistor
   // characters. The session info reads it back from the transcript.
   const dir = (await getSessionInfo(sessionId).catch(() => undefined))?.cwd;
   return dir ? { agents, dir, directory } : { agents, directory };
+}
+
+/** A read of a transcript file, a metadata file or a folder of a session that failed with an I/O error. */
+export class TranscriptReadError extends Error {
+  constructor(
+    readonly file: string,
+    cause: unknown,
+  ) {
+    super(`Failed to read ${file}: ${cause instanceof Error ? cause.message : String(cause)}`, {
+      cause,
+    });
+    this.name = "TranscriptReadError";
+  }
+}
+
+/**
+ * The transcript of `sessionId`, as {@link findTranscript} finds it, or
+ * undefined when no project has one. A lookup that finds none after an I/O
+ * error throws a {@link TranscriptReadError} with the path of that error.
+ */
+export async function findTranscriptOrFail(sessionId: string): Promise<string | undefined> {
+  try {
+    return await findTranscript(sessionId, { strict: true });
+  } catch (error) {
+    const file = (error as { path?: unknown } | null)?.path;
+    throw new TranscriptReadError(typeof file === "string" ? file : `${sessionId}.jsonl`, error);
+  }
+}
+
+/** Whether `error` tells that the file does not exist. */
+function isMissing(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "ENOENT";
+}
+
+/**
+ * Throws a {@link TranscriptReadError} when the subagent transcript `file`
+ * exists but cannot be read: no read permission, or no regular file. A
+ * missing file and a symbolic link pass, as the SDK reads neither. It opens
+ * no file, so a tail can check each changed transcript before its replay.
+ */
+export async function assertTranscriptReadable(file: string): Promise<void> {
+  try {
+    const entry = await lstat(file);
+    if (entry.isSymbolicLink()) return;
+    if (!entry.isFile()) throw new Error("not a regular file");
+    await access(file, constants.R_OK);
+  } catch (error) {
+    if (isMissing(error)) return;
+    throw new TranscriptReadError(file, error);
+  }
 }
 
 /**
@@ -307,21 +392,118 @@ export async function readSubagentMessages(
   logger: { error(...args: unknown[]): void },
 ): Promise<SessionMessage[]> {
   try {
-    const dirs = new Set<string>();
-    const folder = history.directory ? folderDirectory(history.directory) : undefined;
-    if (folder && !(history.dir && projectFolderName(history.dir) === projectFolderName(folder))) {
-      dirs.add(folder);
-    }
-    if (history.dir) dirs.add(history.dir);
-    for (const dir of dirs) {
-      const messages = await getSubagentMessages(sessionId, agentId, { dir });
-      if (messages.length > 0) return stripForkPrefix(messages);
-    }
-    return stripForkPrefix(await getSubagentMessages(sessionId, agentId));
+    return await readSubagentMessagesOrFail(sessionId, agentId, history);
   } catch (error) {
     logger.error(`Failed to read the history of subagent ${agentId}:`, error);
     return [];
   }
+}
+
+/**
+ * {@link readSubagentMessages}, but it throws a {@link TranscriptReadError} when the read fails. The SDK
+ * gives an empty chain for a file that it cannot read. So an empty chain
+ * counts as a failure when the transcript in `history.directory` gives an
+ * I/O error, or has a user or assistant record with a `uuid`. The check runs
+ * on the chain before the fork prefix goes.
+ */
+export async function readSubagentMessagesOrFail(
+  sessionId: string,
+  agentId: string,
+  history: SubagentHistory,
+): Promise<SessionMessage[]> {
+  const file = history.directory
+    ? path.join(history.directory, `agent-${agentId}.jsonl`)
+    : `agent-${agentId}.jsonl`;
+  try {
+    const chain = await readSubagentChain(sessionId, agentId, history);
+    if (chain.length === 0 && history.directory) await assertNoMessageRecord(file);
+    return stripForkPrefix(chain);
+  } catch (error) {
+    throw error instanceof TranscriptReadError ? error : new TranscriptReadError(file, error);
+  }
+}
+
+/** The size of one read of {@link assertNoMessageRecord}. */
+const RECORD_SCAN_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Throws when `file` gives an I/O error, or has a user or assistant record
+ * with a `uuid`. A missing file and a symbolic link have none. It reads the file in chunks and
+ * stops at the first such record.
+ */
+async function assertNoMessageRecord(file: string): Promise<void> {
+  let handle: FileHandle;
+  try {
+    // The SDK reads no symbolic link: its empty chain is what a load gives too, and no failure.
+    if ((await lstat(file)).isSymbolicLink()) return;
+    handle = await open(file, "r");
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code === "ENOENT") return;
+    throw error;
+  }
+  try {
+    // The parts of the line that the chunks so far did not end, joined once at its end.
+    let pending: Buffer[] = [];
+    for (;;) {
+      const buffer = Buffer.alloc(RECORD_SCAN_CHUNK_BYTES);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      const chunk = buffer.subarray(0, bytesRead);
+      let start = 0;
+      for (let end = chunk.indexOf(0x0a); end >= 0; end = chunk.indexOf(0x0a, start)) {
+        const line = Buffer.concat([...pending, chunk.subarray(start, end)]).toString("utf8");
+        pending = [];
+        start = end + 1;
+        if (isMessageRecord(line)) {
+          throw new Error(`The SDK read no record of the transcript ${file}, which has records`);
+        }
+      }
+      if (bytesRead === 0) {
+        if (isMessageRecord(Buffer.concat(pending).toString("utf8"))) {
+          throw new Error(`The SDK read no record of the transcript ${file}, which has records`);
+        }
+        return;
+      }
+      if (start < chunk.length) pending.push(chunk.subarray(start));
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Whether `line` is a user or assistant record with a `uuid`. */
+function isMessageRecord(line: string): boolean {
+  if (!line.includes('"uuid"') || (!line.includes('"user"') && !line.includes('"assistant"'))) {
+    return false;
+  }
+  try {
+    const record = JSON.parse(line) as { type?: unknown; uuid?: unknown } | null;
+    return (
+      (record?.type === "user" || record?.type === "assistant") &&
+      typeof record.uuid === "string" &&
+      record.uuid.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The chain of the transcript of the subagent `agentId`, as the SDK reads it, with its fork prefix. */
+async function readSubagentChain(
+  sessionId: string,
+  agentId: string,
+  history: SubagentHistory,
+): Promise<SessionMessage[]> {
+  const dirs = new Set<string>();
+  const folder = history.directory ? folderDirectory(history.directory) : undefined;
+  if (folder && !(history.dir && projectFolderName(history.dir) === projectFolderName(folder))) {
+    dirs.add(folder);
+  }
+  if (history.dir) dirs.add(history.dir);
+  for (const dir of dirs) {
+    const messages = await getSubagentMessages(sessionId, agentId, { dir });
+    if (messages.length > 0) return messages;
+  }
+  return getSubagentMessages(sessionId, agentId);
 }
 
 /** The name of the project folder that Claude Code gives the directory `dir`, for a short name. */

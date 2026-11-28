@@ -12,7 +12,7 @@
 // It checks:
 // - a paged whole read gives the same updates as a read with one big page;
 // - for each cut of the copy, the cut read plus the tail after the growth equals the whole read, for
-//   each session;
+//   each session, and the last state of each subagent after the tail equals that of the whole read;
 // - no Claude Code process runs during a tail, and no file of the copy changes;
 // - `held` is set when a live process of the registry has the session, and absent without one;
 // - for a client that declared `lazySubagentHistory`, the root read plus the read of each subagent
@@ -524,14 +524,27 @@ try {
           deltaBy = bySession(delta.updates);
         let equal = 0;
         const bad = [];
-        for (const [s, F] of fullBy) {
-          const D = deltaBy.get(s) ?? [],
-            C = cutBy.get(s) ?? [];
+        // The tail sends only the subagent states that changed, and the client keeps the last state
+        // of each subagent. So the updates other than states form the head and the tail of the
+        // whole read, and the last states after the tail equal those of the whole read.
+        const isState = (u) => u.includes('"subagent_state_update"');
+        const lastStates = (list) => {
+          const states = new Map();
+          for (const u of list.filter(isState))
+            states.set(JSON.parse(u).update.subagentSessionId, u);
+          return JSON.stringify([...states].sort());
+        };
+        for (const [s, all] of fullBy) {
+          const F = all.filter((u) => !isState(u)),
+            D = (deltaBy.get(s) ?? []).filter((u) => !isState(u)),
+            C = (cutBy.get(s) ?? []).filter((u) => !isState(u));
           const keep = F.length - D.length;
           const tailOk = keep >= 0 && D.every((x, i) => x === F[keep + i]);
           const headOk =
             keep >= 0 && C.length >= keep && F.slice(0, keep).every((x, i) => x === C[i]);
-          if (tailOk && headOk) equal++;
+          const statesOk =
+            lastStates([...(cutBy.get(s) ?? []), ...(deltaBy.get(s) ?? [])]) === lastStates(all);
+          if (tailOk && headOk && statesOk) equal++;
           else
             bad.push({
               root: s === S,
@@ -540,6 +553,7 @@ try {
               tail: D.length,
               tailOk,
               headOk,
+              statesOk,
             });
         }
         out.sessions = fullBy.size;

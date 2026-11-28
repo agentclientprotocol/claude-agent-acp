@@ -339,6 +339,16 @@ const TURN_END_SYSTEM_SUBTYPES = new Set(["stop_hook_summary", "turn_duration"])
 
 const INTERRUPT_PREFIX = "[Request interrupted by user";
 
+/**
+ * The start of the meta user record that the CLI writes when a Stop hook
+ * blocks the end of a turn, a goal check that is not met included. The
+ * turn then goes on.
+ */
+const STOP_HOOK_FEEDBACK_PREFIX = "Stop hook feedback:";
+
+/** The attachment that the CLI writes for the additional context of a Stop hook. The turn then goes on. */
+const STOP_HOOK_CONTEXT_ATTACHMENT = "hook_additional_context";
+
 type Entry = Record<string, unknown>;
 
 function parseLine(line: string): Entry | undefined {
@@ -377,7 +387,9 @@ function firstText(entry: Entry): string | undefined {
  * How a main-chain record bears on the end of the turn: `finished` for a
  * record that ends a turn (an assistant `end_turn`, an API error, a user
  * interrupt, the CLI's turn-end system records), `unfinished` for a record of
- * a turn in progress, and undefined for a record that says nothing.
+ * a turn in progress, and undefined for a record that says nothing. A
+ * continuation marker of a Stop hook (see {@link TurnReader}) is `unfinished`.
+ * {@link TurnReader} applies these rules to a transcript.
  */
 export function turnEffect(entry: Entry): TurnState | undefined {
   if (entry.isSidechain === true) return undefined;
@@ -388,13 +400,83 @@ export function turnEffect(entry: Entry): TurnState | undefined {
       return stopReason === "end_turn" ? "finished" : "unfinished";
     }
     case "user": {
-      if (entry.isMeta === true) return undefined;
+      if (entry.isMeta === true) return isContinuationMarker(entry) ? "unfinished" : undefined;
       return firstText(entry)?.startsWith(INTERRUPT_PREFIX) ? "finished" : "unfinished";
     }
     case "system":
       return TURN_END_SYSTEM_SUBTYPES.has(entry.subtype as string) ? "finished" : undefined;
+    case "attachment":
+      return isContinuationMarker(entry) ? "unfinished" : undefined;
     default:
       return undefined;
+  }
+}
+
+/**
+ * Whether `entry` tells that a Stop hook continues the turn: the meta user
+ * record with the feedback of a blocking hook, or the attachment with the
+ * additional context of a Stop hook. The CLI writes it after the last
+ * assistant record of the turn and before the `stop_hook_summary`.
+ */
+function isContinuationMarker(entry: Entry): boolean {
+  if (entry.type === "user") {
+    return (
+      entry.isMeta === true && firstText(entry)?.startsWith(STOP_HOOK_FEEDBACK_PREFIX) === true
+    );
+  }
+  if (entry.type !== "attachment") return false;
+  const attachment = entry.attachment as { type?: unknown; hookEvent?: unknown } | undefined;
+  return attachment?.type === STOP_HOOK_CONTEXT_ATTACHMENT && attachment.hookEvent === "Stop";
+}
+
+/** The turn effect of a record, with the record that it dates from. */
+export type TurnStep = { effect: TurnState; entry: Entry };
+
+/**
+ * Reads the {@link turnEffect} of the records of a transcript, from the last
+ * record to the first. A `stop_hook_summary` ends the turn, unless a
+ * continuation marker of a Stop hook comes between it and the main-thread
+ * record before it. Then the summary says nothing, and the marker gives
+ * `unfinished`. A summary that prevented the continuation always ends the
+ * turn.
+ */
+export class TurnReader {
+  /** The summary that waits for the records before it. */
+  private summary: Entry | undefined;
+
+  /** Whether a summary waits for the records before it. */
+  get pending(): boolean {
+    return this.summary !== undefined;
+  }
+
+  /** The effects that `entry`, the record before those read so far, decides, last record first. */
+  read(entry: Entry): TurnStep[] {
+    if (entry.isSidechain === true) return [];
+    if (isContinuationMarker(entry)) {
+      this.summary = undefined;
+      return [{ effect: "unfinished", entry }];
+    }
+    if (
+      entry.type === "system" &&
+      entry.subtype === "stop_hook_summary" &&
+      entry.preventedContinuation !== true
+    ) {
+      const steps = this.end();
+      this.summary = entry;
+      return steps;
+    }
+    const effect = turnEffect(entry);
+    if (effect === undefined) return [];
+    const steps = this.end();
+    steps.push({ effect, entry });
+    return steps;
+  }
+
+  /** The effect of a summary that still waits at the first record: it ends the turn. */
+  end(): TurnStep[] {
+    const entry = this.summary;
+    this.summary = undefined;
+    return entry ? [{ effect: "finished", entry }] : [];
   }
 }
 
@@ -435,6 +517,7 @@ export function scanTranscript(
   let promptFound = false;
   /** The last turn ended: is its end an API error? */
   let checkingTurnError = false;
+  const turns = new TurnReader();
   // A wide tail (see scanTranscriptFile) is searched for what the narrow
   // one lacked: the last message, prompt and turn end, and the model and
   // the cwd only when the narrow tail had none (its records can all be cut,
@@ -446,7 +529,10 @@ export function scanTranscript(
     const line = lines[i]!;
     if (!line) continue;
     const isTurnRecord =
-      line.includes('"user"') || line.includes('"assistant"') || line.includes('"system"');
+      line.includes('"user"') ||
+      line.includes('"assistant"') ||
+      line.includes('"system"') ||
+      line.includes(`"${STOP_HOOK_CONTEXT_ATTACHMENT}"`);
     const hasCwd = searchCwd && facts.tailCwd === undefined && line.includes('"cwd"');
     if (!isTurnRecord && !hasCwd) continue;
     // Everything has been found: stop parsing.
@@ -470,7 +556,8 @@ export function scanTranscript(
       !(!promptFound && mayBePrompt(line)) &&
       !(!modelFound && hasType(line, "assistant")) &&
       !(!turnEndFound && mayEndTurn(line)) &&
-      !(checkingTurnError && isTurnRecord)
+      !(checkingTurnError && isTurnRecord) &&
+      !(turns.pending && isTurnRecord)
     ) {
       continue;
     }
@@ -494,8 +581,12 @@ export function scanTranscript(
         facts.model = model;
       }
     }
-    const effect = turnEffect(entry);
-    if (effect === undefined) continue;
+    for (const step of turns.read(entry)) applyTurnStep(step);
+  }
+  for (const step of turns.end()) applyTurnStep(step);
+  return facts;
+
+  function applyTurnStep({ effect, entry }: TurnStep): void {
     if (facts.turnState === undefined) {
       facts.turnState = effect;
       checkingTurnError = effect === "finished";
@@ -515,7 +606,6 @@ export function scanTranscript(
       facts.lastTurnEndedAt = timestampOf(entry);
     }
   }
-  return facts;
 }
 
 function hasType(line: string, type: string): boolean {
@@ -535,6 +625,8 @@ function mayEndTurn(line: string): boolean {
     line.includes('"end_turn"') ||
     line.includes('"isApiErrorMessage"') ||
     line.includes(INTERRUPT_PREFIX) ||
+    line.includes(STOP_HOOK_FEEDBACK_PREFIX) ||
+    line.includes(`"${STOP_HOOK_CONTEXT_ATTACHMENT}"`) ||
     [...TURN_END_SYSTEM_SUBTYPES].some((subtype) => line.includes(`"${subtype}"`))
   );
 }

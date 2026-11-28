@@ -100,6 +100,10 @@ export async function readResumedSession(
  * summary, and the relinked boundary then leads from them back to the summary:
  * the chain loops and ends there. Without it, the kept messages stay where
  * they were said, before the boundary.
+ *
+ * With `strict`, a failed read throws instead. `incomplete` runs when the
+ * result leaves out the history before the last compaction: a failed read,
+ * or a result that does not reach the last message.
  */
 export async function readHistoryAcrossCompactions(
   sessionId: string,
@@ -107,6 +111,7 @@ export async function readHistoryAcrossCompactions(
   logger?: ResumeLogger,
   dir?: string,
   entries?: SessionStoreEntry[],
+  { strict = false, incomplete }: { strict?: boolean; incomplete?: () => void } = {},
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
@@ -123,6 +128,7 @@ export async function readHistoryAcrossCompactions(
       logger?.error(
         `The history before the last compaction of session ${sessionId} does not reach message ${leaf}: replaying the messages after it`,
       );
+      incomplete?.();
       return messages;
     }
     return history.slice(0, end + 1);
@@ -131,6 +137,8 @@ export async function readHistoryAcrossCompactions(
       `Failed to read the history before the last compaction of session ${sessionId}:`,
       error,
     );
+    if (strict) throw error;
+    incomplete?.();
     return messages;
   }
 }
@@ -213,25 +221,43 @@ export async function readResumedTail(
   return withModel ? { model: (await readResumedSession(sessionId, logger)).model } : {};
 }
 
-/** The local transcript of a session in any project directory, as the SDK looks it up. */
-export async function findTranscript(sessionId: string): Promise<string | undefined> {
+/**
+ * The local transcript of a session in any project directory, as the SDK
+ * looks it up. With `strict`, a lookup that finds no transcript throws the
+ * first I/O error other than a missing file or folder, so a failed lookup
+ * does not look like a missing transcript.
+ */
+export async function findTranscript(
+  sessionId: string,
+  { strict = false }: { strict?: boolean } = {},
+): Promise<string | undefined> {
   const projects = path.join(claudeConfigDir(), "projects");
   let directories: string[];
   try {
     directories = await readdir(projects);
-  } catch {
+  } catch (error) {
+    if (strict && !isMissingPath(error)) throw error;
     return undefined;
   }
+  let failure: { error: unknown } | undefined;
   for (const directory of directories) {
     const candidate = path.join(projects, directory, `${sessionId}.jsonl`);
     try {
       await access(candidate);
       return candidate;
-    } catch {
-      // Not in this project directory.
+    } catch (error) {
+      // Not in this project directory. A file in the projects folder gives ENOTDIR.
+      if (!isMissingPath(error)) failure ??= { error };
     }
   }
+  if (strict && failure) throw failure.error;
   return undefined;
+}
+
+/** Whether `error` tells that a file or a folder of the path does not exist. */
+function isMissingPath(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
 }
 
 /** The model of the last real assistant record and the last permission mode

@@ -165,6 +165,7 @@ import {
   type HistorySource,
   type HistoryTailRequest,
   type HistoryTailResponse,
+  type StoredSubagents,
   type LazySubagents,
   type ReplaySink,
 } from "./history-tail.js";
@@ -265,9 +266,10 @@ import {
   SYSTEM_PROMPT_CAPABILITY,
 } from "../client-system-prompt.js";
 import {
-  readSubagentMessages,
+  readSubagentMessagesOrFail,
   subagentHistory,
   subagentLaunchIds,
+  type SubagentHistory,
   subagentLaunchedBy,
   subagentLineage,
 } from "../subagent-history.js";
@@ -2386,8 +2388,21 @@ export class ClaudeAcpAgent {
     const startedAt = performance.now();
     const pending = this.pendingReplay(params.cwd, params._meta);
     const airForm = subagentForm(this.clientCapabilities) === "air";
-    const replay = (sink: ReplaySink, lazy?: LazySubagents, history?: SessionMessage[]) =>
-      this.replaySessionHistory(params.sessionId, undefined, pending, sink, lazy, history);
+    const replay = (
+      sink: ReplaySink,
+      lazy?: LazySubagents,
+      history?: SessionMessage[],
+      subagents?: StoredSubagents,
+    ) =>
+      this.replaySessionHistory(
+        params.sessionId,
+        undefined,
+        pending,
+        sink,
+        lazy,
+        history,
+        subagents,
+      );
     let source: HistorySource;
     if (params.child !== undefined) {
       if (!airForm) {
@@ -2452,13 +2467,25 @@ export class ClaudeAcpAgent {
   }
 
   /** For a client that declared `historyTail`, the sink that counts the
-   *  records of a load replay for the cursor in its load replay end. */
+   *  records of a load replay for the cursor in its load replay end. A
+   *  transcript state that cannot be read gives a load replay end with no cursor. */
   private async loadReplaySink(sessionId: string): Promise<ReplaySink | undefined> {
     if (!clientSupportsAirCapability(this.clientCapabilities, AIR_HISTORY_TAIL_CAPABILITY)) {
       return undefined;
     }
-    const state = (await transcriptState(sessionId)) ?? { turnOpen: false };
-    return new HistoryRecorder(state, (notification) => this.client.sessionUpdate(notification));
+    let state: Awaited<ReturnType<typeof transcriptState>>;
+    let failed = false;
+    try {
+      state = await transcriptState(sessionId);
+    } catch (error) {
+      this.logger.error(`Failed to read the transcript state of session ${sessionId}:`, error);
+      failed = true;
+    }
+    const sink = new HistoryRecorder(state ?? { turnOpen: false }, (notification) =>
+      this.client.sessionUpdate(notification),
+    );
+    if (failed) sink.dropped();
+    return sink;
   }
 
   /**
@@ -8568,7 +8595,9 @@ export class ClaudeAcpAgent {
    * reads no subagent transcript; with `lazy.child`, it replays the records
    * of that one subagent instead of the root transcript (see `LazySubagents`).
    * With `history`, the caller read the root history across compactions
-   * already, and the replay reads no root transcript.
+   * already, and the replay reads no root transcript. With `storedSubagents`,
+   * the caller read the subagent transcripts already (AIR's form only), and
+   * the replay reads no subagent transcript.
    */
   private async replaySessionHistory(
     sessionId: string,
@@ -8577,6 +8606,7 @@ export class ClaudeAcpAgent {
     sink?: ReplaySink,
     lazy?: LazySubagents,
     history?: SessionMessage[],
+    storedSubagents?: StoredSubagents,
   ): Promise<void> {
     const replayStartedAt = performance.now();
     const toolUseCache: ToolUseCache = {};
@@ -8586,7 +8616,8 @@ export class ClaudeAcpAgent {
     // Every update of the replay goes out here: to the sink when one is set, else to the client.
     const emit = (notification: AcpSessionNotification): Promise<void> =>
       sink ? sink.sessionUpdate(notification) : this.client.sessionUpdate(notification);
-    // A load replays the messages before each compaction too, unless reading them fails.
+    // A load replays the messages before each compaction too. When it cannot
+    // read them, it replays the rest, and its load replay end has no cursor.
     // The rewind cut comes first: the dropped turns get no replay and no cursor.
     // A subagent read on request replays the transcript of the child as it is.
     // With `history`, the caller cut it at the rewind point and read it across compactions already.
@@ -8601,7 +8632,14 @@ export class ClaudeAcpAgent {
     const messages =
       lazy?.child || history
         ? current
-        : await readHistoryAcrossCompactions(sessionId, current, this.logger);
+        : await readHistoryAcrossCompactions(
+            sessionId,
+            current,
+            this.logger,
+            undefined,
+            undefined,
+            { strict: sink?.detached === true, incomplete: () => sink?.dropped?.() },
+          );
     // A cursor whose resume point a compaction left out cannot be rewound to.
     const currentUuids = new Set(current.map((message) => message.uuid));
     const historyLoadedAt = performance.now();
@@ -8810,11 +8848,37 @@ export class ClaudeAcpAgent {
       return child.sessionId;
     };
 
+    // A tail fails on a subagent file that it cannot read. A load leaves out
+    // the history that it cannot read, and its load replay end has no cursor.
+    const failsOnRead = sink?.detached === true;
+    // A load leaves out only the subagent whose metadata file it cannot read.
+    const readSubagentHistory = (): Promise<SubagentHistory> =>
+      failsOnRead
+        ? subagentHistory(sessionId, { strict: true })
+        : subagentHistory(sessionId, {
+            onFailure: (error) => {
+              this.logger.error(`Failed to read the subagents of session ${sessionId}:`, error);
+              sink?.dropped?.();
+            },
+          });
+    const readChildMessages = async (
+      agentId: string,
+      history: SubagentHistory,
+    ): Promise<SessionMessage[]> => {
+      try {
+        return await readSubagentMessagesOrFail(sessionId, agentId, history);
+      } catch (error) {
+        this.logger.error(`Failed to read the history of subagent ${agentId}:`, error);
+        if (failsOnRead) throw error;
+        sink?.dropped?.();
+        return [];
+      }
+    };
     // Only a history with an Agent or Task launch has subagent transcripts to
     // read. A lazy replay reads none, so each launch gets no history here.
     const subagents =
       nativeReplayEnabled && replayChildren.size > 0 && !lazy
-        ? await subagentHistory(sessionId)
+        ? (storedSubagents?.history ?? (await readSubagentHistory()))
         : { agents: new Map() };
     const airReplay = nativeReplayEnabled ? new ReplayTranscript(subagents) : undefined;
     airReplay?.scan(messages, sessionId);
@@ -8826,7 +8890,7 @@ export class ClaudeAcpAgent {
           subagentLaunchIds((message as { message?: { content?: unknown } }).message?.content)
             .length > 0,
       )
-        ? await subagentHistory(sessionId)
+        ? await readSubagentHistory()
         : { agents: new Map() };
     const rfdReplay =
       form === "rfd"
@@ -9115,16 +9179,14 @@ export class ClaudeAcpAgent {
       // a time, and keeps no subagent history after that.
       if (nativeReplayEnabled && message.type === "assistant") {
         for (const toolUseId of subagentLaunchIds(content)) {
+          sink?.beginLaunch?.(message, toolUseId);
           await announceReplayChild(toolUseId);
           const agentId = subagents.agents.get(toolUseId)?.agentId;
           if (!agentId || replayedSubagents.has(agentId)) continue;
           replayedSubagents.add(agentId);
-          const childMessages = await readSubagentMessages(
-            sessionId,
-            agentId,
-            subagents,
-            this.logger,
-          );
+          const childMessages = storedSubagents
+            ? await storedSubagents.messages(agentId)
+            : await readChildMessages(agentId, subagents);
           registerLaunches(childMessages);
           airReplay?.scan(childMessages, agentId);
           for (const childMessage of childMessages) await replayMessage(childMessage);
@@ -9136,12 +9198,7 @@ export class ClaudeAcpAgent {
         for (const toolUseId of subagentLaunchIds(content)) {
           const launched = rfdReplay.childOfLaunch(toolUseId);
           if (!launched || launched.announced) continue;
-          const childMessages = await readSubagentMessages(
-            sessionId,
-            launched.sessionId,
-            rfdHistory,
-            this.logger,
-          );
+          const childMessages = await readChildMessages(launched.sessionId, rfdHistory);
           await rfdReplay.announce(launched);
           rfdReplay.scan(childMessages, launched.sessionId);
           for (const childMessage of childMessages) await replayMessage(childMessage, launched);
@@ -9221,7 +9278,8 @@ export class ClaudeAcpAgent {
     // replay, the subagent history included. A stopped replay (the CLI start
     // failed) does not get it, and a failed replay throws before this line.
     // A detached replay does not get it: its answer ends it. With a sink, the
-    // update carries the cursor of the replayed history.
+    // update carries the cursor of the replayed history, unless the replay
+    // left out a history that it could not read.
     if (
       !pending?.stopped &&
       !sink?.detached &&
@@ -9233,7 +9291,9 @@ export class ClaudeAcpAgent {
         update: {
           sessionUpdate: "session_info_update",
           _meta: withAirMeta(
-            sink ? withAirMeta(undefined, AIR_HISTORY_CURSOR_KEY, sink.cursor()) : undefined,
+            sink && !sink.incomplete
+              ? withAirMeta(undefined, AIR_HISTORY_CURSOR_KEY, sink.cursor())
+              : undefined,
             AIR_LOAD_REPLAY_END_KEY,
             true,
           ),

@@ -5,7 +5,18 @@ import {
   type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -22,6 +33,7 @@ import {
   DEFAULT_HISTORY_TAIL_LIMIT,
   parseHistoryTailRequest,
   type HistoryTailResponse,
+  transcriptState,
   type ReplaySink,
 } from "../../v1/history-tail.js";
 import { initializeClient } from "../helpers.js";
@@ -40,26 +52,32 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => {
   };
 });
 
-const { fsPaths, watchedFs } = vi.hoisted(() => {
+const { fsFault, fsPaths, watchedFs } = vi.hoisted(() => {
   /** The first argument of each file system call of the agent: the paths it reads. */
   const fsPaths: string[] = [];
+  /** An error for a call of `node:fs/promises` that must fail, by the function name and the path. */
+  const fsFault: { at?: (name: string, file: string) => Error | undefined } = {};
   /** `module` with each function recording its first argument in `fsPaths`. */
-  const watchedFs = <T extends object>(module: T): T => {
+  const watchedFs = <T extends object>(module: T, promises = false): T => {
     const watched: Record<string, unknown> = {};
     for (const [name, value] of Object.entries(module)) {
       watched[name] =
         typeof value === "function" && /^[a-z]/.test(name)
           ? (...args: unknown[]) => {
               fsPaths.push(String(args[0]));
+              const error = promises ? fsFault.at?.(name, String(args[0])) : undefined;
+              if (error) return Promise.reject(error);
               return (value as (...args: unknown[]) => unknown)(...args);
             }
           : value;
     }
     return { ...watched, default: watched } as T;
   };
-  return { fsPaths, watchedFs };
+  return { fsFault, fsPaths, watchedFs };
 });
-vi.mock("node:fs/promises", async (importOriginal) => watchedFs(await importOriginal<object>()));
+vi.mock("node:fs/promises", async (importOriginal) =>
+  watchedFs(await importOriginal<object>(), true),
+);
 vi.mock("node:fs", async (importOriginal) => watchedFs(await importOriginal<object>()));
 
 const sessionId = "44444444-4444-4444-8444-444444444444";
@@ -294,7 +312,7 @@ describe("_session/history_tail", () => {
     await rm(configDir, { recursive: true, force: true });
   });
 
-  it("with no cursor gives the updates of a load, the root session first, and the cursor of the load", async () => {
+  it("with no cursor gives the updates of a load in its order, and the cursor of the load", async () => {
     await appendFile(transcript(), lines([...parallelCalls, ...parallelResults]));
     const load = await loadReplay();
 
@@ -308,11 +326,14 @@ describe("_session/history_tail", () => {
     // Each session gets the same updates in the same order as from the load, the
     // `_meta` filter of the wire included.
     expect(bySession(answer.updates)).toEqual(bySession(load.updates));
-    // The load sends the child history at its launch. The tail sends the root
-    // session first, then the child, then the subagent states.
+    // The load and the tail send the child history at its launch, then the subagent states.
+    expect(answer.updates).toEqual(load.updates);
     expect(summary(answer.updates)).toEqual([
       ["root", "user_message_chunk", "Explore it"],
       ["root", "subagent_spawned", undefined],
+      ["child", "user_message_chunk", "Look around"],
+      ["child", "config_option_update", undefined],
+      ["child", "agent_message_chunk", "Child report."],
       ["root", "agent_message_chunk", "Explored."],
       ["root", "user_message_chunk", "Read both"],
       ["root", "tool_call", "toolu_A"],
@@ -320,9 +341,6 @@ describe("_session/history_tail", () => {
       ["root", "tool_call_update", "toolu_A"],
       ["root", "tool_call_update", "toolu_B"],
       ["root", "agent_message_chunk", "Read both."],
-      ["child", "user_message_chunk", "Look around"],
-      ["child", "config_option_update", undefined],
-      ["child", "agent_message_chunk", "Child report."],
       ["root", "subagent_state_update", "completed"],
     ]);
     expect(
@@ -349,7 +367,6 @@ describe("_session/history_tail", () => {
       ["root", "tool_call_update", "toolu_A"],
       ["root", "tool_call_update", "toolu_B"],
       ["root", "agent_message_chunk", "Read both."],
-      ["root", "subagent_state_update", "completed"],
     ]);
     expect(delta.updates.slice(0, 2).map((u) => (u.update as any).status)).toEqual([
       "completed",
@@ -382,15 +399,16 @@ describe("_session/history_tail", () => {
     const whole = await tail();
     const delta = await tail(before.cursor);
 
-    // Each session gets the updates of its new records, then the trailer comes again.
+    // Each session gets the updates of its new records, in the order of the replay: the child
+    // history sits at its launch. The child got a new frame, so its state comes again.
     expect(summary(delta.updates)).toEqual([
+      ["child", "agent_message_chunk", "More."],
       ["root", "user_message_chunk", "Read both"],
       ["root", "tool_call", "toolu_A"],
       ["root", "tool_call", "toolu_B"],
       ["root", "tool_call_update", "toolu_A"],
       ["root", "tool_call_update", "toolu_B"],
       ["root", "agent_message_chunk", "Read both."],
-      ["child", "agent_message_chunk", "More."],
       ["root", "subagent_state_update", "completed"],
     ]);
     // The old answer and the delta give each session what a read of the whole history gives.
@@ -582,15 +600,11 @@ describe("_session/history_tail", () => {
       expect(summary(first.updates)).toEqual([
         ["root", "user_message_chunk", "Read both"],
         ["root", "tool_call", "toolu_A"],
-        ["root", "subagent_state_update", "completed"],
       ]);
 
       await appendFile(transcript(), text.slice(-40));
       const second = await tail(first.cursor);
-      expect(summary(second.updates)).toEqual([
-        ["root", "tool_call", "toolu_B"],
-        ["root", "subagent_state_update", "completed"],
-      ]);
+      expect(summary(second.updates)).toEqual([["root", "tool_call", "toolu_B"]]);
       expect(second).toEqual(await coldTail(first.cursor));
     });
 
@@ -598,13 +612,648 @@ describe("_session/history_tail", () => {
       const first = await tail();
       const replays = vi.spyOn(agent as any, "replaySessionHistory");
       expect(await tail()).toEqual(first);
-      // A cursor of other files, such as one from another client of the session.
-      expect((await tail({ ...first.cursor, sig: "other" })).status).toBe("ok");
+      // A cursor of other files, such as one from another client of the session: the records are the same.
+      expect((await tail({ ...first.cursor, sig: "other" })).status).toBe("unchanged");
       expect(replays).not.toHaveBeenCalled();
 
       await agent.closeSession({ sessionId });
       expect(await tail()).toEqual(first);
       expect(replays).toHaveBeenCalledTimes(1);
+    });
+
+    describe("the follow of a busy session", () => {
+      /** A record that Claude Code writes while a subagent runs. No replay reads it. */
+      const progress = (uuid: string, parentUuid: string) => ({
+        ...base,
+        type: "progress",
+        uuid,
+        parentUuid,
+        data: { type: "agent_progress" },
+      });
+      const text = (uuid: string, parentUuid: string, words: string) =>
+        assistant(uuid, parentUuid, `m-${uuid}`, [{ type: "text", text: words }]);
+      const childText = (uuid: string, parentUuid: string, words: string) => ({
+        ...childBase,
+        type: "assistant",
+        uuid,
+        parentUuid,
+        message: {
+          id: `m-${uuid}`,
+          role: "assistant",
+          model: "claude-haiku-4-5",
+          content: [{ type: "text", text: words }],
+        },
+      });
+      /** Gives `file` a new time and keeps its content, as a writer of a record that no replay reads does. */
+      const touch = async (file: string) => {
+        const at = new Date(Date.now() + 60_000);
+        await utimes(file, at, at);
+      };
+      /** The message texts of `list`, the root session first. */
+      const texts = (list: AcpSessionNotification[]) =>
+        [sessionId, child].flatMap((target) =>
+          list
+            .filter(
+              (u) => u.sessionId === target && u.update.sessionUpdate.endsWith("_message_chunk"),
+            )
+            .map(
+              (u) =>
+                `${target === sessionId ? "root" : "child"}:${(u.update as any).content?.text}`,
+            ),
+        );
+      const sameCursor = (cursor: unknown) => agent.historyTail({ sessionId, cwd, cursor });
+
+      beforeEach(async () => {
+        // An open turn: a prompt with no end record.
+        await appendFile(transcript(), lines([user("u3", "t1", "prompt 3")]));
+      });
+
+      it("answers unchanged with no replay when the root file changes but no record that a replay reads", async () => {
+        const before = await tail();
+        expect(before.turnOpen).toBe(true);
+        const replays = vi.spyOn(agent as any, "replaySessionHistory");
+        vi.mocked(getSubagentMessages).mockClear();
+
+        await appendFile(transcript(), lines([progress("p1", "u3")]));
+        const rootChanged = await sameCursor(before.cursor);
+
+        expect(rootChanged).toMatchObject({ status: "unchanged", turnOpen: true, updates: [] });
+        expect(replays).not.toHaveBeenCalled();
+        expect(getSubagentMessages).not.toHaveBeenCalled();
+
+        // A subagent transcript with a new time is parsed again, and gives no update.
+        await touch(childTranscript());
+        const childTouched = await sameCursor(before.cursor);
+        expect(childTouched).toMatchObject({ status: "unchanged", turnOpen: true, updates: [] });
+        expect(getSubagentMessages).toHaveBeenCalledTimes(1);
+      });
+
+      it("sends the state of a child again with a new frame of the child, also when the state did not change", async () => {
+        // A foreground launch with no result: the child stays `disconnected`.
+        await writeFile(transcript(), lines(firstTurn.slice(0, 2)));
+        const before = await tail();
+        expect(summary(before.updates).at(-1)).toEqual([
+          "root",
+          "subagent_state_update",
+          "disconnected",
+        ]);
+
+        await appendFile(childTranscript(), lines([childText("c3", "c2", "More.")]));
+        const childGrew = await tail(before.cursor);
+        await appendFile(transcript(), lines([user("u4", "a1", "Go on")]));
+        const rootGrew = await tail(childGrew.cursor);
+
+        expect(summary(childGrew.updates)).toEqual([
+          ["child", "agent_message_chunk", "More."],
+          ["root", "subagent_state_update", "disconnected"],
+        ]);
+        // A new frame of the root only leaves the known state out.
+        expect(summary(rootGrew.updates)).toEqual([["root", "user_message_chunk", "Go on"]]);
+      });
+
+      it("sends the state of each child above a nested child that gets a new frame, each on its own parent session", async () => {
+        const nested = `${sessionId}:replay-subagent:toolu_nested`;
+        const subagents = path.join(projectDir, sessionId, "subagents");
+        const grandchildBase = { ...childBase, agentId: "def456" };
+        await writeFile(
+          childTranscript(),
+          lines([
+            childRecords[0]!,
+            {
+              ...childBase,
+              type: "assistant",
+              uuid: "c2",
+              parentUuid: "c1",
+              message: {
+                id: "m3",
+                role: "assistant",
+                model: "claude-haiku-4-5",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: "toolu_nested",
+                    name: "Agent",
+                    input: { description: "Dig" },
+                  },
+                ],
+              },
+            },
+            {
+              ...childBase,
+              type: "user",
+              uuid: "c3",
+              parentUuid: "c2",
+              message: { role: "user", content: result("toolu_nested", "Dug.") },
+            },
+          ]),
+        );
+        const grandchild = path.join(subagents, "agent-def456.jsonl");
+        await writeFile(
+          grandchild,
+          lines([
+            {
+              ...grandchildBase,
+              type: "user",
+              uuid: "n1",
+              parentUuid: null,
+              message: { role: "user", content: "Dig here" },
+            },
+          ]),
+        );
+        await writeFile(
+          path.join(subagents, "agent-def456.meta.json"),
+          JSON.stringify({
+            agentType: "general-purpose",
+            description: "Dig",
+            toolUseId: "toolu_nested",
+          }),
+        );
+        const before = await tail();
+
+        await appendFile(
+          grandchild,
+          lines([{ ...childText("n2", "n1", "Deeper."), agentId: "def456" }]),
+        );
+        const grew = await tail(before.cursor);
+
+        const states = (list: AcpSessionNotification[]) =>
+          list
+            .filter((u) => u.update.sessionUpdate === "subagent_state_update")
+            .map((u) => [
+              u.sessionId,
+              (u.update as any).subagentSessionId,
+              (u.update as any).state,
+            ]);
+        expect(grew.updates.filter((u) => u.sessionId === nested).length).toBeGreaterThan(0);
+        expect(states(grew.updates).sort()).toEqual(
+          [
+            [child, nested, "completed"],
+            [sessionId, child, "completed"],
+          ].sort(),
+        );
+        expect(states(grew.updates).sort()).toEqual(states(before.updates).sort());
+      });
+
+      describe("a read of a file that the replay needs fails", () => {
+        const subagents = () => path.join(projectDir, sessionId, "subagents");
+        const meta = () => path.join(subagents(), "agent-abc123.meta.json");
+        afterEach(async () => {
+          fsFault.at = undefined;
+          for (const file of [subagents(), childTranscript(), meta(), transcript()]) {
+            await chmod(file, file === subagents() ? 0o755 : 0o644).catch(() => {});
+          }
+        });
+
+        const failure = (failed: string) => ({
+          code: -32603,
+          data: { reason: "history_read_failed", retryable: true, sessionId, paths: [failed] },
+        });
+
+        it.each([
+          ["the root transcript", () => transcript(), async () => chmod(transcript(), 0o000)],
+          [
+            "a subagent transcript",
+            () => childTranscript(),
+            async () => chmod(childTranscript(), 0o000),
+          ],
+          [
+            "a subagent transcript replaced by a directory",
+            () => childTranscript(),
+            async () => {
+              await rm(childTranscript());
+              await mkdir(childTranscript());
+            },
+          ],
+          ["a metadata file", () => meta(), async () => chmod(meta(), 0o000)],
+          ["the subagents folder", () => subagents(), async () => chmod(subagents(), 0o000)],
+          [
+            "the rewind point",
+            () => path.join(projectDir, sessionId, "rewind.json"),
+            async () => {
+              // A point whose dropped prompt the history does not have cuts nothing.
+              await writeRewindPoint(sessionId, {
+                resumeSessionAt: "a1",
+                droppedPromptUuid: "gone",
+              });
+              await chmod(path.join(projectDir, sessionId, "rewind.json"), 0o000);
+            },
+          ],
+        ])(
+          "with %s gives a retryable error and no cursor, and the next good tail gives everything as a fresh read",
+          async (_name, failed, breakIt) => {
+            const before = await tail();
+            await appendFile(childTranscript(), lines([childText("c3", "c2", "More.")]));
+            await appendFile(transcript(), lines([text("a6", "u3", "part one")]));
+            const fixed = await readFile(childTranscript(), "utf8");
+            await breakIt();
+
+            await expect(tail(before.cursor)).rejects.toMatchObject(failure(failed()));
+            await expect(tail()).rejects.toMatchObject(failure(failed()));
+
+            await chmod(failed(), failed() === subagents() ? 0o755 : 0o644).catch(() => {});
+            const stat = await lstat(childTranscript());
+            if (stat.isDirectory()) {
+              await rm(childTranscript(), { recursive: true });
+              await writeFile(childTranscript(), fixed);
+            }
+            const delta = await tail(before.cursor);
+            const whole = await tail();
+            expect(delta).toEqual(await coldTail(before.cursor));
+            expect(whole).toEqual(await coldTail());
+            // The whole read gives the updates of a load, in its order.
+            expect(whole.updates).toEqual((await loadReplay()).updates);
+            expect(summary(delta.updates)).toEqual([
+              ["child", "agent_message_chunk", "More."],
+              ["root", "agent_message_chunk", "part one"],
+              ["root", "subagent_state_update", "completed"],
+            ]);
+          },
+        );
+
+        it("gives a retryable error for a read that throws, and the history at the next tail", async () => {
+          const before = await tail();
+          await appendFile(childTranscript(), lines([childText("c3", "c2", "More.")]));
+          vi.mocked(getSubagentMessages).mockRejectedValueOnce(new Error("busy file"));
+
+          await expect(tail(before.cursor)).rejects.toMatchObject(failure(childTranscript()));
+          const delta = await tail(before.cursor);
+          expect(delta).toEqual(await coldTail(before.cursor));
+          expect(summary(delta.updates)).toEqual([
+            ["child", "agent_message_chunk", "More."],
+            ["root", "subagent_state_update", "completed"],
+          ]);
+        });
+
+        it("fails an unreadable subagent transcript before any replay", async () => {
+          const before = await tail();
+          await appendFile(childTranscript(), lines([childText("c3", "c2", "More.")]));
+          await chmod(childTranscript(), 0o000);
+          const replays = vi.spyOn(agent as any, "replaySessionHistory");
+
+          await expect(tail(before.cursor)).rejects.toMatchObject(failure(childTranscript()));
+          await expect(tail(before.cursor)).rejects.toMatchObject(failure(childTranscript()));
+          expect(replays).not.toHaveBeenCalled();
+        });
+
+        it("fails on a failed second lookup of the transcript, not with an empty child", async () => {
+          const before = await tail();
+          await appendFile(childTranscript(), lines([childText("c3", "c2", "More.")]));
+          let lookups = 0;
+          // The first lookup gives the state, the second the subagents folder.
+          fsFault.at = (name, file) =>
+            name === "access" && file === transcript() && ++lookups > 1
+              ? Object.assign(new Error("EACCES: no access"), { code: "EACCES", path: file })
+              : undefined;
+
+          await expect(tail(before.cursor)).rejects.toMatchObject(failure(transcript()));
+          fsFault.at = undefined;
+          expect(await tail(before.cursor)).toEqual(await coldTail(before.cursor));
+        });
+
+        it("fails an RFD form tail on a failed subagent read too", async () => {
+          await newAgent([]);
+          await initializeClient(agent, { subagents: {} } as unknown as ClientCapabilities);
+          const before = await tail();
+          expect(before.updates.some((u) => u.sessionId !== sessionId)).toBe(true);
+          await appendFile(childTranscript(), lines([childText("c3", "c2", "More.")]));
+          vi.mocked(getSubagentMessages).mockRejectedValueOnce(new Error("busy file"));
+
+          await expect(tail(before.cursor)).rejects.toMatchObject(failure(childTranscript()));
+          const delta = await tail(before.cursor);
+          expect(summary(delta.updates)).toContainEqual(["abc123", "agent_message_chunk", "More."]);
+        });
+
+        it("drops the replay of an earlier read at a failed read", async () => {
+          await tail();
+          // A new time: the kept replay no longer has the signature of the files.
+          const later = new Date(Date.now() + 5000);
+          await utimes(transcript(), later, later);
+          await chmod(transcript(), 0o000);
+          await expect(tail()).rejects.toMatchObject(failure(transcript()));
+          await chmod(transcript(), 0o644);
+          const replays = vi.spyOn(agent as any, "replaySessionHistory");
+          await tail();
+          expect(replays).toHaveBeenCalledTimes(1);
+        });
+
+        it("gives a load replay end with no cursor when the load left out a subagent", async () => {
+          await chmod(childTranscript(), 0o000);
+          const load = await loadReplay();
+          expect(load.updates.filter((u) => u.sessionId === child)).toEqual([]);
+          expect((load.end.update._meta as any).jetbrains.air).toEqual({
+            version: 1,
+            loadReplayEnd: true,
+          });
+        });
+
+        it("fails the turn state of a root transcript that cannot be read, and the load sends no cursor", async () => {
+          await chmod(transcript(), 0o000);
+          await expect(transcriptState(sessionId)).rejects.toMatchObject({
+            name: "TranscriptReadError",
+            file: transcript(),
+          });
+          const load = await loadReplay();
+          expect((load.end.update._meta as any).jetbrains.air).toEqual({
+            version: 1,
+            loadReplayEnd: true,
+          });
+        });
+
+        const noAccess = (file: string) =>
+          Object.assign(new Error(`EACCES: no access, ${file}`), { code: "EACCES", path: file });
+
+        it("fails on a failed first lookup with the read error, not as an unknown session", async () => {
+          fsFault.at = (name, file) =>
+            name === "access" && file === transcript() ? noAccess(file) : undefined;
+          await expect(tail()).rejects.toMatchObject(failure(transcript()));
+          fsFault.at = undefined;
+          expect((await tail()).status).toBe("ok");
+        });
+
+        it("drops the replay of an earlier read at a failed read of the state", async () => {
+          await tail();
+          fsFault.at = (name, file) =>
+            name === "access" && file === transcript() ? noAccess(file) : undefined;
+          await expect(tail()).rejects.toMatchObject(failure(transcript()));
+          fsFault.at = undefined;
+          const replays = vi.spyOn(agent as any, "replaySessionHistory");
+          await tail();
+          expect(replays).toHaveBeenCalledTimes(1);
+        });
+
+        it("gives the retryable error when only the turn state cannot be read", async () => {
+          fsFault.at = (name, file) =>
+            name === "open" && file === transcript() && new Error().stack?.includes("rootTurnOpen")
+              ? noAccess(file)
+              : undefined;
+          await expect(tail()).rejects.toMatchObject(failure(transcript()));
+        });
+
+        it("fails a child read on a failed lookup of the transcript, not as an unknown session", async () => {
+          await newAgent(["nativeSubagentSessions", "historyTail", "lazySubagentHistory"]);
+          fsFault.at = (name, file) =>
+            name === "access" && file === transcript() ? noAccess(file) : undefined;
+          await expect(agent.historyTail({ sessionId, cwd, child })).rejects.toMatchObject(
+            failure(transcript()),
+          );
+        });
+
+        it("fails a child read whose metadata file cannot be read", async () => {
+          await newAgent(["nativeSubagentSessions", "historyTail", "lazySubagentHistory"]);
+          await chmod(meta(), 0o000);
+          await expect(agent.historyTail({ sessionId, cwd, child })).rejects.toMatchObject(
+            failure(meta()),
+          );
+          await chmod(meta(), 0o644);
+          const answer = (await agent.historyTail({ sessionId, cwd, child })) as Extract<
+            HistoryTailResponse,
+            { status: "ok" }
+          >;
+          expect(answer.updates.length).toBeGreaterThan(0);
+        });
+
+        it("leaves out only the subagent of an unreadable metadata file in a load", async () => {
+          const other = path.join(subagents(), "agent-zzz.meta.json");
+          await writeFile(other, JSON.stringify({ toolUseId: "toolu_other" }));
+          const good = await loadReplay();
+          expect(good.updates.some((u) => u.sessionId === child)).toBe(true);
+          await chmod(other, 0o000);
+          const load = await loadReplay();
+          expect(load.updates).toEqual(good.updates);
+          expect((load.end.update._meta as any).jetbrains.air).toEqual({
+            version: 1,
+            loadReplayEnd: true,
+          });
+        });
+
+        describe("a compacted session", () => {
+          const compacted = [
+            user("u1", null, "old prompt"),
+            {
+              ...assistant("a1", "u1", "m1", [{ type: "text", text: "Old answer." }]),
+              message: {
+                id: "m1",
+                role: "assistant",
+                model: "claude-opus-5",
+                stop_reason: "end_turn",
+                content: [{ type: "text", text: "Old answer." }],
+              },
+            },
+            {
+              ...base,
+              type: "system",
+              subtype: "compact_boundary",
+              uuid: "b1",
+              parentUuid: null,
+              logicalParentUuid: "a1",
+              compactMetadata: { trigger: "auto", preTokens: 100 },
+            },
+            { ...user("s1", "b1", "Summary of the old turn."), isCompactSummary: true },
+            user("u2", "s1", "new prompt"),
+          ];
+          beforeEach(async () => {
+            await writeFile(transcript(), lines(compacted));
+          });
+          const texts = (list: AcpSessionNotification[]) =>
+            list.map((u) => (u.update as any).content?.text).filter(Boolean);
+
+          it("gives a load replay end with no cursor when the history before the compaction cannot be read", async () => {
+            const good = await loadReplay();
+            expect(texts(good.updates)).toContain("old prompt");
+            expect((good.end.update._meta as any).jetbrains.air.historyCursor).toBeDefined();
+
+            vi.mocked(importSessionToStore).mockRejectedValueOnce(new Error("busy file"));
+            const load = await loadReplay();
+            expect(texts(load.updates)).not.toContain("old prompt");
+            expect((load.end.update._meta as any).jetbrains.air).toEqual({
+              version: 1,
+              loadReplayEnd: true,
+            });
+          });
+
+          /** The history before the compaction lacks the last message: the read with the full records gives none. */
+          const shortHistory = () => {
+            const real = vi.mocked(getSessionMessages).getMockImplementation()!;
+            vi.mocked(getSessionMessages).mockImplementation(async (id, options) =>
+              (options as any)?.sessionStore &&
+              (await (options as any).sessionStore.load({ projectKey: "", sessionId: id }))?.some(
+                (entry: any) => entry.subtype === "compact_boundary" && entry.parentUuid !== null,
+              )
+                ? []
+                : real(id, options),
+            );
+            return () => vi.mocked(getSessionMessages).mockImplementation(real);
+          };
+
+          it("gives a load replay end with no cursor when the history before the compaction does not reach the last message", async () => {
+            const restore = shortHistory();
+            try {
+              const load = await loadReplay();
+              expect(texts(load.updates)).toContain("new prompt");
+              expect((load.end.update._meta as any).jetbrains.air).toEqual({
+                version: 1,
+                loadReplayEnd: true,
+              });
+            } finally {
+              restore();
+            }
+          });
+
+          it("fails a tail when the history before the compaction does not reach the last message", async () => {
+            const restore = shortHistory();
+            try {
+              await expect(tail()).rejects.toMatchObject(failure(transcript()));
+            } finally {
+              restore();
+            }
+            expect(texts((await tail()).updates)).toContain("old prompt");
+          });
+
+          it("fails a tail when the history before the compaction cannot be read", async () => {
+            const real = vi.mocked(getSessionMessages).getMockImplementation()!;
+            let reads = 0;
+            // The first read gives the chain after the compaction, the second the history before it.
+            vi.mocked(getSessionMessages).mockImplementation((...args) =>
+              ++reads === 2 ? Promise.reject(new Error("busy file")) : real(...args),
+            );
+            try {
+              await expect(tail()).rejects.toMatchObject(failure(transcript()));
+            } finally {
+              vi.mocked(getSessionMessages).mockImplementation(real);
+            }
+            const whole = await tail();
+            expect(texts(whole.updates)).toContain("old prompt");
+            expect(whole).toEqual(await coldTail());
+          });
+        });
+
+        it("reads an old cursor of a failed read as a cursor with no signature", async () => {
+          const before = await tail();
+          const old = { ...before.cursor, sig: `${before.cursor.sig}~gap` };
+          await appendFile(childTranscript(), lines([childText("c3", "c2", "More.")]));
+          expect(await tail(old)).toEqual(await coldTail(before.cursor));
+        });
+
+        it("counts a subagent with no transcript yet as read", async () => {
+          await rm(childTranscript());
+          const answer = await tail();
+          expect(answer.status).toBe("ok");
+          expect(answer.updates.filter((u) => u.sessionId === child)).toEqual([]);
+        });
+      });
+
+      it.each([
+        [
+          "a fork directive with no marker",
+          [
+            {
+              ...childBase,
+              type: "user",
+              uuid: "c1",
+              parentUuid: null,
+              message: {
+                role: "user",
+                content: [{ type: "text", text: "<fork-boilerplate>inherited</fork-boilerplate>" }],
+              },
+            },
+          ],
+        ],
+        [
+          "records with no uuid",
+          [
+            {
+              ...childBase,
+              type: "user",
+              parentUuid: null,
+              message: { role: "user", content: "No id" },
+            },
+          ],
+        ],
+      ])("counts an empty child history of %s as read, not as failed", async (_name, records) => {
+        await writeFile(childTranscript(), lines(records));
+        const load = await loadReplay();
+        const answer = await tail();
+        expect(answer.updates).toEqual(load.updates);
+      });
+
+      it("counts a symlinked child transcript as read, not as failed, as a load does", async () => {
+        const real = path.join(configDir, "elsewhere.jsonl");
+        await writeFile(real, lines(childRecords));
+        await rm(childTranscript());
+        await symlink(real, childTranscript());
+        const load = await loadReplay();
+        const answer = await tail();
+        expect(answer.updates.filter((u) => u.sessionId === child)).toEqual(
+          load.updates.filter((u) => u.sessionId === child),
+        );
+      });
+
+      it("gives each launch of one record a record of its own, so pages can end between two launches", async () => {
+        await writeFile(
+          transcript(),
+          lines([
+            user("u1", null, "Explore two"),
+            assistant("a1", "u1", "m1", [
+              {
+                type: "tool_use",
+                id: "toolu_agent",
+                name: "Agent",
+                input: { description: "Explore" },
+              },
+              { type: "tool_use", id: "toolu_two", name: "Agent", input: { description: "Two" } },
+            ]),
+          ]),
+        );
+        const whole = await tail();
+        const pages = await pagesFrom(undefined, 1);
+
+        expect(pages.flatMap((page) => page.updates)).toEqual(whole.updates);
+        expect(pages.map((page) => page.cursor.s[sessionId]?.[1])).toContain("a1>toolu_two");
+      });
+
+      it("gives each new update of a growing open turn once, and no subagent state again", async () => {
+        const before = await tail();
+
+        await appendFile(transcript(), lines([text("a6", "u3", "part one")]));
+        const first = await tail(before.cursor);
+        await appendFile(transcript(), lines([progress("p1", "a6")]));
+        const idle = await sameCursor(first.cursor);
+        await appendFile(transcript(), lines([text("a7", "a6", "part two")]));
+        const second = await tail(first.cursor);
+        await appendFile(transcript(), lines([turnEnd("t3", "a7")]));
+        const ended = await tail(second.cursor);
+
+        expect(summary(first.updates)).toEqual([["root", "agent_message_chunk", "part one"]]);
+        expect(first.turnOpen).toBe(true);
+        expect(idle.status).toBe("unchanged");
+        expect(summary(second.updates)).toEqual([["root", "agent_message_chunk", "part two"]]);
+        // The end record brings no update, but the end of the turn.
+        expect(ended).toMatchObject({ status: "ok", updates: [], turnOpen: false });
+        // The follow gives the text of a read of the whole history, with no text twice.
+        expect(texts([...before.updates, ...first.updates, ...second.updates])).toEqual(
+          texts((await tail()).updates),
+        );
+      });
+
+      it("parses again only a subagent transcript that changed, and answers as a new agent", async () => {
+        const before = await tail();
+        vi.mocked(getSubagentMessages).mockClear();
+
+        await appendFile(transcript(), lines([text("a6", "u3", "part one")]));
+        const rootGrew = await tail(before.cursor);
+        expect(getSubagentMessages).not.toHaveBeenCalled();
+        expect(rootGrew).toEqual(await coldTail(before.cursor));
+
+        vi.mocked(getSubagentMessages).mockClear();
+        await appendFile(childTranscript(), lines([childText("c3", "c2", "More.")]));
+        const childGrew = await tail(rootGrew.cursor);
+        expect(getSubagentMessages).toHaveBeenCalledTimes(1);
+        expect(summary(childGrew.updates)).toEqual([
+          ["child", "agent_message_chunk", "More."],
+          ["root", "subagent_state_update", "completed"],
+        ]);
+        expect(childGrew).toEqual(await coldTail(rootGrew.cursor));
+      });
     });
   });
 
@@ -688,7 +1337,62 @@ describe("_session/history_tail", () => {
       },
     );
 
-    it("gives the end once to a lazy client, at the notification record", async () => {
+    const childMore = {
+      ...childBase,
+      type: "assistant",
+      uuid: "c3",
+      parentUuid: "c2",
+      message: {
+        id: "m-c3",
+        role: "assistant",
+        model: "claude-haiku-4-5",
+        content: [{ type: "text", text: "More." }],
+      },
+    };
+    /** Every update of the pages of `limit` from `cursor`. */
+    const paged = async (cursor: unknown, limit: number) =>
+      (await pagesFrom(cursor, limit)).flatMap((page) => page.updates);
+
+    it("gives the last frames of a background child before its end, also in pages", async () => {
+      await writeFile(transcript(), lines(backgroundTurn));
+      const running = await tail();
+
+      await appendFile(childTranscript(), lines([childMore]));
+      await appendFile(transcript(), lines([notification("completed")]));
+      const ended = await tail(running.cursor);
+
+      // A client drops the frames of a child after its end, so the frames come first.
+      expect(summary(ended.updates)).toEqual([
+        ["child", "agent_message_chunk", "More."],
+        ["root", "subagent_state_update", "completed"],
+        ["root", "subagent_state_update", "completed"],
+      ]);
+      expect(await paged(running.cursor, 1)).toEqual(ended.updates);
+    });
+
+    it("gives the spawn, the frames and the end of a child that started and ended between two tails", async () => {
+      await writeFile(transcript(), lines(backgroundTurn.slice(0, 1)));
+      const before = await tail();
+
+      await appendFile(
+        transcript(),
+        lines([...backgroundTurn.slice(1), notification("completed")]),
+      );
+      const ended = await tail(before.cursor);
+
+      expect(summary(ended.updates)).toEqual([
+        ["root", "subagent_spawned", undefined],
+        ["child", "user_message_chunk", "Look around"],
+        ["child", "config_option_update", undefined],
+        ["child", "agent_message_chunk", "Child report."],
+        ["root", "agent_message_chunk", "It runs."],
+        ["root", "subagent_state_update", "completed"],
+        ["root", "subagent_state_update", "completed"],
+      ]);
+      expect(await paged(before.cursor, 1)).toEqual(ended.updates);
+    });
+
+    it("gives the end to a lazy client at the notification record, and not again later", async () => {
       await newAgent(["nativeSubagentSessions", "historyTail", "lazySubagentHistory"]);
       await writeFile(transcript(), lines(backgroundTurn));
       const running = await tail();
@@ -836,6 +1540,25 @@ describe("_session/history_tail", () => {
         lines([childRecords[0]!, childRecord("c9", "c1", "Another report.")]),
       );
       expect(await childTail(delta.cursor)).toEqual({ status: "rewritten", updates: [] });
+    });
+
+    it("gives a retryable error for a child read of a transcript that it cannot read", async () => {
+      await newAgent(lazyCapabilities);
+      await chmod(childTranscript(), 0o000);
+      try {
+        await expect(childTail()).rejects.toMatchObject({
+          code: -32603,
+          data: {
+            reason: "history_read_failed",
+            retryable: true,
+            sessionId,
+            paths: [childTranscript()],
+          },
+        });
+      } finally {
+        await chmod(childTranscript(), 0o644);
+      }
+      expect((await childTail()).updates.length).toBeGreaterThan(0);
     });
 
     it("sends a subagent state again only when it changed", async () => {
@@ -990,6 +1713,161 @@ describe("_session/history_tail", () => {
       await newAgent(["nativeSubagentSessions", "historyTail"]);
       const answer = await tail();
       expect(only(answer.updates, child).length).toBe(3);
+    });
+  });
+
+  describe("the turn state", () => {
+    const toolResult = (uuid: string, parentUuid: string, id: string, text: string) =>
+      user(uuid, parentUuid, result(id, text));
+    const progress = (uuid: string, parentUuid: string) => ({
+      ...base,
+      type: "progress",
+      uuid,
+      parentUuid,
+      data: { type: "agent_progress", text: "x".repeat(1000) },
+    });
+    const ended = (uuid: string, parentUuid: string, text: string) => ({
+      ...assistant(uuid, parentUuid, `m-${uuid}`, [{ type: "text", text }]),
+      message: {
+        id: `m-${uuid}`,
+        role: "assistant",
+        model: "claude-opus-5",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text }],
+      },
+    });
+    const open = [user("u1", null, "go"), assistant("a1", "u1", "m1", [read("toolu_X")])];
+
+    it("stays open after a tool result bigger than one read window", async () => {
+      await writeFile(
+        transcript(),
+        lines([...open, toolResult("u2", "a1", "toolu_X", "x".repeat(600 * 1024))]),
+      );
+      expect((await transcriptState(sessionId))?.turnOpen).toBe(true);
+      expect((await tail()).turnOpen).toBe(true);
+    });
+
+    it("stays open after more progress records than one read window holds", async () => {
+      const records: object[] = [...open];
+      for (let i = 0; i < 700; i++) records.push(progress(`p${i}`, i === 0 ? "a1" : `p${i - 1}`));
+      await writeFile(transcript(), lines(records));
+      expect((await transcriptState(sessionId))?.turnOpen).toBe(true);
+    });
+
+    it.each([
+      ["an assistant end_turn", [ended("a2", "a1", "Done.")]],
+      ["a user interrupt", [user("u2", "a1", "[Request interrupted by user]")]],
+      ["an API error", [{ ...assistant("a2", "a1", "m2", []), isApiErrorMessage: true }]],
+      [
+        "a stop hook summary",
+        [{ ...base, type: "system", subtype: "stop_hook_summary", uuid: "h1", parentUuid: "a1" }],
+      ],
+      ["a turn duration", [turnEnd("t1", "a1")]],
+    ])("ends the turn at %s, as the session index does", async (_name, records) => {
+      await writeFile(transcript(), lines([...open, ...records]));
+      expect((await transcriptState(sessionId))?.turnOpen).toBe(false);
+    });
+
+    it("opens the turn again at the feedback of a blocking Stop hook, and closes it after the continuation", async () => {
+      const summary = (uuid: string, parentUuid: string, hasOutput: boolean) => ({
+        ...base,
+        type: "system",
+        subtype: "stop_hook_summary",
+        uuid,
+        parentUuid,
+        hookCount: 1,
+        hookErrors: [],
+        hookAdditionalContext: [],
+        preventedContinuation: false,
+        hasOutput,
+      });
+      const blocked = [
+        ...open,
+        toolResult("u2", "a1", "toolu_X", "x"),
+        ended("a2", "u2", "Done."),
+        {
+          ...user("f1", "a2", "Stop hook feedback:\n[goal]: Not done yet."),
+          isMeta: true,
+        },
+        summary("h1", "f1", true),
+      ];
+      await writeFile(transcript(), lines(blocked));
+      expect((await transcriptState(sessionId))?.turnOpen).toBe(true);
+      await writeFile(
+        transcript(),
+        lines([...blocked, ended("a3", "h1", "Now done."), summary("h2", "a3", false)]),
+      );
+      expect((await transcriptState(sessionId))?.turnOpen).toBe(false);
+    });
+
+    it("ends the turn at a summary with output when no Stop hook continues it", async () => {
+      await writeFile(
+        transcript(),
+        lines([
+          ...open,
+          {
+            ...base,
+            type: "system",
+            subtype: "stop_hook_summary",
+            uuid: "h1",
+            parentUuid: "a1",
+            hookErrors: ["Exit code 1"],
+            preventedContinuation: false,
+            hasOutput: true,
+          },
+        ]),
+      );
+      expect((await transcriptState(sessionId))?.turnOpen).toBe(false);
+    });
+
+    it("keeps the turn open after the additional context of a Stop hook", async () => {
+      await writeFile(
+        transcript(),
+        lines([
+          ...open,
+          ended("a2", "a1", "Done."),
+          {
+            ...base,
+            type: "attachment",
+            uuid: "c1",
+            parentUuid: "a2",
+            attachment: {
+              type: "hook_additional_context",
+              content: ["Check the tests."],
+              hookName: "Stop",
+              hookEvent: "Stop",
+            },
+          },
+          {
+            ...base,
+            type: "system",
+            subtype: "stop_hook_summary",
+            uuid: "h1",
+            parentUuid: "c1",
+            hookAdditionalContext: ["Check the tests."],
+            preventedContinuation: false,
+            hasOutput: true,
+          },
+        ]),
+      );
+      expect((await transcriptState(sessionId))?.turnOpen).toBe(true);
+    });
+
+    it("skips the records of a subagent after the end of the main turn", async () => {
+      await writeFile(
+        transcript(),
+        lines([
+          ...open,
+          ended("a2", "a1", "Done."),
+          { ...assistant("s1", "a2", "m-s1", [read("toolu_S")]), isSidechain: true },
+        ]),
+      );
+      expect((await transcriptState(sessionId))?.turnOpen).toBe(false);
+    });
+
+    it("has no open turn in a file with no record of the main thread", async () => {
+      await writeFile(transcript(), lines([progress("p0", "x")]));
+      expect((await transcriptState(sessionId))?.turnOpen).toBe(false);
     });
   });
 

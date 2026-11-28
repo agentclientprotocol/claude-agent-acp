@@ -1864,7 +1864,7 @@ After the history replay of the loaded session, the agent then sends one more up
 - It does not come when the replay stops or fails. The replay stops when the CLI start fails during the replay.
 - It does not come for a live update, and it does not come to a client without the capability.
 - The `session/load` can still fail after it, for example when the CLI start fails after the replay. The event means that the recorded history arrived whole. The client decides what to do with the failed load.
-- For a client that also declares `historyTail`, it carries `historyCursor`, the cursor of the replayed history (see [History tail](#history-tail)).
+- For a client that also declares `historyTail`, it carries `historyCursor`, the cursor of the replayed history (see [History tail](#history-tail)). A load that left out a history that it could not read sends the event without `historyCursor`. Such a history is that of a subagent, or the history before the last compaction.
 
 ## History tail
 
@@ -1880,7 +1880,7 @@ Request:
 { "sessionId": "…", "cwd": "/Users/me/repo", "cursor": { "v": 2, "…": "…" }, "limit": 2000 }
 ```
 
-- `sessionId` is required. A session with no transcript in any project is `-32002`.
+- `sessionId` is required. A session with no transcript in any project is `-32002`. A lookup that finds no transcript after an I/O error, such as a project folder that cannot be read, fails with the read error below.
 - `cwd` is required and must be an absolute path. The tool calls of the history render against it, as in a load.
 - `cursor` is optional. No cursor reads the whole history. The client sends back a cursor of an earlier answer or of a load replay end as it is.
 - `limit` is optional and must be a positive integer. An answer holds about `limit` updates: it ends at the end of a transcript record. Without `limit`, the agent uses 2000.
@@ -1898,12 +1898,21 @@ Answer:
 }
 ```
 
-- `ok`: `updates` holds the `session/update` notifications that the replay of a `session/load` sends after the cursor, with the same converter and the same `_meta` filter. The updates of the root session come first, then the updates of each child session of a subagent, in replay order. The subagent states come last, in each last answer, also when no record changed.
+- `ok`: `updates` holds the `session/update` notifications that the replay of a `session/load` sends after the cursor, with the same converter and the same `_meta` filter, in the order of the load. So the history of a child session comes at its launch, the last frames of a child come before the state that ends it, and the spawn of a child comes before its frames. The subagent states of the end of the replay come last.
+- The last answer sends a subagent state only when it changed since the cursor. The cursor holds a hash of 8 characters for each state in `t`. A cursor without `t` gets each state. An answer that gives a new update of a child sends the state of that child again, and the state of each child above it, each in the session of its parent: the client opens a child again at a new frame.
 - With `more: true`, more updates follow: the client asks again with the new `cursor`. Only the last answer has the subagent states, `turnOpen` and `held`.
 - `held` tells that another live process holds the session (see [Session writers](#session-writers)): `{ "entrypoint": "cli", "status": "busy" }`. Both fields come from the live registry of Claude Code and can be absent. No `held` field means that no other process holds the session. A session that this agent process runs is never `held`.
-- `turnOpen` tells whether the last turn of the root session has no `turn_duration` record yet. A turn that the user interrupted has no such record, so it stays open.
-- `unchanged`: no transcript file of the session changed since the read of the whole history that gave the cursor. The answer has the same `cursor`, no updates, and `held` as in `ok`. The agent reads the live registry for each `unchanged` answer, because the cursor does not cover the registry.
-- `rewritten`: the cursor names a record that the history no longer holds in its session, or it is not a cursor of this version. This happens after a rewind or an edit of a record. The answer has no updates and no cursor. The client reads again with no cursor and replaces the transcript.
+- `turnOpen` tells whether the last turn of the root session is still open. The rules are those of the session index: an assistant record with `end_turn`, an API error, a user interrupt, and a `turn_duration` or `stop_hook_summary` record end a turn. Another user or assistant record of the main thread opens it. A Stop hook can continue a turn. A blocking hook, such as a goal check that is not met, writes a meta user record that starts with `Stop hook feedback:`. A hook with additional context writes a `hook_additional_context` attachment with `hookEvent` `Stop`. When such a record comes between the last assistant record and the `stop_hook_summary`, the turn stays open. Otherwise the summary ends the turn. The agent reads the transcript back from its end until such a record, so a big tool result or many progress records after it do not hide it.
+- `unchanged`: no transcript file of the session changed since the read of the whole history that gave the cursor, or the files changed but the answer has no update and leaves each position, the turn state and the sent states as they were. The answer has a `cursor`, no updates, and `held` as in `ok`. The agent reads the live registry for each `unchanged` answer, because the cursor does not cover the registry.
+- `rewritten`: the cursor names a record that the history no longer holds in its session, or it is not a cursor of this version. This happens after a rewind or an edit of a record. It also happens after a compaction of a subagent, because the SDK gives the history of a subagent after its last compaction only. A child whose transcript went away gives it too. The answer has no updates and no cursor. The client reads again with no cursor and replaces the transcript.
+- A failed read of a file that the replay needs fails the whole tail with `-32603` and `data` `{"reason": "history_read_failed", "retryable": true, "sessionId": "…", "paths": ["…"]}`.
+  Such a file is the root transcript, a subagent transcript, a subagent metadata file or the `subagents` folder. The history before the last compaction of the root transcript counts too, also when it does not reach the last message.
+  The SDK gives an empty history for a transcript that it cannot read, so the agent also counts as failed an empty history of a transcript that has a user or assistant record with a `uuid`.
+  A file that does not exist, such as the transcript of a subagent that wrote nothing yet, is no failure. A symbolic link is no failure either: the SDK reads none, also in a load.
+  The root transcript is different. A session with no root transcript is `-32002`, and a root transcript that goes away during the read is a failure.
+  The agent checks that it can read each changed subagent transcript before the replay. So an unreadable transcript fails the tail without a replay.
+  The error has no updates and no cursor. The client keeps its cursor and asks again later. The agent keeps no replay of a failed read, and drops the replay that it kept from an earlier read of the session.
+  A load does not fail: it leaves out the history of such a subagent and logs the failure. A metadata file that it cannot read leaves out only its subagent.
 - The tail sends no `session/update` and no load replay end.
 
 The cursor names, for each session of the replay, the transcript record of the last update that the client has.
@@ -1914,6 +1923,8 @@ The agent keeps the replay of each read, so a page does not replay the whole his
 The pages of one read come from the same replay, also when the transcript changes between two pages.
 The last page then has the signature of the old files, so the next tail with its cursor reads the change.
 A read whose files have the signature of the kept replay uses that replay too, such as a second read with no cursor.
+A read whose files changed but whose records did not uses that replay too: the key of a replay holds the `uuid` of each root record, the size, the time and the identity of each subagent transcript, and the subagent metadata.
+A busy session changes the time of its files on each tail, for example with the progress records of a running subagent, and then needs no new replay.
 The agent keeps one replay for each session, four at most, and drops a replay that no read uses for 5 minutes.
 A page cursor of a dropped read still works: the agent replays the history again and continues at the records of the cursor.
 Without `lazySubagentHistory`, the first page waits for the replay of the whole history, the subagents included.
@@ -1922,6 +1933,7 @@ The agent keeps the parsed records of the root transcript, so the replay of a gr
 A last line with no line feed is in the replay only when it parses. The next read reads it again.
 The agent parses the whole file again when the file is another file (another inode), is shorter, or has other bytes in the first or the last 4 KB of the part that it read.
 It keeps four transcripts and 128 MB of transcript lines at most.
+The agent keeps the parsed records of each subagent transcript too, and parses one again only when its size, time or identity changed. It keeps 128 MB of these records at most, measured as their JSON length, and drops those of a session that no read uses for 5 minutes. Two reads at one time share each parse.
 The agent drops the kept replays and the kept transcript of a session at `session/close` of that session, and all of them when the connection closes.
 Each replay still converts the whole history again: the converter of a load has state across the records, such as the open tool calls.
 An `unchanged` answer reads the size and the time of the files only.
@@ -1935,7 +1947,6 @@ For a client that declares it and has native subagent sessions, a read with no `
 - The updates of a child session come from a `child` read. The `config_option_update` with the model of a subagent is one of them.
 - The cursor names the root session only. A session of the cursor that the read does not have, such as a subagent of the cursor of a load replay end, is left out of the next cursor.
 - The signature of the cursor covers the root transcript and its `rewind.json` only. A growth of a subagent transcript leaves the root `unchanged`.
-- The last answer sends a subagent state only when it changed since the cursor. The cursor holds a hash of 8 characters for each state in `t`. A cursor without `t` gets each state.
 
 A read with `child` replays the transcript of that one subagent, with the converter and the `_meta` filter of a load:
 
