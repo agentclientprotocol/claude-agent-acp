@@ -57,6 +57,7 @@ import type {
 import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
 import { promptToClaude } from "../prompt-to-claude.js";
 import type { Logger } from "../logger.js";
+import type { OwnSessionState } from "../session-index/activity.js";
 import type { McpCommand } from "../mcp-command.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { Pushable } from "../utils.js";
@@ -106,6 +107,9 @@ import { SessionTasks, type RequestTarget, type RequestContext } from "./tasks.j
 
 /** What a session needs of its connection. */
 export interface SessionConnection {
+  sessionTurnStarted(sessionId: string): void;
+  sessionIndexChanged(sessionId: string): void;
+  clientTitle(title: string): string;
   readonly logger: Logger;
   readonly translator: V2UpdateTranslator;
   /** The AIR extensions that the client takes, read at `initialize` (see `air.ts`). */
@@ -158,6 +162,9 @@ type McpServers = Parameters<Query["setMcpServers"]>[0];
 type CommandLifecycleFrame = { type: "command_lifecycle"; command_uuid: string; state: string };
 
 export class V2Session implements RequestTarget {
+  private lastTurnEndedAt?: number;
+  private lastTurnFailed = false;
+  private lastTotalCostUsd?: number;
   /** The prompts not inserted yet, by uuid. */
   private readonly pending = new Map<string, PendingPrompt>();
   /** Priority prompts whose reply still belongs to the open foreground work. */
@@ -216,6 +223,8 @@ export class V2Session implements RequestTarget {
   private lastEntry: string | undefined;
   /** The entry that the end cursor which the client holds lies after, if it holds one. */
   private endCursorEntry: string | undefined;
+  /** Whether this query started from a stored conversation. */
+  private resumedFromHistory = false;
   /** Set by `session/close`, or when the query ends: nothing more goes out. */
   private closed = false;
   private closing: Promise<void> | undefined;
@@ -307,6 +316,7 @@ export class V2Session implements RequestTarget {
       isBusy: () => this.foreground || this.pending.size > 0 || this.requests.size > 0,
       compact: () => this.compact(),
       titledSession: () => (this.query && !this.closed ? titled : undefined),
+      clientTitle: (title) => connection.clientTitle(title),
     });
     this.output.onAgentText = (content) => this.reports.agentText(content);
     this.fileChanges = TurnFileChanges.create(connection.air.fileChangeReport, {
@@ -424,6 +434,7 @@ export class V2Session implements RequestTarget {
     this.keys = keys;
     this.usage = new ResultUsage(resumed);
     this.hasHistory = resumed;
+    this.resumedFromHistory = resumed;
     this.mcpServers = JSON.stringify(mcpServers);
     this.mcpServersRefused = mcpServersRefused;
     this.commands = new SessionCommands(query, this.adapter.remoteSession);
@@ -497,6 +508,30 @@ export class V2Session implements RequestTarget {
    */
   statusState(): v2.StateUpdate {
     return this.background.snapshot(this.sessionId, this.foregroundState());
+  }
+
+  indexState(): OwnSessionState {
+    return {
+      state: this.foregroundState(),
+      lastTurnEndedAt: this.lastTurnEndedAt,
+      lastTurnFailed: this.lastTurnFailed,
+      costUsd: this.lastTotalCostUsd,
+    };
+  }
+
+  /** A new session may lack its transcript until its first turn ends. */
+  isUnwritten(): boolean {
+    return !this.closed && !this.resumedFromHistory && this.lastTurnEndedAt === undefined;
+  }
+
+  /** The old query can finish a turn while its replacement starts. Copy after it retires. */
+  indexRestartedFrom(previous: V2Session): void {
+    // Claude Code can finish an autonomous turn on the new query during its start.
+    if (this.lastTurnEndedAt !== undefined) return;
+    this.lastTurnEndedAt = previous.lastTurnEndedAt;
+    this.lastTurnFailed = previous.lastTurnFailed;
+    this.lastTotalCostUsd = previous.lastTotalCostUsd;
+    this.connection.sessionIndexChanged(this.sessionId);
   }
 
   /**
@@ -787,7 +822,7 @@ export class V2Session implements RequestTarget {
    * The interrupt goes out also while the session is idle:
    * Claude Code may run a cycle that this session has not read yet.
    */
-  async cancel(): Promise<void> {
+  async cancel({ awaitInterrupt = true } = {}): Promise<void> {
     if (this.closed || !this.query) return;
     this.reports.disarmIdleCompaction("cancel");
     this.stopForeground();
@@ -812,8 +847,10 @@ export class V2Session implements RequestTarget {
       },
     );
     this.interrupting = done;
-    await done;
-    if (this.interrupting === done) this.interrupting = undefined;
+    void done.then(() => {
+      if (this.interrupting === done) this.interrupting = undefined;
+    });
+    if (awaitInterrupt) await done;
   }
 
   /**
@@ -1458,6 +1495,8 @@ export class V2Session implements RequestTarget {
       this.fastModeReported(message, "result");
     }
     this.reports.result(message);
+    this.lastTotalCostUsd = message.total_cost_usd;
+    this.connection.sessionIndexChanged(this.sessionId);
     // Before the result's text below, which can repeat the failed request's.
     this.reportApiError(end);
     // The turn goes on in a fresh context (see `ClearContext`).
@@ -1638,6 +1677,8 @@ export class V2Session implements RequestTarget {
     }
     if (this.foreground) return;
     this.foreground = true;
+    this.connection.sessionTurnStarted(this.sessionId);
+    this.lastTurnFailed = false;
     this.lastEnd = undefined;
     this.reportState();
   }
@@ -1668,6 +1709,10 @@ export class V2Session implements RequestTarget {
     this.elicitations.turnEnded();
     this.fileChanges?.turnClosed(cancelled);
     this.foreground = false;
+    this.lastTurnEndedAt = Date.now();
+    this.lastTurnFailed =
+      idleOutcome(this.lastEnd, this.cancelledWork, this.turnReport, this.turnCommand !== undefined)
+        .stopReason === "error";
     this.reportState();
     this.cancelledWork = false;
     this.output.cancelled = false;

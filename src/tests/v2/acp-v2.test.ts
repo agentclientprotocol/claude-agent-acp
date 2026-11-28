@@ -4,7 +4,7 @@
  * against the v2 schema before the SDK handles them.
  */
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +15,7 @@ import {
   forkSession,
   getSessionInfo,
   getSessionMessages,
+  deleteSession,
   type McpHttpServerConfig,
   type ModelInfo,
   type Options,
@@ -46,6 +47,7 @@ import {
 import { encodeProjectPath } from "../../session-index/project-dirs.js";
 import { writeCustomTitleSidecar } from "../../session-index/service.js";
 import { customTitleSidecarPath } from "../../session-index/transcript-scan.js";
+import { LIST_CHANGES_METHOD, type ListChanges } from "../../session-index/list-subscriptions.js";
 import {
   catalogRows,
   claudeCodeMcpRequest,
@@ -54,6 +56,8 @@ import {
   runMcpToolHooks,
   setModelRefusal,
   startupFailure,
+  transcriptUser,
+  transcriptAssistant,
   writeTranscript,
 } from "../helpers.js";
 import packageJson from "../../../package.json" with { type: "json" };
@@ -327,6 +331,7 @@ function v2Client({
   /** The `auth/status_update` notifications. */
   const acpAuthUpdates: v2.AuthStatusUpdateNotification[] = [];
   const sessionUpdates: v2.UpdateSessionNotification[] = [];
+  const listChanges: ListChanges[] = [];
   const elicitations: v2.CreateElicitationRequest[] = [];
   const completedElicitations: v2.CompleteElicitationNotification[] = [];
   const permissionRequests: v2.RequestPermissionRequest[] = [];
@@ -360,6 +365,13 @@ function v2Client({
     .onNotification(v2.methods.client.session.update, ({ params }) => {
       sessionUpdates.push(params);
     })
+    .onNotification(
+      LIST_CHANGES_METHOD,
+      (params) => params as ListChanges,
+      ({ params }) => {
+        listChanges.push(params);
+      },
+    )
     .onRequest(v2.methods.client.elicitation.create, ({ params, signal }) => {
       elicitations.push(params);
       recordCancel(v2.methods.client.elicitation.create, signal);
@@ -397,6 +409,7 @@ function v2Client({
     authUpdates,
     acpAuthUpdates,
     sessionUpdates,
+    listChanges,
     updates,
     elicitations,
     completedElicitations,
@@ -647,6 +660,839 @@ const SESSION_COMMANDS: v2.AvailableCommand[] = [
 ];
 
 describe("ACP v2 sessions", () => {
+  describe("sessionIndex", () => {
+    const indexClient = {
+      _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionIndex"] } } },
+    };
+    const listMeta = (list: object) => ({ jetbrains: { air: { list } } });
+    const fields = (row: v2.SessionInfo) => (row._meta as any).jetbrains.air;
+    async function stored(
+      prompt: string,
+      at = Date.now(),
+      sessionId: string = randomUUID(),
+      workspace?: string,
+    ) {
+      const directory = workspace ?? (await realpath(cwd));
+      const project = path.join(tempDir, "claude", "projects", encodeProjectPath(directory));
+      await writeTranscript(project, sessionId, [
+        {
+          cwd: directory,
+          timestamp: new Date(at).toISOString(),
+          ...transcriptUser(randomUUID(), prompt),
+        },
+        {
+          timestamp: new Date(at + 1).toISOString(),
+          ...transcriptAssistant(randomUUID(), "answer"),
+        },
+      ]);
+      return { sessionId, cwd: directory, file: path.join(project, `${sessionId}.jsonl`) };
+    }
+
+    it.each([false, true])(
+      "negotiates the index and its methods for declared=%s",
+      async (declared) => {
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          const response = await initializeV2(agent, declared ? indexClient : {});
+          const capabilities = (response._meta as any)?.jetbrains?.air?.capabilities ?? [];
+          if (declared) {
+            expect(capabilities).toEqual([
+              "agentFileChangeReport",
+              "recommendedValue",
+              "sessionIndex",
+              "sessionArchive",
+              "sessionRename",
+              "sessionListSubscribe",
+              "sessionWorktrees",
+            ]);
+          } else {
+            for (const [method, params] of [
+              ["_session/list/subscribe", { cwd }],
+              ["_session/list/unsubscribe", { subscriptionId: "missing" }],
+              ["_session/rename", { sessionId: randomUUID(), title: "Name" }],
+              ["_session/archive", { sessionId: randomUUID() }],
+              ["_session/unarchive", { sessionId: randomUUID() }],
+            ] as const)
+              await expect(agent.request(method, params)).rejects.toMatchObject({ code: -32601 });
+            expect(capabilities).not.toContain("sessionIndex");
+          }
+          await client.authUpdate(1);
+        });
+      },
+    );
+
+    it("pages indexed rows by activity and binds the cursor to its filters", async () => {
+      const first = await stored("older", Date.now() - 10_000);
+      const second = await stored("newer");
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const page = await agent.request(v2.methods.agent.session.list, {
+          cwd: first.cwd,
+          _meta: listMeta({ limit: 1 }),
+        });
+        expect(page.sessions.map((s) => s.sessionId)).toEqual([second.sessionId]);
+        expect(fields(page.sessions[0])).toMatchObject({
+          archived: false,
+          state: "idle",
+          model: "claude-opus-5",
+        });
+        const next = await agent.request(v2.methods.agent.session.list, {
+          cwd: first.cwd,
+          cursor: page.nextCursor,
+          _meta: listMeta({ limit: 1 }),
+        });
+        expect(next.sessions.map((s) => s.sessionId)).toEqual([first.sessionId]);
+        await expect(
+          agent.request(v2.methods.agent.session.list, {
+            cwd: first.cwd,
+            cursor: page.nextCursor,
+            _meta: listMeta({ archived: "all" }),
+          }),
+        ).rejects.toMatchObject({ code: -32602 });
+        expect(sdk.queryOptions).toEqual([]);
+        await client.authUpdate(1);
+      });
+    });
+
+    it("pushes renames, filters archives, and deletes every transcript copy", async () => {
+      const row = await stored("original");
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { subscriptionId } = await agent.request<{ subscriptionId: string }>(
+          "_session/list/subscribe",
+          { cwd: row.cwd },
+        );
+        await agent.request("_session/rename", { sessionId: row.sessionId, title: "Renamed" });
+        await vi.waitFor(
+          () =>
+            expect(
+              client.listChanges.some(
+                (c) =>
+                  c.subscriptionId === subscriptionId &&
+                  c.sessions.some((s) => s.title === "Renamed"),
+              ),
+            ).toBe(true),
+          { timeout: 4000 },
+        );
+        await agent.request("_session/archive", { sessionId: row.sessionId });
+        expect(
+          (await agent.request(v2.methods.agent.session.list, { cwd: row.cwd })).sessions,
+        ).toEqual([]);
+        const archived = await agent.request(v2.methods.agent.session.list, {
+          cwd: row.cwd,
+          _meta: listMeta({ archived: "archived" }),
+        });
+        expect(archived.sessions[0].title).toBe("Renamed");
+        expect(fields(archived.sessions[0]).archived).toBe(true);
+        await agent.request("_session/unarchive", { sessionId: row.sessionId });
+        expect(
+          (await agent.request(v2.methods.agent.session.list, { cwd: row.cwd })).sessions[0].title,
+        ).toBe("Renamed");
+        await agent.request("_session/list/unsubscribe", { subscriptionId });
+        await agent.request("_session/list/unsubscribe", { subscriptionId });
+        const copy = await stored("copy", Date.now(), row.sessionId, path.join(row.cwd, "copy"));
+        const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+          "@anthropic-ai/claude-agent-sdk",
+        );
+        await vi.mocked(deleteSession).withImplementation(actual.deleteSession, async () => {
+          await agent.request(v2.methods.agent.session.delete, { sessionId: row.sessionId });
+        });
+        for (const file of [row.file, copy.file])
+          await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
+        await agent.request(v2.methods.agent.session.delete, { sessionId: row.sessionId });
+        await agent.request(v2.methods.agent.session.delete, { sessionId: "missing" });
+        await client.authUpdate(1);
+      });
+    });
+
+    it.each([false, true])(
+      "reports live state and preserves turn observations across restart with autonomous work=%s",
+      async (autonomous) => {
+        const done = Promise.withResolvers<void>();
+        scriptTurns(async function* (options) {
+          await done.promise;
+          yield result(options, {
+            subtype: "error_during_execution",
+            is_error: true,
+            errors: ["failed"],
+            total_cost_usd: 1.25,
+          });
+        });
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent, indexClient);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          const row = await stored("state", Date.now(), sessionId);
+          const get = async () =>
+            fields(
+              (await agent.request(v2.methods.agent.session.list, { cwd: row.cwd })).sessions[0],
+            );
+          await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("work") });
+          expect((await get()).state).toBe("running");
+          done.resolve();
+          await vi.waitFor(() =>
+            expect(client.updates("state_update").some((u) => u.state === "idle")).toBe(true),
+          );
+          expect(await get()).toMatchObject({
+            state: "error",
+            lastTurnEndedAt: expect.any(String),
+            cost: { amount: 1.25, currency: "USD" },
+          });
+          const beforeRestart = await get();
+          if (autonomous) {
+            sdk.run = async function* (prompts, options) {
+              yield result(options, { total_cost_usd: 3.5 });
+              const input = prompts[Symbol.asyncIterator]();
+              while (!(await input.next()).done);
+            };
+          }
+          await agent.request(v2.methods.agent.providers.set, {
+            providerId: "main",
+            apiType: "anthropic",
+            baseUrl: "https://gateway.example.com",
+          });
+          expect(await get()).toMatchObject(
+            autonomous
+              ? {
+                  state: "idle",
+                  lastTurnEndedAt: expect.any(String),
+                  cost: { amount: 3.5, currency: "USD" },
+                }
+              : {
+                  state: beforeRestart.state,
+                  lastTurnEndedAt: beforeRestart.lastTurnEndedAt,
+                  cost: beforeRestart.cost,
+                },
+          );
+          await client.authUpdate(1);
+        });
+      },
+    );
+
+    it.each(["prompt", "resume", "fork", "configuration"] as const)(
+      "allows %s while a title write waits for Claude Code",
+      async (method) => {
+        scriptTurns(async function* (options) {
+          yield result(options);
+        });
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        sdk.renameSession = async () => {
+          entered.resolve();
+          await release.promise;
+        };
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent, indexClient);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          await stored("active", Date.now(), sessionId);
+          const renamed = agent.request(v2.methods.agent.session.setTitle, {
+            sessionId,
+            title: "Name",
+          });
+          await entered.promise;
+          const request = () => {
+            switch (method) {
+              case "prompt":
+                return agent.request(v2.methods.agent.session.prompt, {
+                  sessionId,
+                  prompt: text("work"),
+                });
+              case "resume":
+                return agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
+              case "fork":
+                return agent.request(v2.methods.agent.session.fork, { sessionId, cwd });
+              case "configuration":
+                return agent.request(v2.methods.agent.session.setConfigOption, {
+                  sessionId,
+                  configId: "model",
+                  type: "id",
+                  value: "claude-sonnet-4-6",
+                });
+              default:
+                throw new Error(`Unexpected request: ${method}`);
+            }
+          };
+          let answered = false;
+          const requested = request()
+            .then(
+              (response) => ({ response }),
+              (error: unknown) => ({ error }),
+            )
+            .finally(() => {
+              answered = true;
+            });
+          try {
+            await vi.waitFor(() => expect(answered).toBe(true));
+          } finally {
+            release.resolve();
+          }
+          const [, outcome] = await Promise.all([renamed, requested]);
+          expect(outcome).toHaveProperty("response");
+          await client.authUpdate(1);
+        });
+      },
+    );
+
+    it.each([
+      ["_session/rename", "running"],
+      ["_session/rename", "requires_action"],
+      [v2.methods.agent.session.setTitle, "running"],
+      [v2.methods.agent.session.setTitle, "requires_action"],
+      ["_session/unarchive", "running"],
+      ["_session/unarchive", "requires_action"],
+    ] as const)("allows %s while the session is %s", async (method, state) => {
+      const finish = Promise.withResolvers<void>();
+      const permission = Promise.withResolvers<v2.RequestPermissionResponse>();
+      scriptTurns(async function* (options) {
+        if (state === "requires_action") {
+          await options.canUseTool!("Bash", { command: "ls" }, {
+            signal: new AbortController().signal,
+            suggestions: [],
+            toolUseID: "toolu_ls",
+            requestId: randomUUID(),
+          } as Parameters<NonNullable<Options["canUseTool"]>>[2]);
+        } else {
+          await finish.promise;
+        }
+        yield result(options);
+      });
+      const interrupt = vi.fn(sdkDefaults.interrupt);
+      sdk.interrupt = interrupt;
+      const client = v2Client({ answerPermission: () => permission.promise });
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await stored("active", Date.now(), sessionId);
+        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("work") });
+        try {
+          await vi.waitFor(() => expect(v2Session(sessionId).statusState().state).toBe(state));
+          const response =
+            method === v2.methods.agent.session.setTitle
+              ? await agent.request(method, { sessionId, title: "Name" })
+              : await agent.request(
+                  method,
+                  method === "_session/unarchive" ? { sessionId } : { sessionId, title: "Name" },
+                );
+          expect(response).toEqual(
+            method === v2.methods.agent.session.setTitle ? { title: "Name" } : {},
+          );
+          expect(v2Session(sessionId).statusState().state).toBe(state);
+          expect(interrupt).not.toHaveBeenCalled();
+        } finally {
+          finish.resolve();
+          permission.resolve({ outcome: { outcome: "selected", optionId: "allow-once" } });
+        }
+        await client.authUpdate(1);
+      });
+    });
+
+    it("archives a running session without waiting for interrupt acknowledgement", async () => {
+      const running = Promise.withResolvers<void>();
+      const interrupt = Promise.withResolvers<void>();
+      scriptTurns(async function* (options) {
+        await running.promise;
+        yield result(options);
+      });
+      sdk.interrupt = () => interrupt.promise;
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        const row = await stored("active", Date.now(), sessionId);
+        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("work") });
+        try {
+          await agent.request("_session/archive", { sessionId });
+        } finally {
+          running.resolve();
+          interrupt.resolve();
+        }
+        expect(
+          (await agent.request(v2.methods.agent.session.list, { cwd: row.cwd })).sessions,
+        ).toEqual([]);
+        expect((agents[0] as any).sessions.has(sessionId)).toBe(false);
+        await client.authUpdate(1);
+      });
+    });
+
+    it("keeps a follow-up suggestion arriving during a title write", async () => {
+      const suggest = Promise.withResolvers<void>();
+      scriptTurns(async function* (options) {
+        yield result(options);
+        await suggest.promise;
+        yield {
+          type: "prompt_suggestion",
+          suggestion: "Run the tests",
+          uuid: randomUUID(),
+          session_id: options.sessionId,
+        };
+      });
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      sdk.renameSession = async () => {
+        entered.resolve();
+        await release.promise;
+      };
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, { ...indexClient, session: { promptSuggestions: {} } });
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("work") });
+        await vi.waitFor(() =>
+          expect(client.updates("state_update").some((u) => u.state === "idle")).toBe(true),
+        );
+        const renamed = agent.request(v2.methods.agent.session.setTitle, {
+          sessionId,
+          title: "Name",
+        });
+        await entered.promise;
+        try {
+          suggest.resolve();
+          await vi.waitFor(() =>
+            expect(client.updates("prompt_suggestions_update").at(-1)?.suggestions).toEqual([
+              expect.objectContaining({ prompt: text("Run the tests") }),
+            ]),
+          );
+        } finally {
+          suggest.resolve();
+          release.resolve();
+        }
+        await renamed;
+        await client.authUpdate(1);
+      });
+    });
+
+    it("holds a fork's list row until its response is delivered", async () => {
+      const source = await stored("source");
+      const forkId = randomUUID();
+      const starting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const initialize = sdk.initializationResult;
+      sdk.initializationResult = async () => {
+        starting.resolve();
+        await release.promise;
+        return initialize();
+      };
+      vi.mocked(forkSession).mockImplementationOnce(async () => {
+        await stored("fork", Date.now(), forkId);
+        return { sessionId: forkId };
+      });
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        await agent.request("_session/list/subscribe", { cwd: source.cwd });
+        const forked = agent.request(v2.methods.agent.session.fork, {
+          sessionId: source.sessionId,
+          cwd: source.cwd,
+        });
+        await starting.promise;
+        try {
+          const other = await stored("unrelated");
+          await vi.waitFor(
+            () =>
+              expect(
+                client.listChanges
+                  .flatMap((c) => c.sessions)
+                  .some((s) => s.sessionId === other.sessionId),
+              ).toBe(true),
+            { timeout: 4000 },
+          );
+          expect(
+            client.listChanges.flatMap((c) => c.sessions).some((s) => s.sessionId === forkId),
+          ).toBe(false);
+        } finally {
+          release.resolve();
+        }
+        expect((await forked).sessionId).toBe(forkId);
+        await vi.waitFor(
+          () =>
+            expect(
+              client.listChanges.flatMap((c) => c.sessions).some((s) => s.sessionId === forkId),
+            ).toBe(true),
+          { timeout: 4000 },
+        );
+        await client.authUpdate(1);
+      });
+    });
+
+    it("marks an exited query as failed until a new turn completes", async () => {
+      const exit = Promise.withResolvers<void>();
+      sdk.run = async function* () {
+        yield* [];
+        await exit.promise;
+        throw new Error("query failed");
+      };
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        const row = await stored("failure", Date.now(), sessionId);
+        exit.resolve();
+        await vi.waitFor(() => expect((agents[0] as any).sessions.has(sessionId)).toBe(false));
+        const get = async () =>
+          fields(
+            (await agent.request(v2.methods.agent.session.list, { cwd: row.cwd })).sessions[0],
+          );
+        expect((await get()).state).toBe("error");
+        scriptTurns(async function* (options) {
+          yield result(options);
+        });
+        await agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
+        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("retry") });
+        await vi.waitFor(async () => expect((await get()).state).toBe("idle"));
+        await client.authUpdate(1);
+      });
+    });
+
+    it("publishes a resumed title without its archive prefix", async () => {
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        vi.mocked(getSessionInfo).mockResolvedValue({
+          sessionId,
+          summary: "[archived] Stored",
+          customTitle: "[archived] Stored",
+          cwd,
+          lastModified: Date.now(),
+        });
+        await agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
+        expect(client.updates("session_info_update").some((u) => u.title === "Stored")).toBe(true);
+        await client.authUpdate(1);
+      });
+    });
+
+    it("preserves the turn an old query finishes while its replacement starts", async () => {
+      const starts = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const initializing = Promise.withResolvers<void>();
+      const initialized = Promise.withResolvers<void>();
+      let queries = 0;
+      sdk.run = async function* (prompts, options) {
+        if (queries++ === 0) {
+          await starts.promise;
+          yield assistantText(options, "autonomous work");
+          await finish.promise;
+          yield result(options, {
+            subtype: "error_during_execution",
+            is_error: true,
+            errors: ["failed"],
+            total_cost_usd: 2.5,
+          });
+        }
+        const input = prompts[Symbol.asyncIterator]();
+        while (!(await input.next()).done);
+      };
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        const row = await stored("waiting", Date.now(), sessionId);
+        const initialize = sdk.initializationResult;
+        sdk.initializationResult = async () => {
+          initializing.resolve();
+          await initialized.promise;
+          return initialize();
+        };
+        const rerouted = agent.request(v2.methods.agent.providers.set, {
+          providerId: "main",
+          apiType: "anthropic",
+          baseUrl: "https://gateway.example.com",
+        });
+        try {
+          await initializing.promise;
+          starts.resolve();
+          await vi.waitFor(() =>
+            expect(client.updates("state_update").at(-1)?.state).toBe("running"),
+          );
+          initialized.resolve();
+          // The replacement is active, while the old query has not returned its result.
+          await vi.waitFor(async () =>
+            expect(
+              await agent.request(v2.methods.agent.session.status, { sessionId }),
+            ).toMatchObject({ status: "open", state: { state: "idle" } }),
+          );
+        } finally {
+          initialized.resolve();
+          starts.resolve();
+          finish.resolve();
+        }
+        await rerouted;
+        const listed = (await agent.request(v2.methods.agent.session.list, { cwd: row.cwd }))
+          .sessions[0];
+        expect(fields(listed)).toMatchObject({
+          state: "error",
+          lastTurnEndedAt: expect.any(String),
+          cost: { amount: 2.5, currency: "USD" },
+        });
+        await client.authUpdate(1);
+      });
+    });
+
+    it.each(
+      (["new", "first turn", "finished", "resumed"] as const).flatMap((state) =>
+        (["_session/archive", "_session/unarchive"] as const).map((method) => ({ state, method })),
+      ),
+    )("$method without a transcript for a $state session", async ({ state, method }) => {
+      const finish = Promise.withResolvers<void>();
+      scriptTurns(async function* (options) {
+        if (state === "first turn") await finish.promise;
+        yield result(options);
+      });
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        let sessionId: string;
+        if (state === "resumed") {
+          const row = await stored("stored");
+          sessionId = row.sessionId;
+          await agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
+          await rm(row.file);
+        } else {
+          ({ sessionId } = await agent.request(v2.methods.agent.session.new, { cwd }));
+        }
+        try {
+          if (state === "first turn" || state === "finished") {
+            await agent.request(v2.methods.agent.session.prompt, {
+              sessionId,
+              prompt: text("work"),
+            });
+          }
+          if (state === "finished") {
+            await vi.waitFor(() =>
+              expect(client.updates("state_update").at(-1)?.state).toBe("idle"),
+            );
+          }
+          if (state === "new" || state === "first turn") {
+            expect(await agent.request(method, { sessionId })).toEqual({});
+          } else {
+            await expect(agent.request(method, { sessionId })).rejects.toMatchObject({
+              code: -32002,
+            });
+            expect(
+              await agent.request(v2.methods.agent.session.status, { sessionId }),
+            ).toMatchObject({ status: "open" });
+          }
+        } finally {
+          finish.resolve();
+        }
+        await client.authUpdate(1);
+      });
+    });
+
+    it.each([
+      { method: "_session/archive", archived: true },
+      { method: "_session/unarchive", archived: false },
+    ] as const)(
+      "reports $method for a retained session whose query exited",
+      async ({ method, archived }) => {
+        const exit = Promise.withResolvers<void>();
+        sdk.run = async function* () {
+          yield* [];
+          await exit.promise;
+          throw new Error("query stopped");
+        };
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent, indexClient);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          await stored("stored", Date.now(), sessionId);
+          exit.resolve();
+          await vi.waitFor(() => expect((agents[0] as any).stopped.has(sessionId)).toBe(true));
+          await agent.request(method, { sessionId });
+          expect((agents[0] as any).stopped.has(sessionId)).toBe(!archived);
+          expect(
+            client
+              .updates("session_info_update")
+              .map((update) => (update._meta as any)?.jetbrains?.air?.archived),
+          ).toContain(archived);
+          await client.authUpdate(1);
+        });
+      },
+    );
+
+    it.each(["repo", ""])("rejects a relative session/list cwd %j", async (relative) => {
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        await expect(
+          agent.request(v2.methods.agent.session.list, { cwd: relative }),
+        ).rejects.toMatchObject({ code: -32602 });
+        await client.authUpdate(1);
+      });
+    });
+
+    it.each([v2.methods.agent.session.close, v2.methods.agent.session.delete])(
+      "allows repeated close and %s while a title write runs",
+      async (method) => {
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        sdk.renameSession = async () => {
+          entered.resolve();
+          await release.promise;
+        };
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent, indexClient);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          const renamed = agent.request(v2.methods.agent.session.setTitle, {
+            sessionId,
+            title: "Name",
+          });
+          await entered.promise;
+          const closed = agent.request(v2.methods.agent.session.close, { sessionId });
+          const repeated = agent.request(method, { sessionId });
+          try {
+            await agent.request(v2.methods.agent.session.list, { cwd });
+          } finally {
+            release.resolve();
+          }
+          await Promise.all([renamed, closed, repeated]);
+          expect((agents[0] as any).sessions.has(sessionId)).toBe(false);
+          await client.authUpdate(1);
+        });
+      },
+    );
+
+    it.each([v2.methods.agent.session.close, v2.methods.agent.session.delete])(
+      "cancels a pending prompt when %s arrives during restart",
+      async (method) => {
+        const initializing = Promise.withResolvers<void>();
+        const initialized = Promise.withResolvers<void>();
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent, indexClient);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          const initialize = sdk.initializationResult;
+          sdk.initializationResult = async () => {
+            initializing.resolve();
+            await initialized.promise;
+            return initialize();
+          };
+          const rerouted = agent.request(v2.methods.agent.providers.set, {
+            providerId: "main",
+            apiType: "anthropic",
+            baseUrl: "https://gateway.example.com",
+          });
+          await initializing.promise;
+          const prompt = agent.request(v2.methods.agent.session.prompt, {
+            sessionId,
+            prompt: text("wait"),
+          });
+          const rejected = expect(prompt).rejects.toMatchObject({ code: -32800 });
+          const closed = agent.request(method, { sessionId });
+          // Native delete waits for session setup before closing what it started.
+          if (method === v2.methods.agent.session.delete) initialized.resolve();
+          try {
+            await rejected;
+          } finally {
+            initialized.resolve();
+          }
+          await Promise.all([closed, rerouted]);
+          expect(client.updates("user_message")).toEqual([]);
+          await client.authUpdate(1);
+        });
+      },
+    );
+
+    it("closes a session whose accepted prompt has not been inserted", async () => {
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        const prompt = agent.request(v2.methods.agent.session.prompt, {
+          sessionId,
+          prompt: text("wait"),
+        });
+        const cancelled = expect(prompt).rejects.toMatchObject({ code: -32800 });
+        await agent.request(v2.methods.agent.session.close, { sessionId });
+        await cancelled;
+        expect((agents[0] as any).sessions.has(sessionId)).toBe(false);
+        await client.authUpdate(1);
+      });
+    });
+
+    it("keeps a prompt waiting for restart when a rename arrives", async () => {
+      const initializing = Promise.withResolvers<void>();
+      const initialized = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      scriptTurns(async function* (options) {
+        await finish.promise;
+        yield result(options);
+      });
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await stored("active", Date.now(), sessionId);
+        const initialize = sdk.initializationResult;
+        sdk.initializationResult = async () => {
+          initializing.resolve();
+          await initialized.promise;
+          return initialize();
+        };
+        const rerouted = agent.request(v2.methods.agent.providers.set, {
+          providerId: "main",
+          apiType: "anthropic",
+          baseUrl: "https://gateway.example.com",
+        });
+        await initializing.promise;
+        const prompt = agent.request(v2.methods.agent.session.prompt, {
+          sessionId,
+          prompt: text("first"),
+        });
+        const renamed = agent.request(v2.methods.agent.session.setTitle, {
+          sessionId,
+          title: "Name",
+        });
+        try {
+          initialized.resolve();
+          await Promise.all([rerouted, prompt, renamed]);
+          expect(client.updates("user_message").map((u) => u.content)).toEqual([text("first")]);
+        } finally {
+          initialized.resolve();
+          finish.resolve();
+        }
+        await client.authUpdate(1);
+      });
+    });
+
+    it("keeps the query failure after a restart rejects a waiting prompt", async () => {
+      const initializing = Promise.withResolvers<void>();
+      const initialized = Promise.withResolvers<void>();
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        const row = await stored("active", Date.now() - 1000, sessionId);
+        sdk.initializationResult = async () => {
+          initializing.resolve();
+          await initialized.promise;
+          throw new Error("restart failed");
+        };
+        const rerouted = agent.request(v2.methods.agent.providers.set, {
+          providerId: "main",
+          apiType: "anthropic",
+          baseUrl: "https://gateway.example.com",
+        });
+        await initializing.promise;
+        const prompt = agent.request(v2.methods.agent.session.prompt, {
+          sessionId,
+          prompt: text("wait"),
+        });
+        const refused = expect(prompt).rejects.toMatchObject({ code: -32603 });
+        initialized.resolve();
+        await Promise.all([rerouted, refused]);
+        const listed = (await agent.request(v2.methods.agent.session.list, { cwd: row.cwd }))
+          .sessions[0];
+        expect(fields(listed).state).toBe("error");
+        await client.authUpdate(1);
+      });
+    });
+  });
+
   it("creates a session with v2 MCP servers, config options, and commands", async () => {
     const client = v2Client();
     const response = await client.app.connectWith(connectRouter(), async (agent) => {
@@ -4975,9 +5821,11 @@ describe("ACP v2 prompts", () => {
       sdk.interrupt = () => guard.promise;
       await agent.notify(v2.methods.agent.session.cancel, { sessionId });
       guarded.resolve();
-      const cancelled = expect(
-        agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("go") }),
-      ).rejects.toMatchObject({ code: -32800 });
+      const prompt = agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: text("go"),
+      });
+      const cancelled = expect(prompt).rejects.toMatchObject({ code: -32800 });
       await guarded.promise;
       await agent.request(v2.methods.agent.session.close, { sessionId });
       guard.resolve();

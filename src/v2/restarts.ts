@@ -422,6 +422,7 @@ export class SessionRestarts {
       // prompts wait for this restart meanwhile (`beforePrompt`).
       await previous.turnBoundary(true);
       await previous.retire();
+      session.indexRestartedFrom(previous);
       // A close during the restart closes the new session next.
       if (this.closingSessions.has(sessionId)) return;
       await session.config.restoreFrom(previous.config);
