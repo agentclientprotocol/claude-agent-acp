@@ -33,6 +33,7 @@ import {
   DEFAULT_HISTORY_TAIL_LIMIT,
   historyTailAnswer,
   parseHistoryTailRequest,
+  SubagentTranscripts,
   type HistoryTailResponse,
   transcriptState,
   type ReplaySink,
@@ -512,6 +513,55 @@ describe("_session/history_tail", () => {
     );
     expect(answer.status).toBe("ok");
     expect(summary(answer.updates)).toEqual([["root", "agent_message_chunk", "three"]]);
+  });
+
+  it("keeps the subagent parses of a followed session when the replay of another session does not fit", async () => {
+    // A second session with a subagent transcript of the same size.
+    const other = "66666666-6666-4666-8666-666666666666";
+    const retag = (records: object[]) => records.map((record) => ({ ...record, sessionId: other }));
+    await mkdir(path.join(projectDir, other, "subagents"), { recursive: true });
+    await writeFile(path.join(projectDir, `${other}.jsonl`), lines(retag(firstTurn)));
+    await writeFile(
+      path.join(projectDir, other, "subagents", "agent-abc123.jsonl"),
+      lines(retag(childRecords)),
+    );
+    await writeFile(
+      path.join(projectDir, other, "subagents", "agent-abc123.meta.json"),
+      JSON.stringify({
+        agentType: "general-purpose",
+        description: "Explore",
+        toolUseId: "toolu_agent",
+      }),
+    );
+    const logger = { error: () => {} };
+    const parse = async (kept: SubagentTranscripts, target: string) => {
+      vi.mocked(getSubagentMessages).mockClear();
+      const read = await kept.read(target, logger);
+      const list = await read.messages("abc123");
+      return {
+        bytes: list.reduce((sum, m) => sum + JSON.stringify(m).length, 0),
+        parsed: vi.mocked(getSubagentMessages).mock.calls.length,
+      };
+    };
+    // The limit holds the records of one session, but not of two.
+    const { bytes } = await parse(new SubagentTranscripts(), sessionId);
+    const kept = new SubagentTranscripts(bytes + bytes / 2);
+
+    expect((await parse(kept, sessionId)).parsed).toBe(1);
+    expect((await parse(kept, other)).parsed).toBe(1);
+    // The followed session keeps its parse; the other one stays unkept.
+    expect((await parse(kept, sessionId)).parsed).toBe(0);
+    expect((await parse(kept, other)).parsed).toBe(1);
+    kept.clear();
+
+    // A session that no read used for the active time gives its place to the other one.
+    const idle = new SubagentTranscripts(bytes + bytes / 2, 0);
+    await parse(idle, sessionId);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect((await parse(idle, other)).parsed).toBe(1);
+    expect((await parse(idle, other)).parsed).toBe(0);
+    expect((await parse(idle, sessionId)).parsed).toBe(1);
+    idle.clear();
   });
 
   it("leaves out the turns that a pending rewind dropped, as a load does", async () => {

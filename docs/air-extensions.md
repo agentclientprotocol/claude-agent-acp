@@ -1933,7 +1933,7 @@ The agent keeps the parsed records of the root transcript, so the replay of a gr
 A last line with no line feed is in the replay only when it parses. The next read reads it again.
 The agent parses the whole file again when the file is another file (another inode), is shorter, or has other bytes in the first or the last 4 KB of the part that it read.
 It keeps four transcripts and 128 MB of transcript lines at most.
-The agent keeps the parsed records of each subagent transcript too, and parses one again only when its size, time or identity changed. It keeps 128 MB of these records at most, measured as their JSON length, and drops those of a session that no read uses for 5 minutes. Two reads at one time share each parse.
+The agent keeps the parsed records of each subagent transcript too, and parses one again only when its size, time or identity changed. It keeps 128 MB of these records at most, all sessions together, measured as their JSON length, and drops those of a session that no read uses for 5 minutes. A parse that does not fit drops the records of the sessions that no read used for 1 minute, never those of a session that a client follows. When it still does not fit, its records stay unkept. Two reads at one time share each parse.
 The agent drops the kept replays and the kept transcript of a session at `session/close` of that session, and all of them when the connection closes.
 Each replay still converts the whole history again: the converter of a load has state across the records, such as the open tool calls.
 An `unchanged` answer reads the size and the time of the files only.

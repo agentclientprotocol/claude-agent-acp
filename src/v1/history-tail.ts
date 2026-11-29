@@ -876,6 +876,13 @@ const KEPT_SUBAGENT_BYTES = 128 * 1024 * 1024;
 /** How long {@link SubagentTranscripts} keeps the records of a session that no read uses. */
 const KEPT_SUBAGENT_IDLE_MS = KEPT_REPLAY_IDLE_MS;
 
+/**
+ * How long after its last read {@link SubagentTranscripts} keeps a session
+ * safe from the parses of other sessions. A client that follows a session
+ * reads it about every 10 seconds.
+ */
+const KEPT_SUBAGENT_ACTIVE_MS = 60 * 1000;
+
 /** The parse of one subagent transcript at one stamp. */
 type KeptSubagent = {
   stamp: string;
@@ -891,20 +898,32 @@ type KeptSubagent = {
  * session with hundreds of subagents then costs one parse of each
  * transcript, not one on each tail. Two reads at one time share each parse.
  *
- * It keeps {@link KEPT_SUBAGENT_BYTES} of records at most, measured as their
- * JSON length. A parse that does not fit drops the sessions read least
- * recently first, and when it still does not fit, the records stay unkept.
- * So the kept part of a session bigger than the limit stays the same from
- * read to read. It drops a session that no read uses for
- * {@link KEPT_SUBAGENT_IDLE_MS}.
+ * It keeps `limitBytes` of records at most, all sessions together, measured
+ * as their JSON length. A parse that does not fit drops the sessions that no
+ * read used for `activeMs`, read least recently first. It drops no session
+ * that a read used in that time, so the replay of one session does not drop
+ * the kept parses of another session that a client follows. When the parse
+ * still does not fit, its records stay unkept. So the kept part of a session
+ * bigger than the limit stays the same from read to read. It drops a session
+ * that no read uses for {@link KEPT_SUBAGENT_IDLE_MS}.
  */
 export class SubagentTranscripts {
   /** The kept parses of each session by agent id, the session read least recently first. */
   private readonly sessions = new Map<
     string,
-    { agents: Map<string, KeptSubagent>; timer: ReturnType<typeof setTimeout> }
+    {
+      agents: Map<string, KeptSubagent>;
+      timer: ReturnType<typeof setTimeout>;
+      /** The time of the last read, from `performance.now()`. */
+      readAt: number;
+    }
   >();
   private bytes = 0;
+
+  constructor(
+    private readonly limitBytes = KEPT_SUBAGENT_BYTES,
+    private readonly activeMs = KEPT_SUBAGENT_ACTIVE_MS,
+  ) {}
 
   /** The subagent transcripts of `sessionId` now. */
   async read(
@@ -989,7 +1008,7 @@ export class SubagentTranscripts {
     const timer = setTimeout(() => this.forget(sessionId), KEPT_SUBAGENT_IDLE_MS);
     timer.unref?.();
     const agents = old?.agents ?? new Map<string, KeptSubagent>();
-    this.sessions.set(sessionId, { agents, timer });
+    this.sessions.set(sessionId, { agents, timer, readAt: performance.now() });
     return agents;
   }
 
@@ -1005,16 +1024,18 @@ export class SubagentTranscripts {
     if (this.sessions.get(sessionId)?.agents !== agents || agents.get(agentId) !== entry) return;
     let bytes = 0;
     for (const message of list) bytes += JSON.stringify(message).length;
-    if (bytes > KEPT_SUBAGENT_BYTES) {
+    if (bytes > this.limitBytes) {
       // It never fits: no other session goes for it.
       agents.delete(agentId);
       return;
     }
-    for (const [other] of this.sessions) {
-      if (this.bytes + bytes <= KEPT_SUBAGENT_BYTES) break;
-      if (other !== sessionId) this.forget(other);
+    const now = performance.now();
+    for (const [other, kept] of this.sessions) {
+      if (this.bytes + bytes <= this.limitBytes) break;
+      // A session that a client follows keeps its parses.
+      if (other !== sessionId && now - kept.readAt > this.activeMs) this.forget(other);
     }
-    if (this.bytes + bytes > KEPT_SUBAGENT_BYTES) {
+    if (this.bytes + bytes > this.limitBytes) {
       agents.delete(agentId);
       return;
     }
