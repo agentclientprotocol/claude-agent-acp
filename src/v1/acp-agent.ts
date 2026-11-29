@@ -169,7 +169,7 @@ import {
   type LazySubagents,
   type ReplaySink,
 } from "./history-tail.js";
-import { defaultSessionWriters } from "./session-writers.js";
+import { defaultSessionWriters, type ClosingProcesses } from "./session-writers.js";
 import * as sessionIndex from "./session-index.js";
 import type {
   BatchGetSessionsRequest,
@@ -1818,9 +1818,14 @@ export class ClaudeAcpAgent {
   private readonly queryReplacements = new Map<string, Set<Promise<unknown>>>();
   /**
    * The sessions whose query a sign-out closed in the last
-   * {@link SIGN_OUT_HANDOVER_MS}. Only the `held` of a tail uses it.
+   * {@link SIGN_OUT_HANDOVER_MS}, with the processes that end. A tail tells
+   * no `held` then. A writer check waits for these processes to end, and a
+   * record of any other process is another writer at once.
    */
-  private readonly signOutHandovers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly signOutHandovers = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; closing: ClosingProcesses }
+  >();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -2474,7 +2479,11 @@ export class ClaudeAcpAgent {
   private async assertSoleWriter(sessionId: string): Promise<void> {
     if (!this.guardsWriters()) return;
     await this.queryReplacementsEnded(sessionId);
-    await this.sessionWriters.assertWritable(sessionId, this.runsQueryOf(sessionId));
+    await this.sessionWriters.assertWritable(
+      sessionId,
+      this.runsQueryOf(sessionId),
+      this.signOutHandovers.get(sessionId)?.closing,
+    );
   }
 
   /**
@@ -2528,7 +2537,11 @@ export class ClaudeAcpAgent {
     if (!this.guardsWriters()) return;
     try {
       await this.queryReplacementsEnded(sessionId);
-      await this.sessionWriters.assertWritable(sessionId, this.runsQueryOf(sessionId));
+      await this.sessionWriters.assertWritable(
+        sessionId,
+        this.runsQueryOf(sessionId),
+        this.signOutHandovers.get(sessionId)?.closing,
+      );
     } catch (error) {
       await this.teardownSession(sessionId);
       throw error;
@@ -3279,14 +3292,22 @@ export class ClaudeAcpAgent {
     );
     if (options?.endQuery !== false) {
       // The closed process of this agent can keep its registry record for a
-      // moment, so a tail tells no `held` then. The writer checks do not wait
-      // for this: the respawn records a replacement of its own.
-      clearTimeout(this.signOutHandovers.get(sessionId));
+      // moment, so a tail tells no `held` then. A writer check waits only for
+      // that process to end, not for the whole time. The respawn records a
+      // replacement of its own.
+      clearTimeout(this.signOutHandovers.get(sessionId)?.timer);
       const timer = setTimeout(() => {
-        if (this.signOutHandovers.get(sessionId) === timer) this.signOutHandovers.delete(sessionId);
+        if (this.signOutHandovers.get(sessionId)?.timer === timer) {
+          this.signOutHandovers.delete(sessionId);
+        }
       }, SIGN_OUT_HANDOVER_MS);
       timer.unref?.();
-      this.signOutHandovers.set(sessionId, timer);
+      // Before the close: the live records now are of the process that ends.
+      const pids = this.sessionWriters.livePids(sessionId);
+      this.signOutHandovers.set(sessionId, {
+        timer,
+        closing: { pids, until: Date.now() + SIGN_OUT_HANDOVER_MS },
+      });
       this.closeQueryStream(session);
     }
   }

@@ -50,13 +50,42 @@ export class SessionWriters {
    * Claude Code process has one. A Claude Code version that writes no record
    * is never refused.
    */
-  async assertWritable(sessionId: string, runsHere: boolean): Promise<void> {
-    const records = await this.records(sessionId);
-    if (records.length > (runsHere ? 1 : 0)) {
-      throw sessionHeldError(sessionId, heldBy(records)!);
+  async assertWritable(
+    sessionId: string,
+    runsHere: boolean,
+    closing?: ClosingProcesses,
+  ): Promise<void> {
+    const allowed = runsHere ? 1 : 0;
+    for (;;) {
+      const records = await this.records(sessionId);
+      if (records.length <= allowed) return;
+      // A process of this agent that ends now can keep its record for a moment.
+      const pids = closing && Date.now() < closing.until ? await closing.pids : undefined;
+      const others = pids ? records.filter((record) => !pids.has(record.pid)) : records;
+      if (!pids || others.length > allowed) throw sessionHeldError(sessionId, heldBy(records)!);
+      await new Promise((resolve) => setTimeout(resolve, CLOSING_POLL_MS));
     }
   }
+
+  /** The pids of the live records of `sessionId` now. */
+  async livePids(sessionId: string): Promise<Set<number>> {
+    return new Set((await this.records(sessionId)).map((record) => record.pid));
+  }
 }
+
+/**
+ * The Claude Code processes of this agent that end now: the live records of
+ * the session when the agent closed its query. A writer check waits until
+ * `until` for them to end, and does not count them as other writers.
+ */
+export type ClosingProcesses = {
+  pids: Promise<Set<number>>;
+  /** The end of the wait, from `Date.now()`. */
+  until: number;
+};
+
+/** How often a writer check reads the registry again while a closing process ends. */
+const CLOSING_POLL_MS = 100;
 
 /** The newest of `records`, as a {@link HeldSession}, or undefined when there is none. */
 function heldBy(records: LiveRecord[]): HeldSession | undefined {
