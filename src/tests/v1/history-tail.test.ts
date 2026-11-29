@@ -2064,6 +2064,98 @@ describe("_session/history_tail", () => {
       }
     });
 
+    /**
+     * A replacement of the query of the session, as a rewind or a sign-out
+     * respawn runs it. The new query starts when `end` is called.
+     */
+    /** A session with a query that a replacement can close. */
+    const openSession = () =>
+      mockSessionState({ input: { end: vi.fn() }, query: { close: vi.fn() } }, agent, sessionId);
+    const startReplacement = () => {
+      const sessions = (agent as any).sessions;
+      let end!: () => void;
+      const started = new Promise<void>((resolve) => (end = resolve));
+      vi.spyOn(agent as any, "recreateLiveSession").mockImplementation(async () => {
+        await started;
+        sessions[sessionId] = openSession();
+      });
+      vi.spyOn(agent as any, "restoreSessionChoices").mockResolvedValue(undefined);
+      vi.spyOn(agent as any, "ensureConsumer").mockImplementation(() => {});
+      vi.spyOn(agent as any, "connectRemoteControlAtStartup").mockResolvedValue(undefined);
+      const session = sessions[sessionId];
+      const running = (agent as any).replaceSessionQuery(
+        sessionId,
+        session,
+        session.creationParams ?? { cwd, mcpServers: [] },
+      ) as Promise<void>;
+      return { end, running };
+    };
+    /** A live process with a registry record of the session, as a Claude Code process of this agent has. */
+    const liveProcess = async (extra: Record<string, unknown> = {}) => {
+      const folder = await mkdtemp(path.join(os.tmpdir(), "claude-acp-process-"));
+      const child = (await import("node:child_process")).spawn("sleep", ["30"], { cwd: folder });
+      await new Promise((resolve) => child.once("spawn", resolve));
+      await register(child.pid!, { entrypoint: "sdk-ts", ...extra });
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      let stopped: Promise<void> | undefined;
+      return {
+        stop: () =>
+          (stopped ??= (async () => {
+            child.kill();
+            await exited;
+            await rm(folder, { recursive: true, force: true });
+          })()),
+      };
+    };
+
+    it("does not tell held while this agent replaces the query of the session", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
+      const sessions = (agent as any).sessions;
+      sessions[sessionId] = openSession();
+      // The record of the new Claude Code process of this agent.
+      await register(process.pid, { entrypoint: "sdk-ts" });
+      const { end, running } = startReplacement();
+      try {
+        expect(sessions[sessionId].queryClosed).toBe(true);
+        expect((await tail()).held).toBeUndefined();
+      } finally {
+        end();
+        await running;
+        delete sessions[sessionId];
+      }
+    });
+
+    it("admits a prompt during a replacement of the query after the replacement ends", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
+      const sessions = (agent as any).sessions;
+      sessions[sessionId] = openSession();
+      const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
+      // The old process of this agent still ends, and the new one has started.
+      const old = await liveProcess({ statusUpdatedAt: Date.now() - 1000 });
+      const fresh = await liveProcess();
+      const { end, running } = startReplacement();
+      try {
+        let admitted = false;
+        const admission = ((agent as any).admitPromptWriter(sessionId) as Promise<void>).then(
+          () => (admitted = true),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(admitted).toBe(false);
+
+        await old.stop();
+        end();
+        await running;
+        await admission;
+        expect(admitted).toBe(true);
+        expect(teardown).not.toHaveBeenCalled();
+      } finally {
+        end();
+        await old.stop();
+        await fresh.stop();
+        delete sessions[sessionId];
+      }
+    });
+
     it("refuses an idle steer before it reports a new turn when a second process resumed the session", async () => {
       await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
       const sessions = (agent as any).sessions;
