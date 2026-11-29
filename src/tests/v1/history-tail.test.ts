@@ -31,6 +31,7 @@ import { writeRewindPoint } from "../../session-rewind.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import {
   DEFAULT_HISTORY_TAIL_LIMIT,
+  historyTailAnswer,
   parseHistoryTailRequest,
   type HistoryTailResponse,
   transcriptState,
@@ -485,6 +486,32 @@ describe("_session/history_tail", () => {
     } finally {
       await chmod(path.join(projectDir, sessionId), 0o755);
     }
+  });
+
+  it("starts after the last update of the cursor record when the record now has more updates", () => {
+    const recorded = (record: string, text: string) => ({
+      record,
+      notification: {
+        sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+      } as AcpSessionNotification,
+    });
+    // The cursor read gave r2 one update; this replay gives it two, as with `forwardSubagentText`.
+    const body = [
+      recorded("r1", "one"),
+      recorded("r2", "two"),
+      recorded("r2", "two more"),
+      recorded("r3", "three"),
+    ];
+    const answer = historyTailAnswer(
+      { sessions: new Map([[sessionId, body]]), body, trailer: [], turnOpen: false } as any,
+      sessionId,
+      { v: 2, s: { [sessionId]: [2, "r2"] } },
+      undefined,
+      false,
+    );
+    expect(answer.status).toBe("ok");
+    expect(summary(answer.updates)).toEqual([["root", "agent_message_chunk", "three"]]);
   });
 
   it("leaves out the turns that a pending rewind dropped, as a load does", async () => {

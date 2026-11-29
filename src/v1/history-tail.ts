@@ -378,9 +378,12 @@ export function historyTailAnswer(
     const updates = history.sessions.get(sessionId);
     if (!updates && lazy && sessionId !== rootSessionId) continue;
     const [count, record] = position;
-    // The count names the update; the record finds it again when the count moved.
+    // The count names the last update of the record; the record finds it
+    // again when the count moved. The count holds only when the next update
+    // is of another record: a replay can give a record more updates than the
+    // read of the cursor gave, such as with `forwardSubagentText`.
     const last =
-      updates?.[count - 1]?.record === record
+      updates?.[count - 1]?.record === record && updates[count]?.record !== record
         ? count - 1
         : (updates?.findLastIndex((update) => update.record === record) ?? -1);
     if (last < 0) return { status: "rewritten", updates: [] };
