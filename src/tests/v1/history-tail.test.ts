@@ -1436,6 +1436,97 @@ describe("_session/history_tail", () => {
         (agent as any).historyTails.subagentTranscripts = new SubagentTranscripts(0);
       });
 
+      const asyncCapabilities = [
+        "nativeSubagentSessions",
+        "loadReplayEnd",
+        "historyTail",
+        "asyncTasks",
+      ];
+      /** The answer of a new agent with background tasks. */
+      const coldWith = async (cursor?: unknown) => {
+        const cold = new ClaudeAcpAgent({ sessionUpdate: async () => {} } as unknown as AcpClient, {
+          log: () => {},
+          error: () => {},
+        });
+        await initializeClient(cold, {
+          _meta: { jetbrains: { air: { version: 1, capabilities: asyncCapabilities } } },
+        } as ClientCapabilities);
+        try {
+          return await cold.historyTail({ sessionId, cwd, cursor });
+        } finally {
+          await cold.dispose();
+        }
+      };
+      const taskNotification = (uuid: string, parentUuid: string, agentId?: string) => ({
+        ...(agentId
+          ? childRecord(agentId, "user", uuid, parentUuid, "")
+          : user(uuid, parentUuid, "")),
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text:
+                "<task-notification>\n<task-id>bg1</task-id>\n" +
+                "<tool-use-id>toolu_bg</tool-use-id>\n" +
+                "<output-file>/tmp/proj/tasks/bg1.output</output-file>\n" +
+                "<status>completed</status>\n<summary>Done</summary>\n</task-notification>",
+            },
+          ],
+        },
+        origin: { kind: "task-notification" },
+      });
+
+      it("gives a sibling subagent the task of a Bash call in a kept subagent history", async () => {
+        await newAgent(asyncCapabilities);
+        (agent as any).historyTails.subagentTranscripts = new SubagentTranscripts(0);
+        // abc123 starts a background Bash call; def456 gets its notification later.
+        await appendFile(
+          childTranscript(),
+          lines([
+            childRecord("abc123", "assistant", "c3", "c2", [
+              {
+                type: "tool_use",
+                id: "toolu_bg",
+                name: "Bash",
+                input: { command: "make", run_in_background: true },
+              },
+            ]),
+            childRecord("abc123", "user", "c4", "c3", result("toolu_bg", "Started.")),
+          ]),
+        );
+        const before = await tail();
+        vi.mocked(getSubagentMessages).mockClear();
+
+        await appendFile(agentFile("def456"), lines([taskNotification("b5", "b4", "def456")]));
+        const notified = await tail(before.cursor);
+
+        expect(parsed()).not.toContain("abc123");
+        expect(notified.status).toBe("ok");
+        expect(notified.updates.map(({ update }) => update.sessionUpdate)).toContain(
+          "async_task_spawned",
+        );
+        expect(notified).toEqual(await coldWith(before.cursor));
+      });
+
+      it("replays a kept subagent history again when the metadata of its nested subagent appears", async () => {
+        await rm(path.join(subagents(), "agent-ghi789.meta.json"));
+        const before = await tail();
+        expect(
+          before.updates.filter((u) => u.sessionId === `${sessionId}:replay-subagent:toolu_g`)
+            .length,
+        ).toBe(0);
+
+        await addMeta("ghi789", "toolu_g");
+        const found = await tail(before.cursor);
+
+        expect(found.status).toBe("ok");
+        expect(
+          summary(found.updates).filter(([, kind]) => kind === "agent_message_chunk"),
+        ).toContainEqual([`${sessionId}:replay-subagent:toolu_g`, "agent_message_chunk", "G one."]);
+        expect(found).toEqual(await coldTail(before.cursor));
+      });
+
       it("parses only a grown subagent, and answers as a new agent", async () => {
         const before = await tail();
         vi.mocked(getSubagentMessages).mockClear();
@@ -1503,47 +1594,8 @@ describe("_session/history_tail", () => {
       });
 
       it("reuses a subagent history with a background task, and replays again when the root reads the task", async () => {
-        const capabilities = [
-          "nativeSubagentSessions",
-          "loadReplayEnd",
-          "historyTail",
-          "asyncTasks",
-        ];
-        await newAgent(capabilities);
+        await newAgent(asyncCapabilities);
         (agent as any).historyTails.subagentTranscripts = new SubagentTranscripts(0);
-        const coldWith = async (cursor?: unknown) => {
-          const cold = new ClaudeAcpAgent(
-            { sessionUpdate: async () => {} } as unknown as AcpClient,
-            { log: () => {}, error: () => {} },
-          );
-          await initializeClient(cold, {
-            _meta: { jetbrains: { air: { version: 1, capabilities } } },
-          } as ClientCapabilities);
-          try {
-            return await cold.historyTail({ sessionId, cwd, cursor });
-          } finally {
-            await cold.dispose();
-          }
-        };
-        const taskNotification = (uuid: string, parentUuid: string, agentId?: string) => ({
-          ...(agentId
-            ? childRecord(agentId, "user", uuid, parentUuid, "")
-            : user(uuid, parentUuid, "")),
-          message: {
-            role: "user",
-            content: [
-              {
-                type: "text",
-                text:
-                  "<task-notification>\n<task-id>bg1</task-id>\n" +
-                  "<tool-use-id>toolu_bg</tool-use-id>\n" +
-                  "<output-file>/tmp/proj/tasks/bg1.output</output-file>\n" +
-                  "<status>completed</status>\n<summary>Done</summary>\n</task-notification>",
-              },
-            ],
-          },
-          origin: { kind: "task-notification" },
-        });
         await appendFile(
           childTranscript(),
           lines([
