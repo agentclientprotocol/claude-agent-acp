@@ -119,14 +119,24 @@ function grow() {
 function copyHash() {
   const hash = createHash("sha256");
   const walk = (dir) => {
-    for (const name of fs.readdirSync(dir).sort()) {
-      const file = path.join(dir, name);
-      const st = fs.statSync(file);
-      if (st.isDirectory()) walk(file);
-      else
+    for (const entry of fs
+      .readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(file);
+        continue;
+      }
+      // One open file for the stat and the read, so both see the same file.
+      const fd = fs.openSync(file, "r");
+      try {
+        const st = fs.fstatSync(fd);
         hash
           .update(`${path.relative(project, file)}:${st.size}:${st.mtimeMs}:`)
-          .update(fs.readFileSync(file));
+          .update(fs.readFileSync(fd));
+      } finally {
+        fs.closeSync(fd);
+      }
     }
   };
   walk(project);

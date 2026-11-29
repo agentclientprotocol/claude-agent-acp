@@ -444,10 +444,14 @@ async function assertNoMessageRecord(file: string): Promise<void> {
   let handle: FileHandle;
   try {
     // The SDK reads no symbolic link: its empty chain is what a load gives too, and no failure.
-    if ((await lstat(file)).isSymbolicLink()) return;
-    handle = await open(file, "r");
+    // `O_NOFOLLOW` refuses a link in the open itself, so no check comes before the open.
+    // A platform without it, such as Windows, checks the link first.
+    if (constants.O_NOFOLLOW === undefined && (await lstat(file)).isSymbolicLink()) return;
+    handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   } catch (error) {
-    if ((error as { code?: unknown } | null)?.code === "ENOENT") return;
+    const code = (error as { code?: unknown } | null)?.code;
+    // ELOOP, or EMLINK on FreeBSD, is the refusal of a symbolic link.
+    if (code === "ENOENT" || code === "ELOOP" || code === "EMLINK") return;
     throw error;
   }
   try {

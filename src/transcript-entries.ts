@@ -54,7 +54,7 @@ type KeptFile = {
 export class TranscriptEntries {
   private readonly kept = new Map<string, KeptFile>();
   /** The read in progress of each file, so two reads of one file parse it one time. */
-  private readonly reads = new Map<string, Promise<unknown>>();
+  private readonly reads = new Map<string, { done: Promise<unknown> }>();
   /** The generation of the last read of each file (see {@link generationOf}). */
   private readonly generations = new Map<string, number>();
   private parses = 0;
@@ -73,14 +73,16 @@ export class TranscriptEntries {
   async read(file: string): Promise<SessionStoreEntry[]> {
     const before = this.reads.get(file);
     const read = (async () => {
-      await before?.catch(() => {});
+      await before?.done.catch(() => {});
       return this.refresh(file);
     })();
-    this.reads.set(file, read);
+    // The entry, not the promise, tells whether a later read replaced this one.
+    const entry = { done: read };
+    this.reads.set(file, entry);
     try {
       return await read;
     } finally {
-      if (this.reads.get(file) === read) this.reads.delete(file);
+      if (this.reads.get(file) === entry) this.reads.delete(file);
     }
   }
 
