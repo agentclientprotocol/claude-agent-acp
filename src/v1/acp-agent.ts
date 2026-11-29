@@ -1798,6 +1798,14 @@ export class ClaudeAcpAgent {
   >();
   /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
   private readonly sessionWriters = defaultSessionWriters();
+  /**
+   * The replacements of the query of each session that run now: a rewind, a
+   * provider switch, a sign-out respawn or a plan restart. During one, the
+   * session map holds the closed session, and the old or the new Claude Code
+   * process of this agent has a live registry record. The writer checks count
+   * the session as run here (see {@link replacingQuery}).
+   */
+  private readonly queryReplacements = new Map<string, Set<Promise<unknown>>>();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -1863,7 +1871,7 @@ export class ClaudeAcpAgent {
       closeQueryStream: (session) => this.closeQueryStream(session),
       restartSession: async (params, options) => {
         const previous = this.sessions[options.publicSessionId];
-        await this.createSession(params, options);
+        await this.replacingQuery(options.publicSessionId, this.createSession(params, options));
         const session = this.sessions[options.publicSessionId];
         if (!session) throw new Error("Fresh Claude context was not created");
         // Remote Control that the user turned off stays off on the fresh query,
@@ -2396,7 +2404,37 @@ export class ClaudeAcpAgent {
    */
   private async assertSoleWriter(sessionId: string): Promise<void> {
     if (!this.guardsWriters()) return;
+    await this.queryReplacementsEnded(sessionId);
     await this.sessionWriters.assertWritable(sessionId, this.runsQueryOf(sessionId));
+  }
+
+  /**
+   * Runs `replacement`, a replacement of the query of `sessionId`, and
+   * records it in {@link queryReplacements} until it ends.
+   */
+  private async replacingQuery<T>(sessionId: string, replacement: Promise<T>): Promise<T> {
+    let running = this.queryReplacements.get(sessionId);
+    if (!running) this.queryReplacements.set(sessionId, (running = new Set()));
+    running.add(replacement);
+    try {
+      return await replacement;
+    } finally {
+      running.delete(replacement);
+      if (running.size === 0 && this.queryReplacements.get(sessionId) === running) {
+        this.queryReplacements.delete(sessionId);
+      }
+    }
+  }
+
+  /**
+   * Waits until no replacement of the query of `sessionId` runs. A writer
+   * check then sees the new query of this agent, not the closed one.
+   */
+  private async queryReplacementsEnded(sessionId: string): Promise<void> {
+    for (let running = this.queryReplacements.get(sessionId); running?.size;) {
+      await Promise.allSettled([...running]);
+      running = this.queryReplacements.get(sessionId);
+    }
   }
 
   /**
@@ -2420,6 +2458,7 @@ export class ClaudeAcpAgent {
   private async admitPromptWriter(sessionId: string): Promise<void> {
     if (!this.guardsWriters()) return;
     try {
+      await this.queryReplacementsEnded(sessionId);
       await this.sessionWriters.assertWritable(sessionId, this.runsQueryOf(sessionId));
     } catch (error) {
       await this.teardownSession(sessionId);
@@ -3176,9 +3215,9 @@ export class ClaudeAcpAgent {
   }
 
   private async awaitSignOutRespawn(sessionId: string, session: Session): Promise<Session> {
-    const respawn = (session.signOutRespawn ??= this.recreateSignedOutQuery(
+    const respawn = (session.signOutRespawn ??= this.replacingQuery(
       sessionId,
-      session,
+      this.recreateSignedOutQuery(sessionId, session),
     ).finally(() => {
       session.signOutRespawn = undefined;
     }));
@@ -3515,7 +3554,7 @@ export class ClaudeAcpAgent {
       if (subscriptionGuard) await subscriptionGuard;
       // The same for the writer guard: a refusal rejects `steer`, after the
       // agent closed its session, and no turn starts.
-      await this.admitPromptWriter(sessionId);
+      if (this.guardsWriters()) await this.admitPromptWriter(sessionId);
 
       // Preserve the established default for Hosts that do not opt in. This is
       // intentionally detached for compatibility with the existing contract.
@@ -11667,6 +11706,19 @@ export class ClaudeAcpAgent {
 
   /** Recreates the session's query, restores its choices and reported MCP servers, and starts reading it, unless it was closed meanwhile. */
   private async replaceSessionQuery(
+    sessionId: string,
+    session: Session,
+    creationParams: NewSessionRequest,
+    resumeAt?: { resumeSessionAt: string; resumeDropsTurn?: string },
+    keepState?: ReplayState,
+  ): Promise<void> {
+    await this.replacingQuery(
+      sessionId,
+      this.replaceSessionQueryNow(sessionId, session, creationParams, resumeAt, keepState),
+    );
+  }
+
+  private async replaceSessionQueryNow(
     sessionId: string,
     session: Session,
     creationParams: NewSessionRequest,
