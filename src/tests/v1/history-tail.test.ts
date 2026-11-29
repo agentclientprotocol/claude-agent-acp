@@ -2206,6 +2206,77 @@ describe("_session/history_tail", () => {
       }
     });
 
+    it("does not tell held while a load starts the process of the session", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
+      let fail!: (error: Error) => void;
+      const starting = new Promise<never>((_resolve, reject) => (fail = reject));
+      vi.spyOn(agent as any, "validateCwd").mockResolvedValue(undefined);
+      const start = vi.spyOn(agent as any, "startSession").mockReturnValue(starting);
+      const loading = load();
+      try {
+        await vi.waitFor(() => expect(start).toHaveBeenCalled());
+        // The record of the Claude Code process that the load starts.
+        await register(process.pid, { entrypoint: "sdk-ts" });
+        expect((await tail()).held).toBeUndefined();
+      } finally {
+        fail(new Error("the start ends"));
+        await expect(loading).rejects.toThrow("the start ends");
+      }
+      // After the load, the record of a process that this agent does not run holds the session.
+      expect((await tail()).held).toEqual({ entrypoint: "sdk-ts", status: "busy" });
+    });
+
+    it("waits for a replacement of the query before the writer check of a resume", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
+      const sessions = (agent as any).sessions;
+      sessions[sessionId] = openSession();
+      const old = await liveProcess({ statusUpdatedAt: Date.now() - 1000 });
+      const fresh = await liveProcess();
+      const { end, running } = startReplacement();
+      const starts = stubStart();
+      try {
+        const resuming = resume();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await old.stop();
+        end();
+        await running;
+        // The check sees the new query of this agent and one live record: the resume goes on.
+        await expect(resuming).rejects.toThrow("the session starts");
+        expect(starts[1]).toHaveBeenCalled();
+      } finally {
+        end();
+        await old.stop();
+        await fresh.stop();
+        delete sessions[sessionId];
+      }
+    });
+
+    it("does not tell held right after a sign-out, and a prompt then does not wait", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
+      const sessions = (agent as any).sessions;
+      const session = openSession();
+      session.creationParams = { cwd, mcpServers: [] };
+      sessions[sessionId] = session;
+      process.argv.push("--hide-claude-auth");
+      try {
+        (agent as any).markSessionForSignOutRespawn(sessionId, session);
+        expect(session.queryClosed).toBe(true);
+
+        // No live record: the writer check of the prompt answers at once.
+        const admitted = (agent as any).admitPromptWriter(sessionId) as Promise<void>;
+        const late = new Promise((resolve) => setTimeout(() => resolve("late"), 1000));
+        expect(await Promise.race([admitted.then(() => "admitted"), late])).toBe("admitted");
+
+        // The closed process of this agent can still have its record for a moment.
+        await register(process.pid, { entrypoint: "sdk-ts" });
+        expect((await tail()).held).toBeUndefined();
+      } finally {
+        process.argv.splice(process.argv.indexOf("--hide-claude-auth"), 1);
+        clearTimeout((agent as any).signOutHandovers?.get(sessionId));
+        delete sessions[sessionId];
+      }
+    });
+
     it("refuses an idle steer before it reports a new turn when a second process resumed the session", async () => {
       await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
       const sessions = (agent as any).sessions;

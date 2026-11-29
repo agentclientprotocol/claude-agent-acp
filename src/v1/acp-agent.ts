@@ -1732,6 +1732,9 @@ type SessionCreation = {
   optionsOnly?: boolean;
 };
 
+/** How long a sign-out counts the session as run here after it closed the query. */
+const SIGN_OUT_HANDOVER_MS = 10_000;
+
 export class ClaudeAcpAgent {
   sessions: {
     [key: string]: Session;
@@ -1805,13 +1808,19 @@ export class ClaudeAcpAgent {
   /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
   private readonly sessionWriters = defaultSessionWriters();
   /**
-   * The replacements of the query of each session that run now: a rewind, a
-   * provider switch, a sign-out respawn or a plan restart. During one, the
-   * session map holds the closed session, and the old or the new Claude Code
+   * The starts and replacements of the query of each session that run now:
+   * a load, a resume, a rewind with its recovery, a provider switch, a
+   * sign-out respawn, or a plan restart. During one, the session map
+   * holds no session or the closed one, and the old or the new Claude Code
    * process of this agent has a live registry record. The writer checks count
    * the session as run here (see {@link replacingQuery}).
    */
   private readonly queryReplacements = new Map<string, Set<Promise<unknown>>>();
+  /**
+   * The sessions whose query a sign-out closed in the last
+   * {@link SIGN_OUT_HANDOVER_MS}. Only the `held` of a tail uses it.
+   */
+  private readonly signOutHandovers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -2297,6 +2306,19 @@ export class ClaudeAcpAgent {
     if (!creationParams || session.queryClosed) {
       throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
     }
+    // The mark holds across the replacement and the recovery after a failed one.
+    return this.replacingQuery(
+      sessionId,
+      this.rewindLiveSessionNow(params, session, creationParams),
+    );
+  }
+
+  private rewindLiveSessionNow(
+    params: SessionRewindRequest,
+    session: Session,
+    creationParams: NewSessionRequest,
+  ): Promise<SessionRewindResponse> {
+    const { sessionId } = params;
     return rewindSession(params, {
       logger: this.logger,
       clearedContext: session.claudeSessionId !== undefined,
@@ -2433,7 +2455,7 @@ export class ClaudeAcpAgent {
       String(pending.state.forwardSubagentText),
       () =>
         // A session whose query this agent replaces now is run here, so it is not held.
-        this.queryReplacements.has(params.sessionId)
+        this.queryReplacements.has(params.sessionId) || this.signOutHandovers.has(params.sessionId)
           ? Promise.resolve(undefined)
           : this.sessionWriters.held(params.sessionId, this.runsQueryOf(params.sessionId)),
     );
@@ -3256,6 +3278,15 @@ export class ClaudeAcpAgent {
       `Session ${sessionId}: the identity behind the cached account changed (sign-out, or a probe that found a different login); the query is recreated on the next turn`,
     );
     if (options?.endQuery !== false) {
+      // The closed process of this agent can keep its registry record for a
+      // moment, so a tail tells no `held` then. The writer checks do not wait
+      // for this: the respawn records a replacement of its own.
+      clearTimeout(this.signOutHandovers.get(sessionId));
+      const timer = setTimeout(() => {
+        if (this.signOutHandovers.get(sessionId) === timer) this.signOutHandovers.delete(sessionId);
+      }, SIGN_OUT_HANDOVER_MS);
+      timer.unref?.();
+      this.signOutHandovers.set(sessionId, timer);
       this.closeQueryStream(session);
     }
   }
@@ -10848,6 +10879,20 @@ export class ClaudeAcpAgent {
   private createSession(
     params: NewSessionRequest,
     creationOpts: SessionCreation = {},
+  ): Promise<NewSessionResponse> {
+    // The process of a session with a known id starts here: until the session
+    // is in the map, its registry record is of this agent.
+    const knownId =
+      creationOpts.optionsOnly || creationOpts.forkSession
+        ? undefined
+        : (creationOpts.publicSessionId ?? creationOpts.resume);
+    const start = this.startSessionAroundRefusedMcpServers(params, creationOpts);
+    return knownId ? this.replacingQuery(knownId, start) : start;
+  }
+
+  private startSessionAroundRefusedMcpServers(
+    params: NewSessionRequest,
+    creationOpts: SessionCreation,
   ): Promise<NewSessionResponse> {
     const names = mcpServerNames(
       params.mcpServers,

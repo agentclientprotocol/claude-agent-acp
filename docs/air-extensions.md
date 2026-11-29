@@ -1977,7 +1977,7 @@ A record is live when all of these are true:
 - A record older than 24 hours counts only when its `procStart` matches.
 
 The registry has no parent pid. So the agent tells its own Claude Code process by the session: a session that this agent process runs has the record of its own process.
-A session runs here while its query is open. A session whose query closed keeps its record in the agent, but its process ended. While the agent replaces the query of a session, for a rewind, a provider switch, a sign-out respawn or a plan restart, the session still runs here: a tail has no `held`, and the writer check of a load, a resume or a prompt waits until the replacement ends.
+A session runs here while its query is open. A session whose query closed keeps its record in the agent, but its process ended. While the agent starts or replaces the query of a session, the session still runs here. This covers a load, a resume, a rewind with its recovery, a provider switch, a plan restart, and the respawn after a sign-out. Then a tail has no `held`, and the writer check of a load, a resume or a prompt waits until the start or the replacement ends. A tail also has no `held` in the first 10 seconds after a sign-out closed the query. The writer checks do not wait for that time.
 
 - **Held**: a live record has the session, and this agent process does not run it. `_session/history_tail` then has `held`.
 - The agent advertises `sessionWriterGuard`. A client that declares it gets these refusals:
