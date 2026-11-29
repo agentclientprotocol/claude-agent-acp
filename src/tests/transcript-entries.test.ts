@@ -95,6 +95,22 @@ describe("TranscriptEntries", () => {
     expect(again.parsed).toBe(whole.length);
   });
 
+  it("keeps the generation for appended lines and gives a new one for a file written again", async () => {
+    expect(entries.generationOf(file)).toBeUndefined();
+    await read();
+    const first = entries.generationOf(file);
+    expect(first).toBeDefined();
+    await appendFile(file, line(record("c")));
+    await read();
+    expect(entries.generationOf(file)).toBe(first);
+    // The same record ids with other content.
+    await writeFile(file, line(record("a", "other")) + line(long("b", "z")) + line(record("c")));
+    await read();
+    expect(entries.generationOf(file)).not.toBe(first);
+    entries.forgetSession(sessionId);
+    expect(entries.generationOf(file)).toBeUndefined();
+  });
+
   it("gives a list that the next read does not change", async () => {
     const first = await entries.read(file);
     await appendFile(file, line(record("c")));

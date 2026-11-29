@@ -607,6 +607,11 @@ export async function subagentTranscriptState(file: string | undefined): Promise
   };
 }
 
+/** Whether `error` tells that the file or folder does not exist. */
+function isMissingFile(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "ENOENT";
+}
+
 async function transcriptSignature(
   file: string,
   sessionId: string,
@@ -616,18 +621,23 @@ async function transcriptSignature(
     const main = await stat(file);
     const parts = [`${main.size}:${main.mtimeMs}`];
     // A rewind cuts the history in `rewind.json` and leaves the transcript as it is.
+    // Only a missing file or folder is absent. Another error gives no
+    // signature, so the tail reads the history, and the read reports it.
     parts.push(
       await stat(path.join(path.dirname(file), sessionId, "rewind.json")).then(
         (entry) => `rewind:${entry.size}:${entry.mtimeMs}`,
-        () => "rewind:none",
+        (error: unknown) => {
+          if (isMissingFile(error)) return "rewind:none";
+          throw error;
+        },
       ),
     );
     const subagents = path.join(path.dirname(file), sessionId, "subagents");
     let names: string[] = [];
     try {
       if (withSubagents) names = (await readdir(subagents)).sort();
-    } catch {
-      // No subagent transcripts.
+    } catch (error) {
+      if (!isMissingFile(error)) throw error;
     }
     for (const name of names) {
       const entry = await stat(path.join(subagents, name));
@@ -809,7 +819,9 @@ export function rootHistorySource(
     inputKey: async () => {
       const { history, subagents } = await load();
       if (!history || (!lazy && !subagents)) return undefined;
-      return await replayInputKey(history, subagents);
+      const generation = file ? transcripts.generationOf(file) : undefined;
+      if (generation === undefined) return undefined;
+      return await replayInputKey(history, generation, subagents);
     },
     replay: async (sink) => {
       const { history, subagents } = await load();
@@ -823,16 +835,20 @@ export function rootHistorySource(
  * the `subagents`. Claude Code appends records, and a record keeps its
  * `uuid` and its content. A last line with no line feed is in the records
  * only when it parses, so each record is whole. So the key holds the `uuid`
- * of each root record. A subagent transcript gets a record only when the
+ * of each root record, and the `generation` of the root transcript in
+ * {@link TranscriptEntries}: a transcript that Claude Code wrote again can
+ * keep the `uuid` of a record and change its content. A subagent transcript gets a record only when the
  * subagent writes one, so the key holds the stamp of each subagent
  * transcript, and needs no parse of it. A transcript with no stamp gives the
  * `uuid` of each of its records.
  */
 async function replayInputKey(
   history: SessionMessage[],
+  generation: number,
   subagents?: StoredSubagents,
 ): Promise<string> {
   const hash = createHash("sha256");
+  hash.update(`generation:${generation}\n`);
   const add = (messages: SessionMessage[]) => {
     hash.update(`${messages.length}\n`);
     for (const message of messages) hash.update(`${message.uuid}\n`);

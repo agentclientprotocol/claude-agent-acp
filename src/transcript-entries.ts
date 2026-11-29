@@ -26,6 +26,8 @@ type KeptFile = {
   tail: Buffer;
   /** Each parsed line of the file before `offset`, in file order. */
   entries: SessionStoreEntry[];
+  /** The number of the whole parse that these entries continue. */
+  generation: number;
 };
 
 /**
@@ -53,6 +55,19 @@ export class TranscriptEntries {
   private readonly kept = new Map<string, KeptFile>();
   /** The read in progress of each file, so two reads of one file parse it one time. */
   private readonly reads = new Map<string, Promise<unknown>>();
+  /** The generation of the last read of each file (see {@link generationOf}). */
+  private readonly generations = new Map<string, number>();
+  private parses = 0;
+
+  /**
+   * The generation of the last read of `file`: a number that changes each
+   * time a read parses the whole file again, such as after Claude Code wrote
+   * it again. A read that parses only the appended lines keeps it. So equal
+   * records of two reads with one generation have equal content.
+   */
+  generationOf(file: string): number | undefined {
+    return this.generations.get(file);
+  }
 
   /** The records of `file`. Throws when the file cannot be read. */
   async read(file: string): Promise<SessionStoreEntry[]> {
@@ -74,11 +89,15 @@ export class TranscriptEntries {
     for (const file of [...this.kept.keys()]) {
       if (path.basename(file) === `${sessionId}.jsonl`) this.kept.delete(file);
     }
+    for (const file of [...this.generations.keys()]) {
+      if (path.basename(file) === `${sessionId}.jsonl`) this.generations.delete(file);
+    }
   }
 
   /** Drops every kept file. */
   clear(): void {
     this.kept.clear();
+    this.generations.clear();
   }
 
   private async refresh(file: string): Promise<SessionStoreEntry[]> {
@@ -88,6 +107,8 @@ export class TranscriptEntries {
       let kept = this.kept.get(file);
       this.kept.delete(file);
       if (kept && !(await continues(handle, kept, dev, ino, size))) kept = undefined;
+      const generation = kept?.generation ?? ++this.parses;
+      this.generations.set(file, generation);
       const entries = kept?.entries ?? [];
       const parsed = await parseFrom(handle, kept?.offset ?? 0, size, entries);
       const next: KeptFile = {
@@ -101,6 +122,7 @@ export class TranscriptEntries {
           Math.min(parsed.offset, WINDOW_BYTES),
         ),
         entries,
+        generation,
       };
       this.keep(file, next);
       // A copy: the next read of the file appends to the kept list.

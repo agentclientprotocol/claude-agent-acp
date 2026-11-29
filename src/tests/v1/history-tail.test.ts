@@ -452,6 +452,41 @@ describe("_session/history_tail", () => {
     });
   });
 
+  it("reads again a transcript that was written again with the same record ids", async () => {
+    const before = await tail();
+    expect(summary(before.updates)).toContainEqual(["root", "agent_message_chunk", "Explored."]);
+
+    const edited = firstTurn.map((record) =>
+      record.uuid === "a2"
+        ? assistant("a2", "u2", "m2", [{ type: "text", text: "Explored it all." }])
+        : record,
+    );
+    await writeFile(transcript(), lines(edited));
+
+    const after = await tail();
+    expect(summary(after.updates)).toContainEqual([
+      "root",
+      "agent_message_chunk",
+      "Explored it all.",
+    ]);
+    expect(after.updates).toEqual((await loadReplay()).updates);
+  });
+
+  it("fails a tail when the session folder cannot be read, also when the cursor had no rewind and no subagent", async () => {
+    await rm(path.join(projectDir, sessionId), { recursive: true });
+    await mkdir(path.join(projectDir, sessionId));
+    const before = await tail();
+    await chmod(path.join(projectDir, sessionId), 0o000);
+    try {
+      await expect(tail(before.cursor)).rejects.toMatchObject({
+        code: -32603,
+        data: { reason: "history_read_failed", retryable: true },
+      });
+    } finally {
+      await chmod(path.join(projectDir, sessionId), 0o755);
+    }
+  });
+
   it("leaves out the turns that a pending rewind dropped, as a load does", async () => {
     await appendFile(transcript(), lines([...parallelCalls, ...parallelResults]));
     const before = await tail();

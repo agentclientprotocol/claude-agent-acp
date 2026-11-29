@@ -1923,7 +1923,7 @@ The agent keeps the replay of each read, so a page does not replay the whole his
 The pages of one read come from the same replay, also when the transcript changes between two pages.
 The last page then has the signature of the old files, so the next tail with its cursor reads the change.
 A read whose files have the signature of the kept replay uses that replay too, such as a second read with no cursor.
-A read whose files changed but whose records did not uses that replay too: the key of a replay holds the `uuid` of each root record, the size, the time and the identity of each subagent transcript, and the subagent metadata.
+A read whose files changed but whose records did not uses that replay too: the key of a replay holds the `uuid` of each root record, the parse generation of the root transcript (a transcript that is written again whole gets a new one), the size, the time and the identity of each subagent transcript, and the subagent metadata.
 A busy session changes the time of its files on each tail, for example with the progress records of a running subagent, and then needs no new replay.
 The agent keeps one replay for each session, four at most, and drops a replay that no read uses for 5 minutes.
 A page cursor of a dropped read still works: the agent replays the history again and continues at the records of the cursor.
