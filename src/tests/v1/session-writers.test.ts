@@ -157,6 +157,48 @@ describe("the writer guard", () => {
     await expect(load()).rejects.toThrow("the session starts");
   });
 
+  it("counts a session whose query closed as not run here: a live record holds it", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    sessions[sessionId] = mockSessionState({}, agent, sessionId);
+    sessions[sessionId].queryClosed = true;
+    // The process of the closed query ended, so this record is of a terminal.
+    await register(process.pid);
+    const starts = stubStart();
+    try {
+      await expect(load()).rejects.toMatchObject(refusal);
+      await expect(resume()).rejects.toMatchObject(refusal);
+      for (const start of starts) expect(start).not.toHaveBeenCalled();
+    } finally {
+      delete sessions[sessionId];
+    }
+  });
+
+  it("refuses an idle steer before it reports a new turn when a second process resumed the session", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    sessions[sessionId] = mockSessionState({}, agent, sessionId);
+    const teardown = vi
+      .spyOn(agent as any, "teardownSession")
+      .mockImplementation(async (id: unknown) => {
+        delete sessions[id as string];
+      });
+    const prompt = vi.spyOn(agent, "prompt");
+    await register(process.pid, { entrypoint: "sdk-ts", status: "idle" });
+    const terminal = spawn("sleep", ["30"]);
+    try {
+      await new Promise((resolve) => terminal.once("spawn", resolve));
+      await register(terminal.pid!, { statusUpdatedAt: Date.now() + 1000 });
+      await expect(
+        agent.steer({ sessionId, prompt: [{ type: "text", text: "Hi" }] }),
+      ).rejects.toMatchObject(refusal);
+      expect(teardown).toHaveBeenCalledWith(sessionId);
+      expect(prompt).not.toHaveBeenCalled();
+    } finally {
+      terminal.kill();
+    }
+  });
+
   it("refuses a prompt and closes its own Claude Code process when a second process resumed the session", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
