@@ -1367,6 +1367,324 @@ describe("_session/history_tail", () => {
         expect(childGrew).toEqual(await coldTail(rootGrew.cursor));
       });
     });
+
+    describe("the splice of kept subagent histories", () => {
+      const subagents = () => path.join(projectDir, sessionId, "subagents");
+      const agentFile = (agentId: string) => path.join(subagents(), `agent-${agentId}.jsonl`);
+      /** A record of the transcript of the subagent `agentId`. */
+      const childRecord = (
+        agentId: string,
+        type: "user" | "assistant",
+        uuid: string,
+        parentUuid: string | null,
+        content: unknown,
+      ) => ({
+        ...childBase,
+        agentId,
+        type,
+        uuid,
+        parentUuid,
+        message:
+          type === "user"
+            ? { role: "user", content }
+            : { id: `m-${uuid}`, role: "assistant", model: "claude-haiku-4-5", content },
+      });
+      const launch = (id: string, description: string) => ({
+        type: "tool_use",
+        id,
+        name: "Agent",
+        input: { description },
+      });
+      const addMeta = (agentId: string, toolUseId: string) =>
+        writeFile(
+          path.join(subagents(), `agent-${agentId}.meta.json`),
+          JSON.stringify({ agentType: "general-purpose", description: toolUseId, toolUseId }),
+        );
+      /** The agent ids of the subagent transcripts that the SDK parsed. */
+      const parsed = () => vi.mocked(getSubagentMessages).mock.calls.map(([, agentId]) => agentId);
+
+      beforeEach(async () => {
+        // The root launches abc123, then def456, which launches ghi789.
+        await appendFile(
+          transcript(),
+          lines([
+            user("u5", "t1", "Dig too"),
+            assistant("a6", "u5", "m6", [launch("toolu_b", "Dig")]),
+            user("u6", "a6", result("toolu_b", "Dug.")),
+            assistant("a7", "u6", "m7", [{ type: "text", text: "Dug." }]),
+          ]),
+        );
+        await writeFile(
+          agentFile("def456"),
+          lines([
+            childRecord("def456", "user", "b1", null, "Dig"),
+            childRecord("def456", "assistant", "b2", "b1", [launch("toolu_g", "Deeper")]),
+            childRecord("def456", "user", "b3", "b2", result("toolu_g", "Deep.")),
+            childRecord("def456", "assistant", "b4", "b3", [{ type: "text", text: "B done." }]),
+          ]),
+        );
+        await writeFile(
+          agentFile("ghi789"),
+          lines([
+            childRecord("ghi789", "user", "g1", null, "Deeper"),
+            childRecord("ghi789", "assistant", "g2", "g1", [{ type: "text", text: "G one." }]),
+          ]),
+        );
+        await addMeta("def456", "toolu_b");
+        await addMeta("ghi789", "toolu_g");
+        // No kept parse: each parse that a tail makes shows in `getSubagentMessages`.
+        (agent as any).historyTails.subagentTranscripts = new SubagentTranscripts(0);
+      });
+
+      it("parses only a grown subagent, and answers as a new agent", async () => {
+        const before = await tail();
+        vi.mocked(getSubagentMessages).mockClear();
+
+        await appendFile(
+          childTranscript(),
+          lines([
+            childRecord("abc123", "assistant", "c3", "c2", [{ type: "text", text: "More." }]),
+          ]),
+        );
+        const grew = await tail(before.cursor);
+
+        expect(parsed()).toEqual(["abc123"]);
+        expect(summary(grew.updates)).toEqual([
+          ["child", "agent_message_chunk", "More."],
+          ["root", "subagent_state_update", "completed"],
+        ]);
+        expect(grew).toEqual(await coldTail(before.cursor));
+        expect(await tail()).toEqual(await coldTail());
+      });
+
+      it("parses a grown nested subagent and its parent only", async () => {
+        const before = await tail();
+        vi.mocked(getSubagentMessages).mockClear();
+
+        await appendFile(
+          agentFile("ghi789"),
+          lines([
+            childRecord("ghi789", "assistant", "g3", "g2", [{ type: "text", text: "G two." }]),
+          ]),
+        );
+        const grew = await tail(before.cursor);
+
+        expect(parsed().sort()).toEqual(["def456", "ghi789"]);
+        expect(summary(grew.updates).filter(([, kind]) => kind === "agent_message_chunk")).toEqual([
+          [`${sessionId}:replay-subagent:toolu_g`, "agent_message_chunk", "G two."],
+        ]);
+        expect(grew).toEqual(await coldTail(before.cursor));
+        expect(await tail()).toEqual(await coldTail());
+      });
+
+      it("answers a rewritten subagent transcript as a new agent", async () => {
+        const before = await tail();
+        // A rewind of the child: the transcript loses its report and gets another one.
+        await writeFile(
+          childTranscript(),
+          lines([
+            childRecords[0]!,
+            childRecord("abc123", "assistant", "c9", "c1", [{ type: "text", text: "Other." }]),
+          ]),
+        );
+        const rewound = await tail(before.cursor);
+        expect(rewound.status).toBe("rewritten");
+        expect(rewound).toEqual(await coldTail(before.cursor));
+
+        // A compaction of the nested child: a summary takes the place of its records.
+        const whole = await tail();
+        await writeFile(
+          agentFile("ghi789"),
+          lines([childRecord("ghi789", "user", "g7", null, "Summary of the work.")]),
+        );
+        const compacted = await tail(whole.cursor);
+        expect(compacted).toEqual(await coldTail(whole.cursor));
+        expect(await tail()).toEqual(await coldTail());
+      });
+
+      it("reuses a subagent history with a background task, and replays again when the root reads the task", async () => {
+        const capabilities = [
+          "nativeSubagentSessions",
+          "loadReplayEnd",
+          "historyTail",
+          "asyncTasks",
+        ];
+        await newAgent(capabilities);
+        (agent as any).historyTails.subagentTranscripts = new SubagentTranscripts(0);
+        const coldWith = async (cursor?: unknown) => {
+          const cold = new ClaudeAcpAgent(
+            { sessionUpdate: async () => {} } as unknown as AcpClient,
+            { log: () => {}, error: () => {} },
+          );
+          await initializeClient(cold, {
+            _meta: { jetbrains: { air: { version: 1, capabilities } } },
+          } as ClientCapabilities);
+          try {
+            return await cold.historyTail({ sessionId, cwd, cursor });
+          } finally {
+            await cold.dispose();
+          }
+        };
+        const taskNotification = (uuid: string, parentUuid: string, agentId?: string) => ({
+          ...(agentId
+            ? childRecord(agentId, "user", uuid, parentUuid, "")
+            : user(uuid, parentUuid, "")),
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text:
+                  "<task-notification>\n<task-id>bg1</task-id>\n" +
+                  "<tool-use-id>toolu_bg</tool-use-id>\n" +
+                  "<output-file>/tmp/proj/tasks/bg1.output</output-file>\n" +
+                  "<status>completed</status>\n<summary>Done</summary>\n</task-notification>",
+              },
+            ],
+          },
+          origin: { kind: "task-notification" },
+        });
+        await appendFile(
+          childTranscript(),
+          lines([
+            childRecord("abc123", "assistant", "c3", "c2", [
+              {
+                type: "tool_use",
+                id: "toolu_bg",
+                name: "Bash",
+                input: { command: "make", run_in_background: true },
+              },
+            ]),
+            childRecord(
+              "abc123",
+              "user",
+              "c4",
+              "c3",
+              result(
+                "toolu_bg",
+                "Command running in background with ID: bg1. Output is being written to: /tmp/proj/tasks/bg1.output",
+              ),
+            ),
+            taskNotification("c5", "c4", "abc123"),
+          ]),
+        );
+        const before = await tail();
+        expect(before).toEqual(await coldWith());
+        vi.mocked(getSubagentMessages).mockClear();
+
+        const growNested = (uuid: string, parentUuid: string) =>
+          appendFile(
+            agentFile("ghi789"),
+            lines([
+              childRecord("ghi789", "assistant", uuid, parentUuid, [{ type: "text", text: uuid }]),
+            ]),
+          );
+        await growNested("g3", "g2");
+        const grew = await tail(before.cursor);
+        expect(parsed().sort()).toEqual(["def456", "ghi789"]);
+        expect(grew).toEqual(await coldWith(before.cursor));
+
+        // The root reads the task of the kept child history: the tail replays all again.
+        await appendFile(transcript(), lines([taskNotification("u9", "a7")]));
+        const rootRead = await tail(grew.cursor);
+        expect(rootRead).toEqual(await coldWith(grew.cursor));
+
+        await growNested("g4", "g3");
+        const after = await tail(rootRead.cursor);
+        expect(after).toEqual(await coldWith(rootRead.cursor));
+        expect(await tail()).toEqual(await coldWith());
+      });
+
+      it("answers as a new agent after random appends to the root and the subagents", async () => {
+        // A small deterministic generator, so a failure repeats.
+        let seed = 0x2f6b9a1;
+        const random = (n: number) => {
+          seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+          return (seed >>> 16) % n;
+        };
+        const last = new Map<string, string>([
+          ["root", "a7"],
+          ["abc123", "c2"],
+          ["def456", "b4"],
+          ["ghi789", "g2"],
+        ]);
+        const agents = ["abc123", "def456", "ghi789"];
+        const launches = new Map([
+          ["abc123", "toolu_agent"],
+          ["def456", "toolu_b"],
+          ["ghi789", "toolu_g"],
+        ]);
+        let next = 0;
+        const appendTo = async (owner: string, records: object[]) =>
+          appendFile(owner === "root" ? transcript() : agentFile(owner), lines(records));
+        const steps: (() => Promise<void>)[] = [
+          // A root text.
+          async () => {
+            const uuid = `r${next++}`;
+            await appendTo("root", [
+              assistant(uuid, last.get("root")!, `m-${uuid}`, [{ type: "text", text: uuid }]),
+            ]);
+            last.set("root", uuid);
+          },
+          // A text of a subagent.
+          async () => {
+            const owner = agents[random(agents.length)]!;
+            const uuid = `x${next++}`;
+            await appendTo(owner, [
+              childRecord(owner, "assistant", uuid, last.get(owner)!, [
+                { type: "text", text: uuid },
+              ]),
+            ]);
+            last.set(owner, uuid);
+          },
+          // A tool call of a subagent and its result.
+          async () => {
+            const owner = agents[random(agents.length)]!;
+            const call = `x${next++}`;
+            const answer = `x${next++}`;
+            await appendTo(owner, [
+              childRecord(owner, "assistant", call, last.get(owner)!, [read(`toolu_${call}`)]),
+              childRecord(owner, "user", answer, call, result(`toolu_${call}`, answer)),
+            ]);
+            last.set(owner, answer);
+          },
+          // A new subagent, launched by the root or by a subagent.
+          async () => {
+            const parent = random(2) === 0 ? "root" : agents[random(agents.length)]!;
+            const agentId = `n${next++}a`;
+            const toolUseId = `toolu_${agentId}`;
+            const call = `x${next++}`;
+            await writeFile(
+              agentFile(agentId),
+              lines([childRecord(agentId, "user", `${agentId}-1`, null, "Go")]),
+            );
+            await addMeta(agentId, toolUseId);
+            await appendTo(parent, [
+              parent === "root"
+                ? assistant(call, last.get("root")!, `m-${call}`, [launch(toolUseId, agentId)])
+                : childRecord(parent, "assistant", call, last.get(parent)!, [
+                    launch(toolUseId, agentId),
+                  ]),
+            ]);
+            last.set(parent, call);
+            last.set(agentId, `${agentId}-1`);
+            agents.push(agentId);
+            launches.set(agentId, toolUseId);
+          },
+        ];
+        let cursor = (await tail()).cursor;
+        for (let step = 0; step < 30; step++) {
+          for (let changes = 1 + random(3); changes > 0; changes--) {
+            await steps[random(steps.length)]!();
+          }
+          const answer = await tail(cursor);
+          expect(answer, `step ${step}`).toEqual(await coldTail(cursor));
+          if (answer.status === "ok") cursor = answer.cursor;
+        }
+        expect(await tail()).toEqual(await coldTail());
+        expect(launches.size).toBeGreaterThan(3);
+      });
+    });
   });
 
   it("cuts a read with no limit into pages of the default limit", async () => {

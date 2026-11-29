@@ -169,6 +169,7 @@ import {
   type LazySubagents,
   type ReplaySink,
 } from "./history-tail.js";
+import { ReplaySplice, type ReplayBlocks, type SplicedSink } from "./replay-blocks.js";
 import { defaultSessionWriters, type ClosingProcesses } from "./session-writers.js";
 import * as sessionIndex from "./session-index.js";
 import type {
@@ -512,6 +513,7 @@ import { computeSessionFingerprint } from "./session-fingerprint.js";
 import { promptToClaude, SUPPORTED_PROMPT_CONTENT_TYPES } from "../prompt-to-claude.js";
 import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
 import {
+  isTaskTool,
   messageIdForGrouping,
   stampParentToolUseId,
   streamEventToAcpNotifications,
@@ -2428,6 +2430,7 @@ export class ClaudeAcpAgent {
       lazy?: LazySubagents,
       history?: SessionMessage[],
       subagents?: StoredSubagents,
+      blocks?: ReplayBlocks,
     ) =>
       this.replaySessionHistory(
         params.sessionId,
@@ -2437,6 +2440,7 @@ export class ClaudeAcpAgent {
         lazy,
         history,
         subagents,
+        blocks,
       );
     let source: HistorySource;
     if (params.child !== undefined) {
@@ -8724,6 +8728,7 @@ export class ClaudeAcpAgent {
     lazy?: LazySubagents,
     history?: SessionMessage[],
     storedSubagents?: StoredSubagents,
+    blocks?: ReplayBlocks,
   ): Promise<void> {
     const replayStartedAt = performance.now();
     const toolUseCache: ToolUseCache = {};
@@ -8834,6 +8839,9 @@ export class ClaudeAcpAgent {
     // no model to the list, and each child's model is its id until the load
     // response refines it (see `publishCurrentSubagentStates`).
     const replayModels = pending ? undefined : this.subagentModels(sessionId);
+    // A tail replay with kept subagent histories reuses the history of each
+    // child whose transcripts did not change (see `ReplaySplice`).
+    let splice: ReplaySplice | undefined;
 
     // Registers the Agent and Task launches of `list`, and the terminal state
     // of each launch from its tool_result.
@@ -8852,8 +8860,14 @@ export class ClaudeAcpAgent {
             "tool_use_id" in block &&
             typeof block.tool_use_id === "string"
           ) {
-            if (isBackgroundLaunchResult(block)) replayBackgroundLaunches.add(block.tool_use_id);
-            else replayTerminalStates.set(block.tool_use_id, replaySubagentTerminalState(block));
+            if (isBackgroundLaunchResult(block)) {
+              replayBackgroundLaunches.add(block.tool_use_id);
+              splice?.backgroundLaunch(block.tool_use_id);
+            } else {
+              const state = replaySubagentTerminalState(block);
+              replayTerminalStates.set(block.tool_use_id, state);
+              splice?.terminalState(block.tool_use_id, state);
+            }
           }
           if (
             typeof block !== "object" ||
@@ -9041,6 +9055,27 @@ export class ClaudeAcpAgent {
         toolNameOf: (toolCallId) => replayToolUses.get(toolCallId)?.name,
       },
     );
+    if (
+      blocks &&
+      nativeReplayEnabled &&
+      sink?.detached &&
+      typeof (sink as Partial<SplicedSink>).appendRecorded === "function" &&
+      storedSubagents &&
+      !lazy
+    ) {
+      splice = new ReplaySplice(blocks, {
+        sink: sink as ReplaySink & SplicedSink,
+        stamps: storedSubagents.stamps,
+        agentIdOf: (launchId) => subagents.agents.get(launchId)?.agentId,
+        children: replayChildren,
+        terminalStates: replayTerminalStates,
+        backgroundLaunches: replayBackgroundLaunches,
+        toolUses: replayToolUses,
+        replayed: replayedSubagents,
+        checklists: replayState()?.subagentChecklists,
+        asyncTasks: replayAsyncTasks,
+      });
+    }
     // The replay counterpart of the live `task_notification` frame.
     const restoreTaskNotification = async (
       notification: PersistedTaskNotification,
@@ -9048,6 +9083,7 @@ export class ClaudeAcpAgent {
       if (rfdReplay?.taskNotification(notification.task_id, notification.status)) return;
       const toolUseId = notification.tool_use_id;
       if (!toolUseId) return;
+      splice?.readsToolUse(toolUseId);
       const child = replayChildren.get(toolUseId);
       const toolUse = replayToolUses.get(toolUseId);
       if (child || (toolUse && isNativeSubagentControlTool(toolUse.name))) {
@@ -9099,6 +9135,8 @@ export class ClaudeAcpAgent {
         return;
       }
       sink?.beginRecord(message);
+      // A root record in a child history reads the turn and failure state of the root.
+      if (splice && parentToolUseIdOf(message) === null) splice.taint();
       // In the RFD form a child's history comes from its own transcript, so a
       // subagent message that the session transcript stores inline is skipped.
       if (rfdReplay && !child && parentToolUseIdOf(message)) return;
@@ -9214,6 +9252,9 @@ export class ClaudeAcpAgent {
               input: block.input,
               sessionId: replayTargetSessionId,
             });
+            splice?.toolUse(block.id, String(block.name), block.input, replayTargetSessionId);
+            // A task tool call changes the task list of the whole session.
+            if (isTaskTool(String(block.name))) splice?.taint();
           }
         }
       }
@@ -9299,14 +9340,22 @@ export class ClaudeAcpAgent {
           sink?.beginLaunch?.(message, toolUseId);
           await announceReplayChild(toolUseId);
           const agentId = subagents.agents.get(toolUseId)?.agentId;
-          if (!agentId || replayedSubagents.has(agentId)) continue;
+          splice?.launch(toolUseId, agentId);
+          if (!agentId) continue;
+          if (replayedSubagents.has(agentId)) {
+            splice?.taint();
+            continue;
+          }
+          if (splice?.reuse(toolUseId, agentId)) continue;
           replayedSubagents.add(agentId);
+          const frame = splice?.open(toolUseId, agentId);
           const childMessages = storedSubagents
             ? await storedSubagents.messages(agentId)
             : await readChildMessages(agentId, subagents);
           registerLaunches(childMessages);
           airReplay?.scan(childMessages, agentId);
           for (const childMessage of childMessages) await replayMessage(childMessage);
+          if (frame) splice!.close(frame);
         }
       }
       // The RFD form announces a child right after its launch, then sends its
@@ -9389,7 +9438,7 @@ export class ClaudeAcpAgent {
     }
     const replayFinishedAt = performance.now();
     this.logger.log(
-      `[session/replay] sessionId=${sessionId} phase=publish durationMs=${Math.round(replayFinishedAt - historyLoadedAt)} totalMs=${Math.round(replayFinishedAt - replayStartedAt)} messages=${messages.length}`,
+      `[session/replay] sessionId=${sessionId} phase=publish durationMs=${Math.round(replayFinishedAt - historyLoadedAt)} totalMs=${Math.round(replayFinishedAt - replayStartedAt)} messages=${messages.length}${splice ? ` reusedBlocks=${blocks!.reused} keptBlocks=${blocks!.replayed}` : ""}`,
     );
     // A client with `loadReplayEnd` gets one more update after the whole
     // replay, the subagent history included. A stopped replay (the CLI start

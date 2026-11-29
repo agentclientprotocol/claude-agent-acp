@@ -137,6 +137,27 @@ export function clientSupportsAsyncTasks(capabilities?: ClientCapabilities | nul
   return clientSupportsAirCapability(capabilities, AIR_ASYNC_TASKS_CAPABILITY);
 }
 
+/** The changes of one part of a replay (see {@link AsyncTaskRuntime.beginChanges}). */
+export type AsyncTaskChanges = {
+  /** The tasks that the part created, by id, with the tool call of each at the end of the part. */
+  created: Map<string, string | undefined>;
+  /** Whether the part read or changed a task that it did not create. */
+  external: boolean;
+  /** The output paths of the tool results of the part, by tool call, in order. */
+  outputPaths: [string, string[]][];
+};
+
+/**
+ * A call reads a task that a reused part of a replay created, which the
+ * runtime does not have. The replay must go again without reuse.
+ */
+export class ReusedTaskConflict extends Error {
+  /** @param shared the id or the tool call id of the task. */
+  constructor(readonly shared: string) {
+    super("A replay reads a task of a reused part of the history");
+  }
+}
+
 /** Publishes Claude's non-agent background work as a separate AIR task lifecycle. */
 export class AsyncTaskRuntime {
   /**
@@ -156,6 +177,14 @@ export class AsyncTaskRuntime {
   private autonomousTurn?: AsyncTask;
   /** The summary of the last task notification, which usually starts the next autonomous turn. */
   private lastNotificationSummary?: string;
+  /** The open records of changes, the innermost last (see {@link beginChanges}). */
+  private readonly recordings: AsyncTaskChanges[] = [];
+  /**
+   * The tasks that reused parts of a replay created, by id, with the tool
+   * call of each (see {@link restoreChanges}). The runtime does not have them.
+   */
+  private readonly reusedTasks = new Map<string, string | undefined>();
+  private readonly reusedToolCalls = new Set<string>();
 
   constructor(
     readonly enabled: boolean,
@@ -174,6 +203,44 @@ export class AsyncTaskRuntime {
       toolNameOf?: (toolCallId: string) => string | undefined;
     } = {},
   ) {}
+
+  /**
+   * Starts a record of the changes of one part of a replay: the tasks that
+   * it creates, the output paths of its tool results, and whether it reads a
+   * task that it did not create. A replay can then reuse the updates of the
+   * part with {@link restoreChanges}, without its calls. Records nest.
+   */
+  beginChanges(): AsyncTaskChanges {
+    const changes: AsyncTaskChanges = { created: new Map(), external: false, outputPaths: [] };
+    this.recordings.push(changes);
+    return changes;
+  }
+
+  /** Ends `changes`, the innermost open record. */
+  endChanges(changes: AsyncTaskChanges): void {
+    this.recordings.pop();
+    for (const taskId of changes.created.keys()) {
+      changes.created.set(taskId, this.tasks.get(taskId)?.toolCallId);
+    }
+  }
+
+  /**
+   * Gives the runtime the changes of a reused part: its output paths, in
+   * order. Its tasks stay out of the runtime. A later call that reads one of
+   * them throws a {@link ReusedTaskConflict}, and the replay goes again
+   * without reuse.
+   */
+  restoreChanges(changes: AsyncTaskChanges): void {
+    for (const [toolCallId, paths] of changes.outputPaths) this.keepOutputPaths(toolCallId, paths);
+    for (const [taskId, toolCallId] of changes.created) {
+      this.reusedTasks.set(taskId, toolCallId);
+      if (toolCallId !== undefined) this.reusedToolCalls.add(toolCallId);
+    }
+    for (const open of this.recordings) {
+      for (const [taskId, toolCallId] of changes.created) open.created.set(taskId, toolCallId);
+      open.outputPaths.push(...changes.outputPaths);
+    }
+  }
 
   async taskStarted(message: AsyncTaskStarted): Promise<void> {
     if (!this.enabled) return;
@@ -546,14 +613,14 @@ export class AsyncTaskRuntime {
       const text = textContent(result.content);
       const paths = text ? taskOutputPaths(text) : [];
       if (paths.length === 0) continue;
-      this.outputPathsByToolCall.delete(result.toolUseId);
-      this.outputPathsByToolCall.set(result.toolUseId, paths);
-      if (this.outputPathsByToolCall.size > MAX_TOOL_RESULT_PATHS) {
-        const oldest = this.outputPathsByToolCall.keys().next().value;
-        if (oldest !== undefined) this.outputPathsByToolCall.delete(oldest);
+      if (this.reusedToolCalls.has(result.toolUseId)) {
+        throw new ReusedTaskConflict(result.toolUseId);
       }
+      this.keepOutputPaths(result.toolUseId, paths);
+      for (const open of this.recordings) open.outputPaths.push([result.toolUseId, paths]);
       for (const task of this.tasks.values()) {
         if (task.toolCallId !== result.toolUseId || task.ignored || task.outputFilePath) continue;
+        this.touch(task.id);
         this.mergeToolResultPath(task);
         if (task.outputFilePath && task.announced) await this.publishMetadata(task);
       }
@@ -590,9 +657,29 @@ export class AsyncTaskRuntime {
     task.deferred = [];
   }
 
+  /** Keeps the output paths of the result of the tool call `toolCallId`, and drops the oldest. */
+  private keepOutputPaths(toolCallId: string, paths: string[]): void {
+    this.outputPathsByToolCall.delete(toolCallId);
+    this.outputPathsByToolCall.set(toolCallId, paths);
+    if (this.outputPathsByToolCall.size > MAX_TOOL_RESULT_PATHS) {
+      const oldest = this.outputPathsByToolCall.keys().next().value;
+      if (oldest !== undefined) this.outputPathsByToolCall.delete(oldest);
+    }
+  }
+
+  /** Tells the open records that a call reads or changes the existing task `taskId`. */
+  private touch(taskId: string): void {
+    for (const open of this.recordings) if (!open.created.has(taskId)) open.external = true;
+  }
+
   private task(taskId: string): AsyncTask {
+    if (this.reusedTasks.has(taskId)) throw new ReusedTaskConflict(taskId);
     let task = this.tasks.get(taskId);
-    if (task) return task;
+    if (task) {
+      this.touch(taskId);
+      return task;
+    }
+    for (const open of this.recordings) open.created.set(taskId, undefined);
     task = {
       id: taskId,
       name: "Background task",
@@ -657,7 +744,13 @@ export class AsyncTaskRuntime {
   private mergeToolResultPath(task: AsyncTask): void {
     if (task.outputFilePath || !task.toolCallId) return;
     const paths = this.outputPathsByToolCall.get(task.toolCallId);
-    if (paths) task.outputFilePath = outputFilePathOf(paths, task.id);
+    if (!paths) return;
+    for (const open of this.recordings) {
+      if (!open.outputPaths.some(([toolCallId]) => toolCallId === task.toolCallId)) {
+        open.external = true;
+      }
+    }
+    task.outputFilePath = outputFilePathOf(paths, task.id);
   }
 
   /** Sends an update of an announced task. A held task sends it after its spawn. */

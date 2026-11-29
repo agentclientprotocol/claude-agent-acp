@@ -22,6 +22,8 @@ import {
   type SubagentHistory,
 } from "../subagent-history.js";
 import type { HeldSession } from "./session-writers.js";
+import { ReusedTaskConflict } from "../async-tasks.js";
+import { ReplayBlocks, type SplicedSink } from "./replay-blocks.js";
 import { ChangedMetaFilter } from "./tool-calls/changed-meta-filter.js";
 
 /**
@@ -198,7 +200,7 @@ export interface ReplaySink {
   cursor(): HistoryCursor;
 }
 
-type RecordedUpdate = {
+export type RecordedUpdate = {
   notification: AcpSessionNotification;
   record: string;
 };
@@ -250,7 +252,7 @@ function sentUpdates(history: RecordedHistory, filterMeta: boolean): SentUpdates
  * With `forward`, it sends each update on (a load); without it, it keeps them
  * (a tail).
  */
-export class HistoryRecorder implements ReplaySink {
+export class HistoryRecorder implements ReplaySink, SplicedSink {
   readonly detached: boolean;
   incomplete = false;
   private record = "#0";
@@ -294,13 +296,7 @@ export class HistoryRecorder implements ReplaySink {
     if (this.inBody) {
       const sessionId = notification.sessionId;
       this.positions.set(sessionId, [(this.positions.get(sessionId)?.[0] ?? 0) + 1, this.record]);
-      if (!this.forward) {
-        const recorded = { notification, record: this.record };
-        this.history.body.push(recorded);
-        let updates = this.history.sessions.get(sessionId);
-        if (!updates) this.history.sessions.set(sessionId, (updates = []));
-        updates.push(recorded);
-      }
+      if (!this.forward) this.keep({ notification, record: this.record });
     } else {
       this.trailerHashes.push(stateHash(notification));
       if (!this.forward) this.history.trailer.push(notification);
@@ -310,6 +306,33 @@ export class HistoryRecorder implements ReplaySink {
 
   bodyEnded(): void {
     this.inBody = false;
+  }
+
+  spliceMark(): { body: number; anonymous: number } {
+    return { body: this.history.body.length, anonymous: this.anonymousRecords };
+  }
+
+  recordedSince(body: number): RecordedUpdate[] {
+    return this.history.body.slice(body);
+  }
+
+  appendRecorded(updates: readonly RecordedUpdate[]): void {
+    for (const recorded of updates) {
+      const sessionId = recorded.notification.sessionId;
+      this.positions.set(sessionId, [
+        (this.positions.get(sessionId)?.[0] ?? 0) + 1,
+        recorded.record,
+      ]);
+      this.keep(recorded);
+    }
+  }
+
+  /** Adds `recorded` to the body of a recorder without `forward`. */
+  private keep(recorded: RecordedUpdate): void {
+    this.history.body.push(recorded);
+    let updates = this.history.sessions.get(recorded.notification.sessionId);
+    if (!updates) this.history.sessions.set(recorded.notification.sessionId, (updates = []));
+    updates.push(recorded);
   }
 
   dropped(): void {
@@ -750,8 +773,12 @@ export type HistorySource = {
    * when the source cannot tell.
    */
   inputKey?(): Promise<string | undefined>;
-  /** Runs the replay into `sink`. */
-  replay(sink: ReplaySink): Promise<void>;
+  /**
+   * Runs the replay into `sink`. With `blocks`, a replay of the subagent
+   * transcripts sends the kept history of each child whose transcripts did
+   * not change, and keeps the history of the others (see {@link ReplayBlocks}).
+   */
+  replay(sink: ReplaySink, blocks?: ReplayBlocks): Promise<void>;
 };
 
 /** The subagent transcripts of a session, read before the replay (see {@link SubagentTranscripts}). */
@@ -774,13 +801,15 @@ export type StoredSubagents = {
  * `lazy` when it is set. `history` is the root history across compactions,
  * when the caller read it already; without it, the replay reads it.
  * `subagents` are the subagent transcripts, when the caller read them
- * already; without them, the replay reads them.
+ * already; without them, the replay reads them. `blocks` are the subagent
+ * histories of the last replay, which it reuses (see {@link ReplayBlocks}).
  */
 export type HistoryReplay = (
   sink: ReplaySink,
   lazy?: LazySubagents,
   history?: SessionMessage[],
   subagents?: StoredSubagents,
+  blocks?: ReplayBlocks,
 ) => Promise<void>;
 
 /**
@@ -826,9 +855,9 @@ export function rootHistorySource(
       if (generation === undefined) return undefined;
       return await replayInputKey(history, generation, subagents);
     },
-    replay: async (sink) => {
+    replay: async (sink, blocks) => {
       const { history, subagents } = await load();
-      return replay(sink, lazy ? {} : undefined, history, subagents);
+      return replay(sink, lazy ? {} : undefined, history, subagents, subagents && blocks);
     },
   };
 }
@@ -1176,7 +1205,10 @@ export function subagentHistorySource(
  * The root transcripts come from one {@link TranscriptEntries}, and the
  * subagent transcripts from one {@link SubagentTranscripts}. So the replay
  * of a grown transcript parses only its new lines, and only the subagent
- * transcripts that changed.
+ * transcripts that changed. With each kept replay it keeps the subagent
+ * histories of that replay (see {@link ReplayBlocks}). So the next replay
+ * also converts only the subagent transcripts that changed, also when the
+ * parses do not fit in {@link SubagentTranscripts}.
  */
 export class HistoryTails {
   private readonly kept = new Map<
@@ -1185,6 +1217,8 @@ export class HistoryTails {
       id: string;
       history: RecordedHistory;
       inputKey?: string;
+      /** The subagent histories of the replay (see {@link ReplayBlocks}). */
+      blocks: ReplayBlocks;
       timer: ReturnType<typeof setTimeout>;
     }
   >();
@@ -1261,6 +1295,7 @@ export class HistoryTails {
     let id: string;
     let history: RecordedHistory;
     let inputKey: string | undefined;
+    let blocks = kept?.blocks ?? new ReplayBlocks();
     const turnOpen = () => readOrFail(params.sessionId, () => state.turnOpen());
     if (
       kept &&
@@ -1275,16 +1310,25 @@ export class HistoryTails {
         id = kept.id;
         history = { ...kept.history, signature: state.signature, turnOpen: await turnOpen() };
       } else {
-        const recorder = new HistoryRecorder({
-          signature: state.signature,
-          turnOpen: await turnOpen(),
-        });
-        await readOrFail(params.sessionId, () => source.replay(recorder));
+        const recorded = { signature: state.signature, turnOpen: await turnOpen() };
+        let recorder = new HistoryRecorder(recorded);
+        blocks.beginReplay();
+        try {
+          await readOrFail(params.sessionId, () => source.replay(recorder, blocks));
+        } catch (error) {
+          if (!(error instanceof ReusedTaskConflict)) throw error;
+          // A later record reads a task of a reused block: the replay goes again with no kept block.
+          blocks = new ReplayBlocks(new Set([...blocks.sharedTasks, error.shared]));
+          recorder = new HistoryRecorder(recorded);
+          blocks.beginReplay();
+          await readOrFail(params.sessionId, () => source.replay(recorder, blocks));
+        }
+        blocks.endReplay();
         id = randomBytes(6).toString("base64url");
         history = recorder.recorded();
       }
     }
-    this.keep(key, id, history, inputKey);
+    this.keep(key, id, history, blocks, inputKey);
     const answer = historyTailAnswer(
       history,
       source.rootSessionId,
@@ -1316,7 +1360,13 @@ export class HistoryTails {
     return withHeld(answer, await held());
   }
 
-  private keep(key: string, id: string, history: RecordedHistory, inputKey?: string): void {
+  private keep(
+    key: string,
+    id: string,
+    history: RecordedHistory,
+    blocks: ReplayBlocks,
+    inputKey?: string,
+  ): void {
     for (const [oldKey, old] of this.kept) {
       if (this.kept.size < KEPT_REPLAYS) break;
       clearTimeout(old.timer);
@@ -1326,7 +1376,7 @@ export class HistoryTails {
       if (this.kept.get(key)?.id === id) this.kept.delete(key);
     }, KEPT_REPLAY_IDLE_MS);
     timer.unref?.();
-    this.kept.set(key, { id, history, inputKey, timer });
+    this.kept.set(key, { id, history, inputKey, blocks, timer });
   }
 
   /** Drops the kept replay of `key`. */
