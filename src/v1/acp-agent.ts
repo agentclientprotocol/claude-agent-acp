@@ -2424,7 +2424,7 @@ export class ClaudeAcpAgent {
       this.toolCallCapabilities.air.client,
       String(pending.state.forwardSubagentText),
       () =>
-        this.sessionWriters.held(params.sessionId, Object.hasOwn(this.sessions, params.sessionId)),
+        this.sessionWriters.held(params.sessionId, this.runsQueryOf(params.sessionId)),
     );
     this.logger.log(
       `[session/history_tail] sessionId=${params.sessionId}${params.child !== undefined ? " child=true" : source.lazy ? " lazy=true" : ""} status=${answer.status} updates=${answer.updates.length}${answer.status === "ok" && answer.more ? " more=true" : ""} durationMs=${Math.round(performance.now() - startedAt)}`,
@@ -2440,7 +2440,35 @@ export class ClaudeAcpAgent {
    */
   private async assertSoleWriter(sessionId: string): Promise<void> {
     if (!this.guardsWriters()) return;
-    await this.sessionWriters.assertWritable(sessionId, Object.hasOwn(this.sessions, sessionId));
+    await this.sessionWriters.assertWritable(sessionId, this.runsQueryOf(sessionId));
+  }
+
+  /**
+   * Whether this agent runs a Claude Code process for `sessionId`: the
+   * session has a query that is not closed. A session whose query closed
+   * keeps its record here, but its process ended, so a live registry record
+   * of the session is of another process.
+   */
+  private runsQueryOf(sessionId: string): boolean {
+    const session = this.sessions[sessionId];
+    return session !== undefined && !session.queryClosed;
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, refuses a prompt of a
+   * session that another live process holds too. That process is the newer
+   * act of the user, and the agent cannot close it, so the agent closes its
+   * own session before it throws. A prompt and an idle steer both admit
+   * their turn here.
+   */
+  private async admitPromptWriter(sessionId: string): Promise<void> {
+    if (!this.guardsWriters()) return;
+    try {
+      await this.sessionWriters.assertWritable(sessionId, this.runsQueryOf(sessionId));
+    } catch (error) {
+      await this.teardownSession(sessionId);
+      throw error;
+    }
   }
 
   /** Whether the client declared `sessionWriterGuard`. */
@@ -2803,15 +2831,7 @@ export class ClaudeAcpAgent {
     // Only a client with the guard awaits here (see the remote control
     // command below for why a prompt does not await without a reason).
     if (this.guardsWriters()) {
-      try {
-        await this.sessionWriters.assertWritable(params.sessionId, true);
-      } catch (error) {
-        // Another process resumed the session while this agent runs it. That
-        // process is the newer act of the user, and the agent cannot close it,
-        // so the agent closes its own Claude Code process.
-        await this.teardownSession(params.sessionId);
-        throw error;
-      }
+      await this.admitPromptWriter(params.sessionId);
       session = this.sessions[params.sessionId];
       if (!session) throw RequestError.sessionNotFound(params.sessionId);
     }
@@ -3574,6 +3594,9 @@ export class ClaudeAcpAgent {
       // "startedNewTurn" for a turn that never started.
       const subscriptionGuard = this.runClaudeSubscriptionGuard(sessionId, session);
       if (subscriptionGuard) await subscriptionGuard;
+      // The same for the writer guard: a refusal rejects `steer`, after the
+      // agent closed its session, and no turn starts.
+      await this.admitPromptWriter(sessionId);
 
       // Preserve the established default for Hosts that do not opt in. This is
       // intentionally detached for compatibility with the existing contract.

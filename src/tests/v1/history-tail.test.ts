@@ -1964,6 +1964,51 @@ describe("_session/history_tail", () => {
       await expect(load()).rejects.toThrow("the session starts");
     });
 
+    it("counts a session whose query closed as not run here: a live record holds it", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
+      const sessions = (agent as any).sessions;
+      sessions[sessionId] = mockSessionState({}, agent, sessionId);
+      sessions[sessionId].queryClosed = true;
+      // The process of the closed query ended, so this record is of a terminal.
+      await register(process.pid);
+      const starts = stubStart();
+      try {
+        expect((await tail()).held).toEqual({ entrypoint: "cli", status: "busy" });
+        await expect(load()).rejects.toMatchObject(refusal);
+        await expect(resume()).rejects.toMatchObject(refusal);
+        for (const start of starts) expect(start).not.toHaveBeenCalled();
+      } finally {
+        delete sessions[sessionId];
+      }
+    });
+
+    it("refuses an idle steer before it reports a new turn when a second process resumed the session", async () => {
+      await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
+      const sessions = (agent as any).sessions;
+      sessions[sessionId] = mockSessionState({}, agent, sessionId);
+      const teardown = vi
+        .spyOn(agent as any, "teardownSession")
+        .mockImplementation(async (id: unknown) => {
+          delete sessions[id as string];
+        });
+      const prompt = vi.spyOn(agent, "prompt");
+      await register(process.pid, { entrypoint: "sdk-ts", status: "idle" });
+      const terminal = await mkdtemp(path.join(os.tmpdir(), "claude-acp-terminal-"));
+      const child = (await import("node:child_process")).spawn("sleep", ["30"], { cwd: terminal });
+      try {
+        await new Promise((resolve) => child.once("spawn", resolve));
+        await register(child.pid!, { statusUpdatedAt: Date.now() + 1000 });
+        await expect(
+          agent.steer({ sessionId, prompt: [{ type: "text", text: "Hi" }] }),
+        ).rejects.toMatchObject(refusal);
+        expect(teardown).toHaveBeenCalledWith(sessionId);
+        expect(prompt).not.toHaveBeenCalled();
+      } finally {
+        child.kill();
+        await rm(terminal, { recursive: true, force: true });
+      }
+    });
+
     it("refuses a prompt and closes its own Claude Code process when a second process resumed the session", async () => {
       await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
       const sessions = (agent as any).sessions;
