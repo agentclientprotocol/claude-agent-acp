@@ -289,6 +289,69 @@ describe("the writer guard", () => {
       expect(await Promise.race([admitted.then(() => "admitted"), late])).toBe("admitted");
     } finally {
       process.argv.splice(process.argv.indexOf("--hide-claude-auth"), 1);
+      clearTimeout((agent as any).signOutHandovers?.get(sessionId)?.timer);
+      delete sessions[sessionId];
+    }
+  });
+
+  /** A session of this agent whose query a sign-out closes. */
+  const signOut = (session: any) => {
+    process.argv.push("--hide-claude-auth");
+    try {
+      (agent as any).markSessionForSignOutRespawn(sessionId, session);
+    } finally {
+      process.argv.splice(process.argv.indexOf("--hide-claude-auth"), 1);
+    }
+  };
+
+  it("lets a prompt after a sign-out wait for the closed process of this agent to end", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    const session = openSession();
+    session.creationParams = { cwd, mcpServers: [] };
+    sessions[sessionId] = session;
+    const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
+    // The process of this agent that the sign-out closes.
+    const closed = await liveProcess();
+    try {
+      signOut(session);
+      let admitted = false;
+      const admission = ((agent as any).admitPromptWriter(sessionId) as Promise<void>).then(
+        () => (admitted = true),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(admitted).toBe(false);
+
+      await closed.stop();
+      await admission;
+      expect(teardown).not.toHaveBeenCalled();
+    } finally {
+      await closed.stop();
+      clearTimeout((agent as any).signOutHandovers.get(sessionId)?.timer);
+      delete sessions[sessionId];
+    }
+  });
+
+  it("refuses a prompt after a sign-out at once when another process has the session", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    const session = openSession();
+    session.creationParams = { cwd, mcpServers: [] };
+    sessions[sessionId] = session;
+    const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
+    signOut(session);
+    // A terminal resumed the session after the sign-out.
+    const terminal = await liveProcess({ entrypoint: "cli" });
+    try {
+      const startedAt = performance.now();
+      await expect(
+        (agent as any).admitPromptWriter(sessionId) as Promise<void>,
+      ).rejects.toMatchObject({ data: { reason: "thread_active_writer" } });
+      expect(performance.now() - startedAt).toBeLessThan(1000);
+      expect(teardown).toHaveBeenCalledWith(sessionId);
+    } finally {
+      await terminal.stop();
+      clearTimeout((agent as any).signOutHandovers.get(sessionId)?.timer);
       delete sessions[sessionId];
     }
   });
