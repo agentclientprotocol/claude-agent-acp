@@ -1799,9 +1799,10 @@ export class ClaudeAcpAgent {
   /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
   private readonly sessionWriters = defaultSessionWriters();
   /**
-   * The replacements of the query of each session that run now: a rewind, a
-   * provider switch, a sign-out respawn or a plan restart. During one, the
-   * session map holds the closed session, and the old or the new Claude Code
+   * The starts and replacements of the query of each session that run now:
+   * a load, a resume, a rewind with its recovery, a provider switch, a
+   * sign-out respawn, or a plan restart. During one, the session map
+   * holds no session or the closed one, and the old or the new Claude Code
    * process of this agent has a live registry record. The writer checks count
    * the session as run here (see {@link replacingQuery}).
    */
@@ -2294,6 +2295,19 @@ export class ClaudeAcpAgent {
     if (!creationParams || session.queryClosed) {
       throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
     }
+    // The mark holds across the replacement and the recovery after a failed one.
+    return this.replacingQuery(
+      sessionId,
+      this.rewindLiveSessionNow(params, session, creationParams),
+    );
+  }
+
+  private rewindLiveSessionNow(
+    params: SessionRewindRequest,
+    session: Session,
+    creationParams: NewSessionRequest,
+  ): Promise<SessionRewindResponse> {
+    const { sessionId } = params;
     return rewindSession(params, {
       logger: this.logger,
       clearedContext: session.claudeSessionId !== undefined,
@@ -10743,6 +10757,20 @@ export class ClaudeAcpAgent {
   private createSession(
     params: NewSessionRequest,
     creationOpts: SessionCreation = {},
+  ): Promise<NewSessionResponse> {
+    // The process of a session with a known id starts here: until the session
+    // is in the map, its registry record is of this agent.
+    const knownId =
+      creationOpts.optionsOnly || creationOpts.forkSession
+        ? undefined
+        : (creationOpts.publicSessionId ?? creationOpts.resume);
+    const start = this.startSessionAroundRefusedMcpServers(params, creationOpts);
+    return knownId ? this.replacingQuery(knownId, start) : start;
+  }
+
+  private startSessionAroundRefusedMcpServers(
+    params: NewSessionRequest,
+    creationOpts: SessionCreation,
   ): Promise<NewSessionResponse> {
     const names = mcpServerNames(
       params.mcpServers,
