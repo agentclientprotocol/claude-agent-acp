@@ -2423,8 +2423,7 @@ export class ClaudeAcpAgent {
       source,
       this.toolCallCapabilities.air.client,
       String(pending.state.forwardSubagentText),
-      () =>
-        this.sessionWriters.held(params.sessionId, this.runsQueryOf(params.sessionId)),
+      () => this.sessionWriters.held(params.sessionId, this.runsQueryOf(params.sessionId)),
     );
     this.logger.log(
       `[session/history_tail] sessionId=${params.sessionId}${params.child !== undefined ? " child=true" : source.lazy ? " lazy=true" : ""} status=${answer.status} updates=${answer.updates.length}${answer.status === "ok" && answer.more ? " more=true" : ""} durationMs=${Math.round(performance.now() - startedAt)}`,
