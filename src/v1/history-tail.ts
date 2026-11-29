@@ -1104,7 +1104,8 @@ export function subagentHistorySource(
     lazy: true,
     state: async () => {
       if (!isSessionId(sessionId) || !(await findTranscriptOrFail(sessionId))) return undefined;
-      const history = await subagentHistory(sessionId, { strict: true });
+      // The metadata of each subagent, and the transcript of this one only.
+      const history = await subagentHistory(sessionId, { strict: true, cwdOf: launchId });
       const agentId = history.agents.get(launchId)?.agentId;
       found = { history, agentId };
       const { signature } = await subagentTranscriptState(

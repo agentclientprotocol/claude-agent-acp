@@ -1578,6 +1578,26 @@ describe("_session/history_tail", () => {
       expect(body.turnOpen).toBe(false);
     });
 
+    it("reads no transcript of another subagent for a child read, also of one in a worktree", async () => {
+      await newAgent(lazyCapabilities);
+      const subagents = path.join(projectDir, sessionId, "subagents");
+      await writeFile(
+        path.join(subagents, "agent-sibling.meta.json"),
+        JSON.stringify({ toolUseId: "toolu_sibling", worktreePath: "/tmp/proj-worktree" }),
+      );
+      await writeFile(
+        path.join(subagents, "agent-sibling.jsonl"),
+        lines([{ ...childBase, agentId: "sibling", cwd: "/tmp/proj-worktree", uuid: "s1" }]),
+      );
+      const first = await childTail();
+      fsPaths.length = 0;
+
+      expect((await childTail(first.cursor)).status).toBe("unchanged");
+      await childTail();
+      expect(fsPaths.length).toBeGreaterThan(0);
+      expect(fsPaths.filter((file) => file.endsWith("agent-sibling.jsonl"))).toEqual([]);
+    });
+
     it("follows a subagent with its own cursor: unchanged, ok after growth, rewritten after a rewrite", async () => {
       await newAgent(lazyCapabilities);
       const root = await tail();

@@ -64,13 +64,21 @@ export interface SubagentHistory {
  * error: a failed metadata file then leaves out only its subagent. A missing
  * folder or metadata file is no error, and a damaged metadata file still
  * leaves its subagent without history.
+ *
+ * With `cwdOf`, it reads the transcript of the subagent of that launch only.
+ * Another placed subagent then gets the `cwd` of its metadata file.
  */
 export async function subagentHistory(
   sessionId: string,
   {
     strict = false,
     onFailure,
-  }: { strict?: boolean; onFailure?: (error: TranscriptReadError) => void } = {},
+    cwdOf,
+  }: {
+    strict?: boolean;
+    onFailure?: (error: TranscriptReadError) => void;
+    cwdOf?: string;
+  } = {},
 ): Promise<SubagentHistory> {
   const agents = new Map<string, SubagentRecord>();
   const fail = (error: TranscriptReadError) => {
@@ -118,9 +126,10 @@ export async function subagentHistory(
         const placement = [meta.cwd, meta.worktreePath, meta.inheritedWorktreePath]
           .map(text)
           .find((value) => value && path.isAbsolute(value));
-        const cwd = placement
-          ? ((await recordedCwd(path.join(directory, `agent-${match[1]!}.jsonl`))) ?? placement)
-          : undefined;
+        const cwd =
+          placement && (cwdOf === undefined || cwdOf === meta.toolUseId)
+            ? ((await recordedCwd(path.join(directory, `agent-${match[1]!}.jsonl`))) ?? placement)
+            : placement;
         agents.set(meta.toolUseId, {
           agentId: match[1]!,
           name: text(meta.name),
