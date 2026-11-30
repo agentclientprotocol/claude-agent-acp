@@ -1174,6 +1174,10 @@ export class V2Session implements RequestTarget {
           // Claude Code's sign-in message and its message for a failed API
           // request are not shown as Claude's text (see `TurnReport`).
           if (this.turnReport.assistant(message)) return;
+          // Claude Code answers `/mcp` with a `<synthetic>` assistant message
+          // and then a result with the same text. The adapter's text replaces
+          // the result's (see `result`), so this copy is not shown.
+          if (this.turnLocalCommand && message.message.model === "<synthetic>") return;
           this.outputStarts();
           this.wentOnPastApiError();
           this.reports.assistant(message);
@@ -1447,9 +1451,15 @@ export class V2Session implements RequestTarget {
           .replace(this.query, local.command, message.result, local.abort.signal, (error) =>
             this.connection.logger.error(`Session ${this.sessionId}: ${error}`),
           )
-          .then((text) => {
+          .then(async ({ text, reconnected }) => {
             this.output.agentMessage(text, message.uuid);
-            return this.endTurn();
+            await this.endTurn();
+            // As on v1: a reconnect starts OAuth for each server that it
+            // tried and that needs it, wherever the server is configured. A
+            // cancelled turn starts none.
+            if (reconnected.length > 0 && !local.abort.signal.aborted) {
+              this.elicitations.authenticateMcpServers(reconnected);
+            }
           });
       }
       this.output.agentMessage(message.result, message.uuid);

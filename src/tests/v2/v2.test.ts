@@ -90,6 +90,8 @@ const sdk = vi.hoisted(() => ({
   enableRemoteControl: undefined as ((...args: unknown[]) => Promise<unknown>) | undefined,
   /** Whether Claude Code asks at `initialize` for Remote Control to start with the query. */
   remoteControlAtStartup: false,
+  /** When set, `reconnectMcpServer` waits for it. */
+  reconnectGate: undefined as Promise<void> | undefined,
 }));
 
 vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
@@ -180,6 +182,12 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         applyFlagSettings: fake.applyFlagSettings,
         rewindFiles: fake.rewindFiles,
         mcpServerStatus: async () => sdk.mcpServers,
+        // As Claude Code: a server that needs OAuth does not reconnect.
+        reconnectMcpServer: async (name: string) => {
+          await sdk.reconnectGate;
+          const server = sdk.mcpServers.find((candidate) => candidate.name === name);
+          if (server?.status === "needs-auth") throw new Error("Server status: needs-auth");
+        },
         ...(sdk.enableRemoteControl ? { enableRemoteControl: sdk.enableRemoteControl } : {}),
         setMcpServers: fake.setMcpServers,
         // A server that needs OAuth: Claude Code returns its authorization URL.
@@ -252,6 +260,7 @@ beforeEach(async () => {
   sdk.startGate = undefined;
   sdk.enableRemoteControl = undefined;
   sdk.remoteControlAtStartup = false;
+  sdk.reconnectGate = undefined;
   vi.mocked(forkSession).mockClear();
 });
 
@@ -417,6 +426,12 @@ function assistant(id: string, content: unknown[]) {
     parent_tool_use_id: null,
     uuid: randomUUID(),
   };
+}
+
+/** Claude Code's answer to a local command such as `/mcp`, before its result with the same text. */
+function syntheticAssistant(text: string) {
+  const message = assistant(`local-${randomUUID()}`, [{ type: "text", text }]);
+  return { ...message, message: { ...message.message, model: "<synthetic>" } };
 }
 
 function result(overrides: Record<string, unknown> = {}) {
@@ -1934,7 +1949,9 @@ describe("ACP v2 core", () => {
       const prompt = await claude.prompt(0);
       claude.send(lifecycle(prompt, "started"));
       await answer;
-      claude.send(result({ result: "1 MCP server connected. Run /mcp in the terminal." }));
+      const text = "1 MCP server connected. Run /mcp in the terminal.";
+      claude.send(syntheticAssistant(text));
+      claude.send(result({ result: text }));
       claude.send(sessionState("idle"));
       await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
     });
@@ -1948,6 +1965,69 @@ describe("ACP v2 core", () => {
     );
     expect(output).toEqual(["running", expect.stringContaining("linear"), "idle"]);
     expect(output.join()).not.toContain("in the terminal");
+  });
+
+  it("starts OAuth after the idle of a /mcp reconnect of a server that is not from the ACP request", async () => {
+    // A server of Claude Code's settings or of the project's `.mcp.json`.
+    sdk.mcpServers = [{ name: "linear", status: "needs-auth" }];
+    let statesAtElicitation: unknown[] | undefined;
+    const client = v2Client({
+      answerElicitation: () => {
+        statesAtElicitation = client.states();
+        return { action: "cancel" };
+      },
+    });
+    await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent, { elicitation: { url: {} } });
+      const answer = agent.request(v2.methods.agent.session.prompt, {
+        sessionId: response.sessionId,
+        prompt: [{ type: "text", text: "/mcp reconnect linear" }],
+      });
+      const prompt = await claude.prompt(0);
+      claude.send(lifecycle(prompt, "started"));
+      await answer;
+      const text = "Reconnect, enable, and disable aren't available in this session.";
+      claude.send(syntheticAssistant(text));
+      claude.send(result({ result: text }));
+      claude.send(sessionState("idle"));
+      await vi.waitFor(() => expect(client.elicitations).toHaveLength(1));
+    });
+
+    expect(client.elicitations[0]).toMatchObject({
+      mode: "url",
+      message: "Authenticate with MCP server linear",
+      url: "https://mcp.example.com/authorize",
+    });
+    expect(statesAtElicitation).toEqual(["running", "idle"]);
+  });
+
+  it("starts no OAuth for a /mcp reconnect whose turn was cancelled", async () => {
+    sdk.mcpServers = [{ name: "linear", status: "needs-auth" }];
+    let releaseReconnect!: () => void;
+    sdk.reconnectGate = new Promise((resolve) => (releaseReconnect = resolve));
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent, { elicitation: { url: {} } });
+      const sessionId = response.sessionId;
+      const answer = agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "/mcp reconnect linear" }],
+      });
+      const prompt = await claude.prompt(0);
+      claude.send(lifecycle(prompt, "started"));
+      await answer;
+      const text = "Reconnect, enable, and disable aren't available in this session.";
+      claude.send(syntheticAssistant(text));
+      claude.send(result({ result: text }));
+      await agent.notify(v2.methods.agent.session.cancel, { sessionId });
+      await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
+      claude.send(sessionState("idle"));
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+      releaseReconnect();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(client.elicitations).toEqual([]);
   });
 
   it("fails the pending prompts and ends the work when Claude Code exits", async () => {
