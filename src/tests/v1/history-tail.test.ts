@@ -1736,6 +1736,95 @@ describe("_session/history_tail", () => {
         expect(await tail()).toEqual(await coldTail());
         expect(launches.size).toBeGreaterThan(3);
       }, 30_000);
+
+      describe("the replay again after a task conflict", () => {
+        const taskCreate = (id: string, subject: string) => ({
+          type: "tool_use",
+          id,
+          name: "TaskCreate",
+          input: { subject, description: subject },
+        });
+        const created = (id: string, number: number, subject: string) =>
+          result(id, `Task #${number} created successfully: ${subject}`);
+        // A kept child block that creates the background task bg1 and ends it.
+        const childWithBackgroundTask = () =>
+          appendFile(
+            childTranscript(),
+            lines([
+              childRecord("abc123", "assistant", "c3", "c2", [
+                {
+                  type: "tool_use",
+                  id: "toolu_bg",
+                  name: "Bash",
+                  input: { command: "make", run_in_background: true },
+                },
+              ]),
+              childRecord(
+                "abc123",
+                "user",
+                "c4",
+                "c3",
+                result(
+                  "toolu_bg",
+                  "Command running in background with ID: bg1. Output is being written to: /tmp/proj/tasks/bg1.output",
+                ),
+              ),
+              taskNotification("c5", "c4", "abc123"),
+            ]),
+          );
+        const plans = (answer: { updates: { update: any }[] }) =>
+          answer.updates
+            .map(({ update }) => update)
+            .filter((update) => String(update.sessionUpdate).startsWith("plan"));
+
+        beforeEach(async () => {
+          await newAgent(asyncCapabilities);
+          (agent as any).historyTails.subagentTranscripts = new SubagentTranscripts(0);
+        });
+
+        it("sends the plans of the root task calls that come before the conflict", async () => {
+          await childWithBackgroundTask();
+          const before = await tail();
+          expect(before).toEqual(await coldWith());
+          // One tick: two task calls of the root, then the root reads bg1 of the kept child.
+          await appendFile(
+            transcript(),
+            lines([
+              assistant("k1", "a7", "mk1", [taskCreate("toolu_t1", "First")]),
+              user("k2", "k1", created("toolu_t1", 1, "First")),
+              assistant("k3", "k2", "mk3", [taskCreate("toolu_t2", "Second")]),
+              user("k4", "k3", created("toolu_t2", 2, "Second")),
+              taskNotification("k5", "k4"),
+            ]),
+          );
+          const read = await tail(before.cursor);
+          const cold = await coldWith(before.cursor);
+          expect(plans(cold).length).toBeGreaterThan(0);
+          expect(read).toEqual(cold);
+        });
+
+        it("answers unchanged positions for a cursor on the plan of an old task call", async () => {
+          // Two task calls of the root before the first tail: the last root update is a plan.
+          await appendFile(
+            transcript(),
+            lines([
+              assistant("k1", "a7", "mk1", [taskCreate("toolu_t1", "First")]),
+              user("k2", "k1", created("toolu_t1", 1, "First")),
+              assistant("k3", "k2", "mk3", [taskCreate("toolu_t2", "Second")]),
+              user("k4", "k3", created("toolu_t2", 2, "Second")),
+            ]),
+          );
+          await childWithBackgroundTask();
+          const before = await tail();
+          expect(before).toEqual(await coldWith());
+          // One tick: only the root reads bg1 of the kept child.
+          await appendFile(transcript(), lines([taskNotification("k5", "k4")]));
+          const read = await tail(before.cursor);
+          const cold = await coldWith(before.cursor);
+          expect(cold.status).not.toBe("rewritten");
+          expect(read).toEqual(cold);
+        });
+      });
     });
   });
 

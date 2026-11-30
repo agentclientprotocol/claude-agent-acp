@@ -2423,8 +2423,9 @@ export class ClaudeAcpAgent {
    */
   async historyTail(params: HistoryTailRequest): Promise<HistoryTailResponse> {
     const startedAt = performance.now();
-    const pending = this.pendingReplay(params.cwd, params._meta);
     const airForm = subagentForm(this.clientCapabilities) === "air";
+    // Each replay gets new replay state: the replay again after a `ReusedTaskConflict`
+    // must not see the tasks, plans and failures of the failed one.
     const replay = (
       sink: ReplaySink,
       lazy?: LazySubagents,
@@ -2435,7 +2436,7 @@ export class ClaudeAcpAgent {
       this.replaySessionHistory(
         params.sessionId,
         undefined,
-        pending,
+        this.pendingReplay(params.cwd, params._meta),
         sink,
         lazy,
         history,
@@ -2461,7 +2462,7 @@ export class ClaudeAcpAgent {
       params,
       source,
       this.toolCallCapabilities.air.client,
-      String(pending.state.forwardSubagentText),
+      String(this.forwardsSubagentText(params._meta)),
       () =>
         // A session whose query this agent replaces now is run here, so it is not held.
         this.queryReplacements.has(params.sessionId) || this.signOutHandovers.has(params.sessionId)
