@@ -26799,13 +26799,14 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
   describe("autonomous turn as an async task", () => {
     const airAgent = async (capabilities: string[] = ["asyncTasks"]) => {
       const updates: AcpSessionNotification[] = [];
+      const logger = { log: vi.fn(), error: vi.fn() };
       const agent = new ClaudeAcpAgent(
         {
           sessionUpdate: async (notification: AcpSessionNotification) => {
             updates.push(notification);
           },
         } as unknown as AcpClient,
-        { log: () => {}, error: () => {} },
+        logger,
       );
       await agent.initialize({
         protocolVersion: 1,
@@ -26817,7 +26818,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         updates.flatMap(({ update }) =>
           update.sessionUpdate.startsWith("async_task_") ? [update as any] : [],
         );
-      return { agent, updates, asyncTaskUpdates };
+      return { agent, updates, asyncTaskUpdates, logger };
     };
 
     const shellNotification = () => ({
@@ -27194,6 +27195,236 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         "async_task_spawned",
         "stopped",
       ]);
+    });
+
+    describe("stop while a prompt waits", () => {
+      /** An autonomous turn is running and a prompt waits behind it. `finish`
+       *  lets the CLI emit the interrupted result, then the waiting prompt's
+       *  echo, answer and result, as the real CLI orders them. */
+      const waitingPromptScenario = async (options: {
+        lifecycle: boolean;
+        interruptedOrigin?: Record<string, unknown>;
+      }) => {
+        const { agent, asyncTaskUpdates, logger } = await airAgent();
+        let wake = () => {};
+        const woken = new Promise<void>((resolve) => (wake = resolve));
+        let finish = () => {};
+        const finished = new Promise<void>((resolve) => (finish = resolve));
+        injectGeneratorSession(agent, (input) => {
+          async function* messageGenerator() {
+            const iter = input[Symbol.asyncIterator]();
+            const first = await iter.next();
+            if (options.lifecycle) yield lifecycleInit;
+            yield userEcho(first.value);
+            yield running();
+            yield resultMessage();
+            yield idle();
+            await woken;
+            yield running();
+            yield assistantText("on my own");
+            const waiting = await iter.next();
+            await finished;
+            yield {
+              ...assistantText("partial"),
+              aborted: true,
+            };
+            yield {
+              type: "user",
+              message: {
+                role: "user",
+                content: [{ type: "text", text: "[Request interrupted by user]" }],
+              },
+              parent_tool_use_id: null,
+              uuid: randomUUID(),
+              session_id: "test-session",
+            };
+            yield resultMessage({
+              subtype: "error_during_execution",
+              is_error: true,
+              stop_reason: null,
+              terminal_reason: "aborted_streaming",
+              ...(options.interruptedOrigin ? { origin: options.interruptedOrigin } : {}),
+            });
+            if (options.lifecycle) yield lifecycleFrame(waiting.value.uuid, "started");
+            yield userEcho(waiting.value);
+            yield assistantText("answer to the waiting prompt");
+            yield resultMessage({ user_message_uuids: [waiting.value.uuid] });
+            if (options.lifecycle) yield lifecycleFrame(waiting.value.uuid, "completed");
+            yield idle();
+          }
+          return messageGenerator();
+        });
+
+        await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+        wake();
+        await waitFor(() => asyncTaskUpdates().length === 1);
+        const waitingPrompt = agent.prompt({
+          sessionId: "test-session",
+          prompt: [{ type: "text", text: "and this" }],
+        });
+        const session = agent.sessions["test-session"]!;
+        await waitFor(() => (session.turnQueue ?? []).some((turn: any) => !turn.settled));
+        const promptUuid = session.turnQueue!.find((turn: any) => !turn.settled)!.promptUuid;
+        const stop = () =>
+          agent.stopAsyncTask({
+            sessionId: "test-session",
+            asyncTaskId: asyncTaskUpdates()[0].asyncTaskId,
+          });
+        return {
+          agent,
+          session,
+          asyncTaskUpdates,
+          logger,
+          waitingPrompt,
+          promptUuid,
+          stop,
+          finish,
+        };
+      };
+
+      // The result carries the origin that the real CLI gives the interrupted turn.
+      const taskNotificationOrigin = { kind: "task-notification", producer: "session-task" };
+
+      it.each([
+        ["with its task-notification origin", taskNotificationOrigin],
+        // A scheduler fire starts the turn, and its results have no origin.
+        ["without an origin after a scheduler fire", undefined],
+      ])(
+        "keeps the waiting prompt and runs it next, interrupted result %s",
+        async (_name, origin) => {
+          const { session, asyncTaskUpdates, waitingPrompt, promptUuid, stop, finish } =
+            await waitingPromptScenario({ lifecycle: true, interruptedOrigin: origin });
+          vi.mocked(session.query.interrupt).mockResolvedValue({
+            still_queued: [promptUuid],
+          } as any);
+
+          await expect(stop()).resolves.toEqual({ stopped: true });
+          expect(session.query.interrupt).toHaveBeenCalledTimes(1);
+          finish();
+
+          await expect(waitingPrompt).resolves.toMatchObject({ stopReason: "end_turn" });
+          expect(asyncTaskUpdates().map((update) => update.state ?? update.sessionUpdate)).toEqual([
+            "async_task_spawned",
+            "stopped",
+          ]);
+        },
+      );
+
+      it("rejects the stop and releases the claim when the interrupt fails", async () => {
+        const { session, waitingPrompt, promptUuid, stop, finish } = await waitingPromptScenario({
+          lifecycle: true,
+          interruptedOrigin: taskNotificationOrigin,
+        });
+        vi.mocked(session.query.interrupt).mockRejectedValueOnce(new Error("interrupt failed"));
+
+        await expect(stop()).rejects.toThrow("interrupt failed");
+
+        vi.mocked(session.query.interrupt).mockResolvedValue({ still_queued: [promptUuid] } as any);
+        await expect(stop()).resolves.toEqual({ stopped: true });
+        finish();
+        await waitingPrompt;
+      });
+
+      it("logs a waiting prompt that the interrupt receipt does not list as still queued", async () => {
+        const { session, logger, waitingPrompt, promptUuid, stop, finish } =
+          await waitingPromptScenario({
+            lifecycle: true,
+            interruptedOrigin: taskNotificationOrigin,
+          });
+        vi.mocked(session.query.interrupt).mockResolvedValue({ still_queued: [] } as any);
+
+        await stop();
+        expect(logger.log).toHaveBeenCalledWith(expect.stringContaining(promptUuid));
+        finish();
+        await waitingPrompt;
+      });
+
+      it.each([
+        [
+          "Claude Code already dispatched the prompt into a turn",
+          true,
+          (session: any) => {
+            session.turnQueue.find((turn: any) => !turn.settled).commandStarted = false;
+          },
+          (session: any) => {
+            session.turnQueue.find((turn: any) => !turn.settled).commandStarted = true;
+          },
+        ],
+        [
+          "the CLI sends no lifecycle frames",
+          false,
+          (session: any) => {
+            session.msgLifecycleV1 = true;
+          },
+          () => {},
+        ],
+      ])("refuses the stop when %s", async (_name, lifecycle, allow, deny) => {
+        const { session, waitingPrompt, stop, finish } = await waitingPromptScenario({
+          lifecycle,
+          interruptedOrigin: taskNotificationOrigin,
+        });
+        deny(session);
+
+        await expect(stop()).resolves.toEqual({ stopped: false });
+        expect(session.query.interrupt).not.toHaveBeenCalled();
+
+        // The refusal released the claim: the same task can be stopped once the prompt qualifies.
+        allow(session);
+        vi.mocked(session.query.interrupt).mockResolvedValue({ still_queued: [] } as any);
+        await expect(stop()).resolves.toEqual({ stopped: true });
+        finish();
+        await waitingPrompt;
+      });
+    });
+
+    // The interrupted result with the autonomous origin ends the debt that the
+    // stop owes, so a later prompt's origin-less aborted result is that prompt's.
+    it("ends a later prompt at its own aborted result after a stop", async () => {
+      const { agent, asyncTaskUpdates } = await airAgent();
+      let wake = () => {};
+      const woken = new Promise<void>((resolve) => (wake = resolve));
+      let finish = () => {};
+      const finished = new Promise<void>((resolve) => (finish = resolve));
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          yield userEcho((await iter.next()).value);
+          yield running();
+          yield resultMessage();
+          yield idle();
+          await woken;
+          yield running();
+          yield assistantText("on my own");
+          await finished;
+          const aborted = {
+            subtype: "error_during_execution",
+            is_error: true,
+            stop_reason: null,
+            terminal_reason: "aborted_streaming",
+          };
+          yield resultMessage({ ...aborted, origin: { kind: "task-notification" } });
+          yield idle();
+          yield userEcho((await iter.next()).value);
+          yield running();
+          // A CLI that does not stamp results: no origin and no user_message_uuid(s).
+          yield resultMessage(aborted);
+          yield idle();
+        }
+        return messageGenerator();
+      });
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+      wake();
+      await waitFor(() => asyncTaskUpdates().length === 1);
+      await agent.stopAsyncTask({
+        sessionId: "test-session",
+        asyncTaskId: asyncTaskUpdates()[0].asyncTaskId,
+      });
+      finish();
+
+      await expect(
+        agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "next" }] }),
+      ).rejects.toThrow("error_during_execution");
     });
 
     it("publishes nothing to a client without async tasks", async () => {
