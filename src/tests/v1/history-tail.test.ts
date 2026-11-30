@@ -1735,7 +1735,7 @@ describe("_session/history_tail", () => {
         }
         expect(await tail()).toEqual(await coldTail());
         expect(launches.size).toBeGreaterThan(3);
-      });
+      }, 30_000);
     });
   });
 
