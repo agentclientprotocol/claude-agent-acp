@@ -2098,56 +2098,69 @@ describe("createSession options merging", () => {
       expect(typeof capturedOptions!.onElicitation).toBe("function");
     });
 
-    it("starts MCP OAuth as an ACP URL elicitation and completes it after reconnect", async () => {
-      let statusCall = 0;
-      mcpServerStatusResult = async () =>
-        statusCall++ === 0
-          ? [{ name: "linear", status: "needs-auth" }]
-          : [{ name: "linear", status: "connected" }];
-      const authenticate = vi.fn(async () => ({
-        authUrl: "https://example.com/oauth/authorize",
-        requiresUserAction: true,
-        callbackExpected: true,
-      }));
-      mcpAuthenticateImpl = authenticate;
-      const createElicitation = vi.fn(async (_request: CreateElicitationRequest) => ({
-        action: "accept" as const,
-      }));
-      const completeElicitation = vi.fn(async () => {});
-      Object.assign((agent as unknown as { client: object }).client, {
-        createElicitation,
-        completeElicitation,
-      });
+    it.each([
+      ["needs authentication", ["needs-auth"]],
+      // Claude Code still connects it when a warm `session/new` returns.
+      ["is still connecting", ["pending", "needs-auth"]],
+    ])(
+      "starts MCP OAuth as an ACP URL elicitation for a server that %s and completes it after reconnect",
+      async (_, before) => {
+        let statusCall = 0;
+        mcpServerStatusResult = async () => [
+          { name: "linear", status: before[statusCall++] ?? "connected" },
+        ];
+        const authenticate = vi.fn(async () => ({
+          authUrl: "https://example.com/oauth/authorize",
+          requiresUserAction: true,
+          callbackExpected: true,
+        }));
+        mcpAuthenticateImpl = authenticate;
+        const createElicitation = vi.fn(async (_request: CreateElicitationRequest) => ({
+          action: "accept" as const,
+        }));
+        const completeElicitation = vi.fn(async () => {});
+        Object.assign((agent as unknown as { client: object }).client, {
+          createElicitation,
+          completeElicitation,
+        });
 
-      await agent.initialize({
-        protocolVersion: 1,
-        clientCapabilities: { elicitation: { url: {} } },
-      });
-      const { sessionId } = await agent.newSession({
-        cwd: process.cwd(),
-        mcpServers: [
-          { name: "linear", type: "http", url: "https://mcp.linear.app/mcp", headers: [] },
-        ],
-      });
+        await agent.initialize({
+          protocolVersion: 1,
+          clientCapabilities: { elicitation: { url: {} } },
+        });
+        const { sessionId } = await agent.newSession({
+          cwd: process.cwd(),
+          mcpServers: [
+            { name: "linear", type: "http", url: "https://mcp.linear.app/mcp", headers: [] },
+          ],
+        });
+        // A `pending` read waits one status poll (1 s) before it reads again.
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        onTestFinished(() => {
+          vi.useRealTimers();
+        });
+        await vi.waitFor(() => expect(statusCall).toBeGreaterThan(0));
+        await vi.advanceTimersByTimeAsync(1_000);
 
-      await vi.waitFor(() => expect(completeElicitation).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(completeElicitation).toHaveBeenCalledOnce());
 
-      expect(authenticate).toHaveBeenCalledWith("linear");
-      expect(createElicitation).toHaveBeenCalledOnce();
-      const request = createElicitation.mock.calls[0]![0];
-      expect(request.mode).toBe("url");
-      if (request.mode !== "url") throw new Error("Expected a URL elicitation");
-      expect(request).toMatchObject({
-        mode: "url",
-        sessionId,
-        message: "Authenticate with MCP server linear",
-        url: "https://example.com/oauth/authorize",
-        elicitationId: expect.stringMatching(/^mcp-oauth-/),
-      });
-      expect(completeElicitation).toHaveBeenCalledWith({
-        elicitationId: request.elicitationId,
-      });
-    });
+        expect(authenticate).toHaveBeenCalledWith("linear");
+        expect(createElicitation).toHaveBeenCalledOnce();
+        const request = createElicitation.mock.calls[0]![0];
+        expect(request.mode).toBe("url");
+        if (request.mode !== "url") throw new Error("Expected a URL elicitation");
+        expect(request).toMatchObject({
+          mode: "url",
+          sessionId,
+          message: "Authenticate with MCP server linear",
+          url: "https://example.com/oauth/authorize",
+          elicitationId: expect.stringMatching(/^mcp-oauth-/),
+        });
+        expect(completeElicitation).toHaveBeenCalledWith({
+          elicitationId: request.elicitationId,
+        });
+      },
+    );
 
     it("still merges user-provided disallowedTools when AskUserQuestion is enabled", async () => {
       await agent.initialize({

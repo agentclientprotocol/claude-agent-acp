@@ -2603,16 +2603,16 @@ export class ClaudeAcpAgent {
         reconnected = outcome.reconnected;
         return outcome.markdown;
       },
-      // A reconnect starts OAuth for the ACP servers that it tried, as the
-      // session start does. A plain `/mcp` and a cancelled turn start none.
+      // A reconnect starts OAuth for each server that it tried and that needs
+      // it, also for one from Claude Code's settings or the project's
+      // `.mcp.json`: the client has no terminal to sign in from. A plain
+      // `/mcp` and a cancelled turn start none.
       afterDelivery: () => {
         const session = this.sessions[params.sessionId];
         if (!session || session.cancelled) return;
-        const acpServers = new Set(
-          (session.creationParams?.mcpServers ?? []).map((server) => server.name),
-        );
-        const servers = new Set(reconnected.filter((server) => acpServers.has(server)));
-        if (servers.size > 0) startMcpServerAuthentication(this, params.sessionId, servers);
+        if (reconnected.length > 0) {
+          startMcpServerAuthentication(this, params.sessionId, new Set(reconnected));
+        }
       },
     };
   }

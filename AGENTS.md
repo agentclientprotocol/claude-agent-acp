@@ -101,6 +101,10 @@ opening a PR.
   including fields like `origin` it echoes back and fields it omits. A double
   simpler than the real message hides bugs. If unsure, check against the real
   CLI (`npm run test:integration`).
+- For a one-off reproduction against the real CLI (a throwaway MCP server, a
+  raw ACP client driving `dist/index.js`), use `scratch/` at the repo root. Git
+  ignores it, so nothing there is committed; turn what it proves into a test in
+  `src/tests/`.
 - Cover both ACP v1 and v2 when a change affects what a client receives
   (updates, responses, replay). A change to internal logic only does not need
   its tests duplicated per version.

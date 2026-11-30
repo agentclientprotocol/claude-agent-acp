@@ -5,3 +5,4 @@ dist
 CLAUDE.local.md
 .idea/
 dist-bin
+/scratch/
