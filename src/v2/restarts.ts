@@ -70,6 +70,8 @@ export interface RestartHost {
    * and the current route. The new session is active once it resolves.
    */
   start(sessionId: string, params: SetupParams): Promise<V2Session>;
+  /** Ends the query after the new one took over. */
+  retire(previous: V2Session): Promise<void>;
   /** `previous` could not start again: the session stops. */
   lost(sessionId: string, previous: V2Session, error: unknown): Promise<void>;
   send(notification: v2.UpdateSessionNotification): void;
@@ -328,7 +330,7 @@ export class SessionRestarts {
       // as a turn that Claude Code started on its own, ends first. New
       // prompts wait for this restart meanwhile (`beforePrompt`).
       await previous.turnBoundary(true);
-      await previous.retire();
+      await this.host.retire(previous);
       // A close during the restart closes the new session next.
       if (this.closingSessions.has(sessionId)) return;
       await session.config.restoreFrom(previous.config);

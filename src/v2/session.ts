@@ -73,6 +73,7 @@ import type { PromptSuggestionForms } from "../prompt-suggestions.js";
 import { forkCursorUpdate, promptGetsCursor } from "../session-cursors.js";
 import type { ClearContextReset } from "../clear-context-coordinator.js";
 import { agentFileChangeReportMeta } from "../file-change-audit.js";
+import { isSessionHeldError } from "../session-writers.js";
 import type { AirSupport } from "./air.js";
 import { ClearContext } from "./clear-context.js";
 import { TurnFileChanges } from "./file-changes.js";
@@ -118,6 +119,8 @@ export interface SessionConnection {
   completeElicitation(params: CompleteElicitationNotification): Promise<void>;
   /** The query of `session` ended on its own: the session cannot go on. */
   ended(session: V2Session): void;
+  assertPromptWritable(session: V2Session): Promise<void>;
+  writerConflict(session: V2Session): void;
   /** A turn of the session failed for a missing login (`authRequired`). */
   signedOut(sessionId: string): void;
 }
@@ -623,6 +626,17 @@ export class V2Session implements RequestTarget {
             }
             accept();
           }
+          if (this.connection.air.sessionWriterGuard) {
+            try {
+              await this.connection.assertPromptWritable(this);
+            } catch (error) {
+              if (this.failPrompt(uuid, error) && isSessionHeldError(error)) {
+                this.connection.writerConflict(this);
+              }
+              return;
+            }
+            if (answered()) return;
+          }
           if (guarded) {
             if (!(await passGuard(guarded))) return;
             sent();
@@ -681,6 +695,10 @@ export class V2Session implements RequestTarget {
       ![...this.pending.values()].some((prompt) => restart || prompt.pushed) &&
       !(restart && this.tasks.hasLiveAgents())
     );
+  }
+
+  queryIsOpen(): boolean {
+    return !this.closed;
   }
 
   /** Whether a resume can replace roots without ending work or withdrawing an input request. */

@@ -8,6 +8,7 @@
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
+  AIR_SESSION_WRITER_GUARD_CAPABILITY,
   airCapabilityMeta,
   clientSupportsAirCapability,
   isAirClient,
@@ -29,6 +30,7 @@ export interface AirSupport {
   readonly recommendedValue: boolean;
   /** `agentFileChangeReport`: the changed files of a prompt's turn. */
   readonly fileChangeReport: boolean;
+  readonly sessionWriterGuard: boolean;
 }
 
 /** A client that is not AIR. */
@@ -36,6 +38,7 @@ export const NO_AIR: AirSupport = {
   client: false,
   recommendedValue: false,
   fileChangeReport: false,
+  sessionWriterGuard: false,
 };
 
 /** What the client declared in `initialize`. */
@@ -48,6 +51,10 @@ export function airSupport(capabilities: v2.ClientCapabilities | null | undefine
       AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
     ),
     fileChangeReport: supportsAgentFileChangeReport(capabilities),
+    sessionWriterGuard: clientSupportsAirCapability(
+      capabilities,
+      AIR_SESSION_WRITER_GUARD_CAPABILITY,
+    ),
   };
 }
 
@@ -62,5 +69,6 @@ export function airInitializeMeta(air: AirSupport): Record<string, unknown> | un
   return airCapabilityMeta(
     AGENT_FILE_CHANGE_REPORT_CAPABILITY,
     AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
+    AIR_SESSION_WRITER_GUARD_CAPABILITY,
   );
 }

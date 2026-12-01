@@ -98,6 +98,8 @@ import { PromptKeys } from "./prompt-keys.js";
 import { ReplayHolds } from "./replay-hold.js";
 import { reportHooks } from "./reports.js";
 import { savedSessionStatus } from "../session-status.js";
+import { isSessionHeldError, SessionWriters } from "../session-writers.js";
+import type { LiveWriterRecord } from "../session-index/live-registry.js";
 import { SessionRestarts, type SetupParams } from "./restarts.js";
 import { renderSessionRead } from "./session-read.js";
 import { V2Session, type SessionConnection } from "./session.js";
@@ -186,6 +188,9 @@ class V2Agent implements AgentHandle, SessionConnection {
    * until a resume starts it again.
    */
   private readonly stopped = new Map<string, string | RequestError>();
+  private readonly sessionWriters = new SessionWriters();
+  /** The old query's live record, captured before a restart starts the new query. */
+  private readonly retiringWriters = new WeakMap<V2Session, LiveWriterRecord>();
   /**
    * The query starts that run, by session id, until each settles (see
    * {@link startSession}). A resume, close or dispose of a session waits for
@@ -248,7 +253,16 @@ class V2Agent implements AgentHandle, SessionConnection {
       logger,
       active: (sessionId) => this.sessions.get(sessionId),
       start: (sessionId, params) => this.restartSession(sessionId, params),
+      retire: (previous) => {
+        const record = this.retiringWriters.get(previous);
+        if (record)
+          this.sessionWriters.rememberClosing(previous.sessionId, Promise.resolve(record));
+        return previous.retire();
+      },
       lost: async (sessionId, previous, error) => {
+        if (this.sessionWriters.enabled && this.sessions.get(sessionId) === previous) {
+          this.sessionWriters.rememberClosing(sessionId);
+        }
         await previous.retire();
         if (this.sessions.get(sessionId) === previous) {
           this.stop(
@@ -356,6 +370,7 @@ class V2Agent implements AgentHandle, SessionConnection {
   ended(session: V2Session): void {
     // The old query of a restart that replaced it already.
     if (this.sessions.get(session.sessionId) !== session) return;
+    if (this.sessionWriters.enabled) this.sessionWriters.rememberClosing(session.sessionId);
     this.stop(session.sessionId, "Claude Code stopped. Resume the session to continue.");
   }
 
@@ -386,6 +401,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       url: request.capabilities?.elicitation?.url != null,
     };
     this.air = airSupport(request.capabilities);
+    this.sessionWriters.enabled = this.air.sessionWriterGuard;
     this.promptSuggestions = {
       meta: this.air.client,
       update: clientTakesPromptSuggestions(request.capabilities?.session),
@@ -442,15 +458,30 @@ class V2Agent implements AgentHandle, SessionConnection {
    * files of the scenarios (`acp-scenarios-v2.test.ts`) hold it.
    */
   prompt(params: v2.PromptRequest, signal: AbortSignal): Promise<v2.PromptResponse> {
+    const { sessionId } = params;
     const prompt = () =>
-      this.session(params.sessionId, "prompt").prompt(params, signal, (query) =>
-        this.guard.beforePrompt(params.sessionId, query),
+      this.session(sessionId, "prompt").prompt(params, signal, (query) =>
+        this.guard.beforePrompt(sessionId, query),
       );
-    try {
-      this.session(params.sessionId, "prompt");
-      this.auth.promptStarted(params.sessionId);
-      const restart = this.restarts.beforePrompt(params.sessionId);
+    const begin = () => {
+      this.session(sessionId, "prompt");
+      this.auth.promptStarted(sessionId);
+      const restart = this.restarts.beforePrompt(sessionId);
       return restart ? restart.then(prompt) : prompt();
+    };
+    try {
+      if (
+        this.sessionWriters.enabled &&
+        !this.sessions.has(sessionId) &&
+        !this.children.has(sessionId) &&
+        !signal.aborted
+      ) {
+        return this.assertSessionWritable(sessionId).then(() => {
+          if (signal.aborted) throw RequestError.requestCancelled();
+          return begin();
+        });
+      }
+      return begin();
     } catch (error) {
       return Promise.reject(error);
     }
@@ -505,7 +536,9 @@ class V2Agent implements AgentHandle, SessionConnection {
    */
   resumeSession(params: v2.ResumeSessionRequest): Promise<v2.ResumeSessionResponse> {
     const { sessionId } = params;
-    const run = this.sessionReads.transition(sessionId, "open", () => this.resume(params));
+    const run = this.sessionReads.transition(sessionId, "open", () =>
+      this.sessionWriters.setup(sessionId, () => this.resume(params)),
+    );
     let runs = this.resuming.get(sessionId);
     if (!runs) this.resuming.set(sessionId, (runs = new Set()));
     runs.add(run);
@@ -568,6 +601,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     // A concurrent resume of this session started its query: this one then
     // attaches to the session that it started.
     await this.startSettled(sessionId);
+    if (this.sessionWriters.enabled) await this.assertSessionWritable(sessionId);
     let session = this.sessions.get(sessionId);
     let replayed: Promise<SessionMessage[]> | undefined;
     if (session) {
@@ -600,6 +634,7 @@ class V2Agent implements AgentHandle, SessionConnection {
           !session ||
           !sameDirectories(request.additionalDirectories ?? [], session.additionalDirectories)
         ) {
+          if (this.sessionWriters.enabled) await this.assertSessionWritable(sessionId);
           throw RequestError.internalError(
             { sessionId },
             "The session could not activate the workspace roots. Try resuming it again.",
@@ -823,6 +858,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.promptKeys.delete(sessionId);
     const session = this.sessions.get(sessionId);
     if (session) {
+      if (this.sessionWriters.enabled) this.sessionWriters.rememberClosing(sessionId);
       await session.close();
       if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
       this.translator.forget(sessionId);
@@ -911,6 +947,32 @@ class V2Agent implements AgentHandle, SessionConnection {
       : RequestError.sessionNotFound(sessionId);
   }
 
+  private assertSessionWritable(sessionId: string): Promise<LiveWriterRecord | undefined> {
+    return this.sessionWriters.assertWritable(
+      sessionId,
+      () => this.sessions.get(sessionId)?.queryIsOpen() === true,
+    );
+  }
+
+  async assertPromptWritable(session: V2Session): Promise<void> {
+    await this.assertSessionWritable(session.sessionId);
+  }
+
+  writerConflict(session: V2Session): void {
+    const { sessionId } = session;
+    if (this.sessions.get(sessionId) !== session || !session.atTurnBoundary(false)) return;
+    this.sessionWriters.rememberClosing(sessionId);
+    this.stop(
+      sessionId,
+      "Claude Code stopped because another process opened the session. Resume the session to continue.",
+    );
+    void session
+      .close()
+      .catch((error: unknown) =>
+        this.logger.error(`Session ${sessionId}: could not close the query`, error),
+      );
+  }
+
   async cancel(sessionId: string): Promise<void> {
     this.restarts.cancelled(sessionId);
     const session = this.sessions.get(sessionId);
@@ -969,6 +1031,16 @@ class V2Agent implements AgentHandle, SessionConnection {
    * starts afresh under the same id.
    */
   private async restartSession(sessionId: string, params: SetupParams): Promise<V2Session> {
+    if (this.sessionWriters.enabled) {
+      const previous = this.sessions.get(sessionId);
+      try {
+        const record = await this.assertSessionWritable(sessionId);
+        if (record && previous) this.retiringWriters.set(previous, record);
+      } catch (error) {
+        if (previous && isSessionHeldError(error)) this.writerConflict(previous);
+        throw error;
+      }
+    }
     try {
       return await this.startSession(sessionId, params, sessionId);
     } catch (error) {
