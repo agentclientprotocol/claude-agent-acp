@@ -9,7 +9,7 @@ import {
   type ClientCapabilities,
   type InitializeRequest,
 } from "@agentclientprotocol/sdk/unstable";
-import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
+import type { HookCallbackMatcher, Settings } from "@anthropic-ai/claude-agent-sdk";
 import { mkdir, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import path from "node:path";
@@ -49,6 +49,48 @@ export function makeMockQuery(overrides: Record<string, unknown> = {}) {
     interrupt: async () => undefined,
     [Symbol.asyncIterator]: async function* () {},
     ...overrides,
+  };
+}
+
+/**
+ * Claude Code's answer to `get_settings`, with the members and `applied`
+ * fields that 2.1.333 sends: the merged `effective` settings, a `sources`
+ * entry for each tier that holds settings, and what the session runs.
+ * `user` is the user settings tier, `policy` the managed one, which wins in
+ * `effective`, and `model` the resolved id of the model that the session
+ * runs (`claude-sonnet-5-5` for a `claude-sonnet-5-5[1m]` pin).
+ */
+export function cliSettingsReport(
+  report: { user?: Settings; policy?: Settings; model?: string } = {},
+) {
+  const tiers = [
+    { source: "userSettings", settings: report.user },
+    { source: "policySettings", settings: report.policy },
+  ];
+  return {
+    effective: {
+      ...report.user,
+      ...report.policy,
+      ...((report.user?.permissions || report.policy?.permissions) && {
+        permissions: { ...report.user?.permissions, ...report.policy?.permissions },
+      }),
+    },
+    sources: tiers.filter((tier) => tier.settings && Object.keys(tier.settings).length > 0),
+    served_settings_state: "ineligible",
+    applied: {
+      model: report.model ?? "claude-opus-5-5",
+      effort: "medium",
+      advisor: null,
+      ultracode: false,
+      ultracodeRequested: false,
+      ultracodeAvailable: true,
+      ultrathinkAvailable: false,
+      outsideFileToolReadsBlocked: false,
+      outsideFileToolWritesBlocked: false,
+      outsideBlocksCountLaunchFoldersOnly: false,
+      launchEnvLeftOwnFilesInPlace: true,
+      apiProvider: "firstParty",
+    },
   };
 }
 

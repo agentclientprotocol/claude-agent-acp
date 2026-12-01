@@ -404,6 +404,7 @@ import {
   MODE_CONFIG_ID,
   resolveInitialPermissionMode,
   SessionModeManager,
+  startModeUnderPolicy,
 } from "../session-mode.js";
 import {
   aliasResumedModelRow,
@@ -450,6 +451,7 @@ import {
   ultracodeWorkflowsEnabled,
   type UltracodeOptionState,
 } from "../session-ultracode.js";
+import { followQueryPolicy } from "../query-settings.js";
 import {
   buildConfigOptions,
   clientSupportsBooleanConfigOptions,
@@ -10704,12 +10706,13 @@ export class ClaudeAcpAgent {
 
     const allowAuto = !autoModeDisabled(settingsManager.getSettings());
 
+    const spawnSettings = settingsManager.getSettings();
     const { mode: initialPermissionMode, builtInDefault: builtInPermissionMode } =
       resolveInitialPermissionMode(
         {
           explicit: creationOpts.permissionMode,
           resumed: resumedPermissionMode,
-          defaultMode: settingsManager.getSettings().permissions?.defaultMode,
+          defaultMode: spawnSettings.permissions?.defaultMode,
         },
         this.logger,
         { allowBypass, allowAuto },
@@ -11130,6 +11133,24 @@ export class ClaudeAcpAgent {
       if (route) await applyProviderRoute(q, route);
       timing.phase("sdk-initialize");
 
+      // From here on the settings include the policy the CLI applies, which
+      // the host resolver can miss (see `followCliPolicy`). The SDK's bypass
+      // flag stays as it was decided before the CLI started. The mode is
+      // decided again: `sessionModes.initialize` sets it on the query below.
+      const cliSettings = await followQueryPolicy(q, settingsManager, this.logger);
+      const startMode = startModeUnderPolicy(
+        {
+          allowBypass,
+          allowAuto,
+          mode: initialPermissionMode,
+          builtInDefault: builtInPermissionMode,
+        },
+        { explicit: creationOpts.permissionMode, resumed: resumedPermissionMode },
+        { atStart: spawnSettings, withPolicy: settingsManager.getSettings() },
+        this.logger,
+      );
+      timing.phase("cli-settings");
+
       // Publish the identity BEFORE the guard can refuse this session. A
       // refusal is exactly when the client most needs to know which account it
       // was refused for.
@@ -11204,6 +11225,7 @@ export class ClaudeAcpAgent {
         sessionId,
         resumedModel,
         resolvedProvider?.listedModels !== undefined,
+        cliSettings,
       );
       timing.phase("models");
 
@@ -11217,12 +11239,13 @@ export class ClaudeAcpAgent {
       );
       const { modes, autoModeFallbackWarningPending } = await this.sessionModes.initialize({
         query: q,
-        requestedMode: initialPermissionMode,
-        builtInDefault: builtInPermissionMode,
+        requestedMode: startMode.mode,
+        builtInDefault: startMode.builtInDefault,
+        startedIn: initialPermissionMode,
         currentModelInfo,
         currentModelId: models.currentModelId,
-        allowBypass,
-        allowAuto,
+        allowBypass: startMode.allowBypass,
+        allowAuto: startMode.allowAuto,
       });
       timing.phase("modes");
 

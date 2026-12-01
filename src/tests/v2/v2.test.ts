@@ -9,7 +9,7 @@
  * `session_state_changed`.
  */
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -31,6 +31,7 @@ import type { AgentHandle } from "../../v2/agent.js";
 import { v2ElicitationRequest } from "../../v2/elicitation.js";
 import { StoppedWork } from "../../v2/stopped-work.js";
 import {
+  cliSettingsReport,
   transcriptAssistant,
   transcriptCompactBoundary,
   transcriptCompactSummary,
@@ -90,6 +91,8 @@ const sdk = vi.hoisted(() => ({
   enableRemoteControl: undefined as ((...args: unknown[]) => Promise<unknown>) | undefined,
   /** Whether Claude Code asks at `initialize` for Remote Control to start with the query. */
   remoteControlAtStartup: false,
+  /** Claude Code's answer to `get_settings`, with a policy that this process has not loaded. */
+  settingsReport: undefined as ReturnType<typeof cliSettingsReport> | undefined,
   /** When set, `reconnectMcpServer` waits for it. */
   reconnectGate: undefined as Promise<void> | undefined,
 }));
@@ -177,6 +180,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         cancelAsyncMessage: fake.cancelAsyncMessage,
         setPermissionMode: fake.setPermissionMode,
         setModel: fake.setModel,
+        ...(sdk.settingsReport ? { getSettings: async () => sdk.settingsReport } : {}),
         stopTask: fake.stopTask,
         close: fake.close,
         applyFlagSettings: fake.applyFlagSettings,
@@ -260,6 +264,7 @@ beforeEach(async () => {
   sdk.startGate = undefined;
   sdk.enableRemoteControl = undefined;
   sdk.remoteControlAtStartup = false;
+  sdk.settingsReport = undefined;
   sdk.reconnectGate = undefined;
   vi.mocked(forkSession).mockClear();
 });
@@ -628,6 +633,110 @@ describe("ACP v2 core", () => {
     expect((response.authMethods ?? []).map((method) => method.methodId)).toContain(
       "console-login",
     );
+  });
+
+  describe("under a policy that only Claude Code reports", () => {
+    /** The user settings, which this process resolves, and Claude Code's report of them under `policy`. */
+    const settingsUnderPolicy = async (user: Settings, policy: Settings, model?: string) => {
+      const configDir = path.join(tempDir, "claude");
+      await mkdir(configDir, { recursive: true });
+      await writeFile(path.join(configDir, "settings.json"), JSON.stringify(user));
+      sdk.settingsReport = cliSettingsReport({ user, policy, model });
+    };
+    const option = (response: v2.NewSessionResponse, id: string) =>
+      response.configOptions?.find((entry) => entry.configId === id) as {
+        currentValue: string;
+        options: Array<{ value: string }>;
+      };
+
+    it("reports the policy's model instead of the user's", async () => {
+      sdk.models = [
+        {
+          value: "default",
+          resolvedModel: "claude-opus-5-5",
+          displayName: "Default",
+          description: "Opus 5.5",
+        },
+        {
+          value: "sonnet",
+          resolvedModel: "claude-sonnet-5-5",
+          displayName: "Sonnet 5.5",
+          description: "",
+        },
+        {
+          value: "fable",
+          resolvedModel: "claude-fable-5-2",
+          displayName: "Fable 5.2",
+          description: "",
+        },
+      ];
+      await settingsUnderPolicy(
+        { model: "fable" },
+        { model: "claude-sonnet-5-5[1m]" },
+        "claude-sonnet-5-5",
+      );
+      await v2Client().connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        expect(option(response, "model").currentValue).toBe("sonnet");
+        expect(claude.setModel).not.toHaveBeenCalled();
+      });
+    });
+
+    it("reports the policy's effort instead of the user's", async () => {
+      sdk.models = [
+        {
+          value: "default",
+          displayName: "Default",
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high"],
+        },
+      ];
+      await settingsUnderPolicy({ effortLevel: "high" }, { effortLevel: "low" });
+      await v2Client().connect(async (agent) => {
+        const { response } = await openSession(agent);
+        expect(option(response, "effort").currentValue).toBe("low");
+      });
+    });
+
+    it.each([
+      {
+        policy: { permissions: { disableBypassPermissionsMode: "disable" as const } },
+        mode: "auto",
+        sets: [],
+        withholds: "bypassPermissions",
+      },
+      {
+        policy: { permissions: { disableAutoMode: "disable" as const } },
+        mode: "default",
+        sets: [["default"]],
+        withholds: "auto",
+      },
+      {
+        policy: { permissions: { defaultMode: "plan" as const } },
+        mode: "plan",
+        sets: [["plan"]],
+        withholds: undefined,
+      },
+    ])("starts in $mode under $policy.permissions", async ({ policy, mode, sets, withholds }) => {
+      sdk.models = [
+        { value: "default", displayName: "Default", description: "", supportsAutoMode: true },
+      ];
+      const offered = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
+      await settingsUnderPolicy({}, policy);
+      await v2Client().connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        // This process resolved no policy: the query starts in the built-in default.
+        expect(claude.options.permissionMode).toBe("auto");
+        expect(claude.setPermissionMode.mock.calls).toEqual(sets);
+        expect(option(response, "mode").currentValue).toBe(mode);
+        expect(
+          option(response, "mode")
+            .options.map((entry) => entry.value)
+            .sort(),
+        ).toEqual(offered.filter((entry) => entry !== withholds).sort());
+      });
+    });
   });
 
   it.each(["environment", "caller object", "caller file"])(

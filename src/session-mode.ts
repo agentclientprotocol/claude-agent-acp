@@ -11,9 +11,10 @@ import type {
   PermissionMode,
   PermissionResult,
   Query,
+  Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { AIR_KIND_KEY, airOnlyMeta } from "./air-extension.js";
-import { resolvePermissionMode } from "./permissions/modes.js";
+import { autoModeDisabled, resolvePermissionMode } from "./permissions/modes.js";
 import {
   noticeOrTranscriptUpdate,
   noticeTranscriptText,
@@ -79,9 +80,17 @@ type InitializeSessionModeParams = ModeAvailability & {
   requestedMode: PermissionMode;
   /** The mode is the built-in default: no request, transcript or setting chose it. */
   builtInDefault?: boolean;
+  /**
+   * The mode the query was started in, when `requestedMode` was decided after
+   * that (see {@link startModeUnderPolicy}). Without it, `requestedMode`.
+   */
+  startedIn?: PermissionMode;
   currentModelInfo?: ModelInfo;
   currentModelId: string;
 };
+
+/** The modes a session offers and the mode it starts in. */
+export type StartMode = ModeAvailability & { mode: PermissionMode; builtInDefault: boolean };
 
 /**
  * The permission mode a new Claude query starts in.
@@ -137,6 +146,45 @@ export function resolveInitialPermissionMode(
   return { mode: configuredMode, builtInDefault: false };
 }
 
+/**
+ * The start mode of a query that already runs in `started.mode`, decided
+ * again under settings that include the policy Claude Code reported after it
+ * started (see `SettingsManager.followCliPolicy`). That policy can turn off
+ * a mode that the query was started with, or name another
+ * `permissions.defaultMode`. A mode that was off at the start stays off: the
+ * SDK's bypass flag was set then. `started` itself when the policy changes
+ * none of these. `SessionModeManager.initialize` sets another mode on the
+ * query (`startedIn`).
+ */
+export function startModeUnderPolicy(
+  started: StartMode,
+  sources: { explicit?: PermissionMode; resumed?: string },
+  settings: { atStart: Settings; withPolicy: Settings },
+  logger: { error: (...args: unknown[]) => void },
+): StartMode {
+  const { atStart, withPolicy } = settings;
+  const availability: ModeAvailability = {
+    allowBypass:
+      started.allowBypass && withPolicy.permissions?.disableBypassPermissionsMode !== "disable",
+    allowAuto: started.allowAuto && !autoModeDisabled(withPolicy),
+  };
+  if (
+    availability.allowBypass === started.allowBypass &&
+    availability.allowAuto === started.allowAuto &&
+    withPolicy.permissions?.defaultMode === atStart.permissions?.defaultMode
+  ) {
+    return started;
+  }
+  return {
+    ...availability,
+    ...resolveInitialPermissionMode(
+      { ...sources, defaultMode: withPolicy.permissions?.defaultMode },
+      logger,
+      availability,
+    ),
+  };
+}
+
 /** Owns session-mode policy and the ACP/SDK synchronization it requires. */
 export class SessionModeManager<S extends SessionMode> {
   constructor(private readonly options: SessionModeManagerOptions<S>) {}
@@ -145,6 +193,7 @@ export class SessionModeManager<S extends SessionMode> {
     query,
     requestedMode,
     builtInDefault = false,
+    startedIn = requestedMode,
     currentModelInfo,
     currentModelId,
     allowBypass,
@@ -169,33 +218,27 @@ export class SessionModeManager<S extends SessionMode> {
         `permissions.defaultMode "${effectiveMode}" is not available in ` +
           `this session; falling back to "default".`,
       );
-      effectiveMode = await this.trySyncMode(
-        query,
-        availableModes,
-        "default",
-        "Failed to sync clamped permissionMode to SDK:",
-      );
+      effectiveMode = "default";
     } else if (autoUnsupported && builtInDefault) {
       // Like Claude Code: a built-in Auto default the model can't serve starts
       // in Manual, without a warning. Nobody chose Auto, so don't escalate to
       // acceptEdits.
-      effectiveMode = await this.trySyncMode(
-        query,
-        availableModes,
-        "default",
-        "Failed to sync clamped permissionMode to SDK:",
-      );
+      effectiveMode = "default";
     } else if (autoUnsupported) {
       this.options.logError(
         `permissions.defaultMode "auto" is not available for model ` +
           `"${currentModelId}"; falling back to "${AUTO_MODE_FALLBACK}".`,
       );
       autoModeFallbackWarningPending = true;
+      effectiveMode = AUTO_MODE_FALLBACK;
+    }
+    // The query runs in `startedIn`: another mode is set on it.
+    if (effectiveMode !== startedIn) {
       effectiveMode = await this.trySyncMode(
         query,
         availableModes,
-        AUTO_MODE_FALLBACK,
-        "Failed to sync clamped permissionMode to SDK:",
+        effectiveMode,
+        "Failed to sync permissionMode to SDK:",
       );
     }
 

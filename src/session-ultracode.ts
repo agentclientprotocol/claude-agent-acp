@@ -5,6 +5,7 @@ import type {
 } from "@agentclientprotocol/sdk/unstable";
 import type { ModelInfo, Query, SDKSettingsParseError } from "@anthropic-ai/claude-agent-sdk";
 import { ULTRACODE_CONFIG_ID } from "./session-config-ids.js";
+import { readQuerySettings } from "./query-settings.js";
 
 export { ULTRACODE_CONFIG_ID } from "./session-config-ids.js";
 
@@ -24,16 +25,6 @@ export type UltracodeSettingsReport = {
   requested?: boolean;
 };
 
-/** The CLI's `get_settings` control response, as far as the adapter reads it. */
-type GetSettingsResponse = {
-  applied?: { ultracodeAvailable?: unknown; ultracodeRequested?: unknown };
-  errors?: SDKSettingsParseError[];
-};
-
-// `Query.getSettings()` exists at runtime (sdk.mjs) but is missing from the
-// SDK's type declarations as of 0.3.319.
-type GetSettingsQuery = Query & { getSettings?: () => Promise<GetSettingsResponse | undefined> };
-
 /** What the CLI's `get_settings` control response says about the session. */
 export type SettingsReport = {
   /** Undefined when the SDK has no `getSettings` or the request fails; callers
@@ -45,37 +36,24 @@ export type SettingsReport = {
   settingsErrors: SDKSettingsParseError[];
 };
 
-const NO_REPORT: SettingsReport = { ultracode: undefined, settingsErrors: [] };
-
 /** Ask the CLI whether ultracode is available and requested for the session,
- *  and which settings files it skipped. */
+ *  and which settings files it skipped. Its own request, after the session's
+ *  model is settled: `applied.ultracodeAvailable` is for the model that the
+ *  CLI runs at the request, and `getAvailableModels` can have set another one
+ *  since the start's first `get_settings` answer (`followQueryPolicy`). */
 export async function readSettingsReport(query: Query): Promise<SettingsReport> {
-  const getSettings = (query as GetSettingsQuery).getSettings;
-  if (typeof getSettings !== "function") return NO_REPORT;
-  let response: GetSettingsResponse | undefined;
-  try {
-    response = await getSettings.call(query);
-  } catch {
-    return NO_REPORT;
-  }
+  const settings = await readQuerySettings(query);
+  if (!settings) return { ultracode: undefined, settingsErrors: [] };
+  const applied = settings.applied;
   return {
-    ultracode: { available: parseAvailable(response), requested: parseRequested(response) },
-    settingsErrors: parseSettingsErrors(response),
+    ultracode: {
+      available:
+        typeof applied?.ultracodeAvailable === "boolean" ? applied.ultracodeAvailable : undefined,
+      requested:
+        typeof applied?.ultracodeRequested === "boolean" ? applied.ultracodeRequested : undefined,
+    },
+    settingsErrors: settings.errors ?? [],
   };
-}
-
-function parseAvailable(response: GetSettingsResponse | undefined): boolean | undefined {
-  const value = response?.applied?.ultracodeAvailable;
-  return typeof value === "boolean" ? value : undefined;
-}
-
-function parseRequested(response: GetSettingsResponse | undefined): boolean | undefined {
-  const value = response?.applied?.ultracodeRequested;
-  return typeof value === "boolean" ? value : undefined;
-}
-
-function parseSettingsErrors(response: GetSettingsResponse | undefined): SDKSettingsParseError[] {
-  return response?.errors ?? [];
 }
 
 /** The CLI supports ultracode on exactly the models that support `xhigh`
