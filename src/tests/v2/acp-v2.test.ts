@@ -41,6 +41,8 @@ import {
   v2ConfigOptions,
 } from "../../v2/session-requests.js";
 import { encodeProjectPath } from "../../session-index/project-dirs.js";
+import { writeCustomTitleSidecar } from "../../session-index/service.js";
+import { customTitleSidecarPath } from "../../session-index/transcript-scan.js";
 import {
   claudeCodeMcpRequest,
   runMcpToolHooks,
@@ -1085,7 +1087,6 @@ describe("ACP v2 sessions", () => {
         "@anthropic-ai/claude-agent-sdk",
       );
       vi.mocked(getSessionMessages).mockImplementation(actual.getSessionMessages);
-      vi.mocked(getSessionInfo).mockImplementation(actual.getSessionInfo);
     });
 
     afterEach(() => {
@@ -1261,25 +1262,19 @@ describe("ACP v2 sessions", () => {
     it("delivers the current title after replay without changing the saved cursor", async () => {
       const sessionId = randomUUID();
       const project = path.join(tempDir, "claude", "projects", "-project");
-      const prompt = transcriptRecord(sessionId, randomUUID(), null, {
-        role: "user",
-        content: "Build it",
-      });
-      const store = (title?: string) =>
-        writeTranscript(
-          project,
-          sessionId,
-          title ? [prompt, { type: "custom-title", customTitle: title }] : [prompt],
-        );
-      await store("Original");
+      const transcript = path.join(project, `${sessionId}.jsonl`);
+      await writeTranscript(project, sessionId, [
+        transcriptRecord(sessionId, randomUUID(), null, { role: "user", content: "Build it" }),
+      ]);
+      await writeCustomTitleSidecar(transcript, "Original");
       const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
         "@anthropic-ai/claude-agent-sdk",
       );
-      vi.mocked(getSessionInfo).mockImplementationOnce(async (...args) => {
-        const info = await actual.getSessionInfo(...args);
+      vi.mocked(getSessionMessages).mockImplementationOnce(async (...args) => {
+        const messages = await actual.getSessionMessages(...args);
         // Rename between the first render and its confirmation.
-        await store("Renamed");
-        return info;
+        await writeCustomTitleSidecar(transcript, "Renamed");
+        return messages;
       });
 
       const client = v2Client();
@@ -1295,7 +1290,7 @@ describe("ACP v2 sessions", () => {
         expect(client.sessionUpdates.slice(-2)).toEqual(titleUpdates("Original"));
         saved = { type: "cursor", cursorId: cursorId! };
         for (const title of ["Renamed", "Renamed", null]) {
-          if (title === null) await store();
+          if (title === null) await rm(customTitleSidecarPath(transcript));
           client.sessionUpdates.length = 0;
           expect(await read(agent, sessionId, saved)).toEqual({ cursorId });
           expect(client.sessionUpdates).toEqual(titleUpdates(title));

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
 import {
   transcriptAssistant,
   transcriptCompactBoundary,
@@ -14,6 +14,8 @@ import {
   findTranscript,
   readHistoryAcrossCompactions,
   readResumedTail,
+  readTranscriptEntries,
+  readTranscriptEntriesOf,
   resumedModelFromTranscript,
 } from "../resumed-session.js";
 
@@ -60,6 +62,29 @@ describe("resumedModelFromTranscript", () => {
 
   it("returns undefined when the transcript has no real assistant model", () => {
     expect(resumedModelFromTranscript([assistant("<synthetic>")])).toBeUndefined();
+  });
+});
+
+describe("readTranscriptEntriesOf", () => {
+  it("defers records appended after the captured size", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-history-"));
+    try {
+      const file = path.join(directory, "session.jsonl");
+      const first = { type: "user", uuid: "first" };
+      const later = { type: "assistant", uuid: "later" };
+      await writeFile(file, JSON.stringify(first) + "\n");
+      const handle = await open(file, "r");
+      try {
+        const { size } = await handle.stat();
+        await appendFile(file, JSON.stringify(later) + "\n");
+        expect(await readTranscriptEntriesOf(file, handle, size)).toEqual([first]);
+      } finally {
+        await handle.close();
+      }
+      expect(await readTranscriptEntries(file)).toEqual([first, later]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });
 

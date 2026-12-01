@@ -1,6 +1,7 @@
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import { getSessionInfo, getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
+import { getSessionMessages, type SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
 import { createHash } from "node:crypto";
+import { open } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import packageJson from "../package.json" with { type: "json" };
@@ -8,9 +9,14 @@ import { claudeConfigDir, isSessionId } from "./paths.js";
 import {
   findTranscript,
   readHistoryAcrossCompactions,
-  readTranscriptEntries,
+  readTranscriptEntriesOf,
 } from "./resumed-session.js";
 import { LastReportedEntity } from "./session-cursors.js";
+import {
+  readHeadTailOf,
+  readTranscriptTitles,
+  type HeadTail,
+} from "./session-index/transcript-scan.js";
 import { sanitizeTitle } from "./session-titles.js";
 import { cutAtRewindPoint } from "./session-rewind.js";
 
@@ -55,7 +61,20 @@ export async function readSessionTranscript(sessionId: string, cwd?: string) {
   }
   const transcript = await findTranscript(sessionId, { strict: true });
   if (!transcript) throw RequestError.sessionNotFound(sessionId);
-  const records = await readTranscriptEntries(transcript);
+  const handle = await open(transcript, "r");
+  let headTail: HeadTail;
+  let records: SessionStoreEntry[];
+  try {
+    const { size } = await handle.stat();
+    headTail = await readHeadTailOf(handle, size);
+    records = await readTranscriptEntriesOf(transcript, handle, size);
+  } finally {
+    await handle.close();
+  }
+  const title =
+    records[0]?.isSidechain === true
+      ? undefined
+      : (await readTranscriptTitles(transcript, headTail, { strict: true })).customTitle;
   const dir = cwd ?? records.find((r) => typeof r.cwd === "string" && path.isAbsolute(r.cwd))?.cwd;
   const effectiveCwd = typeof dir === "string" ? dir : process.cwd();
   const options = {
@@ -63,7 +82,6 @@ export async function readSessionTranscript(sessionId: string, cwd?: string) {
     sessionStore: { append: async () => {}, load: async () => records },
   };
   const chain = await getSessionMessages(sessionId, options);
-  const title = (await getSessionInfo(sessionId, options))?.customTitle;
   const retained = await cutAtRewindPoint(sessionId, chain, undefined, { transcript });
   const messages = await readHistoryAcrossCompactions(
     sessionId,

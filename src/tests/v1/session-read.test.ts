@@ -13,6 +13,7 @@ import {
 } from "../../air-extension.js";
 import type { AcpClient } from "../../acp-client.js";
 import { AuthStatusReporter } from "../../auth-status-reporter.js";
+import { writeCustomTitleSidecar } from "../../session-index/service.js";
 import { writeRewindPoint } from "../../session-rewind.js";
 import { ClaudeAcpAgent, v1AgentApp } from "../../v1/acp-agent.js";
 import {
@@ -208,9 +209,10 @@ describe("_session/read on v1", () => {
     }
   });
 
-  it("invalidates a saved cursor after a title in the replay changes", async () => {
-    const storeTitle = (customTitle: string) =>
-      store([...history, { type: "custom-title", customTitle }]);
+  it("invalidates a saved cursor after a sidecar title in the replay changes", async () => {
+    await store(history);
+    const transcript = path.join(project, `${sessionId}.jsonl`);
+    const storeTitle = (customTitle: string) => writeCustomTitleSidecar(transcript, customTitle);
     await storeTitle("Original");
     const { agent, updates } = captureUpdates();
     try {

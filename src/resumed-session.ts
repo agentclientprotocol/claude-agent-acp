@@ -5,7 +5,7 @@ import {
   type SessionStore,
   type SessionStoreEntry,
 } from "@anthropic-ai/claude-agent-sdk";
-import { access, open, readdir } from "node:fs/promises";
+import { access, open, readdir, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { isCompactSummaryMessage } from "./context-compaction.js";
 import { projectsRoot } from "./paths.js";
@@ -248,8 +248,21 @@ export async function findTranscript(
 export async function readTranscriptEntries(file: string): Promise<SessionStoreEntry[]> {
   const handle = await open(file, "r");
   try {
+    return await readTranscriptEntriesOf(file, handle, (await handle.stat()).size);
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function readTranscriptEntriesOf(
+  file: string,
+  handle: FileHandle,
+  size: number,
+): Promise<SessionStoreEntry[]> {
+  if (size === 0) return [];
+  try {
     const records: SessionStoreEntry[] = [];
-    for await (const line of handle.readLines()) {
+    for await (const line of handle.readLines({ start: 0, end: size - 1 })) {
       try {
         const record = JSON.parse(line);
         if (record && typeof record.type === "string") records.push(record);
@@ -260,8 +273,6 @@ export async function readTranscriptEntries(file: string): Promise<SessionStoreE
     return records;
   } catch (error) {
     throw Object.assign(new Error(`Could not read ${file}`, { cause: error }), { path: file });
-  } finally {
-    await handle.close();
   }
 }
 
