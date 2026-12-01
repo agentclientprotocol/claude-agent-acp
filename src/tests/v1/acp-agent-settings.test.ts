@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import type { ClaudeAcpAgent as ClaudeAcpAgentType } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
-import { makeMockQuery } from "../helpers.js";
+import { cliSettingsReport, makeMockQuery } from "../helpers.js";
 
 const { querySpy } = vi.hoisted(() => ({
   querySpy: vi.fn(),
@@ -691,10 +691,12 @@ describe("ClaudeAcpAgent settings", () => {
             },
           ],
         }),
-        getSettings: async () => ({
-          effective: { model: "claude-sonnet-5-5[1m]" },
-          applied: { model: "claude-sonnet-5-5" },
-        }),
+        getSettings: async () =>
+          cliSettingsReport({
+            user: { model: "fable" },
+            policy: { model: "claude-sonnet-5-5[1m]" },
+            model: "claude-sonnet-5-5",
+          }),
         setModel,
       }),
     );
@@ -727,18 +729,14 @@ describe("ClaudeAcpAgent settings", () => {
             },
           ],
         }),
-        getSettings: async () => ({
-          sources: [
-            { source: "userSettings", settings: { effortLevel: "high" } },
-            {
-              source: "policySettings",
-              settings: {
-                effortLevel: "low",
-                permissions: { disableBypassPermissionsMode: "disable" },
-              },
+        getSettings: async () =>
+          cliSettingsReport({
+            user: { effortLevel: "high" },
+            policy: {
+              effortLevel: "low",
+              permissions: { disableBypassPermissionsMode: "disable" },
             },
-          ],
-        }),
+          }),
         applyFlagSettings,
       }),
     );
@@ -756,6 +754,51 @@ describe("ClaudeAcpAgent settings", () => {
       "bypassPermissions",
     );
   });
+
+  it.each([
+    {
+      policy: { permissions: { disableAutoMode: "disable" as const } },
+      mode: "default",
+      offersAuto: false,
+    },
+    {
+      policy: { permissions: { defaultMode: "plan" as const } },
+      mode: "plan",
+      offersAuto: true,
+    },
+  ])(
+    "starts in $mode under the CLI's managed $policy.permissions",
+    async ({ policy, mode, offersAuto }) => {
+      const setPermissionMode = vi.fn(async (requested: string) => ({ mode: requested }));
+      let spawnedIn: string | undefined;
+      querySpy.mockImplementation(({ options }: any) => {
+        spawnedIn = options.permissionMode;
+        return makeMockQuery({
+          initializationResult: async () => ({
+            models: [
+              { value: "default", displayName: "Default", description: "", supportsAutoMode: true },
+            ],
+          }),
+          getSettings: async () => cliSettingsReport({ policy }),
+          setPermissionMode,
+        });
+      });
+      const logger = { log: vi.fn(), error: vi.fn() };
+      const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
+      const agent = new ClaudeAcpAgent(createMockClient(), logger);
+      const response = await (agent as any).createSession({ cwd: tempDir, mcpServers: [] });
+
+      // This process resolved no policy: the query starts in the built-in default.
+      expect(spawnedIn).toBe("auto");
+      expect(setPermissionMode.mock.calls).toEqual([[mode]]);
+      expect(response.modes.currentModeId).toBe(mode);
+      expect(response.modes.availableModes.some((entry: any) => entry.id === "auto")).toBe(
+        offersAuto,
+      );
+      // No setting names `auto`.
+      expect(logger.error).not.toHaveBeenCalled();
+    },
+  );
 
   it("ignores model from settings when it is not a string", async () => {
     await fs.promises.writeFile(

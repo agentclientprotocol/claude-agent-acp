@@ -45,6 +45,7 @@ import { writeCustomTitleSidecar } from "../../session-index/service.js";
 import { customTitleSidecarPath } from "../../session-index/transcript-scan.js";
 import {
   claudeCodeMcpRequest,
+  cliSettingsReport,
   runMcpToolHooks,
   setModelRefusal,
   startupFailure,
@@ -378,6 +379,7 @@ function v2Client({
   return {
     app,
     authUpdate,
+    authUpdates,
     acpAuthUpdates,
     sessionUpdates,
     updates,
@@ -12769,6 +12771,27 @@ describe("ACP v2 auth", () => {
     // The same payload as the notification, and the unchanged read of
     // `auth/status` sent no second one.
     expect(acpAuthUpdates).toEqual([status]);
+  });
+
+  it("reports the identity of a helper that only Claude Code's policy names", async () => {
+    const user = { apiKeyHelper: "ordinary-helper" };
+    await mkdir(path.join(tempDir, "claude"), { recursive: true });
+    await writeFile(path.join(tempDir, "claude", "settings.json"), JSON.stringify(user));
+    sdk.initializationResult = async () => ({
+      ...(await sdkDefaults.initializationResult()),
+      account: { apiProvider: "firstParty", apiKeySource: "apiKeyHelper" },
+    });
+    sdk.getSettings = async () =>
+      cliSettingsReport({ user, policy: { apiKeyHelper: "central proxy start" } });
+    const { app, authUpdates } = v2Client();
+    const kinds = () => authUpdates.map((update) => update.authStatus.kind);
+    await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await agent.request(v2.methods.agent.session.new, { cwd });
+      await vi.waitFor(() => expect(kinds()).toContain("gateway"));
+    });
+    // Never the identity of the user's own helper, which the session does not run.
+    expect(kinds()).not.toContain("api_key");
   });
 
   it.each(["max_5x", undefined, "future_tier"])(

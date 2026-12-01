@@ -57,6 +57,7 @@ import {
 } from "../../usage-markdown.js";
 import { Pushable } from "../../utils.js";
 import {
+  cliSettingsReport,
   heldRequest,
   initializeClient,
   makeMockQuery,
@@ -974,6 +975,32 @@ describe("Central auth settings integration", () => {
     expect(notification).toHaveBeenLastCalledWith("_auth/status_update", {
       authStatus: { kind: "api_key", label: "Anthropic API key", detail: "API key helper" },
     });
+  });
+
+  it("reports the identity of a helper that only the CLI's policy names", async () => {
+    await writeFile(
+      path.join(process.env.CLAUDE_CONFIG_DIR!, "settings.json"),
+      JSON.stringify({ apiKeyHelper: "ordinary-helper" }),
+    );
+    querySpy.mockImplementation(
+      () =>
+        makeMockQuery({
+          initializationResult: async () => ({
+            models: [{ value: "id", displayName: "name", description: "description" }],
+            account: { apiProvider: "firstParty", apiKeySource: "apiKeyHelper" },
+          }),
+          getSettings: async () =>
+            cliSettingsReport({
+              user: { apiKeyHelper: "ordinary-helper" },
+              policy: { apiKeyHelper: "central proxy start" },
+            }),
+        }) as unknown as agentSdk.Query,
+    );
+    await agent.newSession({ cwd: fixture, mcpServers: [] });
+    // Never the identity of the user's own helper, which the session does not run.
+    expect(notification.mock.calls.map(([, params]) => params.authStatus.kind)).toEqual([
+      "gateway",
+    ]);
   });
 
   it.each(["central proxy start", "", "ordinary-helper"])(

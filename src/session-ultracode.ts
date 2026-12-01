@@ -37,7 +37,10 @@ export type SettingsReport = {
 };
 
 /** Ask the CLI whether ultracode is available and requested for the session,
- *  and which settings files it skipped. */
+ *  and which settings files it skipped. Its own request, after the session's
+ *  model is settled: `applied.ultracodeAvailable` is for the model that the
+ *  CLI runs at the request, and `getAvailableModels` can have set another one
+ *  since the start's first `get_settings` answer (`followQueryPolicy`). */
 export async function readSettingsReport(query: Query): Promise<SettingsReport> {
   const settings = await readQuerySettings(query);
   if (!settings) return { ultracode: undefined, settingsErrors: [] };

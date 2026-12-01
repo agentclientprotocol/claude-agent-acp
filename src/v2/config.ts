@@ -84,8 +84,8 @@ import {
 import {
   MODE_CONFIG_ID,
   SessionModeManager,
-  type ModeAvailability,
   type SessionMode,
+  type StartMode,
 } from "../session-mode.js";
 import { noticeUpdate } from "../session-notices.js";
 import {
@@ -215,7 +215,8 @@ export class SessionConfig {
   static async start(
     sessionId: string,
     query: ConfigQuery & Query,
-    mode: { mode: PermissionMode; builtInDefault: boolean } & ModeAvailability,
+    /** The start mode, and the mode that the query was started in. */
+    mode: StartMode & { startedIn: PermissionMode },
     models: SessionModelState,
     modelInfos: ModelInfo[],
     currentModelInfo: ModelInfo | undefined,
@@ -234,6 +235,7 @@ export class SessionConfig {
       query,
       requestedMode: mode.mode,
       builtInDefault: mode.builtInDefault,
+      startedIn: mode.startedIn,
       currentModelInfo,
       currentModelId: models.currentModelId,
       allowBypass: mode.allowBypass,

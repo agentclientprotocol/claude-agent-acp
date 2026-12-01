@@ -51,7 +51,7 @@ import {
   startAroundRefusedMcpServers,
 } from "../mcp-servers.js";
 import { ALLOW_BYPASS, autoModeDisabled } from "../permissions/modes.js";
-import { cliPolicySettings, readQuerySettings } from "../query-settings.js";
+import { followQueryPolicy } from "../query-settings.js";
 import {
   clientTakesPromptSuggestions,
   promptSuggestionOptions,
@@ -65,7 +65,7 @@ import {
 } from "../resumed-session.js";
 import { mergeEffortSettings } from "../session-effort.js";
 import { configuredSettings, resolveThinkingConfig } from "../session-env.js";
-import { resolveInitialPermissionMode } from "../session-mode.js";
+import { resolveInitialPermissionMode, startModeUnderPolicy } from "../session-mode.js";
 import { SESSION_READ_CAPABILITY, SESSION_READ_METHOD, SessionReads } from "../session-read.js";
 import { cutAtRewindPoint, prepareRewoundResume } from "../session-rewind.js";
 import { sanitizeTitle } from "../session-titles.js";
@@ -1218,10 +1218,11 @@ class V2Agent implements AgentHandle, SessionConnection {
       settings.getSettings().permissions?.disableBypassPermissionsMode !== "disable" &&
       client?.allowDangerouslySkipPermissions !== false;
     const allowAuto = !autoModeDisabled(settings.getSettings());
+    const spawnSettings = settings.getSettings();
     const { mode, builtInDefault } = resolveInitialPermissionMode(
       {
         resumed: resumed?.permissionMode,
-        defaultMode: settings.getSettings().permissions?.defaultMode,
+        defaultMode: spawnSettings.permissions?.defaultMode,
       },
       this.logger,
       { allowBypass, allowAuto },
@@ -1405,6 +1406,17 @@ class V2Agent implements AgentHandle, SessionConnection {
         throw error;
       }
     }
+    // From here on the settings include the policy Claude Code applies, which
+    // the host resolver can miss (see `followCliPolicy`). The bypass flag stays
+    // as it was decided before the query started. The mode is decided again:
+    // `SessionConfig.start` sets it on the query below.
+    const cliSettings = await followQueryPolicy(q, settings, this.logger);
+    const startMode = startModeUnderPolicy(
+      { allowBypass, allowAuto, mode, builtInDefault },
+      { resumed: resumed?.permissionMode },
+      { atStart: spawnSettings, withPolicy: settings.getSettings() },
+      this.logger,
+    );
     authStarted(sessionId, initialization.account);
     try {
       this.guard.sessionStarted(sessionId, initialization.account, settings.getApiKeyHelper());
@@ -1418,14 +1430,6 @@ class V2Agent implements AgentHandle, SessionConnection {
     // Read again for every query, so a restart's new query starts it too,
     // unless the user turned it off (`restarts.ts` carries that over).
     session.setRemoteControlAtStartup(startsWithRemoteControl(initialization));
-    // From here on the settings include the policy Claude Code applies, which
-    // the host resolver can miss (see `adoptCliPolicy`). The bypass flag and
-    // the mode the query started with stay: Claude Code enforces its policy on them.
-    await settings.adoptCliPolicy(cliPolicySettings(await readQuerySettings(q)));
-    const policySettings = settings.getSettings();
-    const offerBypass =
-      allowBypass && policySettings.permissions?.disableBypassPermissionsMode !== "disable";
-    const offerAuto = allowAuto && !autoModeDisabled(policySettings);
     let models;
     try {
       models = await sessionModels(
@@ -1438,6 +1442,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         sessionId,
         this.logger,
         configured,
+        cliSettings,
       );
     } catch (error) {
       // Claude Code refused a fresh session's model pin.
@@ -1454,7 +1459,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       config = await SessionConfig.start(
         sessionId,
         q,
-        { mode, builtInDefault, allowBypass: offerBypass, allowAuto: offerAuto },
+        { ...startMode, startedIn: mode },
         models.models,
         models.modelInfos,
         models.currentModelInfo,

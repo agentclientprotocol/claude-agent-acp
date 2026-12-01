@@ -11,7 +11,7 @@ import {
 import { AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY, withAirMeta } from "./air-extension.js";
 import { bedrockRegionPrefix } from "./gateway-models.js";
 import { modelReasoningEffortsMeta } from "./session-effort.js";
-import { readQuerySettings } from "./query-settings.js";
+import type { QuerySettings } from "./query-settings.js";
 
 export const MODEL_CONFIG_ID = "model";
 
@@ -728,6 +728,8 @@ export async function getAvailableModels(
   sessionId: string,
   resumedModelHint?: string,
   narrowedByGateway = false,
+  /** Claude Code's `get_settings` answer for this query, read after `initialize`. */
+  cliSettings?: QuerySettings,
 ): Promise<SessionModelState> {
   // A gateway that lists none of the SDK's models leaves none to offer
   // (`narrowToGatewayModels`). The session stays on the model the SDK runs,
@@ -739,14 +741,13 @@ export async function getAvailableModels(
     };
   }
 
-  // The host SDK's resolveSettings can omit remote managed settings before
-  // remote-policy eligibility is initialized. The running CLI has resolved
-  // them already; use its effective settings instead of re-applying a stale pin.
-  const querySettings = await readQuerySettings(query);
-  const settings = querySettings?.effective ?? settingsManager.getSettings();
+  // The `model` setting as the running CLI resolved it, which also counts the
+  // tiers that `settingsManager` does not read (the `settings` option of the
+  // query). Without the CLI's answer, the settings of this process.
+  const settings = cliSettings?.effective ?? settingsManager.getSettings();
   const appliedModel =
-    typeof querySettings?.applied?.model === "string" && querySettings.applied.model.trim()
-      ? querySettings.applied.model
+    typeof cliSettings?.applied?.model === "string" && cliSettings.applied.model.trim()
+      ? cliSettings.applied.model
       : undefined;
 
   let currentModel = models[0];
@@ -781,7 +782,7 @@ export async function getAvailableModels(
   }
 
   // Skip the setModel round-trip when we can prove the SDK has already landed
-  // on the same model. Two cases qualify:
+  // on the same model. Three cases qualify:
   //  (a) No override applied — currentModel is the SDK's own default (or, on
   //      resume, the live model read back from the SDK above); nothing to sync.
   //  (b) The resolver returned the user's input verbatim AND that value exists
@@ -791,6 +792,8 @@ export async function getAvailableModels(
   //      This only holds for fresh sessions: a resumed session lands on the
   //      transcript's model regardless of env/settings, so the override must
   //      be re-asserted to keep the reported model truthful.
+  //  (c) The CLI reports that it runs the model that `currentModel` resolves
+  //      to (`cliRunsSelectedModel` below), on a fresh or a resumed session.
   // Anything else (fuzzy match, allowlist-synthesized value, alias) gets a
   // setModel call so we don't drift from the user's intended pin.
   // Case (a) does not hold when `narrowToGatewayModels` left the SDK on a
@@ -819,14 +822,18 @@ export async function getAvailableModels(
   // When the switch fails, the SDK stays on the model it ran before it.
   const modelBeforeSwitch = (): ModelInfo =>
     switchToListed && sdkDefault !== undefined ? sdkDefault : models[0];
-  // The CLI reports a wire model without the context hint (e.g. Sonnet's
-  // managed [1m] pin). Keep its running configuration when the picker alias
-  // resolves to that model, rather than switching away from the pinned context.
+  // `applied.model` is the model that the CLI runs: `claude-sonnet-5-5` for a
+  // `claude-sonnet-5-5[1m]` pin (it drops the hint of a model whose only
+  // window is 1M), `claude-sonnet-4-6[1m]` for the 1M lane of a model that
+  // also has a 200k one. The ids are compared with their hints, so a session
+  // on the 200k lane still gets a `[1m]` row set. On a resumed session the
+  // CLI has restored the transcript's model before it answers `get_settings`
+  // (seen on 2.1.333); nothing here enforces that order.
   const cliRunsSelectedModel =
     appliedModel !== undefined &&
     sdkSawSameValue &&
-    stripContextHints(canonicalizeModelId(currentModel.resolvedModel ?? currentModel.value)) ===
-      stripContextHints(canonicalizeModelId(appliedModel));
+    canonicalizeModelId(currentModel.resolvedModel ?? currentModel.value) ===
+      canonicalizeModelId(appliedModel);
   const skipSetModel =
     cliRunsSelectedModel ||
     (resolvedFromInput === undefined && !switchToListed) ||

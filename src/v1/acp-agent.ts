@@ -404,6 +404,7 @@ import {
   MODE_CONFIG_ID,
   resolveInitialPermissionMode,
   SessionModeManager,
+  startModeUnderPolicy,
 } from "../session-mode.js";
 import {
   aliasResumedModelRow,
@@ -450,7 +451,7 @@ import {
   ultracodeWorkflowsEnabled,
   type UltracodeOptionState,
 } from "../session-ultracode.js";
-import { cliPolicySettings, readQuerySettings } from "../query-settings.js";
+import { followQueryPolicy } from "../query-settings.js";
 import {
   buildConfigOptions,
   clientSupportsBooleanConfigOptions,
@@ -10705,12 +10706,13 @@ export class ClaudeAcpAgent {
 
     const allowAuto = !autoModeDisabled(settingsManager.getSettings());
 
+    const spawnSettings = settingsManager.getSettings();
     const { mode: initialPermissionMode, builtInDefault: builtInPermissionMode } =
       resolveInitialPermissionMode(
         {
           explicit: creationOpts.permissionMode,
           resumed: resumedPermissionMode,
-          defaultMode: settingsManager.getSettings().permissions?.defaultMode,
+          defaultMode: spawnSettings.permissions?.defaultMode,
         },
         this.logger,
         { allowBypass, allowAuto },
@@ -11131,6 +11133,24 @@ export class ClaudeAcpAgent {
       if (route) await applyProviderRoute(q, route);
       timing.phase("sdk-initialize");
 
+      // From here on the settings include the policy the CLI applies, which
+      // the host resolver can miss (see `followCliPolicy`). The SDK's bypass
+      // flag stays as it was decided before the CLI started. The mode is
+      // decided again: `sessionModes.initialize` sets it on the query below.
+      const cliSettings = await followQueryPolicy(q, settingsManager, this.logger);
+      const startMode = startModeUnderPolicy(
+        {
+          allowBypass,
+          allowAuto,
+          mode: initialPermissionMode,
+          builtInDefault: builtInPermissionMode,
+        },
+        { explicit: creationOpts.permissionMode, resumed: resumedPermissionMode },
+        { atStart: spawnSettings, withPolicy: settingsManager.getSettings() },
+        this.logger,
+      );
+      timing.phase("cli-settings");
+
       // Publish the identity BEFORE the guard can refuse this session. A
       // refusal is exactly when the client most needs to know which account it
       // was refused for.
@@ -11161,16 +11181,6 @@ export class ClaudeAcpAgent {
           if (refusal) throw refusal;
         }
       }
-
-      // From here on the settings include the policy the CLI applies, which
-      // the host resolver can miss (see `adoptCliPolicy`). The values decided
-      // before the CLI started (the SDK's bypass flag, the spawn-time mode)
-      // stay as they are: the CLI enforces its policy on those itself.
-      await settingsManager.adoptCliPolicy(cliPolicySettings(await readQuerySettings(q)));
-      const policySettings = settingsManager.getSettings();
-      const offerBypass =
-        allowBypass && policySettings.permissions?.disableBypassPermissionsMode !== "disable";
-      const offerAuto = allowAuto && !autoModeDisabled(policySettings);
 
       // Apply the effective `availableModels` allowlist before any
       // downstream model handling. `initializationResult.models` is already
@@ -11215,6 +11225,7 @@ export class ClaudeAcpAgent {
         sessionId,
         resumedModel,
         resolvedProvider?.listedModels !== undefined,
+        cliSettings,
       );
       timing.phase("models");
 
@@ -11228,12 +11239,13 @@ export class ClaudeAcpAgent {
       );
       const { modes, autoModeFallbackWarningPending } = await this.sessionModes.initialize({
         query: q,
-        requestedMode: initialPermissionMode,
-        builtInDefault: builtInPermissionMode,
+        requestedMode: startMode.mode,
+        builtInDefault: startMode.builtInDefault,
+        startedIn: initialPermissionMode,
         currentModelInfo,
         currentModelId: models.currentModelId,
-        allowBypass: offerBypass,
-        allowAuto: offerAuto,
+        allowBypass: startMode.allowBypass,
+        allowAuto: startMode.allowAuto,
       });
       timing.phase("modes");
 
