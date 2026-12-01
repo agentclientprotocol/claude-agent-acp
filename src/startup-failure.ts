@@ -3,6 +3,7 @@ import type {
   SDKSettingsParseError,
   SDKStartupFailureReason,
 } from "@anthropic-ai/claude-agent-sdk";
+import { outdatedCliError } from "./claude-cli.js";
 
 /** Makes the CLI write an `error_during_execution` result with a
  *  `startup_failure_reason` before it exits on a known startup failure. Without
@@ -25,8 +26,12 @@ const AUTH_REQUIRED_REASONS: ReadonlySet<SDKStartupFailureReason> = new Set([
  *  carries no `startupFailureReason` (older CLIs, failures without a known
  *  cause). The message is the CLI's own, which says what to fix, e.g.
  *  `Invalid proxy URL in HTTPS_PROXY: … Fix or unset HTTPS_PROXY and restart
- *  Claude Code.`; `data.startupFailureReason` carries the reason. */
+ *  Claude Code.`; `data.startupFailureReason` carries the reason. A CLI of
+ *  `CLAUDE_CODE_EXECUTABLE` that is too old gets the error of
+ *  `outdatedCliError`. */
 export function startupFailureError(error: unknown): RequestError | undefined {
+  const outdated = outdatedCliError(error);
+  if (outdated) return outdated;
   if (!(error instanceof Error)) return undefined;
   const reason = (error as { startupFailureReason?: unknown }).startupFailureReason;
   if (typeof reason !== "string" || reason === "") return undefined;

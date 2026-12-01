@@ -193,6 +193,9 @@ import {
   parseAsyncTaskStopRequest,
   type AsyncTaskStopRequest,
   type AsyncTaskStopResponse,
+  interruptAutonomousTurn,
+  interruptKeepsWaitingPrompts,
+  waitingPrompts,
 } from "./async-task-stop.js";
 import {
   STEER_METHOD,
@@ -251,6 +254,7 @@ import {
   promptGetsCursor,
   withRewindCapability,
 } from "../session-cursors.js";
+import { SESSION_READ_CAPABILITY, SESSION_READ_METHOD } from "../session-read.js";
 import {
   cutAtRewindPoint,
   loadRewindableHistory,
@@ -269,8 +273,8 @@ import {
 import {
   readSubagentMessagesOrFail,
   subagentHistory,
-  subagentLaunchIds,
   type SubagentHistory,
+  subagentLaunchIds,
   subagentLaunchedBy,
   subagentLineage,
 } from "../subagent-history.js";
@@ -392,6 +396,7 @@ import {
   withStreamedTerminal,
 } from "../tool-calls/background.js";
 import { ChangedMetaClient, ClientConnection } from "./client-connection.js";
+import { V1SessionReads, type DetachedReplay } from "./session-read.js";
 import { ToolCallFieldTracker } from "../tool-calls/field-tracker.js";
 import { RetractedToolCalls } from "../tool-calls/retracted.js";
 import { ClientCapabilities as ToolCallClientCapabilities } from "../tool-calls/client-capabilities.js";
@@ -419,6 +424,7 @@ import {
   MODE_CONFIG_ID,
   resolveInitialPermissionMode,
   SessionModeManager,
+  startModeUnderPolicy,
 } from "../session-mode.js";
 import {
   aliasResumedModelRow,
@@ -465,6 +471,7 @@ import {
   ultracodeWorkflowsEnabled,
   type UltracodeOptionState,
 } from "../session-ultracode.js";
+import { followQueryPolicy } from "../query-settings.js";
 import {
   buildConfigOptions,
   clientSupportsBooleanConfigOptions,
@@ -511,7 +518,7 @@ import {
 import type { NewSessionMeta, SDKMessageFilter } from "../new-session-meta.js";
 import { computeSessionFingerprint } from "./session-fingerprint.js";
 import { promptToClaude, SUPPORTED_PROMPT_CONTENT_TYPES } from "../prompt-to-claude.js";
-import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
+import { isAbortedResult } from "../result-end.js";
 import {
   isTaskTool,
   messageIdForGrouping,
@@ -1797,6 +1804,7 @@ export class ClaudeAcpAgent {
   private readonly announcedChildren = new AnnouncedChildren();
   /** What anchors a live cursor: the last entity that the client holds per session. */
   private readonly lastEntities = new LastReportedEntity();
+  private readonly sessionReads: V1SessionReads;
   /**
    * AIR's draft: the model that the last load of each session replayed to each
    * child session, as the model id and the entry that went out. See
@@ -1876,6 +1884,7 @@ export class ClaudeAcpAgent {
     private readonly mcp = new McpOverAcp(),
   ) {
     this.sessions = {};
+    this.sessionReads = new V1SessionReads(client);
     this.client = new ChangedMetaClient(
       client,
       () => this.toolCallCapabilities.air.client,
@@ -2066,6 +2075,7 @@ export class ClaudeAcpAgent {
       // Only AIR gets the AIR capabilities and the goal capability, under
       // `jetbrains.air`.
       _meta: {
+        sessionRead: SESSION_READ_CAPABILITY,
         ...(this.toolCallCapabilities.air.client
           ? withAirMeta(
               airSessionFailureCapabilityMeta(
@@ -2107,14 +2117,14 @@ export class ClaudeAcpAgent {
     // Without `configOptions`: a restart of the query restores the session's choices itself.
     const { configOptions, ...request } = params;
     const initial = initialConfigOptions(configOptions);
-    while (this.providerUpdate) await this.providerUpdate;
-    const created = await this.createSession(request, {
-      // Revisit these meta values once we support resume
-      resume: (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.resume,
+    const resume = (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.resume;
+    return this.sessionReads.transition(resume, "open", async () => {
+      while (this.providerUpdate) await this.providerUpdate;
+      const created = await this.createSession(request, { resume });
+      const response = await this.withInitialConfigOptions(created, initial);
+      this.afterSetupResponse(response.sessionId, params.mcpServers);
+      return response;
     });
-    const response = await this.withInitialConfigOptions(created, initial);
-    this.afterSetupResponse(response.sessionId, params.mcpServers);
-    return response;
   }
 
   /**
@@ -2255,19 +2265,21 @@ export class ClaudeAcpAgent {
     // The fork row can lack `forkedFrom`: the scan reads it from the first
     // 64 KB of the transcript only. So the fork is held back by its id too.
     this.sessionIndex.onForkCreated(params.sessionId, sessionId);
-    const { modes, configOptions } = await this.withInitialConfigOptions(
-      await this.getOrCreateSession({
-        sessionId,
-        cwd: params.cwd,
-        mcpServers: params.mcpServers,
-        additionalDirectories: params.additionalDirectories,
-        systemPrompt: params.systemPrompt,
-        _meta: params._meta,
-      }),
-      initial,
-    );
-    this.afterSetupResponse(sessionId, params.mcpServers ?? []);
-    return { sessionId, modes, configOptions };
+    return this.sessionReads.transition(sessionId, "open", async () => {
+      const { modes, configOptions } = await this.withInitialConfigOptions(
+        await this.getOrCreateSession({
+          sessionId,
+          cwd: params.cwd,
+          mcpServers: params.mcpServers,
+          additionalDirectories: params.additionalDirectories,
+          systemPrompt: params.systemPrompt,
+          _meta: params._meta,
+        }),
+        initial,
+      );
+      this.afterSetupResponse(sessionId, params.mcpServers ?? []);
+      return { sessionId, modes, configOptions };
+    });
   }
 
   /** Runs `fork`, the handler of a `session/fork` request of `sourceId`,
@@ -2374,19 +2386,24 @@ export class ClaudeAcpAgent {
   }
 
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-    const initial = initialConfigOptions(params.configOptions);
-    while (this.providerUpdate) await this.providerUpdate;
-    await this.assertSoleWriter(params.sessionId);
-    const result = await this.withInitialConfigOptions(
-      await this.getOrCreateSession(params),
-      initial,
-    );
-
-    this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
-    return result;
+    return this.sessionReads.transition(params.sessionId, "open", async () => {
+      const initial = initialConfigOptions(params.configOptions);
+      while (this.providerUpdate) await this.providerUpdate;
+      await this.assertSoleWriter(params.sessionId);
+      const result = await this.withInitialConfigOptions(
+        await this.getOrCreateSession(params),
+        initial,
+      );
+      this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
+      return result;
+    });
   }
 
-  async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
+  loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
+    return this.sessionReads.transition(params.sessionId, "open", () => this.loadAndReplay(params));
+  }
+
+  private async loadAndReplay(params: LoadSessionRequest): Promise<LoadSessionResponse> {
     const timing = new SessionTiming(this.logger, "load", params.sessionId);
     const initial = initialConfigOptions(params.configOptions);
     while (this.providerUpdate) await this.providerUpdate;
@@ -2408,6 +2425,29 @@ export class ClaudeAcpAgent {
     this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
 
     return result;
+  }
+
+  readSession(params: unknown, signal?: AbortSignal): Promise<{ cursorId?: string }> {
+    return this.sessionReads.read(params, {
+      capabilities: this.clientCapabilities,
+      airClient: this.toolCallCapabilities.air.client,
+      signal,
+      isOpen: (sessionId) => Object.hasOwn(this.sessions, sessionId),
+      assertRoot: (sessionId) => this.assertNoChildSession(sessionId, "read"),
+      clientTitle: (title) => this.sessionIndex.clientTitle(title),
+      render: (sessionId, cwd, replay) =>
+        this.replaySessionHistory(
+          sessionId,
+          undefined,
+          this.pendingReplay(cwd, undefined),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          replay,
+        ),
+    });
   }
 
   /**
@@ -2847,16 +2887,16 @@ export class ClaudeAcpAgent {
         reconnected = outcome.reconnected;
         return outcome.markdown;
       },
-      // A reconnect starts OAuth for the ACP servers that it tried, as the
-      // session start does. A plain `/mcp` and a cancelled turn start none.
+      // A reconnect starts OAuth for each server that it tried and that needs
+      // it, also for one from Claude Code's settings or the project's
+      // `.mcp.json`: the client has no terminal to sign in from. A plain
+      // `/mcp` and a cancelled turn start none.
       afterDelivery: () => {
         const session = this.sessions[params.sessionId];
         if (!session || session.cancelled) return;
-        const acpServers = new Set(
-          (session.creationParams?.mcpServers ?? []).map((server) => server.name),
-        );
-        const servers = new Set(reconnected.filter((server) => acpServers.has(server)));
-        if (servers.size > 0) startMcpServerAuthentication(this, params.sessionId, servers);
+        if (reconnected.length > 0) {
+          startMcpServerAuthentication(this, params.sessionId, new Set(reconnected));
+        }
       },
     };
   }
@@ -3744,13 +3784,16 @@ export class ClaudeAcpAgent {
     try {
       if (asyncTasks.isAutonomousTurn(params.asyncTaskId)) {
         // The task stands for a turn that Claude Code started on its own, so
-        // stopping it interrupts that turn. A prompt that waits for its turn
-        // would be folded into it, and the interrupt would drop that prompt.
-        if ((session.turnQueue ?? []).some((turn) => !turn.settled)) {
+        // stopping it interrupts that turn. A waiting prompt that is still in
+        // Claude Code's queue survives the interrupt and runs next. One that
+        // Claude Code already dispatched into a turn, or any prompt on a CLI
+        // that sends no lifecycle frames, may be part of the interrupted turn.
+        const waiting = waitingPrompts(session.turnQueue);
+        if (!interruptKeepsWaitingPrompts(session, waiting)) {
           asyncTasks.releaseStop(params.asyncTaskId);
           return { stopped: false };
         }
-        await session.query.interrupt();
+        await interruptAutonomousTurn(session.query, asyncTasks, waiting, this.logger);
       } else {
         await session.query.stopTask(params.asyncTaskId);
       }
@@ -5424,6 +5467,14 @@ export class ClaudeAcpAgent {
           case "system":
             switch (message.subtype) {
               case "init":
+                // The mode at the start of the turn (see `modeReported`).
+                if (message.permissionMode) {
+                  await this.sessionModes.modeReported(
+                    params.sessionId,
+                    session,
+                    message.permissionMode,
+                  );
+                }
                 // Latch the lifecycle capability so cancel() routes orphan
                 // accounting through `orphanCommands` (per-uuid, exact)
                 // instead of the coalescing-blind count. Never unlatch: init
@@ -5497,6 +5548,14 @@ export class ClaudeAcpAgent {
                 );
                 break;
               case "status": {
+                // The mode after a change (see `modeReported`).
+                if (message.permissionMode) {
+                  await this.sessionModes.modeReported(
+                    params.sessionId,
+                    session,
+                    message.permissionMode,
+                  );
+                }
                 // A model request that serves none of the prompts a cancel
                 // stopped is new work, such as Claude Code's follow-up after a
                 // background command finished. It comes after the stopped
@@ -6308,9 +6367,11 @@ export class ClaudeAcpAgent {
             // slash-command output forwarding), though their cost is real.
             // The exception: the user's prompt was added to that turn while it
             // ran, so its result answers the prompt (see answersPendingPrompt).
-            const startedByClaudeCode =
-              message.origin != null && AUTONOMOUS_RESULT_ORIGINS.has(message.origin.kind);
-            const isAutonomousResult = startedByClaudeCode && !answersPendingPrompt(message);
+            // A stop that interrupted an autonomous turn owes that turn's
+            // aborted result, which has no origin after a scheduler fire.
+            const answersPrompt = answersPendingPrompt(message);
+            const startedByClaudeCode = asyncTasks.startedByClaudeCode(message, answersPrompt);
+            const isAutonomousResult = startedByClaudeCode && !answersPrompt;
             // A result with no turn to claim it also ends the cycle that
             // Claude Code started on its own, whatever its origin says. A
             // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
@@ -7617,8 +7678,9 @@ export class ClaudeAcpAgent {
               Array.isArray(message.message.content)
             ) {
               // A foreground fork inherits a placeholder result for its own
-              // launch. Only the launching side can complete that Agent call
-              // with the fork's actual report.
+              // launch, and Claude Code before 2.1.332 streams it ("Fork
+              // started — that fork is you."). Only the launching side can
+              // complete that Agent call with the fork's actual report.
               const launchId = message.parent_tool_use_id;
               content = message.message.content.filter(
                 (block) => block.type !== "tool_result" || block.tool_use_id !== launchId,
@@ -8578,6 +8640,7 @@ export class ClaudeAcpAgent {
 
   /** Tear down all active sessions. Called when the ACP connection closes. */
   async dispose(): Promise<void> {
+    this.sessionReads.dispose();
     this.sessionIndex.dispose();
     this.historyTails.dispose();
     await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
@@ -8599,9 +8662,11 @@ export class ClaudeAcpAgent {
 
   /** Idempotent: a session that is not loaded here is already closed. */
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
-    this.historyTails.forget(params.sessionId);
-    await this.endSession(params.sessionId);
-    return {};
+    return this.sessionReads.transition(params.sessionId, "close", async () => {
+      this.historyTails.forget(params.sessionId);
+      await this.endSession(params.sessionId);
+      return {};
+    });
   }
 
   /**
@@ -8625,7 +8690,9 @@ export class ClaudeAcpAgent {
 
   /** Per client: see {@link sessionIndex.SessionIndexConnection.deleteSession}. */
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
-    return this.sessionIndex.deleteSession(params);
+    return this.sessionReads.transition(params.sessionId, "close", () =>
+      this.sessionIndex.deleteSession(params),
+    );
   }
 
   setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -8730,15 +8797,19 @@ export class ClaudeAcpAgent {
     history?: SessionMessage[],
     storedSubagents?: StoredSubagents,
     blocks?: ReplayBlocks,
+    detached?: DetachedReplay,
   ): Promise<void> {
     const replayStartedAt = performance.now();
     const toolUseCache: ToolUseCache = {};
+    const publish =
+      detached?.publish ??
+      ((notification: AcpSessionNotification) => this.client.sessionUpdate(notification));
     // A replay rebuilds the client's entities, and its cursors anchor to those.
     // A detached replay sends nothing to the client, so it leaves them as they are.
-    if (!sink?.detached) this.lastEntities.forget(sessionId);
-    // Every update of the replay goes out here: to the sink when one is set, else to the client.
+    if (!sink?.detached && !detached) this.lastEntities.forget(sessionId);
+    // Every update goes to the sink, detached reader, or client.
     const emit = (notification: AcpSessionNotification): Promise<void> =>
-      sink ? sink.sessionUpdate(notification) : this.client.sessionUpdate(notification);
+      sink ? sink.sessionUpdate(notification) : publish(notification);
     // A load replays the messages before each compaction too. When it cannot
     // read them, it replays the rest, and its load replay end has no cursor.
     // The rewind cut comes first: the dropped turns get no replay and no cursor.
@@ -8747,13 +8818,14 @@ export class ClaudeAcpAgent {
     const current =
       lazy?.child?.messages ??
       history ??
+      detached?.messages ??
       (await cutAtRewindPoint(
         sessionId,
         resumedMessages ?? (await getSessionMessages(sessionId)),
         this.logger,
       ));
     const messages =
-      lazy?.child || history
+      lazy?.child || history || detached
         ? current
         : await readHistoryAcrossCompactions(
             sessionId,
@@ -8793,6 +8865,7 @@ export class ClaudeAcpAgent {
             isCurrent: () => {
               // A detached replay is a read of the files: a live session of the same id does not replace it.
               if (sink?.detached) return true;
+              if (detached) return !detached.signal.aborted;
               const live = this.sessions[sessionId];
               if (!live) return pending !== undefined && !pending.stopped;
               return live.sessionFailureState === session.sessionFailureState;
@@ -8982,23 +9055,28 @@ export class ClaudeAcpAgent {
 
     // A tail fails on a subagent file that it cannot read. A load leaves out
     // the history that it cannot read, and its load replay end has no cursor.
-    const failsOnRead = sink?.detached === true;
+    const failsOnRead = sink?.detached === true || detached !== undefined;
     // A load leaves out only the subagent whose metadata file it cannot read.
     const readSubagentHistory = (): Promise<SubagentHistory> =>
-      failsOnRead
-        ? subagentHistory(sessionId, { strict: true })
-        : subagentHistory(sessionId, {
-            onFailure: (error) => {
-              this.logger.error(`Failed to read the subagents of session ${sessionId}:`, error);
-              sink?.dropped?.();
-            },
-          });
+      detached
+        ? subagentHistory(sessionId, { strict: true, transcript: detached.transcript })
+        : failsOnRead
+          ? subagentHistory(sessionId, { strict: true })
+          : subagentHistory(sessionId, {
+              onFailure: (error) => {
+                this.logger.error(`Failed to read the subagents of session ${sessionId}:`, error);
+                sink?.dropped?.();
+              },
+            });
     const readChildMessages = async (
       agentId: string,
       history: SubagentHistory,
+      launchId: string,
     ): Promise<SessionMessage[]> => {
       try {
-        return await readSubagentMessagesOrFail(sessionId, agentId, history);
+        return detached
+          ? await readSubagentMessagesOrFail(sessionId, agentId, history, launchId)
+          : await readSubagentMessagesOrFail(sessionId, agentId, history);
       } catch (error) {
         this.logger.error(`Failed to read the history of subagent ${agentId}:`, error);
         if (failsOnRead) throw error;
@@ -9029,7 +9107,7 @@ export class ClaudeAcpAgent {
         ? new RfdSubagentReplay(
             rfdHistory,
             (notification) => emit(asSdkSessionNotification(notification)),
-            this.subagentModels(sessionId),
+            detached ? undefined : this.subagentModels(sessionId),
             session?.cwd,
           )
         : undefined;
@@ -9132,6 +9210,7 @@ export class ClaudeAcpAgent {
       // so other sessions and incoming requests are not starved meanwhile.
       const pause = messageLoopYielder.maybeYield();
       if (pause) await pause;
+      detached?.signal.throwIfAborted();
       if (pending?.stopped || isReplayHiddenMetaMessage(message)) {
         return;
       }
@@ -9352,7 +9431,7 @@ export class ClaudeAcpAgent {
           const frame = splice?.open(toolUseId, agentId);
           const childMessages = storedSubagents
             ? await storedSubagents.messages(agentId)
-            : await readChildMessages(agentId, subagents);
+            : await readChildMessages(agentId, subagents, toolUseId);
           registerLaunches(childMessages);
           airReplay?.scan(childMessages, agentId);
           for (const childMessage of childMessages) await replayMessage(childMessage);
@@ -9365,7 +9444,7 @@ export class ClaudeAcpAgent {
         for (const toolUseId of subagentLaunchIds(content)) {
           const launched = rfdReplay.childOfLaunch(toolUseId);
           if (!launched || launched.announced) continue;
-          const childMessages = await readChildMessages(launched.sessionId, rfdHistory);
+          const childMessages = await readChildMessages(launched.sessionId, rfdHistory, toolUseId);
           await rfdReplay.announce(launched);
           rfdReplay.scan(childMessages, launched.sessionId);
           for (const childMessage of childMessages) await replayMessage(childMessage, launched);
@@ -9375,7 +9454,7 @@ export class ClaudeAcpAgent {
     };
     for (const [index, message] of messages.entries()) {
       // Before the message's own chunk: the cursor lies before the message.
-      const before = this.lastEntities.last(sessionId);
+      const before = detached ? undefined : this.lastEntities.last(sessionId);
       await replayMessage(message);
       // A task notification record is no user message to the client (see `replayMessage`).
       // A detached replay announces no cursor: the client does not get its updates.
@@ -9385,16 +9464,24 @@ export class ClaudeAcpAgent {
         hasForkCursor(messages, index) &&
         !isTaskNotificationRecord(message)
       ) {
-        this.announceCursor(sessionId, forkCursorUpdate(message.uuid), before, {
-          rewindable: currentUuids.has(messages[index - 1]!.uuid),
-        });
+        const update = forkCursorUpdate(message.uuid);
+        if (detached) {
+          if (this.clientCapabilities?.session?.cursors != null) {
+            await publish({ sessionId, update } as AcpSessionNotification);
+          }
+        } else {
+          this.announceCursor(sessionId, update, before, {
+            rewindable: currentUuids.has(messages[index - 1]!.uuid),
+          });
+        }
       }
     }
     sink?.bodyEnded();
+    detached?.endHistory();
     if (rfdReplay && !pending?.stopped) {
       await rfdReplay.finish(clientSupportsNotices(this.clientCapabilities), sessionId);
       // A detached replay leaves the state of the last load as it is.
-      if (!sink?.detached) this.replayedSubagents.set(sessionId, rfdReplay);
+      if (!sink?.detached && !detached) this.replayedSubagents.set(sessionId, rfdReplay);
     }
 
     if (nativeReplayEnabled && !pending?.stopped) {
@@ -9404,7 +9491,7 @@ export class ClaudeAcpAgent {
           childModels.set(child.sessionId, { model: child.responseModel, sent: child.model });
         }
       }
-      if (childModels.size > 0 && !sink?.detached) {
+      if (childModels.size > 0 && !sink?.detached && !detached) {
         this.replayedChildModels.set(sessionId, childModels);
       }
       // Claude history persists sidechain messages and Agent/Task tool uses,
@@ -9419,7 +9506,7 @@ export class ClaudeAcpAgent {
         const state = child.reconstructable
           ? (child.notifiedState ??
             child.terminalState ??
-            (child.background && sink?.detached ? undefined : "disconnected"))
+            (child.background && (sink?.detached || detached) ? undefined : "disconnected"))
           : "disconnected";
         if (!state) continue;
         const parentSessionId = child.parentToolUseId
@@ -9448,6 +9535,7 @@ export class ClaudeAcpAgent {
     // update carries the cursor of the replayed history, unless the replay
     // left out a history that it could not read.
     if (
+      !detached &&
       !pending?.stopped &&
       !sink?.detached &&
       clientSupportsAirCapability(this.clientCapabilities, AIR_LOAD_REPLAY_END_CAPABILITY)
@@ -11085,12 +11173,13 @@ export class ClaudeAcpAgent {
 
     const allowAuto = !autoModeDisabled(settingsManager.getSettings());
 
+    const spawnSettings = settingsManager.getSettings();
     const { mode: initialPermissionMode, builtInDefault: builtInPermissionMode } =
       resolveInitialPermissionMode(
         {
           explicit: creationOpts.permissionMode,
           resumed: resumedPermissionMode,
-          defaultMode: settingsManager.getSettings().permissions?.defaultMode,
+          defaultMode: spawnSettings.permissions?.defaultMode,
         },
         this.logger,
         { allowBypass, allowAuto },
@@ -11336,9 +11425,11 @@ export class ClaudeAcpAgent {
             hooks: [
               ...(subagentConfigHook ? [subagentConfigHook] : []),
               createPostToolUseHook({
+                // Claude Code reports the mode in a `status` frame too: the
+                // first of the two is recorded.
                 onEnterPlanMode: async () => {
-                  await this.sessionModes.publishCurrent(sessionId, "plan");
-                  await this.updateConfigOption(sessionId, MODE_CONFIG_ID, "plan");
+                  const entered = this.sessions[sessionId];
+                  if (entered) await this.sessionModes.modeReported(sessionId, entered, "plan");
                 },
               }),
             ],
@@ -11509,6 +11600,24 @@ export class ClaudeAcpAgent {
       if (route) await applyProviderRoute(q, route);
       timing.phase("sdk-initialize");
 
+      // From here on the settings include the policy the CLI applies, which
+      // the host resolver can miss (see `followCliPolicy`). The SDK's bypass
+      // flag stays as it was decided before the CLI started. The mode is
+      // decided again: `sessionModes.initialize` sets it on the query below.
+      const cliSettings = await followQueryPolicy(q, settingsManager, this.logger);
+      const startMode = startModeUnderPolicy(
+        {
+          allowBypass,
+          allowAuto,
+          mode: initialPermissionMode,
+          builtInDefault: builtInPermissionMode,
+        },
+        { explicit: creationOpts.permissionMode, resumed: resumedPermissionMode },
+        { atStart: spawnSettings, withPolicy: settingsManager.getSettings() },
+        this.logger,
+      );
+      timing.phase("cli-settings");
+
       // Publish the identity BEFORE the guard can refuse this session. A
       // refusal is exactly when the client most needs to know which account it
       // was refused for.
@@ -11583,6 +11692,7 @@ export class ClaudeAcpAgent {
         sessionId,
         resumedModel,
         resolvedProvider?.listedModels !== undefined,
+        cliSettings,
       );
       timing.phase("models");
 
@@ -11596,12 +11706,13 @@ export class ClaudeAcpAgent {
       );
       const { modes, autoModeFallbackWarningPending } = await this.sessionModes.initialize({
         query: q,
-        requestedMode: initialPermissionMode,
-        builtInDefault: builtInPermissionMode,
+        requestedMode: startMode.mode,
+        builtInDefault: startMode.builtInDefault,
+        startedIn: initialPermissionMode,
         currentModelInfo,
         currentModelId: models.currentModelId,
-        allowBypass,
-        allowAuto,
+        allowBypass: startMode.allowBypass,
+        allowAuto: startMode.allowAuto,
       });
       timing.phase("modes");
 
@@ -12429,6 +12540,11 @@ export function v1AgentApp(
     .onRequest(
       methods.agent.session.load,
       ofRootSession("load", (ctx) => agent.loadSession(ctx.params)),
+    )
+    .onRequest<unknown, { cursorId?: string }>(
+      SESSION_READ_METHOD,
+      { parse: (params) => params },
+      (ctx) => agent.readSession(ctx.params, ctx.signal),
     )
     .onRequest(
       methods.agent.session.fork,

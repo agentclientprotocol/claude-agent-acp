@@ -1124,7 +1124,8 @@ It ends `completed` at the result of the turn or at the SDK `idle` state, and `f
 A coalesced placeholder result (`num_turns: 0`) does not end it.
 A prompt that the turn takes in ends the task, because that prompt owns the turn now.
 A stop request interrupts the turn instead of stopping an SDK task.
-It returns `{ "stopped": false }` while a prompt waits for its turn, because the interrupt would drop that prompt.
+A prompt that waits for its turn survives the stop and runs next.
+It returns `{ "stopped": false }` only while a prompt waits and either Claude Code already took it into the turn or the CLI sends no message lifecycle frames.
 
 ### Stop request
 

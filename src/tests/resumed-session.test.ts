@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
 import {
   transcriptAssistant,
   transcriptCompactBoundary,
@@ -11,8 +11,11 @@ import {
 import os from "node:os";
 import path from "node:path";
 import {
+  findTranscript,
   readHistoryAcrossCompactions,
   readResumedTail,
+  readTranscriptEntries,
+  readTranscriptEntriesOf,
   resumedModelFromTranscript,
 } from "../resumed-session.js";
 
@@ -62,6 +65,29 @@ describe("resumedModelFromTranscript", () => {
   });
 });
 
+describe("readTranscriptEntriesOf", () => {
+  it("defers records appended after the captured size", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-history-"));
+    try {
+      const file = path.join(directory, "session.jsonl");
+      const first = { type: "user", uuid: "first" };
+      const later = { type: "assistant", uuid: "later" };
+      await writeFile(file, JSON.stringify(first) + "\n");
+      const handle = await open(file, "a+");
+      try {
+        const { size } = await handle.stat();
+        await handle.appendFile(JSON.stringify(later) + "\n");
+        expect(await readTranscriptEntriesOf(file, handle, size)).toEqual([first]);
+      } finally {
+        await handle.close();
+      }
+      expect(await readTranscriptEntries(file)).toEqual([first, later]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("readResumedTail", () => {
   let configDir: string;
   let originalConfigDir: string | undefined;
@@ -86,6 +112,19 @@ describe("readResumedTail", () => {
       records.map((record) => JSON.stringify(record)).join("\n") + "\n",
     );
   }
+
+  it("finds a readable transcript after a project lookup fails", async () => {
+    const loop = path.join(configDir, "projects", "-a");
+    await mkdir(path.dirname(loop), { recursive: true });
+    await symlink(loop, loop);
+    await expect(findTranscript("stored", { strict: true })).rejects.toMatchObject({
+      code: "ELOOP",
+    });
+    await transcript("stored", []);
+    expect(await findTranscript("stored", { strict: true })).toBe(
+      path.join(configDir, "projects", "-workspace", "stored.jsonl"),
+    );
+  });
 
   const record = (model: string, extra: object = {}) => ({
     type: "assistant",

@@ -8,7 +8,7 @@ import { access, lstat, open, readdir, readFile, type FileHandle } from "node:fs
 import path from "node:path";
 import readline from "node:readline";
 import { isNativeSubagentControlTool, type HistoricalSubagent } from "./native-subagents.js";
-import { findTranscript } from "./resumed-session.js";
+import { findTranscript, readTranscriptEntries } from "./resumed-session.js";
 
 /** What the metadata file of a subagent says about it. */
 export interface SubagentRecord {
@@ -16,6 +16,7 @@ export interface SubagentRecord {
   agentId: string;
   /** The `name` that the Agent call gave it. */
   name?: string;
+  parentAgentId?: string;
   /** Its role, the `subagent_type` of the Agent call. */
   agentType?: string;
   /** The short `description` of the Agent call. */
@@ -70,31 +71,31 @@ export interface SubagentHistory {
  */
 export async function subagentHistory(
   sessionId: string,
-  {
-    strict = false,
-    onFailure,
-    cwdOf,
-  }: {
+  options: {
     strict?: boolean;
     onFailure?: (error: TranscriptReadError) => void;
     cwdOf?: string;
+    transcript?: string;
   } = {},
 ): Promise<SubagentHistory> {
   const agents = new Map<string, SubagentRecord>();
+  const { strict = false, onFailure, cwdOf } = options;
   const fail = (error: TranscriptReadError) => {
     if (strict) throw error;
     onFailure?.(error);
   };
-  let transcript: string | undefined;
-  if (strict || onFailure) {
-    try {
-      transcript = await findTranscriptOrFail(sessionId);
-    } catch (error) {
-      fail(error as TranscriptReadError);
-      return { agents };
+  let transcript = options.transcript;
+  if (!transcript) {
+    if (strict || onFailure) {
+      try {
+        transcript = await findTranscriptOrFail(sessionId);
+      } catch (error) {
+        fail(error as TranscriptReadError);
+        return { agents };
+      }
+    } else {
+      transcript = await findTranscript(sessionId);
     }
-  } else {
-    transcript = await findTranscript(sessionId);
   }
   if (!transcript) {
     if (strict) throw new TranscriptReadError(`${sessionId}.jsonl`, new Error("no transcript"));
@@ -106,32 +107,41 @@ export async function subagentHistory(
     names = await readdir(directory);
   } catch (error) {
     if (!isMissing(error)) fail(new TranscriptReadError(directory, error));
-    return { agents };
+    return { agents, directory };
   }
   await Promise.all(
     names.map(async (name) => {
       const match = /^agent-(.+)\.meta\.json$/.exec(name);
       if (!match) return;
+      const file = path.join(directory, name);
       let metaText: string;
       try {
-        metaText = await readFile(path.join(directory, name), "utf8");
+        metaText = await readFile(file, "utf8");
       } catch (error) {
-        if (!isMissing(error)) fail(new TranscriptReadError(path.join(directory, name), error));
+        if (!isMissing(error)) fail(new TranscriptReadError(file, error));
         return;
       }
+      let meta: Record<string, unknown> | null;
       try {
-        const meta = JSON.parse(metaText) as Record<string, unknown> | null;
-        if (typeof meta?.toolUseId !== "string") return;
-        const text = (value: unknown) => (typeof value === "string" ? value : undefined);
-        const placement = [meta.cwd, meta.worktreePath, meta.inheritedWorktreePath]
-          .map(text)
-          .find((value) => value && path.isAbsolute(value));
+        meta = JSON.parse(metaText) as Record<string, unknown> | null;
+      } catch {
+        // A damaged meta file leaves its subagent without history.
+        return;
+      }
+      if (typeof meta?.toolUseId !== "string") return;
+      const text = (value: unknown) => (typeof value === "string" ? value : undefined);
+      const placement = [meta.cwd, meta.worktreePath, meta.inheritedWorktreePath]
+        .map(text)
+        .find((value) => value && path.isAbsolute(value));
+      try {
         const cwd =
           placement && (cwdOf === undefined || cwdOf === meta.toolUseId)
-            ? ((await recordedCwd(path.join(directory, `agent-${match[1]!}.jsonl`))) ?? placement)
+            ? ((await recordedCwd(path.join(directory, `agent-${match[1]!}.jsonl`), strict)) ??
+              placement)
             : placement;
         agents.set(meta.toolUseId, {
           agentId: match[1]!,
+          parentAgentId: text(meta.parentAgentId),
           name: text(meta.name),
           agentType: text(meta.agentType),
           description: text(meta.description),
@@ -139,12 +149,13 @@ export async function subagentHistory(
           stoppedByUser: meta.stoppedByUser === true,
           ...(cwd ? { cwd } : {}),
         });
-      } catch {
-        // A damaged meta file leaves its subagent without history.
+      } catch (error) {
+        if (strict) throw withPath(error, file);
+        fail(new TranscriptReadError(file, error));
       }
     }),
   );
-  if (agents.size === 0) return { agents };
+  if (strict || agents.size === 0) return { agents, directory };
   // The folder name encodes the project directory, and the encoding loses
   // characters. The session info reads it back from the transcript.
   const dir = (await getSessionInfo(sessionId).catch(() => undefined))?.cwd;
@@ -153,6 +164,8 @@ export async function subagentHistory(
 
 /** A read of a transcript file, a metadata file or a folder of a session that failed with an I/O error. */
 export class TranscriptReadError extends Error {
+  readonly path: string;
+
   constructor(
     readonly file: string,
     cause: unknown,
@@ -160,6 +173,7 @@ export class TranscriptReadError extends Error {
     super(`Failed to read ${file}: ${cause instanceof Error ? cause.message : String(cause)}`, {
       cause,
     });
+    this.path = file;
     this.name = "TranscriptReadError";
   }
 }
@@ -206,7 +220,7 @@ export async function assertTranscriptReadable(file: string): Promise<void> {
  * undefined when the file cannot be read. Claude Code writes the working
  * directory of the session or subagent on each record.
  */
-async function recordedCwd(file: string): Promise<string | undefined> {
+async function recordedCwd(file: string, strict = false): Promise<string | undefined> {
   const stream = createReadStream(file, { encoding: "utf8" });
   try {
     for await (const line of readline.createInterface({ input: stream, crlfDelay: Infinity })) {
@@ -218,7 +232,8 @@ async function recordedCwd(file: string): Promise<string | undefined> {
         // A damaged record; a later one can have the `cwd`.
       }
     }
-  } catch {
+  } catch (error) {
+    if (strict && !isMissing(error)) throw withPath(error, file);
     // An unreadable transcript; the caller falls back to the metadata's path.
   } finally {
     stream.destroy();
@@ -415,11 +430,41 @@ export async function readSubagentMessages(
  * I/O error, or has a user or assistant record with a `uuid`. The check runs
  * on the chain before the fork prefix goes.
  */
+
+/** Retain the failed file for the caller's retryable error. */
+function withPath(error: unknown, file: string): Error & { path: string } {
+  if (error instanceof Error && typeof (error as { path?: unknown }).path === "string") {
+    return error as Error & { path: string };
+  }
+  return Object.assign(new Error(`Failed to read ${file}`, { cause: error }), { path: file });
+}
+
 export async function readSubagentMessagesOrFail(
   sessionId: string,
   agentId: string,
   history: SubagentHistory,
+  launchId?: string,
 ): Promise<SessionMessage[]> {
+  if (launchId !== undefined) {
+    if (!history.directory) throw new Error("Subagent directory was not resolved");
+    const file = path.join(history.directory, `agent-${agentId}.jsonl`);
+    try {
+      const entries = await readTranscriptEntries(file);
+      const sessionStore = { append: async () => {}, load: async () => entries };
+      const messages = await getSubagentMessages(sessionId, agentId, { sessionStore });
+      const parent = history.agents.get(launchId)?.parentAgentId ?? null;
+      return stripForkPrefix(
+        messages.map((message) => ({
+          ...message,
+          parent_tool_use_id: launchId,
+          parent_agent_id: parent,
+        })),
+      );
+    } catch (error) {
+      if (isMissing(error)) return [];
+      throw withPath(error, file);
+    }
+  }
   const file = history.directory
     ? path.join(history.directory, `agent-${agentId}.jsonl`)
     : `agent-${agentId}.jsonl`;

@@ -318,7 +318,10 @@ describe("sessionIndex negotiation", () => {
       protocolVersion: 1,
       clientCapabilities: {},
     });
-    expect(nonAir._meta).toEqual({ steering: { supported: true } });
+    expect(nonAir._meta).toEqual({
+      sessionRead: { supported: true },
+      steering: { supported: true },
+    });
   });
 
   it("answers method-not-found to the new methods without the capability", async () => {

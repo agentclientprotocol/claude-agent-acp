@@ -3,7 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import { stripForkPrefix, subagentLineage } from "../subagent-history.js";
+import {
+  stripForkPrefix,
+  subagentLineage,
+  subagentHistory,
+  readSubagentMessagesOrFail,
+} from "../subagent-history.js";
 
 const sessionId = "33333333-3333-4333-8333-333333333333";
 const base = {
@@ -314,5 +319,66 @@ describe("stripForkPrefix", () => {
   it("returns a transcript without a fork directive unchanged", () => {
     const messages = [record(user("u1", "Work")), record(launch("a1", "launch-worker"))];
     expect(stripForkPrefix(messages)).toBe(messages);
+  });
+});
+
+describe("strict subagent history", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-strict-child-"));
+  });
+  afterEach(async () => await rm(dir, { recursive: true, force: true }));
+
+  it("fails on an unreadable metadata file and leaves a missing child empty", async () => {
+    const transcript = path.join(dir, `${sessionId}.jsonl`);
+    const directory = path.join(dir, sessionId, "subagents");
+    await mkdir(path.join(directory, "agent-bad.meta.json"), { recursive: true });
+    await expect(subagentHistory(sessionId, { strict: true, transcript })).rejects.toMatchObject({
+      path: path.join(directory, "agent-bad.meta.json"),
+    });
+    await rm(path.join(directory, "agent-bad.meta.json"), { recursive: true });
+    const history = await subagentHistory(sessionId, { strict: true, transcript });
+    await expect(
+      readSubagentMessagesOrFail(sessionId, "missing", history, "launch"),
+    ).resolves.toEqual([]);
+  });
+
+  it("replays a child's actual messages in conversation order", async () => {
+    const file = path.join(dir, "agent-child.jsonl");
+    const first = {
+      ...user("child-1", "work"),
+      isSidechain: true,
+      agentId: "child",
+      parentUuid: null,
+    };
+    const second = {
+      ...user("child-2", "more"),
+      isSidechain: true,
+      agentId: "child",
+      parentUuid: "child-1",
+    };
+    await writeFile(
+      file,
+      [first, second].map((record) => JSON.stringify(record)).join("\n") + "\n",
+    );
+    const messages = await readSubagentMessagesOrFail(
+      sessionId,
+      "child",
+      {
+        agents: new Map(),
+        directory: dir,
+      },
+      "launch",
+    );
+    expect(messages[0]?.parent_tool_use_id).toBe("launch");
+    expect(messages.map((message) => message.uuid)).toEqual(["child-1", "child-2"]);
+  });
+
+  it("fails rather than silently accepting an unreadable child transcript", async () => {
+    const file = path.join(dir, "agent-bad.jsonl");
+    await mkdir(file);
+    await expect(
+      readSubagentMessagesOrFail(sessionId, "bad", { agents: new Map(), directory: dir }, "launch"),
+    ).rejects.toMatchObject({ path: file });
   });
 });

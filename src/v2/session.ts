@@ -1174,6 +1174,10 @@ export class V2Session implements RequestTarget {
           // Claude Code's sign-in message and its message for a failed API
           // request are not shown as Claude's text (see `TurnReport`).
           if (this.turnReport.assistant(message)) return;
+          // Claude Code answers `/mcp` with a `<synthetic>` assistant message
+          // and then a result with the same text. The adapter's text replaces
+          // the result's (see `result`), so this copy is not shown.
+          if (this.turnLocalCommand && message.message.model === "<synthetic>") return;
           this.outputStarts();
           this.wentOnPastApiError();
           this.reports.assistant(message);
@@ -1205,6 +1209,8 @@ export class V2Session implements RequestTarget {
       case "system":
         switch (message.subtype) {
           case "init":
+            // Claude Code's report of the mode at the start of the turn.
+            if (message.permissionMode) this.modeChanged(message.permissionMode);
             if (message.capabilities?.includes("msg_lifecycle_v1")) this.lifecycleFrames = true;
             this.elicitations.init(message.capabilities);
             // A fresh init (such as after a reinitialize) can carry another Fast mode state.
@@ -1214,6 +1220,8 @@ export class V2Session implements RequestTarget {
             if (this.commands.init(message)) this.resendCommands();
             return;
           case "status":
+            // Claude Code's report of the mode after a change, also one of its own.
+            if (message.permissionMode) this.modeChanged(message.permissionMode);
             // Each model request starts with one, which lists the prompts it serves.
             if (message.status === "requesting") {
               const prompts = (message as { user_message_uuids?: unknown }).user_message_uuids;
@@ -1447,9 +1455,15 @@ export class V2Session implements RequestTarget {
           .replace(this.query, local.command, message.result, local.abort.signal, (error) =>
             this.connection.logger.error(`Session ${this.sessionId}: ${error}`),
           )
-          .then((text) => {
+          .then(async ({ text, reconnected }) => {
             this.output.agentMessage(text, message.uuid);
-            return this.endTurn();
+            await this.endTurn();
+            // As on v1: a reconnect starts OAuth for each server that it
+            // tried and that needs it, wherever the server is configured. A
+            // cancelled turn starts none.
+            if (reconnected.length > 0 && !local.abort.signal.aborted) {
+              this.elicitations.authenticateMcpServers(reconnected);
+            }
           });
       }
       this.output.agentMessage(message.result, message.uuid);

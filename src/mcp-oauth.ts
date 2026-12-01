@@ -1,7 +1,8 @@
 /**
  * OAuth for the MCP servers that Claude Code reports as `needs-auth`, as an
- * ACP URL elicitation. Protocol-neutral: the v1 core and the v2 core
- * both start it once a session's setup response is sent.
+ * ACP URL elicitation. Protocol-neutral: the v1 core and the v2 core start it
+ * for the session's ACP servers once a session's setup response is sent, and
+ * for the servers that a `/mcp reconnect` tried once its output is sent.
  */
 import { randomUUID } from "node:crypto";
 import type {
@@ -62,11 +63,13 @@ export type McpOAuthSession = {
   readonly closed: AbortSignal;
 };
 
-const mcpAuthentications = new WeakMap<object, Promise<void>>();
+/** The servers that the session's OAuth run has yet to check, by session key. */
+const mcpAuthentications = new WeakMap<object, Set<string>>();
 
 /** Start OAuth in the background for the servers in `requestedServers` that
- *  Claude reports as needing authentication. It does nothing while another
- *  OAuth run of the session is in progress. */
+ *  Claude reports as needing authentication. While an OAuth run of the
+ *  session is in progress, the servers join it: it checks them after the
+ *  sign-in that it waits for now. */
 export function startMcpServerAuthentication(
   client: McpOAuthClient,
   session: McpOAuthSession,
@@ -74,43 +77,72 @@ export function startMcpServerAuthentication(
 ): void {
   if (!client.urlElicitation || requestedServers.size === 0) return;
   const query = session.currentQuery();
-  if (!query || mcpAuthentications.has(session.key)) return;
+  if (!query) return;
+  const running = mcpAuthentications.get(session.key);
+  if (running) {
+    for (const name of requestedServers) running.add(name);
+    return;
+  }
 
-  const authentication = authenticateMcpServers(client, session, query, requestedServers)
-    .catch((error) => {
-      if (!session.closed.aborted) {
-        client.logger.error(`Failed to inspect MCP servers for OAuth: ${error}`);
-      }
-    })
-    .finally(() => {
-      if (mcpAuthentications.get(session.key) === authentication) {
-        mcpAuthentications.delete(session.key);
-      }
-    });
-  mcpAuthentications.set(session.key, authentication);
+  const wanted = new Set(requestedServers);
+  mcpAuthentications.set(session.key, wanted);
+  authenticateMcpServers(client, session, query, wanted).catch((error) => {
+    if (!session.closed.aborted) {
+      client.logger.error(`Failed to inspect MCP servers for OAuth: ${error}`);
+    }
+  });
 }
 
+/** Signs in to the servers of `wanted` that need it, until `wanted` is empty.
+ *  A server that reads `pending` stays in `wanted`: Claude Code connects the
+ *  servers in the background, so right after a warm `session/new` a server
+ *  that needs OAuth still reads `pending`. The run stops waiting for it
+ *  {@link MCP_OAUTH_TIMEOUT_MS} after the run started, or when the session
+ *  closes or its query is replaced. The run leaves `mcpAuthentications` in the same synchronous step
+ *  that finds `wanted` empty, so a server added later starts a new run. */
 async function authenticateMcpServers(
   client: McpOAuthClient,
   session: McpOAuthSession,
   query: Query,
-  requestedServers: Set<string>,
+  wanted: Set<string>,
 ): Promise<void> {
-  if (!supportsMcpOAuth(query)) {
-    client.logger.error("The Claude Agent SDK does not expose MCP OAuth authentication.");
-    return;
-  }
-
-  const statuses = await query.mcpServerStatus();
-  for (const status of statuses) {
-    if (status.status !== "needs-auth" || !requestedServers.has(status.name)) continue;
-    try {
-      await authenticateMcpServer(client, session, query, status.name);
-    } catch (error) {
-      if (session.currentQuery() && !session.closed.aborted) {
-        client.logger.error(`Failed to authenticate MCP server ${status.name}: ${error}`);
-      }
+  try {
+    if (!supportsMcpOAuth(query)) {
+      client.logger.error("The Claude Agent SDK does not expose MCP OAuth authentication.");
+      return;
     }
+    const deadline = Date.now() + MCP_OAUTH_TIMEOUT_MS;
+    while (wanted.size > 0) {
+      if (session.currentQuery() !== query) return;
+      // A server that joins during the read is checked by the next one.
+      const checked = [...wanted];
+      const statuses = new Map(
+        (await query.mcpServerStatus()).map((status) => [status.name, status.status]),
+      );
+      const settled = checked.filter((name) => statuses.get(name) !== "pending");
+      for (const name of settled) wanted.delete(name);
+      for (const name of settled) {
+        if (statuses.get(name) !== "needs-auth") continue;
+        if (session.currentQuery() !== query) return;
+        try {
+          await authenticateMcpServer(client, session, query, name);
+        } catch (error) {
+          if (session.currentQuery() && !session.closed.aborted) {
+            client.logger.error(`Failed to authenticate MCP server ${name}: ${error}`);
+          }
+        }
+      }
+      // Wait only when every server left read `pending`; read again at once
+      // for one that joined meanwhile.
+      const onlyPending = [...wanted].every(
+        (name) => checked.includes(name) && !settled.includes(name),
+      );
+      if (wanted.size === 0 || !onlyPending) continue;
+      if (Date.now() >= deadline) return;
+      if (!(await waitUnlessAborted(MCP_OAUTH_STATUS_POLL_MS, session.closed))) return;
+    }
+  } finally {
+    if (mcpAuthentications.get(session.key) === wanted) mcpAuthentications.delete(session.key);
   }
 }
 
