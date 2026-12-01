@@ -169,22 +169,34 @@ export class SessionModeManager<S extends SessionMode> {
         `permissions.defaultMode "${effectiveMode}" is not available in ` +
           `this session; falling back to "default".`,
       );
-      effectiveMode = "default";
-      await this.trySyncMode(query, effectiveMode, "Failed to sync clamped permissionMode to SDK:");
+      effectiveMode = await this.trySyncMode(
+        query,
+        availableModes,
+        "default",
+        "Failed to sync clamped permissionMode to SDK:",
+      );
     } else if (autoUnsupported && builtInDefault) {
       // Like Claude Code: a built-in Auto default the model can't serve starts
       // in Manual, without a warning. Nobody chose Auto, so don't escalate to
       // acceptEdits.
-      effectiveMode = "default";
-      await this.trySyncMode(query, effectiveMode, "Failed to sync clamped permissionMode to SDK:");
+      effectiveMode = await this.trySyncMode(
+        query,
+        availableModes,
+        "default",
+        "Failed to sync clamped permissionMode to SDK:",
+      );
     } else if (autoUnsupported) {
       this.options.logError(
         `permissions.defaultMode "auto" is not available for model ` +
           `"${currentModelId}"; falling back to "${AUTO_MODE_FALLBACK}".`,
       );
-      effectiveMode = AUTO_MODE_FALLBACK;
       autoModeFallbackWarningPending = true;
-      await this.trySyncMode(query, effectiveMode, "Failed to sync clamped permissionMode to SDK:");
+      effectiveMode = await this.trySyncMode(
+        query,
+        availableModes,
+        AUTO_MODE_FALLBACK,
+        "Failed to sync clamped permissionMode to SDK:",
+      );
     }
 
     return {
@@ -275,18 +287,19 @@ export class SessionModeManager<S extends SessionMode> {
 
     session.modes = {
       availableModes: session.modes.availableModes,
-      currentModeId: AUTO_MODE_FALLBACK,
+      currentModeId: await this.trySyncMode(
+        session.query,
+        session.modes.availableModes,
+        AUTO_MODE_FALLBACK,
+        `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
+      ),
     };
-    await this.trySyncMode(
-      session.query,
-      AUTO_MODE_FALLBACK,
-      `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
-    );
     return true;
   }
 
   /**
-   * Sets the mode on the query. `auto` on a model without Auto runs as its
+   * Sets the mode on the query, and returns the mode that is then in effect
+   * (see {@link setQueryMode}). `auto` on a model without Auto runs as its
    * fallback, with the warning. With `deferWarning`, the warning waits for
    * the next prompt (see {@link deferFallbackWarning}).
    */
@@ -304,9 +317,10 @@ export class SessionModeManager<S extends SessionMode> {
       );
     }
 
-    const effectiveMode = this.effectiveMode(session, requestedMode);
+    const askedMode = this.effectiveMode(session, requestedMode);
+    let modeInEffect;
     try {
-      await session.query.setPermissionMode(effectiveMode);
+      modeInEffect = await this.setQueryMode(session, askedMode);
     } catch (error) {
       if (error instanceof Error) {
         if (!error.message) error.message = "Invalid Mode";
@@ -316,11 +330,50 @@ export class SessionModeManager<S extends SessionMode> {
       throw new Error("Invalid Mode");
     }
 
-    if (effectiveMode !== requestedMode) {
+    if (askedMode !== requestedMode) {
       if (deferWarning) this.deferFallbackWarning(session);
       else await this.publishFallbackWarning(sessionId, session);
     }
-    return effectiveMode;
+    return modeInEffect;
+  }
+
+  /**
+   * Sets `mode` on the session's query, and returns the mode that Claude Code
+   * names as in effect in its answer (SDK 0.3.332). That is not always the
+   * mode asked for, so the session records the answer.
+   *
+   * Returns `mode` where the answer names no mode, as from a Claude Code
+   * before 2.1.332, or names one that the session does not offer: the
+   * session's current mode is always one of its `availableModes`. Rejects
+   * where Claude Code refuses the mode, e.g. "Cannot set permission mode to
+   * auto: auto mode disabled by settings".
+   */
+  async setQueryMode(
+    session: Pick<SessionMode, "query" | "modes">,
+    mode: PermissionMode,
+  ): Promise<PermissionMode> {
+    return this.namedMode(
+      session.modes.availableModes,
+      mode,
+      await session.query.setPermissionMode(mode),
+    );
+  }
+
+  /** The mode of Claude Code's `answer` to a request for `asked` (see {@link setQueryMode}). */
+  private namedMode(
+    availableModes: SessionModeState["availableModes"],
+    asked: PermissionMode,
+    answer: Awaited<ReturnType<Query["setPermissionMode"]>>,
+  ): PermissionMode {
+    const named = answer?.mode;
+    if (named === undefined || named === asked) return asked;
+    if (!this.isAvailable(availableModes, named)) {
+      this.options.logError(
+        `Claude Code is in permission mode "${named}" after a request for "${asked}", and the session does not offer "${named}"; keeping "${asked}".`,
+      );
+      return asked;
+    }
+    return named;
   }
 
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -337,6 +390,37 @@ export class SessionModeManager<S extends SessionMode> {
       sessionId,
       update: { sessionUpdate: "current_mode_update", currentModeId: mode },
     });
+  }
+
+  /**
+   * Records the mode that Claude Code reports for `session`, and tells the
+   * client. Claude Code reports the mode in the `init` frame at the start of
+   * each turn, and in a `status` frame after a change. That covers a change
+   * of its own: a session that starts in `auto` while settings disable Auto
+   * mode is in `default` a moment later, with a `status` frame or, when the
+   * change came before the answer to the initialize request, without one.
+   *
+   * Changes nothing for the mode already recorded, which is what a frame
+   * names after a change that the adapter asked for, and for a mode that the
+   * session does not offer, which is logged (see {@link setQueryMode}).
+   *
+   * Nothing ties a frame to the request that caused it. After two quick
+   * changes by the client, the first one's frame can arrive when the second
+   * mode is already recorded: the session then shows the first mode until
+   * the second frame arrives.
+   */
+  async modeReported(sessionId: string, session: S, mode: PermissionMode): Promise<void> {
+    // A frame of a query that the session no longer runs on is not its mode.
+    if (this.options.getSession(sessionId) !== session) return;
+    if (session.modes.currentModeId === mode) return;
+    if (!this.isAvailable(session.modes.availableModes, mode)) {
+      this.options.logError(
+        `Claude Code reports permission mode "${mode}", which the session does not offer; keeping "${session.modes.currentModeId}".`,
+      );
+      return;
+    }
+    await this.publishCurrent(sessionId, mode);
+    await this.options.updateConfigOption(sessionId, MODE_CONFIG_ID, mode);
   }
 
   async publishFallbackWarning(sessionId: string, session: SessionMode): Promise<void> {
@@ -412,15 +496,21 @@ export class SessionModeManager<S extends SessionMode> {
     }
   }
 
+  /**
+   * Sets `mode` on the query, and returns the mode then in effect (see
+   * {@link setQueryMode}). A failure is logged, and `mode` is returned.
+   */
   private async trySyncMode(
     query: Pick<Query, "setPermissionMode">,
+    availableModes: SessionModeState["availableModes"],
     mode: PermissionMode,
     errorMessage: string,
-  ): Promise<void> {
+  ): Promise<PermissionMode> {
     try {
-      await query.setPermissionMode(mode);
+      return this.namedMode(availableModes, mode, await query.setPermissionMode(mode));
     } catch (error) {
       this.options.logError(errorMessage, error);
+      return mode;
     }
   }
 }

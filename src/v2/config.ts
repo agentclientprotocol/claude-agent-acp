@@ -510,9 +510,9 @@ export class SessionConfig {
   }
 
   /**
-   * Sets the mode `requested` on the query, and records it once Claude Code
-   * took it: `auto` that the model cannot serve runs as its fallback, with a
-   * notice.
+   * Sets the mode `requested` on the query, and records the mode that Claude
+   * Code then names as in effect (see `SessionModeManager.setQueryMode`):
+   * `auto` that the model cannot serve runs as its fallback, with a notice.
    */
   enterMode(requested: PermissionMode): Promise<void> {
     return this.serialized(() => this.applyMode(requested));
@@ -524,10 +524,10 @@ export class SessionConfig {
   }
 
   private async applyMode(requested: PermissionMode, duringSetup = false): Promise<void> {
-    const mode = this.rules.effectiveMode(this.session, requested);
-    await this.session.query.setPermissionMode(mode);
-    this.rules.syncConfig(this.session, mode);
-    if (mode !== requested) await this.warnOfFallback(duringSetup);
+    const asked = this.rules.effectiveMode(this.session, requested);
+    // The mode that Claude Code names in its answer, not always the one asked for.
+    this.rules.syncConfig(this.session, await this.rules.setQueryMode(this.session, asked));
+    if (asked !== requested) await this.warnOfFallback(duringSetup);
   }
 
   /** The notice of an Auto mode fallback: now, or with the next prompt during setup. */

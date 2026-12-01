@@ -6,7 +6,7 @@
  * `stat` per transcript. The pages after a cursor reuse that enumeration for
  * a short while (see {@link SessionIndex.reusableListing}). The metadata of a transcript is
  * cached by `(path, mtime, size)` in an LRU and read on a miss from one head
- * and tail read (the titles by the SDK's rule, see {@link sdkTitles}; the
+ * and tail read (the titles by the SDK's rule, see {@link readTranscriptTitles}; the
  * facts, see {@link scanTranscriptFile}) and the title sidecar. Misses are
  * read in parallel batches.
  *
@@ -42,15 +42,12 @@ import {
   isSidechainTranscript,
   lastTimestamp,
   readHeadTail,
+  readTranscriptTitles,
   relocatedCwd,
   scanTranscriptFile,
-  sdkTitles,
-  tailCustomTitle,
   transcriptAgentName,
   transcriptProjectCwd,
-  type HeadTail,
   type PreviousScan,
-  type SdkTitles,
   type TranscriptFacts,
 } from "./transcript-scan.js";
 import { searchBackgroundTasks } from "./background-tasks.js";
@@ -300,23 +297,6 @@ function isAfter(row: { orderAtMs: number; sessionId: string }, cursor: ListCurs
 function byMtimeDescending(a: TranscriptCandidate, b: TranscriptCandidate): number {
   if (a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs;
   return a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0;
-}
-
-/** The title of the CLI's `custom-title.json` sidecar of a transcript. */
-export async function readSidecarTitle(
-  filePath: string,
-  sessionId: string,
-): Promise<string | undefined> {
-  try {
-    const text = await fs.readFile(
-      path.join(path.dirname(filePath), sessionId, "custom-title.json"),
-      "utf8",
-    );
-    const title = (JSON.parse(text) as { customTitle?: unknown }).customTitle;
-    return typeof title === "string" && title.trim() ? title : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -1123,7 +1103,7 @@ export class SessionIndex {
       ...(facts.tailCwd ? pathAndAncestors(facts.tailCwd) : []),
     ]);
     if (fileCwd) this.dirCwds.set(candidate.dirName, fileCwd);
-    const sdk = await this.titlesOf(candidate, headTail);
+    const sdk = await readTranscriptTitles(candidate.filePath, headTail);
     // No title at all: the SDK does not list it either.
     if (!sdk.summary) return null;
     // Archived by its name alone: the agent name, else the custom title.
@@ -1163,23 +1143,6 @@ export class SessionIndex {
     if (!isLive) return facts;
     const backgroundTasks = await searchBackgroundTasks(candidate.filePath, candidate.size);
     return { ...facts, backgroundTasks };
-  }
-
-  /**
-   * The titles the SDK gives the listed transcript (`customTitle` and
-   * `summary` of its `getSessionInfo`), by the SDK's rule from the head and
-   * tail read here and the sidecar (see {@link sdkTitles}). Not through the
-   * SDK itself: its lookup of the transcript reads the whole project
-   * directory on every call, which made each page of a large project cost a
-   * listing of every transcript per row, and it may read another copy of the
-   * session than the listed one.
-   */
-  private async titlesOf(candidate: TranscriptCandidate, headTail: HeadTail): Promise<SdkTitles> {
-    const sidecar =
-      tailCustomTitle(headTail) === undefined
-        ? await readSidecarTitle(candidate.filePath, candidate.sessionId)
-        : undefined;
-    return sdkTitles(headTail, sidecar);
   }
 
   /** Whether a successor of a continued transcript holds history: the SDK

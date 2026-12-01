@@ -75,11 +75,11 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
   afterAll(() => child?.kill());
 
   /**
-   * Whether the adapter sends MCP servers and settings to Claude Code over
-   * stdin (see `cliDelivery`), and `ps` can show that: not for a
-   * CLAUDE_CODE_EXECUTABLE CLI, and not on Windows.
+   * Whether `ps` lists the command lines of the adapter's processes: not on
+   * Windows. The tests read them to check that MCP servers and settings go to
+   * Claude Code over stdin (see `cliDelivery`).
    */
-  const takesOptionsOverStdin = process.platform !== "win32" && !process.env.CLAUDE_CODE_EXECUTABLE;
+  const canReadCommandLines = process.platform !== "win32";
 
   /** The command lines of the processes that the adapter started. */
   const adapterCommandLines = () =>
@@ -236,7 +236,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     await until(() => served.includes("tools/list"), 30_000);
     expect(served[0]).toBe("server/discover");
     // The server's bearer token went to Claude Code over stdin.
-    if (takesOptionsOverStdin) {
+    if (canReadCommandLines) {
       const commandLines = adapterCommandLines();
       // Claude Code's session process is one of them.
       expect(commandLines.some((line) => line.includes("stream-json"))).toBe(true);
@@ -245,7 +245,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
   }, 60_000);
 
   // No prompt: it costs no API usage.
-  it.skipIf(!takesOptionsOverStdin)(
+  it.skipIf(!canReadCommandLines)(
     "sends a session's settings to Claude Code over stdin",
     async () => {
       const marker = `v2-integration-${randomUUID()}`;
@@ -263,8 +263,8 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     60_000,
   );
 
-  // The session's requests go to two local servers: it costs no API usage.
-  it("keeps a provider's route when Claude Code does not load the client's settings", async () => {
+  // A model request would go to one of two local servers: it costs no API usage.
+  it("starts no session with a provider when Claude Code skips the client's settings, and sends no model request", async () => {
     const servers: Server[] = [];
     /** Starts a local server that records the paths of its POST requests in `posts`. */
     const serve = async (posts: string[]): Promise<string> => {
@@ -299,16 +299,21 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
         apiType: "anthropic",
         baseUrl: await serve(providerPosts),
       });
-      const { sessionId } = await agent.request(v2.methods.agent.session.new, {
-        cwd,
-        // `allow` must be a list, so Claude Code leaves the whole `settings` option out.
-        _meta: { claudeCode: { options: { settings: { permissions: { allow: "Bash" } } } } },
+      // `allow` must be a list, so Claude Code leaves the whole `settings` option out,
+      // and with it the route that the option holds (see `applyProviderRoute`).
+      await expect(
+        agent.request(v2.methods.agent.session.new, {
+          cwd,
+          _meta: { claudeCode: { options: { settings: { permissions: { allow: "Bash" } } } } },
+        }),
+      ).rejects.toMatchObject({
+        code: -32603,
+        message: expect.stringMatching(
+          /Claude Code skipped the invalid settings file .*permissions\.allow: Expected array/,
+        ),
       });
-      await prompt(sessionId, "Reply with exactly the single word: pong");
-      await until(() => states(sessionId).some((update) => update.state === "idle"));
 
-      expect(providerPosts.some((url) => url.startsWith("/v1/messages"))).toBe(true);
-      expect(projectPosts).toEqual([]);
+      expect({ providerPosts, projectPosts }).toEqual({ providerPosts: [], projectPosts: [] });
     } finally {
       for (const server of servers) server.close();
     }

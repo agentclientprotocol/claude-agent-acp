@@ -66,6 +66,7 @@ import {
 import { mergeEffortSettings } from "../session-effort.js";
 import { configuredSettings, resolveThinkingConfig } from "../session-env.js";
 import { resolveInitialPermissionMode } from "../session-mode.js";
+import { SESSION_READ_CAPABILITY, SESSION_READ_METHOD, SessionReads } from "../session-read.js";
 import { cutAtRewindPoint, prepareRewoundResume } from "../session-rewind.js";
 import { sanitizeTitle } from "../session-titles.js";
 import { renameSession } from "../session-index/rename.js";
@@ -98,16 +99,16 @@ import { ReplayHolds } from "./replay-hold.js";
 import { reportHooks } from "./reports.js";
 import { savedSessionStatus } from "../session-status.js";
 import { SessionRestarts, type SetupParams } from "./restarts.js";
+import { renderSessionRead } from "./session-read.js";
 import { V2Session, type SessionConnection } from "./session.js";
 import {
   afterSetupResponse,
   clientOptions,
-  REPLAY_COMPLETE,
   replayEndUpdate,
   sessionModels,
   withClientHooks,
 } from "./setup.js";
-import type { SubagentReplay } from "./subagent-replay.js";
+import { replaySessionHistory, type SubagentReplay } from "./subagent-replay.js";
 import { SubscriptionGuard } from "./subscription-guard.js";
 
 /** The sessions per `session/list` page. */
@@ -144,6 +145,11 @@ export function v2AgentApp(
       )
       .onRequest(v2.methods.agent.session.new, ({ params }) => agent.newSession(params))
       .onRequest(v2.methods.agent.session.resume, ({ params }) => agent.resumeSession(params))
+      .onRequest(
+        SESSION_READ_METHOD,
+        (params) => params,
+        ({ params, signal }) => agent.readSession(params, signal),
+      )
       .onRequest(v2.methods.agent.session.fork, ({ params }) => agent.forkSession(params))
       .onRequest(v2.methods.agent.session.list, ({ params }) => agent.listSessions(params))
       .onRequest(v2.methods.agent.session.close, ({ params }) => agent.closeSession(params))
@@ -192,6 +198,7 @@ class V2Agent implements AgentHandle, SessionConnection {
    * response, and nothing of the session after it.
    */
   private readonly resuming = new Map<string, Set<Promise<unknown>>>();
+  private readonly sessionReads = new SessionReads();
   /** What the resumes that replay hold back until their `replay_complete` (see `replay-hold.ts`). */
   private readonly replays = new ReplayHolds();
   /**
@@ -386,7 +393,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
     const airMeta = airInitializeMeta(this.air);
     return {
-      ...(airMeta ? { _meta: airMeta } : {}),
+      _meta: { ...airMeta, sessionRead: SESSION_READ_CAPABILITY },
       protocolVersion: v2.PROTOCOL_VERSION,
       info: { name: packageJson.name, title: "Claude Agent", version: packageJson.version },
       capabilities: {
@@ -398,6 +405,25 @@ class V2Agent implements AgentHandle, SessionConnection {
       },
       authMethods,
     };
+  }
+
+  async readSession(params: unknown, signal: AbortSignal): Promise<{ cursorId?: string }> {
+    const sessionId = (params as { sessionId?: unknown } | null | undefined)?.sessionId;
+    if (typeof sessionId === "string" && this.children.has(sessionId)) {
+      throw restrictedChild(sessionId, "read");
+    }
+    const capabilities = this.clientCapabilities;
+    return this.sessionReads.read(params, {
+      protocol: 2,
+      capabilities,
+      cursors: true,
+      signal,
+      isOpen: (sessionId) =>
+        this.sessions.has(sessionId) || this.stopped.has(sessionId) || this.starting.has(sessionId),
+      replay: (sessionId, cwd) => renderSessionRead(sessionId, cwd, this.logger, capabilities),
+      send: (frame) =>
+        this.ctx.notify(v2.methods.client.session.update, frame as v2.UpdateSessionNotification),
+    });
   }
 
   /**
@@ -478,7 +504,7 @@ class V2Agent implements AgentHandle, SessionConnection {
    */
   resumeSession(params: v2.ResumeSessionRequest): Promise<v2.ResumeSessionResponse> {
     const { sessionId } = params;
-    const run = this.resume(params);
+    const run = this.sessionReads.transition(sessionId, "open", () => this.resume(params));
     let runs = this.resuming.get(sessionId);
     if (!runs) this.resuming.set(sessionId, (runs = new Set()));
     runs.add(run);
@@ -646,14 +672,16 @@ class V2Agent implements AgentHandle, SessionConnection {
   ): void {
     const { sessionId } = session;
     this.replays.replay(() => {
-      session.output.replay(
+      replaySessionHistory(
+        (notification) => this.send(notification),
+        session.output,
         messages,
-        subagents?.hooks(session.output, messages),
-        session.tasks.backgroundWork(sessionId),
-        session.tasks.replayedBackground(sessionId),
+        subagents,
+        {
+          background: session.tasks.backgroundWork(sessionId),
+          running: session.tasks.replayedBackground(sessionId),
+        },
       );
-      subagents?.finish();
-      this.send({ sessionId, update: REPLAY_COMPLETE });
       const end = replayEndUpdate(this.clientCapabilities);
       if (end) this.send({ sessionId, update: end });
       const unreplayed = session.tasks.unreplayedChildren(
@@ -780,6 +808,10 @@ class V2Agent implements AgentHandle, SessionConnection {
   /** Closing is idempotent: a session that is not active closes at once. */
   async closeSession({ sessionId }: v2.CloseSessionRequest): Promise<v2.CloseSessionResponse> {
     if (this.children.has(sessionId)) throw restrictedChild(sessionId, "close");
+    return this.sessionReads.transition(sessionId, "close", () => this.close(sessionId));
+  }
+
+  private async close(sessionId: string): Promise<v2.CloseSessionResponse> {
     // A restart that runs ends first, so the close ends the session it started.
     await this.restarts.closing(sessionId);
     // A resume that runs answers first: the close ends what it started, and
@@ -806,20 +838,22 @@ class V2Agent implements AgentHandle, SessionConnection {
   /** Deleting a session that does not exist succeeds, as v2 asks. */
   async deleteSession({ sessionId }: v2.DeleteSessionRequest): Promise<v2.DeleteSessionResponse> {
     if (this.children.has(sessionId)) throw restrictedChild(sessionId, "delete");
-    // A resume that runs, or its start, may make the session live.
-    await this.setupSettled(sessionId);
-    const live = this.sessions.get(sessionId);
-    if (live || this.stopped.has(sessionId)) await this.closeSession({ sessionId });
-    try {
-      // After a `session/set_title` of the session in flight.
-      const remove = () => deleteSession(sessionId, live ? { dir: live.cwd } : undefined);
-      await (this.transcripts ? this.transcripts.exclusive(sessionId, remove) : remove());
-    } catch (error) {
-      // A session without a transcript, such as one never prompted, has nothing to delete.
-      if (error instanceof Error && /not found/i.test(error.message)) return {};
-      throw error;
-    }
-    return {};
+    return this.sessionReads.transition(sessionId, "close", async () => {
+      // A resume that runs, or its start, may make the session live.
+      await this.setupSettled(sessionId);
+      const live = this.sessions.get(sessionId);
+      if (live || this.stopped.has(sessionId)) await this.close(sessionId);
+      try {
+        // After a `session/set_title` of the session in flight.
+        const remove = () => deleteSession(sessionId, live ? { dir: live.cwd } : undefined);
+        await (this.transcripts ? this.transcripts.exclusive(sessionId, remove) : remove());
+      } catch (error) {
+        // A session without a transcript, such as one never prompted, has nothing to delete.
+        if (error instanceof Error && /not found/i.test(error.message)) return {};
+        throw error;
+      }
+      return {};
+    });
   }
 
   /**

@@ -1309,23 +1309,11 @@ describe("ACP v2 core", () => {
   });
 
   it.each([
-    { name: "sends MCP servers as the CLI takes them", option: "mcpServersDelivery" },
-    {
-      name: "lets the client choose the MCP delivery",
-      option: "mcpServersDelivery",
-      own: "initialize",
-    },
-    { name: "sends settings as the CLI takes them", option: "settingsDelivery" },
-    {
-      name: "lets the client choose settings delivery",
-      option: "settingsDelivery",
-      own: "initialize",
-    },
+    { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
+    { name: "lets the client choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },
+    { name: "sends settings over stdin", option: "settingsDelivery" },
+    { name: "lets the client choose settings delivery", option: "settingsDelivery", own: "argv" },
   ])("$name", async ({ option, own }) => {
-    // A CLI that CLAUDE_CODE_EXECUTABLE names gets both in flags.
-    // `vitest.config.ts` sets the variable for unit runs only.
-    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false");
-
     const client = v2Client();
     await client.connect(async (agent) => {
       await agent.request(v2.methods.agent.initialize, {
@@ -1339,7 +1327,7 @@ describe("ACP v2 core", () => {
       });
     });
 
-    expect((sdk.processes[0].options as Record<string, unknown>)[option]).toBe(own ?? "argv");
+    expect((sdk.processes[0].options as Record<string, unknown>)[option]).toBe(own ?? "initialize");
   });
 
   it("answers a prompt when Claude Code starts it, and reports the work until the turn's result", async () => {
@@ -1789,6 +1777,52 @@ describe("ACP v2 core", () => {
     expect(client.sessionUpdates).toContainEqual({
       sessionUpdate: "config_option_update",
       configOptions,
+    });
+  });
+
+  it("records the mode that Claude Code names after a mode change, not the one asked for", async () => {
+    const client = v2Client();
+    const { claude, configOptions } = await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent);
+      // What Claude Code 2.1.333 answers, with another mode than the request's.
+      claude.setPermissionMode.mockResolvedValue({ mode: "acceptEdits" });
+      const { configOptions } = await agent.request(v2.methods.agent.session.setConfigOption, {
+        sessionId: response.sessionId,
+        configId: "mode",
+        type: "id",
+        value: "plan",
+      } as v2.SetSessionConfigOptionRequest);
+      return { claude, configOptions };
+    });
+
+    expect(claude.setPermissionMode).toHaveBeenCalledWith("plan");
+    expect(configOptions.find((option) => option.configId === "mode")).toMatchObject({
+      currentValue: "acceptEdits",
+    });
+    expect(client.sessionUpdates).toContainEqual({
+      sessionUpdate: "config_option_update",
+      configOptions,
+    });
+  });
+
+  it.each([
+    // What Claude Code 2.1.333 sends after a mode change, also one of its own.
+    ["a status frame", { type: "system", subtype: "status", status: null, permissionMode: "plan" }],
+    // The start of a turn. Claude Code does not always send the status frame of a change.
+    ["the init frame of a turn", { type: "system", subtype: "init", permissionMode: "plan" }],
+  ])("records the mode that Claude Code reports in %s", async (_name, frame) => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude } = await openSession(agent);
+      claude.send({ ...frame, uuid: randomUUID(), mcp_servers: [] });
+      await vi.waitFor(() =>
+        expect(client.sessionUpdates).toContainEqual({
+          sessionUpdate: "config_option_update",
+          configOptions: expect.arrayContaining([
+            expect.objectContaining({ configId: "mode", currentValue: "plan" }),
+          ]),
+        }),
+      );
     });
   });
 
@@ -6111,7 +6145,7 @@ describe("ACP v2 core", () => {
           capabilities,
         }),
       );
-      expect(response._meta).toEqual(expected);
+      expect(response._meta?.jetbrains).toEqual(expected?.jetbrains);
     });
 
     it.each([

@@ -293,8 +293,9 @@ export async function cutAtRewindPoint<M extends { uuid?: string | null }>(
   sessionId: string,
   stored: readonly M[],
   logger?: Logger,
+  options?: { transcript: string },
 ): Promise<M[]> {
-  return activeSessionMessages(stored, await readRewindPoint(sessionId, logger));
+  return activeSessionMessages(stored, await readRewindPoint(sessionId, logger, options));
 }
 
 /**
@@ -393,9 +394,12 @@ export async function writeRewindPoint(sessionId: string, point: RewindPoint): P
 export async function readRewindPoint(
   sessionId: string,
   logger?: Logger,
+  options?: { transcript: string },
 ): Promise<RewindPoint | undefined> {
   try {
-    const file = await rewindPointFile(sessionId);
+    const file = options
+      ? path.join(path.dirname(options.transcript), sessionId, "rewind.json")
+      : await rewindPointFile(sessionId);
     if (!file) return undefined;
     let point: Partial<RewindPoint>;
     try {
@@ -410,6 +414,12 @@ export async function readRewindPoint(
     }
     return { resumeSessionAt, droppedPromptUuid };
   } catch (error) {
+    if (options) {
+      if (typeof (error as { path?: unknown } | null)?.path === "string") throw error;
+      throw Object.assign(new Error("Failed to read the rewind point", { cause: error }), {
+        path: path.join(path.dirname(options.transcript), sessionId, "rewind.json"),
+      });
+    }
     logger?.error(`Failed to read the rewind point of session ${sessionId}:`, error);
     throw RequestError.internalError(
       undefined,
