@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as v1 from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {
+  deleteSession,
   forkSession,
   getSessionInfo,
   getSessionMessages,
@@ -237,7 +238,10 @@ afterEach(async () => {
 });
 
 /** Connects a fresh router to a client, and returns the client end of the stream. */
-function connectRouter(protocols?: AcpProtocols): v2.Stream {
+function connectRouter(
+  protocols?: AcpProtocols,
+  onAgentMessage?: (message: v2.AnyMessage) => void,
+): v2.Stream {
   let v2Connection = false;
   const toAgent = new TransformStream<v2.AnyMessage, v2.AnyMessage>({
     transform(message, controller) {
@@ -251,6 +255,7 @@ function connectRouter(protocols?: AcpProtocols): v2.Stream {
   const toClient = new TransformStream<v2.AnyMessage, v2.AnyMessage>({
     transform(message, controller) {
       if (v2Connection) notificationErrors.push(...validateV2Notification(message));
+      onAgentMessage?.(message);
       controller.enqueue(message);
     },
   });
@@ -1058,6 +1063,286 @@ describe("ACP v2 sessions", () => {
         "running",
         "idle end_turn",
       ]);
+    });
+  });
+
+  describe("_session/read", () => {
+    const read = (
+      agent: v2.ClientContext,
+      sessionId: string,
+      replayFrom?: { type: "start" } | { type: "cursor"; cursorId: string },
+      cancellationSignal?: AbortSignal,
+    ) =>
+      agent.request<{ cursorId?: string }>(
+        "_session/read",
+        { sessionId, replayFrom },
+        { cancellationSignal },
+      );
+
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+        "@anthropic-ai/claude-agent-sdk",
+      );
+      vi.mocked(getSessionMessages).mockImplementation(actual.getSessionMessages);
+      vi.mocked(getSessionInfo).mockImplementation(actual.getSessionInfo);
+    });
+
+    afterEach(() => {
+      vi.mocked(getSessionMessages).mockReset();
+    });
+
+    it("follows detached root and child history with v2 replay delimiters", async () => {
+      const sessionId = randomUUID();
+      const childId = "abc123";
+      const rootPrompt = randomUUID();
+      const launch = randomUUID();
+      const childPrompt = randomUUID();
+      const childReply = randomUUID();
+      const pendingRead = (id: string) => ({
+        type: "tool_use",
+        id,
+        name: "Read",
+        input: { file_path: path.join(cwd, "readme.md") },
+      });
+      const root = [
+        transcriptRecord(sessionId, rootPrompt, null, { role: "user", content: "Explore it" }),
+        transcriptRecord(sessionId, launch, rootPrompt, {
+          id: "msg_launch",
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_agent",
+              name: "Agent",
+              input: { prompt: "Look around", description: "Explore" },
+            },
+          ],
+        }),
+        { type: "custom-title", sessionId, customTitle: "Stored history" },
+      ];
+      const child = [
+        transcriptRecord(sessionId, childPrompt, null, { role: "user", content: "Look around" }),
+        transcriptRecord(sessionId, childReply, childPrompt, {
+          id: "msg_child",
+          role: "assistant",
+          content: text("Found the entry point"),
+        }),
+      ];
+      const meta = { agentType: "Explore", name: "scout", toolUseId: "toolu_agent" };
+      await writeSubagentHistory(sessionId, root, childId, meta, child);
+      const client = v2Client();
+      const wire: v2.AnyMessage[] = [];
+      const stream = connectRouter(undefined, (message) => wire.push(message));
+
+      await client.app.connectWith(stream, async (agent) => {
+        const initialized = await initializeV2(agent);
+        expect(initialized._meta?.sessionRead).toEqual({ supported: true });
+        const { cursorId } = await read(agent, sessionId, { type: "start" });
+        expect(cursorId).toEqual(expect.any(String));
+        expect(client.sessionUpdates.slice(-5)).toMatchObject([
+          { sessionId, update: { sessionUpdate: "subagent_update", sessionId: childId } },
+          { sessionId: childId, update: { sessionUpdate: "replay_complete" } },
+          { sessionId, update: { sessionUpdate: "cursor_update", cursorId } },
+          { sessionId, update: { sessionUpdate: "replay_complete" } },
+          { sessionId, update: { sessionUpdate: "session_info_update", title: "Stored history" } },
+        ]);
+        // The v2 client decoder strips the experimental capability from the update.
+        expect(wire).toContainEqual(
+          expect.objectContaining({
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "cursor_update",
+                cursorId,
+                capabilities: { read: {} },
+                anchor: { type: "user_message", messageId: rootPrompt, position: "after" },
+              },
+            },
+          }),
+        );
+        expect(client.sessionUpdates).toContainEqual({
+          sessionId: childId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "msg_child",
+            content: text("Found the entry point")[0],
+          },
+        });
+        expect(client.updates("state_update")).toEqual([]);
+        expect(await agent.request(v2.methods.agent.session.status, { sessionId })).toEqual({
+          status: "saved",
+        });
+        await expect(
+          agent.request(v2.methods.agent.session.status, { sessionId: childId }),
+        ).rejects.toMatchObject({ code: -32002 });
+
+        child.push(
+          transcriptRecord(sessionId, randomUUID(), childReply, {
+            id: "msg_append",
+            role: "assistant",
+            content: [...text("Found the test too"), pendingRead("toolu_child")],
+          }),
+        );
+        await writeSubagentHistory(sessionId, root, childId, meta, child);
+        client.sessionUpdates.length = 0;
+        const next = await agent.request<{ cursorId?: string }>("_session/read", {
+          sessionId,
+          cwd,
+          replayFrom: { type: "cursor", cursorId },
+        });
+        expect(next.cursorId).not.toBe(cursorId);
+        expect(client.sessionUpdates).toMatchObject([
+          {
+            sessionId: childId,
+            update: { sessionUpdate: "agent_message", messageId: "msg_append" },
+          },
+          {
+            sessionId: childId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: text("Found the test too")[0],
+            },
+          },
+          {
+            sessionId: childId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "toolu_child",
+              status: "pending",
+            },
+          },
+          { sessionId: childId, update: { sessionUpdate: "replay_complete" } },
+          { sessionId, update: { sessionUpdate: "cursor_update", cursorId: next.cursorId } },
+          { sessionId, update: { sessionUpdate: "replay_complete" } },
+        ]);
+
+        const newPrompt = randomUUID();
+        root.push(
+          transcriptRecord(sessionId, newPrompt, launch, { role: "user", content: "Check it" }),
+          transcriptRecord(sessionId, randomUUID(), newPrompt, {
+            id: "msg_open",
+            role: "assistant",
+            content: [pendingRead("toolu_root")],
+          }),
+        );
+        await writeSubagentHistory(sessionId, root, childId, meta, child);
+        client.sessionUpdates.length = 0;
+        const latest = await read(agent, sessionId, { type: "cursor", cursorId: next.cursorId! });
+        expect(latest.cursorId).not.toBe(next.cursorId);
+        expect(client.sessionUpdates).toMatchObject([
+          { sessionId, update: { sessionUpdate: "user_message", messageId: newPrompt } },
+          {
+            sessionId,
+            update: { sessionUpdate: "user_message_chunk", content: text("Check it")[0] },
+          },
+          {
+            sessionId,
+            update: { sessionUpdate: "cursor_update", cursorId: `before:${newPrompt}` },
+          },
+          {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "toolu_root",
+              status: "pending",
+            },
+          },
+          { sessionId, update: { sessionUpdate: "cursor_update", cursorId: latest.cursorId } },
+          { sessionId, update: { sessionUpdate: "replay_complete" } },
+        ]);
+        expect(sdk.queryOptions).toEqual([]);
+      });
+    });
+
+    it.each([
+      ["a close", -32600],
+      ["a delete", -32600],
+      ["request cancellation", -32800],
+    ])("discards a pending replay on %s", async (interruption, code) => {
+      const sessionId = randomUUID();
+      const project = path.join(tempDir, "claude", "projects", "-project");
+      await mkdir(project, { recursive: true });
+      await writeFile(
+        path.join(project, `${sessionId}.jsonl`),
+        JSON.stringify(
+          transcriptRecord(sessionId, randomUUID(), null, { role: "user", content: "Build it" }),
+        ) + "\n",
+      );
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      vi.mocked(getSessionMessages).mockImplementationOnce(async () => {
+        entered.resolve();
+        await release.promise;
+        return [];
+      });
+      const controller = new AbortController();
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const pending = read(agent, sessionId, undefined, controller.signal);
+        const deleting = Promise.withResolvers<void>();
+        const deleted = Promise.withResolvers<void>();
+        let deletion: Promise<v2.DeleteSessionResponse> | undefined;
+        const open = { code: -32600, data: { reason: "session_already_open" } };
+        await entered.promise;
+        try {
+          await expect(
+            agent.request(v2.methods.agent.session.resume, { sessionId, cwd }),
+          ).rejects.toMatchObject(open);
+          if (interruption === "a close") {
+            expect(await agent.request(v2.methods.agent.session.close, { sessionId })).toEqual({});
+          } else if (interruption === "a delete") {
+            vi.mocked(deleteSession).mockImplementationOnce(async () => {
+              deleting.resolve();
+              await deleted.promise;
+            });
+            deletion = agent.request(v2.methods.agent.session.delete, { sessionId });
+            await deleting.promise;
+          } else {
+            controller.abort();
+            await agent.request(v2.methods.agent.session.status, { sessionId });
+          }
+        } finally {
+          release.resolve();
+        }
+        try {
+          await expect(pending).rejects.toMatchObject({ code });
+          if (deletion) await expect(read(agent, sessionId)).rejects.toMatchObject(open);
+        } finally {
+          deleted.resolve();
+          await deletion;
+        }
+        expect(client.sessionUpdates).toEqual([]);
+        await expect(read(agent, sessionId)).resolves.toEqual({});
+        expect(client.sessionUpdates.at(-1)?.update).toEqual({ sessionUpdate: "replay_complete" });
+        expect(sdk.queryOptions).toEqual([]);
+      });
+    });
+
+    it("refuses an opening and open session", async () => {
+      const sessionId = randomUUID();
+      const release = Promise.withResolvers<void>();
+      const initialize = sdk.initializationResult;
+      sdk.initializationResult = async () => {
+        await release.promise;
+        return initialize();
+      };
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const opened = agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
+        const open = { code: -32600, data: { reason: "session_already_open" } };
+        try {
+          await vi.waitFor(() => expect(sdk.queryOptions).toHaveLength(1));
+          await expect(read(agent, sessionId)).rejects.toMatchObject(open);
+        } finally {
+          release.resolve();
+        }
+        await opened;
+        await expect(read(agent, sessionId)).rejects.toMatchObject(open);
+        await client.authUpdate(1);
+      });
     });
   });
 
@@ -4428,15 +4713,14 @@ describe("ACP v2 prompts", () => {
       sdk.interrupt = () => guard.promise;
       await agent.notify(v2.methods.agent.session.cancel, { sessionId });
       guarded.resolve();
-      const prompt = agent.request(v2.methods.agent.session.prompt, {
-        sessionId,
-        prompt: text("go"),
-      });
+      const cancelled = expect(
+        agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("go") }),
+      ).rejects.toMatchObject({ code: -32800 });
       await guarded.promise;
       await agent.request(v2.methods.agent.session.close, { sessionId });
       guard.resolve();
 
-      await expect(prompt).rejects.toMatchObject({ code: -32800 });
+      await cancelled;
       await client.authUpdate(1);
     });
 
