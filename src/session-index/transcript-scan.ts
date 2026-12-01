@@ -13,6 +13,7 @@
  */
 
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { backgroundTasksOf, type BackgroundTasks } from "./background-tasks.js";
 import { firstPrompt, isUserPrompt, mediaPrompt, promptOf } from "./first-prompt.js";
 
@@ -610,8 +611,25 @@ export function isSidechainTranscript(head: string): boolean {
 
 /** The title of the last `custom-title` record of the tail, as the SDK reads
  *  it (see {@link lastRecordField}). */
-export function tailCustomTitle({ tail, sdkTail }: HeadTail): string | undefined {
+function tailCustomTitle({ tail, sdkTail }: HeadTail): string | undefined {
   return lastRecordField(sdkTail ?? tail, "customTitle", "custom-title");
+}
+
+/** `<projectDir>/<sessionId>/custom-title.json` of a transcript. */
+export function customTitleSidecarPath(transcriptPath: string): string {
+  const sessionId = path.basename(transcriptPath, ".jsonl");
+  return path.join(path.dirname(transcriptPath), sessionId, "custom-title.json");
+}
+
+/** The title of the CLI's sidecar, if it has a readable title. */
+export async function readSidecarTitle(transcriptPath: string): Promise<string | undefined> {
+  try {
+    const text = await fs.readFile(customTitleSidecarPath(transcriptPath), "utf8");
+    const title = (JSON.parse(text) as { customTitle?: unknown }).customTitle;
+    return typeof title === "string" && title.trim() ? title : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The last non-blank top-level `agentName` of the records of `text`, the
@@ -650,18 +668,26 @@ export type SdkTitles = {
  * file, without its lookup of the file. The sidecar title counts only when
  * the tail has no custom title.
  */
-export function sdkTitles(
-  { head, tail: wholeLines, sdkTail }: HeadTail,
-  sidecarTitle?: string,
-): SdkTitles {
+export function sdkTitles(headTail: HeadTail, sidecarTitle?: string): SdkTitles {
+  const { head, tail: wholeLines, sdkTail } = headTail;
   const tail = sdkTail ?? wholeLines;
   const customTitle =
-    lastRecordField(tail, "customTitle", "custom-title") ??
+    tailCustomTitle(headTail) ??
     sidecarTitle ??
     lastRecordField(head, "customTitle", "custom-title") ??
     lastRecordField(tail, "aiTitle", "ai-title") ??
     lastRecordField(head, "aiTitle", "ai-title");
   return { customTitle, summary: customTitle ?? generatedTitle({ head, tail }) };
+}
+
+/** Reads the titles of this transcript copy without another SDK project lookup. */
+export async function readTranscriptTitles(
+  transcriptPath: string,
+  headTail: HeadTail,
+): Promise<SdkTitles> {
+  const customTitle = tailCustomTitle(headTail);
+  if (customTitle !== undefined) return { customTitle, summary: customTitle };
+  return sdkTitles(headTail, await readSidecarTitle(transcriptPath));
 }
 
 /** The title of a transcript without a custom title, in the SDK's order: AI
