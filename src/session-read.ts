@@ -14,7 +14,7 @@ import {
 import { LastReportedEntity } from "./session-cursors.js";
 import {
   readHeadTailOf,
-  readTranscriptTitles,
+  readRecentCustomTitle,
   type HeadTail,
 } from "./session-index/transcript-scan.js";
 import { sanitizeTitle } from "./session-titles.js";
@@ -74,7 +74,9 @@ export async function readSessionTranscript(sessionId: string, cwd?: string) {
   const title =
     records[0]?.isSidechain === true
       ? undefined
-      : (await readTranscriptTitles(transcript, headTail, { strict: true })).customTitle;
+      : ((await readRecentCustomTitle(transcript, headTail, { strict: true })) ??
+        lastRecordedTitle(records, "custom-title", "customTitle") ??
+        lastRecordedTitle(records, "ai-title", "aiTitle"));
   const dir = cwd ?? records.find((r) => typeof r.cwd === "string" && path.isAbsolute(r.cwd))?.cwd;
   const effectiveCwd = typeof dir === "string" ? dir : process.cwd();
   const options = {
@@ -96,6 +98,25 @@ export async function readSessionTranscript(sessionId: string, cwd?: string) {
     transcript,
     title: title && sanitizeTitle(title),
   };
+}
+
+/**
+ * The `field` of the last `type` record of the snapshot, undefined when it is
+ * empty. The SDK reads the head and tail 64 KB windows instead, so a large
+ * tool result appended after the last `ai-title` would hide it from the read
+ * and change the title of an unchanged session.
+ */
+function lastRecordedTitle(
+  records: SessionStoreEntry[],
+  type: string,
+  field: string,
+): string | undefined {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i]!;
+    const value = record.type === type ? (record as Record<string, unknown>)[field] : undefined;
+    if (typeof value === "string") return value || undefined;
+  }
+  return undefined;
 }
 
 function invalidCursor(): RequestError {

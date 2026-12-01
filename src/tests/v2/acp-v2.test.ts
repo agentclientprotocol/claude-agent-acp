@@ -1305,6 +1305,42 @@ describe("ACP v2 sessions", () => {
       });
     });
 
+    it("keeps the AI title when an append moves it out of the 64 KB windows", async () => {
+      const sessionId = randomUUID();
+      const project = path.join(tempDir, "claude", "projects", "-project");
+      const large = "x".repeat(70_000);
+      const prompt = randomUUID();
+      const records: Record<string, unknown>[] = [
+        transcriptRecord(sessionId, prompt, null, { role: "user", content: large }),
+        { type: "ai-title", sessionId, aiTitle: "Generated" },
+      ];
+      await writeTranscript(project, sessionId, records);
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const { cursorId } = await read(agent, sessionId, { type: "start" });
+        expect(client.sessionUpdates.at(-1)).toEqual({
+          sessionId,
+          update: { sessionUpdate: "session_info_update", title: "Generated" },
+        });
+
+        records.push(
+          transcriptRecord(sessionId, randomUUID(), prompt, {
+            id: "msg_large",
+            role: "assistant",
+            content: text(large),
+          }),
+        );
+        await writeTranscript(project, sessionId, records);
+        client.sessionUpdates.length = 0;
+        await read(agent, sessionId, { type: "cursor", cursorId: cursorId! });
+        expect(client.sessionUpdates.at(-1)).toEqual({
+          sessionId,
+          update: { sessionUpdate: "session_info_update", title: "Generated" },
+        });
+      });
+    });
+
     it.each([
       ["a close", -32600],
       ["a delete", -32600],

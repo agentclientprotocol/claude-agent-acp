@@ -235,6 +235,37 @@ describe("_session/read on v1", () => {
     }
   });
 
+  it("keeps a saved cursor when an append moves the AI title out of the 64 KB windows", async () => {
+    const large = "x".repeat(70_000);
+    const records = [
+      transcriptUser("u1", large),
+      transcriptAssistant("a1", "First answer"),
+      { type: "ai-title", aiTitle: "Generated" },
+    ];
+    await store(records);
+    const { agent, updates } = captureUpdates();
+    try {
+      await initializeClient(agent, { session: { cursors: {} } });
+      const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+      expect(updates).toContainEqual({
+        sessionId,
+        update: { sessionUpdate: "session_info_update", title: "Generated" },
+      });
+
+      await store([...records, { ...transcriptUser("u2", large), parentUuid: "a1" }]);
+      updates.length = 0;
+      const next = await agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } });
+      expect(next.cursorId).toEqual(expect.any(String));
+      expect(updates.map(({ update }) => update.sessionUpdate)).toEqual([
+        "user_message_chunk",
+        "cursor_update",
+        "cursor_update",
+      ]);
+    } finally {
+      await agent.dispose();
+    }
+  });
+
   it("replays a saved background task without a stop control", async () => {
     const toolId = "toolu_bash";
     await store([
