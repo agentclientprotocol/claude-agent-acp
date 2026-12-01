@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import {
   transcriptAssistant,
   transcriptCompactBoundary,
@@ -11,6 +11,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import {
+  findTranscript,
   readHistoryAcrossCompactions,
   readResumedTail,
   resumedModelFromTranscript,
@@ -86,6 +87,19 @@ describe("readResumedTail", () => {
       records.map((record) => JSON.stringify(record)).join("\n") + "\n",
     );
   }
+
+  it("finds a readable transcript after a project lookup fails", async () => {
+    const loop = path.join(configDir, "projects", "-a");
+    await mkdir(path.dirname(loop), { recursive: true });
+    await symlink(loop, loop);
+    await expect(findTranscript("stored", { strict: true })).rejects.toMatchObject({
+      code: "ELOOP",
+    });
+    await transcript("stored", []);
+    expect(await findTranscript("stored", { strict: true })).toBe(
+      path.join(configDir, "projects", "-workspace", "stored.jsonl"),
+    );
+  });
 
   const record = (model: string, extra: object = {}) => ({
     type: "assistant",
