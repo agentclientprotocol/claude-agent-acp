@@ -143,7 +143,7 @@ The `initialize` response of an AIR client carries the agent side of the extensi
 }
 ```
 
-The agent list does not depend on the capabilities that AIR declares, except `sessionIndex`: the agent lists it, together with `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees`, only for a client that declared `sessionIndex`.
+The agent list does not depend on the capabilities that AIR declares, except `sessionIndex` and `sessionTranscriptText`: the agent lists `sessionIndex`, together with `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees`, only for a client that declared `sessionIndex`. It also lists `sessionTranscriptText` when that client declared it.
 An extension is active only when the client declared its capability. The client does not declare `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees`.
 The response to a client that is not AIR has no `_meta.jetbrains` key.
 
@@ -157,6 +157,7 @@ The separate `_session/steering` request steers that turn.
 
 The v2 core (`src/v2/`) serves an AIR client only the extensions that ACP v2 does not cover.
 Its `initialize` response lists `agentFileChangeReport` and `recommendedValue`.
+It also serves [session index](#session-index) to clients that declare `sessionIndex`, including indexed lists, subscriptions, rename, archive and unarchive. The default v2 session list is unchanged for other clients.
 It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
 ACP v2 covers subagents, background work, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
@@ -176,6 +177,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `backgroundSubagents`    | yes                 | Ends a prompt turn at its result while background subagents still run.                                          | [Background subagents](#background-subagents)           |
 | `sessionIndex`           | on request          | Pages, orders and annotates `session/list`; adds rename, archive and a list subscription.                       | [Session index](#session-index)                         |
 | `sessionBatchGet`        | with `sessionIndex` | Supports `_session/batch_get` for metadata of known session IDs.                                                | [Batch get](#batch-get)                                 |
+| `sessionTranscriptText`  | on request          | Adds saved transcript revisions and text to `_session/batch_get`; requires `sessionIndex`.                      | [Transcript text](#transcript-text)                     |
 | `sessionArchive`         | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/archive` and `_session/unarchive`.    | [Archive](#archive)                                     |
 | `sessionRename`          | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/rename`.                              | [Rename](#rename)                                       |
 | `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                      | [List subscription](#list-subscription)                 |
@@ -1394,13 +1396,16 @@ The session index makes `session/list` a bounded, ordered page with row metadata
 ### Activation
 
 AIR declares `sessionIndex` in `_meta.jetbrains.air.capabilities`.
-Unlike the other capabilities, the agent advertises `sessionIndex` only to a client that declared it, and never under ACP v2.
-Exactly when it advertises `sessionIndex`, the agent also advertises `sessionBatchGet` (it supports `_session/batch_get`), `sessionArchive` (it supports `_session/archive` and `_session/unarchive`), `sessionRename` (it supports `_session/rename`), `sessionListSubscribe` (it supports `_session/list/subscribe` and `_session/list/unsubscribe`) and `sessionWorktrees` (rows carry `agentWorktree`, see [List response](#list-response)).
-The client does not declare these five; declaring them without `sessionIndex` enables nothing.
+The agent advertises `sessionIndex` only to a client that declared it, on ACP v1 and v2.
+Exactly when it advertises `sessionIndex`, the agent also advertises `sessionArchive` (it supports `_session/archive` and `_session/unarchive`), `sessionRename` (it supports `_session/rename`), `sessionListSubscribe` (it supports `_session/list/subscribe` and `_session/list/unsubscribe`) and `sessionWorktrees` (rows carry `agentWorktree`, see [List response](#list-response)). On both protocols it also advertises `sessionBatchGet` (it supports `_session/batch_get`).
+The client does not declare these capabilities; declaring them without `sessionIndex` enables nothing.
 Everything in this section applies only to such a client, except where [Delete and close](#delete-and-close) says otherwise.
 A client without the capability gets the `session/list` of before: the SDK `listSessions` call, pages of 1000 by file mtime, `offset:N` cursors, and no row `_meta`.
 It gets no new notification, and the adapter starts no watcher for it.
 The new methods answer it with `-32601`.
+Rename and unarchive are allowed while a turn is running on both protocols.
+
+On both protocols, archiving a session with a live query dispatches an interrupt without waiting for its acknowledgement, retitles that query, and closes the session.
 
 ### List request
 
@@ -1497,7 +1502,7 @@ Each row carries `_meta.jetbrains.air` with flat row fields of the RFDs. `archiv
 
 `_session/rename { "sessionId": "…", "title": "…" }` returns `{}`.
 
-ACP's `session/set_title` renames the same way for every client, on v1 and v2, without `sessionIndex`, and returns `{ "title": "…" }`: the title as `session/list` shows it to the client. On v1 an AIR client gets it without the archive prefix, and every other client, and every v2 client, with it.
+ACP's `session/set_title` renames the same way for every client, on v1 and v2, without requiring `sessionIndex`, and returns `{ "title": "…" }`: the title as `session/list` shows it to the client. An AIR v1 client and a v2 `sessionIndex` client get it without the archive prefix; other clients get the stored title with its prefix.
 
 - A blank title is `-32602`. The adapter collapses whitespace and keeps the first 200 characters, trimmed, as the CLI does. An `[archived] ` prefix of the requested title is dropped: a rename never changes the archive state.
 - The title is stored as the title records of [Archive](#archive): a `custom-title` and an `agent-name` record. An archived session keeps its `[archived] ` prefix (and the title is cut to 200 characters with it), so a rename does not unarchive it.
@@ -1551,7 +1556,7 @@ The archive state lives in the session title, in the format of AIR's own Claude 
 - A session without a transcript (unknown, deleted, or removed by the CLI cleanup) is `-32002`. Unarchive never brings back a deleted session.
   Only a new session that runs on this connection and has not finished a turn yet may have no transcript: it can be archived before the CLI writes one, and the CLI writes the title with it.
   A loaded session whose query ended, that finished a turn, or that was loaded, resumed or forked from history needs its transcript.
-- Rename, archive, unarchive and delete of one session run one at a time.
+- Transcript writes for rename, archive, unarchive and delete are serialized per session. These writes do not block prompt delivery, resume, fork or configuration requests.
 
 In all of the session index methods and in `session/delete`, a session id matches exactly: a transcript is the file named by the id as given.
 Loading an archived session does not unarchive it.
@@ -1564,9 +1569,9 @@ sessions and folder members outside the recent list page. Check for
 `sessionBatchGet` in `initialize.result._meta.jetbrains.air.capabilities` before
 calling it.
 
-The params object must contain only `sessionIds`: an array of distinct,
+The params object must contain `sessionIds`: an array of distinct,
 non-blank strings. IDs match exactly, without trimming or case normalization.
-Malformed params, duplicates or extra fields return `Invalid params` (`-32602`).
+An optional `_meta` object carries extensions. Malformed params, duplicates or extra fields return `Invalid params` (`-32602`).
 The agent sets no limit on the number of IDs; the client chooses the batch size
 for the latency it accepts. Archived sessions and sessions in other projects
 or worktrees are eligible.
@@ -1622,6 +1627,63 @@ Merge returned rows with the recent page by `sessionId`. A batch read does not
 expand an existing list subscription's scope; refresh retained IDs outside that
 scope explicitly.
 
+#### Transcript text
+
+An ACP v1 client declares `sessionTranscriptText` with `sessionIndex` in
+`initialize.params.clientCapabilities._meta.jetbrains.air.capabilities`.
+The agent returns `sessionTranscriptText` with its index capabilities when it
+supports the extension.
+
+An ACP v2 client declares the same two capabilities in
+`initialize.params.capabilities._meta.jetbrains.air.capabilities`.
+On both protocols, `sessionIndex` enables `_session/batch_get` and advertises
+`sessionBatchGet`; declaring `sessionTranscriptText` with it enables the text
+selectors below. Declaring `sessionTranscriptText` alone enables neither the
+index nor `_session/batch_get`. The request and response are the same on both
+protocols.
+
+The selector `_meta.jetbrains.air.include` is exactly one string: `transcriptRevision` or `transcriptTextSnapshot`.
+An extended batch read takes one ID from a listed row and the `cwd` of that row.
+
+```json
+{
+  "sessionIds": ["oldA"],
+  "_meta": { "jetbrains": { "air": { "include": "transcriptTextSnapshot", "cwd": "/project" } } }
+}
+```
+
+Each returned row adds an object at `_meta.jetbrains.air.transcriptTextSnapshot`. In
+`transcriptRevision` mode it contains only the opaque string `revision`. In
+`transcriptTextSnapshot` mode it also contains `messages` and the boolean `truncated`.
+
+```json
+{
+  "revision": "7:1234:5643:22:91",
+  "messages": [{ "role": "user", "text": "Find this prior prompt" }],
+  "truncated": false
+}
+```
+
+The agent reads the saved conversation from the transcript copy selected for
+the requested `cwd`, without opening the session.
+The roles are `user`, `assistant` and `compact_summary`. Message order follows
+the conversation. Tool payloads, reasoning and internal messages are excluded.
+Search applies the rewind point stored beside that copy: discarded messages are
+excluded even while their records remain in the transcript. The revision covers
+the selected transcript copy and its rewind point, including changes to the point
+before the next prompt or resume.
+
+Rewind recording and history replay locate the rewind point by session ID. When
+multiple transcript copies share that ID, they can use the point beside a
+different copy. Search can then disagree with replay, and a rewind recorded
+beside another copy does not change the search revision.
+
+The agent omits a missing session, rejects a read that changed while in progress,
+and marks a projection partial
+when it reaches a size limit or skips malformed JSON records. An empty complete projection means the read
+succeeded and found no searchable text. Ordinary batch and list calls still
+return only metadata.
+
 ### List subscription
 
 `_session/list/subscribe { "cwd": "…" }` returns `{ "subscriptionId": "…" }`.
@@ -1671,10 +1733,10 @@ It is idempotent, and an unknown id also returns `{}`.
 
 `session/delete`:
 
-- a `sessionIndex` client: deletes every transcript of the session (empty ones too) and every `<sessionId>/` directory, also one left without a transcript by an earlier failed delete. Anything left behind fails the request. A session that runs here is closed first. As with the CLI, the session is deleted also when another Claude Code process has it open. An unknown session is `-32002`.
-- an AIR client without `sessionIndex`: archives the session instead of deleting it (the title records of [Archive](#archive)), because AIR uses delete for "Done" and can reopen the session. A session that runs here is closed first. The list hides archived sessions from such a client too: those whose custom title, as the SDK list reports it, is archived. A session without a transcript has nothing to archive, so the delete succeeds, as ACP asks of a session that does not exist.
+- a `sessionIndex` client: deletes every transcript of the session (empty ones too) and every `<sessionId>/` directory, also one left without a transcript by an earlier failed delete. Anything left behind fails the request. A session that runs here is closed first. As with the CLI, the session is deleted also when another Claude Code process has it open. The v2 handler preserves native v2 behavior: deleting a missing session succeeds, as ACP v2 requires. The v1 index retains its existing `-32002` response for an unknown session.
+- an AIR client without `sessionIndex` on v1: archives the session instead of deleting it (the title records of [Archive](#archive)), because AIR uses delete for "Done" and can reopen the session. A session that runs here is closed first. The list hides archived sessions from such a client too: those whose custom title, as the SDK list reports it, is archived. A session without a transcript has nothing to archive, so the delete succeeds, as ACP asks of a session that does not exist.
   A `sessionIndex` client sees such a session as archived (`archived: true`), as AIR's native Claude path does.
-- any other client: the SDK delete. A session without a transcript (unknown, deleted before, or
+- any other client, including v2 clients without `sessionIndex`: the SDK delete. A session without a transcript (unknown, deleted before, or
   never prompted) succeeds, as ACP asks.
 
 `session/close` of a session that is not loaded returns `{}` for every client.
@@ -1910,7 +1972,7 @@ The client keeps its own history then.
 - The adapter resumes the stored conversation of the session at the entry before the cursor's message (`resumeSessionAt`). The agent replaces its query with that resume and restores the model, mode, effort, agent and Fast mode as the user left them. Claude Code deletes nothing: the dropped entries stay in the transcript as an orphan branch, and the agent records the cut in `rewind.json` beside the session's `subagents/` directory before it replaces the query, and puts the file back as it was when the cut does not happen (`busy`, `backgroundWork` or `providerRefused` after the file was written). When putting it back fails, the request fails with an internal error instead of `rewound: false`: the rewind did not happen and its point could not be removed, so the next load of the session applies the cut. A failed cut then still resumes the conversation first, so the session can be prompted. A crash between the two leaves the point on disk: the next resume of the session applies the cut, and the client's next load replays the cut history.
 - A live prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity the client holds. After a rewind it is the entity the client held before the removed message; if the agent holds no such record, the next prompt gets no cursor. When a turn reports no entity (it was cancelled or failed before any output, or it was a slash command), the next prompt's cursor has the same `after <entity>` anchor as the previous prompt's cursor, with a different `cursorId`: the client uses the latest.
 - The cut also removes the cursors at and after it: the session no longer announces them, and a request that names one fails as an unknown cursor.
-- The cut holds until the next prompt stores a branch from it. Until then, the agent applies `rewind.json` wherever it reads or resumes the session: a `session/load` (v1) or `session/resume` with a replay (v2) replays the history before the cut, with its cursors only; a restart of the query, a later load or resume, and a v2 resume continue at the cut; `session/fork` copies the history before it, also without a `cursorId`, and rejects a `cursorId` or `jetbrains.air.fork` message from the removed part with `-32602`. The first resume after that prompt removes the file. `session/options` neither reads nor writes it. When the cut cannot be prepared (the stored history or `rewind.json` cannot be read, or `rewind.json` is not a valid record), the load, resume, replay or fork fails with an internal error instead of using the whole conversation, and the client can retry; the point stays on disk.
+- The cut holds until the next prompt stores a branch from it. Until then, the agent applies `rewind.json` wherever it reads or resumes the session: a `session/load` (v1) or `session/resume` with a replay (v2) replays the history before the cut, with its cursors only; a restart of the query, a later load or resume, and a v2 resume continue at the cut; `session/fork` copies the history before it, also without a `cursorId`, and rejects a `cursorId` or `jetbrains.air.fork` message from the removed part with `-32602`. The first resume after that prompt removes the file. `session/options` neither reads nor writes it. When the cut cannot be prepared (the stored history or `rewind.json` cannot be read, or `rewind.json` is not a valid record), the load, resume, replay or fork fails with an internal error instead of using the whole conversation; the point stays on disk. Repair a damaged `rewind.json` or its permissions before retrying.
 - A rewind keeps the task list and the published session failures of the session. Its token totals start again, as they do after any restart of the query.
 - No file change is reverted. The files stay as the removed turns left them.
 - A prompt sent while the rewind runs waits for it, and runs on the rewound conversation.

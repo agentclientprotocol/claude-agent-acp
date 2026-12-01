@@ -636,7 +636,7 @@ describe("prepareRewoundResume with trailing metadata and failures", () => {
     it("fails the resume, and leaves the transcript and the point alone", async () => {
       const before = await readFile(transcript(), "utf8");
       await expect(prepareRewoundResume(SESSION_ID)).rejects.toMatchObject({
-        message: expect.stringContaining("rewind point cannot be read"),
+        message: expect.stringContaining("Repair rewind.json or its permissions, then retry"),
       });
       expect(await readFile(transcript(), "utf8")).toBe(before);
       expect(await exists(rewindFile())).toBe(true);
