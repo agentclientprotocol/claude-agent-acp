@@ -173,6 +173,9 @@ import {
   parseAsyncTaskStopRequest,
   type AsyncTaskStopRequest,
   type AsyncTaskStopResponse,
+  interruptAutonomousTurn,
+  interruptKeepsWaitingPrompts,
+  waitingPrompts,
 } from "./async-task-stop.js";
 import {
   STEER_METHOD,
@@ -437,7 +440,7 @@ import {
 } from "../session-effort.js";
 import {
   createUltracodeConfigOption,
-  readUltracodeSettings,
+  readSettingsReport,
   ULTRACODE_CONFIG_ID,
   ultracodeSupported,
   ultracodeWorkflowsEnabled,
@@ -471,7 +474,11 @@ import {
   readContextWindow,
 } from "../context-window.js";
 import { isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
-import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "../startup-failure.js";
+import {
+  STARTUP_FAILURE_RESULTS_ENV,
+  rejectSkippedSettings,
+  startupFailureError,
+} from "../startup-failure.js";
 import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
 import { subagentHookOptions } from "../subagent-configuration.js";
 
@@ -486,7 +493,7 @@ import {
 import type { NewSessionMeta, SDKMessageFilter } from "../new-session-meta.js";
 import { computeSessionFingerprint } from "./session-fingerprint.js";
 import { promptToClaude, SUPPORTED_PROMPT_CONTENT_TYPES } from "../prompt-to-claude.js";
-import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
+import { isAbortedResult } from "../result-end.js";
 import {
   messageIdForGrouping,
   stampParentToolUseId,
@@ -2076,7 +2083,8 @@ export class ClaudeAcpAgent {
    * hooks in it, as in every query.
    *
    * It sends no update, and it creates, loads and changes no session. A
-   * `sessionId` that is neither held nor stored fails with `-32002`.
+   * `sessionId` that is neither held nor stored fails with `-32002`. It fails
+   * as the start would when Claude Code skipped an invalid settings file.
    */
   async sessionOptions(params: SessionOptionsRequest): Promise<SessionOptionsResponse> {
     while (this.providerUpdate) await this.providerUpdate;
@@ -2596,16 +2604,16 @@ export class ClaudeAcpAgent {
         reconnected = outcome.reconnected;
         return outcome.markdown;
       },
-      // A reconnect starts OAuth for the ACP servers that it tried, as the
-      // session start does. A plain `/mcp` and a cancelled turn start none.
+      // A reconnect starts OAuth for each server that it tried and that needs
+      // it, also for one from Claude Code's settings or the project's
+      // `.mcp.json`: the client has no terminal to sign in from. A plain
+      // `/mcp` and a cancelled turn start none.
       afterDelivery: () => {
         const session = this.sessions[params.sessionId];
         if (!session || session.cancelled) return;
-        const acpServers = new Set(
-          (session.creationParams?.mcpServers ?? []).map((server) => server.name),
-        );
-        const servers = new Set(reconnected.filter((server) => acpServers.has(server)));
-        if (servers.size > 0) startMcpServerAuthentication(this, params.sessionId, servers);
+        if (reconnected.length > 0) {
+          startMcpServerAuthentication(this, params.sessionId, new Set(reconnected));
+        }
       },
     };
   }
@@ -3466,13 +3474,16 @@ export class ClaudeAcpAgent {
     try {
       if (asyncTasks.isAutonomousTurn(params.asyncTaskId)) {
         // The task stands for a turn that Claude Code started on its own, so
-        // stopping it interrupts that turn. A prompt that waits for its turn
-        // would be folded into it, and the interrupt would drop that prompt.
-        if ((session.turnQueue ?? []).some((turn) => !turn.settled)) {
+        // stopping it interrupts that turn. A waiting prompt that is still in
+        // Claude Code's queue survives the interrupt and runs next. One that
+        // Claude Code already dispatched into a turn, or any prompt on a CLI
+        // that sends no lifecycle frames, may be part of the interrupted turn.
+        const waiting = waitingPrompts(session.turnQueue);
+        if (!interruptKeepsWaitingPrompts(session, waiting)) {
           asyncTasks.releaseStop(params.asyncTaskId);
           return { stopped: false };
         }
-        await session.query.interrupt();
+        await interruptAutonomousTurn(session.query, asyncTasks, waiting, this.logger);
       } else {
         await session.query.stopTask(params.asyncTaskId);
       }
@@ -6030,9 +6041,11 @@ export class ClaudeAcpAgent {
             // slash-command output forwarding), though their cost is real.
             // The exception: the user's prompt was added to that turn while it
             // ran, so its result answers the prompt (see answersPendingPrompt).
-            const startedByClaudeCode =
-              message.origin != null && AUTONOMOUS_RESULT_ORIGINS.has(message.origin.kind);
-            const isAutonomousResult = startedByClaudeCode && !answersPendingPrompt(message);
+            // A stop that interrupted an autonomous turn owes that turn's
+            // aborted result, which has no origin after a scheduler fire.
+            const answersPrompt = answersPendingPrompt(message);
+            const startedByClaudeCode = asyncTasks.startedByClaudeCode(message, answersPrompt);
+            const isAutonomousResult = startedByClaudeCode && !answersPrompt;
             // A result with no turn to claim it also ends the cycle that
             // Claude Code started on its own, whatever its origin says. A
             // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
@@ -11201,7 +11214,7 @@ export class ClaudeAcpAgent {
       // The CLI reports whether ultracode can run (workflows enabled and a
       // supporting model) and whether the session already requests it (an
       // `ultracode: true` setting). Without a report, fall back to settings.
-      const ultracodeReport = await readUltracodeSettings(q);
+      const { ultracode: ultracodeReport, settingsErrors } = await readSettingsReport(q);
       timing.phase("ultracode");
       const ultracodeEnabled = ultracodeReport?.requested ?? effortSettings.ultracode === true;
       const workflowsEnabled = ultracodeWorkflowsEnabled(ultracodeReport, currentModelInfo);
@@ -11226,6 +11239,7 @@ export class ClaudeAcpAgent {
         },
         ultracode,
       );
+      rejectSkippedSettings(settingsErrors);
       if (creationOpts.optionsOnly) {
         this.discardUnregisteredQuery(q, input, settingsManager);
         return { sessionId, modes, configOptions };

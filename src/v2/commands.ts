@@ -11,7 +11,8 @@
  *
  * `/mcp` is served as on v1 (`runMcpCommand`): Claude Code runs the command,
  * and the adapter's server list replaces Claude Code's text in the turn's
- * output.
+ * output. Once that text is sent, a reconnect starts OAuth for the servers
+ * that it tried and that need it.
  */
 import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
@@ -67,7 +68,8 @@ export class SessionCommands {
   /**
    * The text that replaces Claude Code's `output` of `command`, or `output`
    * when the adapter cannot build it (a status read failed, or `signal`
-   * aborted).
+   * aborted). `reconnected` names the MCP servers that a reconnect tried, and is
+   * empty when `text` is `output`.
    */
   async replace(
     query: Parameters<typeof runMcpCommand>[0],
@@ -75,9 +77,9 @@ export class SessionCommands {
     output: string,
     signal: AbortSignal,
     logError: (message: string) => void,
-  ): Promise<string> {
-    const { markdown } = await runMcpCommand(query, command, output, signal, logError);
-    return markdown ?? output;
+  ): Promise<{ text: string; reconnected: string[] }> {
+    const { markdown, reconnected } = await runMcpCommand(query, command, output, signal, logError);
+    return markdown === null ? { text: output, reconnected: [] } : { text: markdown, reconnected };
   }
 
   private render(commands: SlashCommand[]): v2.AvailableCommand[] {

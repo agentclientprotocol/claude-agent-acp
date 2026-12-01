@@ -1,4 +1,4 @@
-import type { Query, Settings } from "@anthropic-ai/claude-agent-sdk";
+import type { Query, SDKSettingsParseError, Settings } from "@anthropic-ai/claude-agent-sdk";
 
 /** The fields used from Claude Code's `get_settings` control response. */
 export type QuerySettings = {
@@ -9,11 +9,12 @@ export type QuerySettings = {
     ultracodeAvailable?: unknown;
     ultracodeRequested?: unknown;
   };
+  errors?: SDKSettingsParseError[];
 };
 
 // Query.getSettings exists at runtime but is missing from the SDK's types
 // as of 0.3.331. Older SDKs/CLIs may not serve it.
-type SettingsQuery = Query & { getSettings?: () => Promise<QuerySettings> };
+type SettingsQuery = Query & { getSettings?: () => Promise<QuerySettings | undefined> };
 
 export async function readQuerySettings(query: Query): Promise<QuerySettings | undefined> {
   const getSettings = (query as SettingsQuery).getSettings;

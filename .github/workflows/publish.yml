@@ -103,10 +103,10 @@ jobs:
     outputs:
       tag: ${{ steps.find.outputs.tag }}
       build: ${{ steps.find.outputs.build }}
+      sha: ${{ steps.find.outputs.sha }}
     steps:
-      # The workflow's own commit, for scripts/missing-release-archives.sh.
-      # `ref` is only read through the API, so nothing from it lands on the
-      # runner, and only the tag's commit is ever built.
+      # Use the workflow's commit for scripts/missing-release-archives.sh.
+      # Read the requested ref's package version through the API.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: List the archives the release lacks
         id: find
@@ -119,11 +119,11 @@ jobs:
           version="$(gh api --method GET "repos/$GH_REPO/contents/package.json" \
             -H "Accept: application/vnd.github.raw+json" -f ref="$REF" --jq .version)"
           tag="v$version"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if ! missing="$(scripts/missing-release-archives.sh "$tag")"; then
             echo "::error title=No release $tag::'$REF' is version $version, which has no GitHub release. Create it first (docs/RELEASES.md, 'The release PR merged but nothing was tagged')."
             exit 1
           fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
           if [ -z "$missing" ]; then
             echo "build=false" >> "$GITHUB_OUTPUT"
@@ -131,13 +131,14 @@ jobs:
             exit 0
           fi
 
-          # binaries.yml builds the tag. A `ref` naming another commit would
-          # get archives of a commit it didn't ask for, so refuse it.
-          tagged="$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)"
-          if [ "$(gh api "repos/$GH_REPO/commits/$REF" --jq .sha)" != "$tagged" ]; then
+          # Pass the SHA so every runner builds the commit checked here even if the tag moves.
+          tagged="$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)"
+          requested="$(gh api "repos/$GH_REPO/commits/$REF" --jq .sha)"
+          if [ "$requested" != "$tagged" ]; then
             echo "::error title=$tag lacks archives::'$REF' is not the commit $tag points to ($tagged). Run again with ref=$tag to build them."
             exit 1
           fi
+          echo "sha=$tagged" >> "$GITHUB_OUTPUT"
           echo "build=true" >> "$GITHUB_OUTPUT"
           echo "$tag lacks $(paste -sd ' ' - <<<"$missing"); building them." >> "$GITHUB_STEP_SUMMARY"
 
@@ -158,8 +159,7 @@ jobs:
     uses: ./.github/workflows/binaries.yml
     with:
       upload: true
-      # Empty on a push, which builds the release merge commit the run is for.
-      ref: ${{ needs.find-release.outputs.tag }}
+      release_sha: ${{ needs.find-release.outputs.sha }}
 
   # Attaches every archive that built, even when another platform's build
   # failed, so those platforms can download it while the failure is fixed. It
