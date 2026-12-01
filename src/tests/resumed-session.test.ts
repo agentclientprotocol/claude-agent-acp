@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import { appendFile, mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
 import {
   transcriptAssistant,
   transcriptCompactBoundary,
@@ -73,10 +73,10 @@ describe("readTranscriptEntriesOf", () => {
       const first = { type: "user", uuid: "first" };
       const later = { type: "assistant", uuid: "later" };
       await writeFile(file, JSON.stringify(first) + "\n");
-      const handle = await open(file, "r");
+      const handle = await open(file, "a+");
       try {
         const { size } = await handle.stat();
-        await appendFile(file, JSON.stringify(later) + "\n");
+        await handle.appendFile(JSON.stringify(later) + "\n");
         expect(await readTranscriptEntriesOf(file, handle, size)).toEqual([first]);
       } finally {
         await handle.close();
