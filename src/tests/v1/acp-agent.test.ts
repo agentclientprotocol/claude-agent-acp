@@ -17923,6 +17923,59 @@ describe("usage_update computation", () => {
   });
 });
 
+describe("permission mode that Claude Code reports", () => {
+  it.each([
+    [
+      // What Claude Code 2.1.333 sends once it left `auto` because settings disable Auto mode.
+      "a status frame",
+      { type: "system", subtype: "status", status: null, permissionMode: "default" },
+    ],
+    [
+      // The start of a turn. Claude Code does not always send the status frame of that change.
+      "the init frame of a turn",
+      { type: "system", subtype: "init", permissionMode: "default" },
+    ],
+  ])("records the mode of %s, and tells the client", async (_, frame) => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (notification: SessionNotification) => {
+          updates.push(notification);
+        },
+      } as unknown as AcpClient,
+      { log: vi.fn(), error: vi.fn() },
+    );
+    await initializeClient(agent, {});
+    const input = new Pushable<any>();
+    async function* messages() {
+      const { value } = await input[Symbol.asyncIterator]().next();
+      yield { ...frame, uuid: randomUUID(), session_id: "test-session" };
+      yield userEcho(value);
+      yield successfulResultMessage();
+      yield { type: "system", subtype: "session_state_changed", state: "idle" };
+    }
+    agent.sessions["test-session"] = mockSessionState({
+      query: wrapQuery(messages()),
+      input,
+      modes: {
+        currentModeId: "auto",
+        availableModes: [
+          { id: "default", name: "Manual" },
+          { id: "auto", name: "Auto" },
+        ],
+      },
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    expect(agent.sessions["test-session"]!.modes.currentModeId).toBe("default");
+    expect(updates.map((notification) => notification.update)).toContainEqual({
+      sessionUpdate: "current_mode_update",
+      currentModeId: "default",
+    });
+  });
+});
+
 describe("foreground fork tool results", () => {
   it.each([
     ["plain", {}, null],

@@ -1747,6 +1747,27 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it.each([
+    // What Claude Code 2.1.333 sends after a mode change, also one of its own.
+    ["a status frame", { type: "system", subtype: "status", status: null, permissionMode: "plan" }],
+    // The start of a turn. Claude Code does not always send the status frame of a change.
+    ["the init frame of a turn", { type: "system", subtype: "init", permissionMode: "plan" }],
+  ])("records the mode that Claude Code reports in %s", async (_name, frame) => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude } = await openSession(agent);
+      claude.send({ ...frame, uuid: randomUUID(), mcp_servers: [] });
+      await vi.waitFor(() =>
+        expect(client.sessionUpdates).toContainEqual({
+          sessionUpdate: "config_option_update",
+          configOptions: expect.arrayContaining([
+            expect.objectContaining({ configId: "mode", currentValue: "plan" }),
+          ]),
+        }),
+      );
+    });
+  });
+
   it("stays idle at the echo of a model change's local command output", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {

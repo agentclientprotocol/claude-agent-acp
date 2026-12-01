@@ -1209,6 +1209,8 @@ export class V2Session implements RequestTarget {
       case "system":
         switch (message.subtype) {
           case "init":
+            // Claude Code's report of the mode at the start of the turn.
+            if (message.permissionMode) this.modeChanged(message.permissionMode);
             if (message.capabilities?.includes("msg_lifecycle_v1")) this.lifecycleFrames = true;
             this.elicitations.init(message.capabilities);
             // A fresh init (such as after a reinitialize) can carry another Fast mode state.
@@ -1218,6 +1220,8 @@ export class V2Session implements RequestTarget {
             if (this.commands.init(message)) this.resendCommands();
             return;
           case "status":
+            // Claude Code's report of the mode after a change, also one of its own.
+            if (message.permissionMode) this.modeChanged(message.permissionMode);
             // Each model request starts with one, which lists the prompts it serves.
             if (message.status === "requesting") {
               const prompts = (message as { user_message_uuids?: unknown }).user_message_uuids;

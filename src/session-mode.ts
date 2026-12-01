@@ -392,6 +392,37 @@ export class SessionModeManager<S extends SessionMode> {
     });
   }
 
+  /**
+   * Records the mode that Claude Code reports for `session`, and tells the
+   * client. Claude Code reports the mode in the `init` frame at the start of
+   * each turn, and in a `status` frame after a change. That covers a change
+   * of its own: a session that starts in `auto` while settings disable Auto
+   * mode is in `default` a moment later, with a `status` frame or, when the
+   * change came before the answer to the initialize request, without one.
+   *
+   * Changes nothing for the mode already recorded, which is what a frame
+   * names after a change that the adapter asked for, and for a mode that the
+   * session does not offer, which is logged (see {@link setQueryMode}).
+   *
+   * Nothing ties a frame to the request that caused it. After two quick
+   * changes by the client, the first one's frame can arrive when the second
+   * mode is already recorded: the session then shows the first mode until
+   * the second frame arrives.
+   */
+  async modeReported(sessionId: string, session: S, mode: PermissionMode): Promise<void> {
+    // A frame of a query that the session no longer runs on is not its mode.
+    if (this.options.getSession(sessionId) !== session) return;
+    if (session.modes.currentModeId === mode) return;
+    if (!this.isAvailable(session.modes.availableModes, mode)) {
+      this.options.logError(
+        `Claude Code reports permission mode "${mode}", which the session does not offer; keeping "${session.modes.currentModeId}".`,
+      );
+      return;
+    }
+    await this.publishCurrent(sessionId, mode);
+    await this.options.updateConfigOption(sessionId, MODE_CONFIG_ID, mode);
+  }
+
   async publishFallbackWarning(sessionId: string, session: SessionMode): Promise<void> {
     session.autoModeFallbackWarningPending = false;
     if (session.autoModeFallbackWarningShown) return;

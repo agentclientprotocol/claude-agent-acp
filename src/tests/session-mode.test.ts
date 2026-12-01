@@ -188,6 +188,44 @@ describe("session mode", () => {
     );
   });
 
+  it.each([
+    {
+      name: "records a mode that Claude Code reports, and tells the client",
+      reported: "plan",
+      recorded: "plan",
+    },
+    { name: "changes nothing for a report of the recorded mode", reported: "default" },
+    {
+      name: "logs a reported mode that the session does not offer, and keeps the recorded one",
+      reported: "dontAsk",
+      logged: true,
+    },
+    {
+      name: "changes nothing for a report from a query that the session no longer runs on",
+      reported: "plan",
+      fromFormerQuery: true,
+    },
+  ] as const)("$name", async ({ reported, recorded, logged = false, fromFormerQuery = false }) => {
+    const session = createSession();
+    const updates: SessionNotification[] = [];
+    const { manager, notifications, updateConfigOption } = createManager(session, updates);
+
+    await manager.modeReported(SESSION_ID, fromFormerQuery ? createSession() : session, reported);
+
+    expect(updates).toEqual(
+      recorded
+        ? [
+            {
+              sessionId: SESSION_ID,
+              update: { sessionUpdate: "current_mode_update", currentModeId: recorded },
+            },
+          ]
+        : [],
+    );
+    expect(updateConfigOption.mock.calls).toEqual(recorded ? [[SESSION_ID, "mode", recorded]] : []);
+    expect(notifications.logError).toHaveBeenCalledTimes(logged ? 1 : 0);
+  });
+
   it("rejects missing and closed sessions", async () => {
     await expect(
       createManager(undefined).manager.setSessionMode({ sessionId: SESSION_ID, modeId: "plan" }),
