@@ -1,0 +1,425 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { client, methods, type InitializeResponse } from "@agentclientprotocol/sdk/unstable";
+import { getSessionMessages, query } from "@anthropic-ai/claude-agent-sdk";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  AIR_ASYNC_TASKS_CAPABILITY,
+  AIR_LOAD_REPLAY_END_CAPABILITY,
+  AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY,
+  AIR_SESSION_REWIND_CAPABILITY,
+} from "../../air-extension.js";
+import type { AcpClient } from "../../acp-client.js";
+import { AuthStatusReporter } from "../../auth-status-reporter.js";
+import { writeRewindPoint } from "../../session-rewind.js";
+import { ClaudeAcpAgent, v1AgentApp } from "../../v1/acp-agent.js";
+import {
+  initializeClient,
+  transcriptAssistant,
+  transcriptUser,
+  writeTranscript,
+} from "../helpers.js";
+
+vi.mock("@anthropic-ai/claude-agent-sdk", async (load) => {
+  const sdk = await load<typeof import("@anthropic-ai/claude-agent-sdk")>();
+  return { ...sdk, query: vi.fn(), getSessionMessages: vi.fn(sdk.getSessionMessages) };
+});
+
+const logger = { log() {}, error() {} };
+const start = { type: "start" };
+const openError = { code: -32600, data: { reason: "session_already_open" } };
+const invalidCursor = { code: -32602, data: { reason: "invalid_cursor" } };
+const history = [transcriptUser("u1", "First question"), transcriptAssistant("a1", "First answer")];
+
+describe("_session/read on v1", () => {
+  let configDir: string;
+  let cwd: string;
+  let project: string;
+  let sessionId: string;
+
+  beforeEach(async () => {
+    configDir = await mkdtemp(path.join(tmpdir(), "claude-acp-read-"));
+    cwd = path.join(configDir, "work");
+    await mkdir(cwd);
+    project = path.join(configDir, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+    sessionId = randomUUID();
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    vi.spyOn(AuthStatusReporter.prototype, "probe").mockResolvedValue(undefined);
+    vi.mocked(query).mockClear();
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await rm(configDir, { recursive: true, force: true });
+  });
+
+  function store(records: Record<string, unknown>[]) {
+    return writeTranscript(
+      project,
+      sessionId,
+      records.map((record) => ({ cwd, ...record })),
+    );
+  }
+
+  function connect() {
+    let agent!: ClaudeAcpAgent;
+    type Update = { sessionId: string; update: Record<string, unknown> };
+    const updates: Update[] = [];
+    const connection = client({ name: "session-read-test" })
+      .onNotification<Update>(
+        methods.client.session.update,
+        { parse: (params) => params as Update },
+        ({ params }) => {
+          updates.push(params);
+        },
+      )
+      .connect(v1AgentApp(logger, (created) => (agent = created)));
+    return { connection, agent: () => agent, updates };
+  }
+
+  function captureUpdates() {
+    const updates: Parameters<AcpClient["sessionUpdate"]>[0][] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (frame) => {
+          updates.push(frame);
+        },
+      } as AcpClient,
+      logger,
+    );
+    return { agent, updates };
+  }
+
+  it("streams a legacy read on the wire without opening a session or running a query", async () => {
+    await store([...history, { type: "custom-title", customTitle: "Stored session title" }]);
+    const { connection, agent, updates } = connect();
+    try {
+      const init = (await connection.agent.request("initialize", {
+        protocolVersion: 1,
+      })) as InitializeResponse;
+      expect(init._meta?.sessionRead).toEqual({ supported: true });
+      expect(await connection.agent.request("_session/read", { sessionId, cwd: null })).toEqual({});
+      expect(updates).toMatchObject([
+        {
+          sessionId,
+          update: { sessionUpdate: "user_message_chunk", content: { text: "First question" } },
+        },
+        {
+          sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { text: "First answer" } },
+        },
+        {
+          sessionId,
+          update: { sessionUpdate: "session_info_update", title: "Stored session title" },
+        },
+      ]);
+      expect(agent().sessions).toEqual({});
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      connection.close();
+      await agent().dispose();
+    }
+  });
+
+  it("emits only appended frames, leaves fork cursors read-only and refuses a rewound cursor", async () => {
+    const first = [
+      ...history,
+      transcriptUser("u2", "Second question"),
+      transcriptAssistant("a2", "Second answer"),
+    ];
+    await store(first);
+    const { connection, agent, updates } = connect();
+    try {
+      const init = (await connection.agent.request("initialize", {
+        protocolVersion: 1,
+        clientCapabilities: {
+          session: { cursors: {} },
+          _meta: {
+            jetbrains: {
+              air: {
+                version: 1,
+                capabilities: [AIR_LOAD_REPLAY_END_CAPABILITY, AIR_SESSION_REWIND_CAPABILITY],
+              },
+            },
+          },
+        },
+      })) as InitializeResponse;
+      expect(init._meta?.sessionRead).toEqual({ supported: true });
+      const read = (replayFrom: unknown, dir?: string) =>
+        connection.agent.request("_session/read", { sessionId, cwd: dir, replayFrom }) as Promise<{
+          cursorId: string;
+        }>;
+      const initial = await read(start);
+      expect(updates.map(({ update }) => update.sessionUpdate)).toEqual([
+        "user_message_chunk",
+        "agent_message_chunk",
+        "user_message_chunk",
+        "cursor_update",
+        "agent_message_chunk",
+        "cursor_update",
+      ]);
+      expect(updates[3]?.update.capabilities).toEqual({ fork: {} });
+      expect(updates.at(-1)?.update).toMatchObject({
+        cursorId: initial.cursorId,
+        capabilities: { read: {} },
+      });
+      const poll = (cursorId: string, dir?: string) => read({ type: "cursor", cursorId }, dir);
+      updates.length = 0;
+      expect(await poll(initial.cursorId, cwd)).toEqual(initial);
+      expect(updates).toEqual([]);
+
+      await store([...history, first[2]!, transcriptAssistant("a2", "Edited answer")]);
+      await expect(poll(initial.cursorId)).rejects.toMatchObject(invalidCursor);
+      expect(updates).toEqual([]);
+
+      await store([...first, transcriptUser("u3", "Third question")]);
+      const appended = await poll(initial.cursorId);
+      expect(appended.cursorId).not.toBe(initial.cursorId);
+      expect(updates).toMatchObject([
+        { update: { content: { text: "Third question" } } },
+        { update: { sessionUpdate: "cursor_update", capabilities: { fork: {} } } },
+        {
+          update: {
+            sessionUpdate: "cursor_update",
+            cursorId: appended.cursorId,
+            capabilities: { read: {} },
+          },
+        },
+      ]);
+
+      const transcript = path.join(project, `${sessionId}.jsonl`);
+      const previousContents = await readFile(transcript, "utf8");
+      await writeRewindPoint(sessionId, { resumeSessionAt: "a1", droppedPromptUuid: "u2" });
+      updates.length = 0;
+      await expect(poll(appended.cursorId)).rejects.toMatchObject(invalidCursor);
+      expect(updates).toEqual([]);
+      await read(start);
+      expect(updates.flatMap(({ update }) => (update.content ? [update.content] : []))).toEqual([
+        { type: "text", text: "First question" },
+        { type: "text", text: "First answer" },
+      ]);
+      expect(await readFile(transcript, "utf8")).toBe(previousContents);
+    } finally {
+      connection.close();
+      await agent().dispose();
+    }
+  });
+
+  it("replays a saved background task without a stop control", async () => {
+    const toolId = "toolu_bash";
+    await store([
+      history[0]!,
+      {
+        ...transcriptAssistant("launch", ""),
+        message: {
+          role: "assistant",
+          model: "claude-opus-5",
+          id: "msg_launch",
+          content: [
+            {
+              type: "tool_use",
+              id: toolId,
+              name: "Bash",
+              input: { command: "npm test", run_in_background: true },
+            },
+          ],
+        },
+      },
+      transcriptUser(
+        "done",
+        `<task-notification><task-id>bg1</task-id><tool-use-id>${toolId}</tool-use-id><status>completed</status></task-notification>`,
+        { origin: { kind: "task-notification" } },
+      ),
+    ]);
+    const { agent, updates } = captureUpdates();
+    try {
+      await initializeClient(agent, {
+        _meta: { jetbrains: { air: { version: 1, capabilities: [AIR_ASYNC_TASKS_CAPABILITY] } } },
+      });
+      await agent.readSession({ sessionId });
+      expect(
+        updates.filter(({ update }) => update.sessionUpdate.startsWith("async_task_")),
+      ).toMatchObject([
+        { update: { sessionUpdate: "async_task_spawned", asyncTaskId: "bg1", canStop: false } },
+        {
+          update: {
+            sessionUpdate: "async_task_state_update",
+            asyncTaskId: "bg1",
+            state: "completed",
+          },
+        },
+      ]);
+    } finally {
+      await agent.dispose();
+    }
+  });
+
+  it.each(["rfd", "air"] as const)(
+    "replays child and parent appends independently for %s",
+    async (form) => {
+      const childId = "a1122334455667788";
+      const launchId = "toolu_review";
+      const childSessionId = form === "rfd" ? childId : `${sessionId}:replay-subagent:${launchId}`;
+      const launched = {
+        ...transcriptAssistant("launch", ""),
+        message: {
+          role: "assistant",
+          model: "claude-opus-5",
+          id: "msg_launch",
+          content: [
+            {
+              type: "tool_use",
+              id: launchId,
+              name: "Agent",
+              input: { prompt: "Check the file", description: "Check file" },
+            },
+          ],
+        },
+      };
+      await store([...history, launched]);
+      const directory = path.join(project, sessionId, "subagents");
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        path.join(directory, `agent-${childId}.meta.json`),
+        JSON.stringify({ toolUseId: launchId, description: "Check file" }),
+      );
+      const writeChild = (items: Record<string, unknown>[]) =>
+        writeTranscript(
+          directory,
+          `agent-${childId}`,
+          items.map((record) => ({
+            sessionId,
+            cwd,
+            agentId: childId,
+            isSidechain: true,
+            ...record,
+          })),
+        );
+      const first = [
+        transcriptUser("cu1", "Check the file"),
+        transcriptAssistant("ca1", "Initial report"),
+      ];
+      await writeChild(first);
+      const { agent, updates } = captureUpdates();
+      try {
+        await initializeClient(agent, {
+          session: { cursors: {} },
+          ...(form === "rfd"
+            ? { subagents: {} }
+            : {
+                _meta: {
+                  jetbrains: {
+                    air: { version: 1, capabilities: [AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY] },
+                  },
+                },
+              }),
+        });
+        const initial = await agent.readSession({ sessionId, replayFrom: start });
+        expect(updates).toContainEqual(
+          expect.objectContaining({
+            sessionId: childSessionId,
+            update: expect.objectContaining({ content: { type: "text", text: "Initial report" } }),
+          }),
+        );
+        expect(() => agent.assertNoChildSession(childSessionId, "prompt")).not.toThrow();
+        expect(initial.cursorId).toBeTypeOf("string");
+
+        updates.length = 0;
+        await writeChild([...first, transcriptAssistant("ca2", "More details")]);
+        const afterChild = await agent.readSession({
+          sessionId,
+          replayFrom: { type: "cursor", cursorId: initial.cursorId },
+        });
+        expect(updates).toMatchObject([
+          {
+            sessionId: childSessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { text: "More details" } },
+          },
+          { sessionId, update: { sessionUpdate: "cursor_update", capabilities: { read: {} } } },
+        ]);
+
+        updates.length = 0;
+        await store([...history, launched, transcriptUser("u2", "Keep going")]);
+        await agent.readSession({
+          sessionId,
+          replayFrom: { type: "cursor", cursorId: afterChild.cursorId },
+        });
+        expect(updates).toMatchObject([
+          {
+            sessionId,
+            update: { sessionUpdate: "user_message_chunk", content: { text: "Keep going" } },
+          },
+          { sessionId, update: { sessionUpdate: "cursor_update", capabilities: { fork: {} } } },
+          { sessionId, update: { sessionUpdate: "cursor_update", capabilities: { read: {} } } },
+        ]);
+      } finally {
+        await agent.dispose();
+      }
+    },
+  );
+
+  it.each(["close", "cancel"] as const)("releases a fenced read after %s", async (action) => {
+    await store(history);
+    const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+      "@anthropic-ai/claude-agent-sdk",
+    );
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    vi.mocked(getSessionMessages).mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await finish.promise;
+      return actual.getSessionMessages(...args);
+    });
+    const abort = new AbortController();
+    const { connection, agent, updates } = connect();
+    try {
+      await connection.agent.request("initialize", { protocolVersion: 1 });
+      const read = connection.agent.request(
+        "_session/read",
+        { sessionId },
+        { cancellationSignal: abort.signal },
+      );
+      const failed = expect(read).rejects.toMatchObject(
+        action === "cancel" ? { code: -32800 } : openError,
+      );
+      await entered.promise;
+      const load = { sessionId, cwd, mcpServers: [] };
+      await expect(agent().readSession({ sessionId })).rejects.toMatchObject(openError);
+      await expect(agent().loadSession(load)).rejects.toMatchObject(openError);
+      await expect(agent().resumeSession(load)).rejects.toMatchObject(openError);
+      if (action === "cancel") abort.abort();
+      else await connection.agent.request("session/close", { sessionId });
+      finish.resolve();
+      await failed;
+      expect(updates).toEqual([]);
+      await expect(connection.agent.request("_session/read", { sessionId })).resolves.toEqual({});
+    } finally {
+      finish.resolve();
+      connection.close();
+      await agent().dispose();
+    }
+  });
+
+  it("refuses a read during load setup and releases the session if load fails", async () => {
+    await store(history);
+    const { connection, agent } = connect();
+    try {
+      await connection.agent.request("initialize", { protocolVersion: 1 });
+      const pending = agent().loadSession({
+        sessionId,
+        cwd: path.join(cwd, "missing"),
+        mcpServers: [],
+      });
+      const failed = expect(pending).rejects.toMatchObject({ code: -32602 });
+      await expect(agent().readSession({ sessionId })).rejects.toMatchObject(openError);
+      await failed;
+      await expect(agent().readSession({ sessionId })).resolves.toEqual({});
+    } finally {
+      connection.close();
+      await agent().dispose();
+    }
+  });
+});
