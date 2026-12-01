@@ -82,7 +82,7 @@
     "@typescript-eslint/parser": "8.74.0",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
-    "eslint": "10.15.0",
+    "eslint": "10.16.0",
     "eslint-config-prettier": "10.1.9",
     "globals": "17.14.0",
     "prettier": "3.10.1",
