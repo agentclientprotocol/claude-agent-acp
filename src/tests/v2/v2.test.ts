@@ -1710,6 +1710,31 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it("records the mode that Claude Code names after a mode change, not the one asked for", async () => {
+    const client = v2Client();
+    const { claude, configOptions } = await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent);
+      // What Claude Code 2.1.333 answers, with another mode than the request's.
+      claude.setPermissionMode.mockResolvedValue({ mode: "acceptEdits" });
+      const { configOptions } = await agent.request(v2.methods.agent.session.setConfigOption, {
+        sessionId: response.sessionId,
+        configId: "mode",
+        type: "id",
+        value: "plan",
+      } as v2.SetSessionConfigOptionRequest);
+      return { claude, configOptions };
+    });
+
+    expect(claude.setPermissionMode).toHaveBeenCalledWith("plan");
+    expect(configOptions.find((option) => option.configId === "mode")).toMatchObject({
+      currentValue: "acceptEdits",
+    });
+    expect(client.sessionUpdates).toContainEqual({
+      sessionUpdate: "config_option_update",
+      configOptions,
+    });
+  });
+
   it("stays idle at the echo of a model change's local command output", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {

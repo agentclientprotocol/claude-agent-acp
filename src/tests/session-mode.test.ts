@@ -153,6 +153,41 @@ describe("session mode", () => {
     );
   });
 
+  it.each([
+    {
+      name: "records the mode that Claude Code names, not the one asked for",
+      // What Claude Code 2.1.333 answers, with another mode than the request's.
+      answer: { mode: "auto" },
+      inEffect: "auto",
+    },
+    { name: "keeps the mode asked for when Claude Code names none", answer: undefined },
+    {
+      name: "keeps the mode asked for when the session does not offer the named one",
+      answer: { mode: "bypassPermissions" },
+    },
+  ])("$name", async ({ answer, inEffect = "acceptEdits" }) => {
+    const session = createSession();
+    vi.mocked(session.query.setPermissionMode).mockResolvedValue(answer as never);
+    const updates: SessionNotification[] = [];
+    const { manager, updateConfigOption } = createManager(session, updates);
+
+    await manager.setSessionMode({ sessionId: SESSION_ID, modeId: "acceptEdits" });
+
+    expect(session.query.setPermissionMode).toHaveBeenCalledExactlyOnceWith("acceptEdits");
+    expect(updateConfigOption).toHaveBeenCalledWith(SESSION_ID, "mode", inEffect);
+    // The client hears of a mode other than the one it set.
+    expect(updates).toEqual(
+      inEffect === "acceptEdits"
+        ? []
+        : [
+            {
+              sessionId: SESSION_ID,
+              update: { sessionUpdate: "current_mode_update", currentModeId: inEffect },
+            },
+          ],
+    );
+  });
+
   it("rejects missing and closed sessions", async () => {
     await expect(
       createManager(undefined).manager.setSessionMode({ sessionId: SESSION_ID, modeId: "plan" }),
