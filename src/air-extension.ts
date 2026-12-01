@@ -63,6 +63,8 @@ export const AIR_SESSION_REWIND_CAPABILITY = "sessionRewind";
  * advertise it.
  */
 export const AIR_LOAD_REPLAY_END_CAPABILITY = "loadReplayEnd";
+/** Refuses a second writer of a Claude session for a client that declares it. */
+export const AIR_SESSION_WRITER_GUARD_CAPABILITY = "sessionWriterGuard";
 
 /** The `_meta.jetbrains.air` keys that the ACP tool call contract defines. */
 export const AIR_COMMAND_TITLE_KEY = "commandTitle";
