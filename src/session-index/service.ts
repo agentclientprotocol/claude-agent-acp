@@ -45,10 +45,11 @@ import {
   sameProjectPath,
 } from "./project-dirs.js";
 import {
+  customTitleSidecarPath,
   readHeadTail,
   readHeadTailOf,
-  sdkTitles,
-  tailCustomTitle,
+  readSidecarTitle,
+  readTranscriptTitles,
   transcriptAgentName,
   transcriptProjectCwd,
 } from "./transcript-scan.js";
@@ -56,7 +57,6 @@ import {
   DEFAULT_LIST_LIMIT,
   MAX_LIST_LIMIT,
   ARCHIVED_FILTERS,
-  readSidecarTitle,
   SessionIndex,
   type ArchivedFilter,
   type ListCursor,
@@ -226,18 +226,12 @@ export function decodeListCursor(cursor: string, scope: ListScope): ListCursor {
   return { orderAtMs: payload.u, sessionId: payload.id };
 }
 
-/** `<projectDir>/<sessionId>/custom-title.json` of a transcript. */
-function sidecarPath(transcriptPath: string): string {
-  const sessionId = path.basename(transcriptPath, ".jsonl");
-  return path.join(path.dirname(transcriptPath), sessionId, "custom-title.json");
-}
-
 /** Writes `<projectDir>/<sessionId>/custom-title.json` the way the CLI's
  *  `/rename` does: file 0600 in a 0700 directory, replaced atomically. The
  *  temporary file has a random name of the CLI's `custom-title.json.tmp.*`
  *  pattern, and only a temporary file this call created is removed. */
 export async function writeCustomTitleSidecar(transcriptPath: string, title: string) {
-  const target = sidecarPath(transcriptPath);
+  const target = customTitleSidecarPath(transcriptPath);
   await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
   const temporary = `${target}.tmp.${randomBytes(8).toString("hex")}`;
   const handle = await fs.open(temporary, "wx", 0o600);
@@ -311,16 +305,12 @@ async function ensureAgentName(filePath: string, sessionId: string, title: strin
  *  {@link effectiveTitle}): its agent name, else the title the SDK reports.
  *  It carries the archive prefix only when the copy is archived: a generated
  *  title never archives a session. */
-async function copyTitle(filePath: string, sessionId: string): Promise<string | undefined> {
+async function copyTitle(filePath: string): Promise<string | undefined> {
   const { size } = await fs.stat(filePath);
   const headTail = await readHeadTail(filePath, size);
-  const sidecar =
-    tailCustomTitle(headTail) === undefined
-      ? await readSidecarTitle(filePath, sessionId)
-      : undefined;
   const { title, archived } = effectiveTitle(
     transcriptAgentName(headTail),
-    sdkTitles(headTail, sidecar),
+    await readTranscriptTitles(filePath, headTail),
   );
   return title !== undefined && !archived && isArchivedTitle(title) ? visibleTitle(title) : title;
 }
@@ -334,7 +324,7 @@ async function alignSidecar(
   sessionId: string,
 ): Promise<void> {
   if (current === undefined) return;
-  const sidecar = await readSidecarTitle(transcript, sessionId);
+  const sidecar = await readSidecarTitle(transcript);
   if (sidecar === undefined || isArchivedTitle(sidecar) === isArchivedTitle(current)) return;
   await writeCustomTitleSidecar(
     transcript,
@@ -627,7 +617,7 @@ export class SessionIndexService {
         // The transcript holds the current title, also one changed otherwise
         // (a `/rename`); without one, the title last given to the CLI.
         const primary = cli ?? others[0];
-        const read = primary ? await copyTitle(primary, sessionId) : undefined;
+        const read = primary ? await copyTitle(primary) : undefined;
         const current = read ?? live.stored() ?? live.shown;
         stored = change(current, sessionId);
         if (stored !== undefined) {
@@ -674,7 +664,7 @@ export class SessionIndexService {
   ): Promise<string | undefined> {
     let first: string | undefined;
     for (const transcript of transcripts) {
-      const current = await copyTitle(transcript, sessionId);
+      const current = await copyTitle(transcript);
       const title = change(current, sessionId);
       if (title === undefined) {
         await alignSidecar(transcript, current, sessionId);
@@ -682,7 +672,7 @@ export class SessionIndexService {
       }
       await ensureTitleRecords(transcript, sessionId, title);
       first ??= title;
-      if (sidecar === "always" || (await exists(sidecarPath(transcript)))) {
+      if (sidecar === "always" || (await exists(customTitleSidecarPath(transcript)))) {
         await writeCustomTitleSidecar(transcript, title);
       }
     }
