@@ -1,9 +1,12 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import {
+  closeSync,
+  fstatSync,
+  futimesSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   rmSync,
-  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -4920,16 +4923,21 @@ describe("Skill tool rendering", () => {
 
     it("picks up a rewrite that restored the modification time of the file", () => {
       const file = writeSkill(".claude/skills/commits", "commits");
-      const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
-      utimesSync(file, stamp, stamp);
-      const before = statSync(file).mtimeMs;
-      expect(skillMeta("renamed", root).path).toBeUndefined();
-      // The rename keeps the length of the file, so only the inode change time tells the two apart.
-      writeFileSync(file, "---\nname: renamed\n---\n# skill\n");
-      // `git checkout`, `cp -p`, and a filesystem of one-second time resolution all leave the same trace.
-      utimesSync(file, stamp, stamp);
-      expect(statSync(file).mtimeMs).toBe(before);
-      expect(skillMeta("renamed", root).path).toBe(file);
+      const fd = openSync(file, "r+");
+      try {
+        const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
+        futimesSync(fd, stamp, stamp);
+        const { mtimeMs, size } = fstatSync(fd);
+        expect(skillMeta("renamed", root).path).toBeUndefined();
+
+        // With the same size and mtime, only ctime can invalidate the cached name.
+        writeFileSync(fd, "---\nname: renamed\n---\n# skill\n");
+        futimesSync(fd, stamp, stamp);
+        expect(fstatSync(fd)).toMatchObject({ mtimeMs, size });
+        expect(skillMeta("renamed", root).path).toBe(file);
+      } finally {
+        closeSync(fd);
+      }
     });
 
     it("resolves a user-level skill by its declared name", () => {
