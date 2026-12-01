@@ -129,7 +129,8 @@ The `initialize` response of an AIR client carries the agent side of the extensi
           "recommendedValue",
           "diffPatch",
           "planFile",
-          "backgroundSubagents"
+          "backgroundSubagents",
+          "sessionWriterGuard"
         ],
         "goal": {
           "version": 1,
@@ -156,7 +157,7 @@ On ACP v1, an ordinary `session/prompt` queues behind the current turn.
 The separate `_session/steering` request steers that turn.
 
 The v2 core (`src/v2/`) serves an AIR client only the extensions that ACP v2 does not cover.
-Its `initialize` response lists `agentFileChangeReport` and `recommendedValue`.
+Its `initialize` response lists `agentFileChangeReport`, `recommendedValue` and `sessionWriterGuard`.
 It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
 ACP v2 covers subagents, background work, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
@@ -181,6 +182,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                      | [List subscription](#list-subscription)                 |
 | `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made. | [List response](#list-response)                         |
 | `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                      | [Session rewind](#session-rewind)                       |
+| `sessionWriterGuard`     | yes                 | Refuses writes to a session that another live Claude Code process holds.                                        | [Session writers](#session-writers)                     |
 | `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                             | [Load replay end](#load-replay-end)                     |
 | `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                            | [Tool call contract](#tool-call-contract)               |
 
@@ -1857,6 +1859,34 @@ After the history replay of the loaded session, the agent then sends one more up
 - It does not come when the replay stops or fails. The replay stops when the CLI start fails during the replay.
 - It does not come for a live update, and it does not come to a client without the capability.
 - The `session/load` can still fail after it, for example when the CLI start fails after the replay. The event means that the recorded history arrived whole. The client decides what to do with the failed load.
+
+## Session writers
+
+Two Claude Code processes can write to the same transcript. The adapter advertises `sessionWriterGuard` to AIR clients on ACP v1 and v2. A client opts in by declaring it in `initialize`.
+
+The guard checks a root session before ACP v1 `session/load`, `session/resume`, `session/prompt`, and `_session/steering` that would start a new turn. On ACP v2 it checks root `session/resume` and new prompts. The ACP v1 legacy resume option in `session/new` follows the same check. A client without the capability keeps the existing behavior.
+
+A refusal uses the active-writer error reason also used by the Codex adapter. The client can [follow the stored session with `_session/read`](session-read.md) and retry load or resume once the other process exits.
+
+```json
+{
+  "code": -32600,
+  "message": "This Claude session is in use by another Claude Code process. Close it there and try again, or continue the session there.",
+  "data": {
+    "reason": "thread_active_writer",
+    "sessionId": "…",
+    "retryable": true,
+    "held": { "entrypoint": "cli", "status": "busy" },
+    "details": "session … already has an active writer"
+  }
+}
+```
+
+The optional `held.entrypoint` and `held.status` fields come from the Claude Code live registry (`<config>/sessions/<pid>.json`). The guard rereads the registry and applies the same liveness rules as the session index. It checks the pid domain, whether the process is alive, and the process start time when available. It ignores records older than 24 hours unless the start time matches.
+
+The registry lacks process ownership. The adapter checks the operating system for the parent PID. An open query accounts for a single matching child process of the adapter. A recognized closing query can keep its record while the process exits. The guard waits up to 10 seconds for that record to disappear and refuses immediately if it finds an external writer. A refused prompt closes an idle local query so the other process can continue. Work on an already running turn continues.
+
+The guard can detect writers only in the same readable registry and pid domain. A Claude Code version or process that writes no registry record remains invisible. When process ownership is unavailable, such as when the platform process query fails or a custom launcher makes the CLI a grandchild, a matching live record is treated as external. An external process can also start after the last check. An orphaned process that survives its IDE still counts while it is alive.
 
 ## Session fork point
 
