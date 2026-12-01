@@ -718,6 +718,28 @@ describe("ACP v2 sessions", () => {
     });
   });
 
+  it("rejects session/new for a CLAUDE_CODE_EXECUTABLE whose Claude Code is too old for stdin", async () => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/opt/claude");
+    // What Claude Code 2.1.326 exits with.
+    const failure =
+      "Claude Code process exited with code 1. stderr: error: unknown option '--initialize-fields=settings'";
+    sdk.initializationResult = async () => {
+      throw new Error(failure);
+    };
+    const { app, authUpdate } = v2Client();
+    await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await expect(agent.request(v2.methods.agent.session.new, { cwd })).rejects.toMatchObject({
+        code: -32603,
+        message: expect.stringContaining(
+          "The Claude Code that CLAUDE_CODE_EXECUTABLE names (/opt/claude) is too old",
+        ),
+        data: { details: failure },
+      });
+      await authUpdate(1);
+    });
+  });
+
   it.each([
     ["session/new", v2.methods.agent.session.new],
     ["session/options", v2.methods.agent.session.options],

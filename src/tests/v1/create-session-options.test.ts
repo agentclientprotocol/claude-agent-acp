@@ -723,33 +723,18 @@ describe("createSession options merging", () => {
   });
 
   it.each([
-    { name: "sends MCP servers as the CLI takes them", option: "mcpServersDelivery" },
-    {
-      name: "lets a caller choose the MCP delivery",
-      option: "mcpServersDelivery",
-      own: "initialize",
-    },
-    { name: "sends settings as the CLI takes them", option: "settingsDelivery" },
-    {
-      name: "lets a caller choose settings delivery",
-      option: "settingsDelivery",
-      own: "initialize",
-    },
+    { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
+    { name: "lets a caller choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },
+    { name: "sends settings over stdin", option: "settingsDelivery" },
+    { name: "lets a caller choose settings delivery", option: "settingsDelivery", own: "argv" },
   ])("$name", async ({ option, own }) => {
-    // A CLI that CLAUDE_CODE_EXECUTABLE names gets both in flags.
-    // `vitest.config.ts` sets the variable for unit runs only.
-    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false");
-    onTestFinished(() => {
-      vi.unstubAllEnvs();
-    });
-
     await agent.newSession({
       cwd: process.cwd(),
       mcpServers: [],
       ...(own && { _meta: { claudeCode: { options: { [option]: own } } } }),
     });
 
-    expect((capturedOptions as Record<string, unknown>)[option]).toBe(own ?? "argv");
+    expect((capturedOptions as Record<string, unknown>)[option]).toBe(own ?? "initialize");
   });
 
   it("defaults tools to claude_code preset when not provided", async () => {
@@ -2043,6 +2028,24 @@ describe("createSession options merging", () => {
       await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toBe(
         initError,
       );
+    });
+
+    it("names CLAUDE_CODE_EXECUTABLE when its Claude Code is too old for stdin", async () => {
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/opt/claude");
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      // What Claude Code 2.1.326 exits with.
+      initError = new Error(
+        "Claude Code process exited with code 1. stderr: error: unknown option '--initialize-fields=settings'",
+      );
+      await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toMatchObject({
+        code: RequestError.internalError().code,
+        message: expect.stringContaining(
+          "The Claude Code that CLAUDE_CODE_EXECUTABLE names (/opt/claude) is too old",
+        ),
+        data: { details: initError.message },
+      });
     });
 
     it("disposes the settings of a session whose options the SDK refuses", async () => {
