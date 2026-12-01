@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.114.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.113.0...v0.114.0) (2026-12-01)
+
+
+### Features
+
+* read stored Claude sessions from a replay cursor ([#1729](https://github.com/agentclientprotocol/claude-agent-acp/issues/1729)) ([22ca229](https://github.com/agentclientprotocol/claude-agent-acp/commit/22ca2293635e0c383392e4ae7b8fab785f633b6f))
+
+
+### Bug Fixes
+
+* **code-splitting:** stop counting JSON modules as 0 bytes (&lt;a ([3f4c405](https://github.com/agentclientprotocol/claude-agent-acp/commit/3f4c4058baaed7b9fe7d94ff5a39737dcaabb4b1))
+* follow the permission mode that Claude Code reports ([#1740](https://github.com/agentclientprotocol/claude-agent-acp/issues/1740)) ([5ff3411](https://github.com/agentclientprotocol/claude-agent-acp/commit/5ff3411cfa8d8c0fbf939995a4587c254d812735))
+* record the permission mode that Claude Code names after a mode change ([#1737](https://github.com/agentclientprotocol/claude-agent-acp/issues/1737)) ([4dd607c](https://github.com/agentclientprotocol/claude-agent-acp/commit/4dd607cec1747c6936d9ffc9ccc68e619e36fca4))
+* refuse to start a session when Claude Code skipped an invalid settings file ([#1719](https://github.com/agentclientprotocol/claude-agent-acp/issues/1719)) ([e28b50d](https://github.com/agentclientprotocol/claude-agent-acp/commit/e28b50d4f401dc9c3a4fdc8eda27e29989658ba8))
+* Respect remote managed settings for model, effort and permission modes ([#1717](https://github.com/agentclientprotocol/claude-agent-acp/issues/1717)) ([1c2510d](https://github.com/agentclientprotocol/claude-agent-acp/commit/1c2510dd45abd4337e02b15921f57f29573246fd))
+* send MCP servers and settings over stdin to a Claude Code that CLAUDE_CODE_EXECUTABLE names ([#1741](https://github.com/agentclientprotocol/claude-agent-acp/issues/1741)) ([9f9acd2](https://github.com/agentclientprotocol/claude-agent-acp/commit/9f9acd2b6e59212575917fc788b69853f3a03ee1))
+* sign in to MCP servers of Claude Code's settings on /mcp reconnect ([#1728](https://github.com/agentclientprotocol/claude-agent-acp/issues/1728)) ([bc752f8](https://github.com/agentclientprotocol/claude-agent-acp/commit/bc752f88e1e7d46ff49064b1971eebfc23e5d020))
+* stop an autonomous turn while a prompt waits ([#1727](https://github.com/agentclientprotocol/claude-agent-acp/issues/1727)) ([1762ccf](https://github.com/agentclientprotocol/claude-agent-acp/commit/1762ccff2e61197e6b0e642637488552e87c1dc1))
+* update to @anthropic-ai/claude-agent-sdk 0.3.333 ([#1739](https://github.com/agentclientprotocol/claude-agent-acp/issues/1739)) ([daeda8c](https://github.com/agentclientprotocol/claude-agent-acp/commit/daeda8cce313d50116401e121626fc9820d6cb92))
+
 ## [0.113.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.112.0...v0.113.0) (2026-11-26)
 
 
