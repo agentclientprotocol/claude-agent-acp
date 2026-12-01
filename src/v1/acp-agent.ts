@@ -7351,8 +7351,9 @@ export class ClaudeAcpAgent {
               Array.isArray(message.message.content)
             ) {
               // A foreground fork inherits a placeholder result for its own
-              // launch. Only the launching side can complete that Agent call
-              // with the fork's actual report.
+              // launch, and Claude Code before 2.1.332 streams it ("Fork
+              // started — that fork is you."). Only the launching side can
+              // complete that Agent call with the fork's actual report.
               const launchId = message.parent_tool_use_id;
               content = message.message.content.filter(
                 (block) => block.type !== "tool_result" || block.tool_use_id !== launchId,
