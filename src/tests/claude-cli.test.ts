@@ -73,10 +73,10 @@ describe("cliDelivery", () => {
       settings: "initialize",
     },
     {
-      name: "is a flag for a CLAUDE_CODE_EXECUTABLE",
+      name: "is stdin for a CLAUDE_CODE_EXECUTABLE",
       cli: "/opt/claude",
-      mcpServers: "argv",
-      settings: "argv",
+      mcpServers: "initialize",
+      settings: "initialize",
     },
     {
       name: "keeps settings a flag beside a client's",
@@ -100,6 +100,45 @@ describe("cliDelivery", () => {
       mcpServersDelivery: mcpServers,
       settingsDelivery: settings,
     });
+  });
+});
+
+describe("outdatedCliError", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  // As recorded with Claude Code 2.1.323 as the CLAUDE_CODE_EXECUTABLE.
+  const failures = [
+    {
+      name: "MCP servers over stdin",
+      text: "This Claude Code (version 2.1.323) is too old to read MCP servers over stdin, which is how this SDK sends them by default, so the session was ended and no further prompt was sent.",
+    },
+    {
+      name: "settings over stdin",
+      text: "Claude Code process exited with code 1. stderr: error: unknown option '--initialize-fields=settings'",
+    },
+  ];
+
+  it.each(failures)("names CLAUDE_CODE_EXECUTABLE for $name", async ({ text }) => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/opt/claude");
+    const { outdatedCliError } = await load();
+
+    expect(outdatedCliError(new Error(text))).toMatchObject({
+      code: -32603,
+      message:
+        "Internal error: The Claude Code that CLAUDE_CODE_EXECUTABLE names (/opt/claude) is too old: it cannot take a session's MCP servers and settings over stdin. Update it to 2.1.328 or newer, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.",
+      data: { details: text },
+    });
+  });
+
+  it.each([
+    { name: "another failure", cli: "/opt/claude", error: new Error("spawn /opt/claude ENOENT") },
+    { name: "the CLI that it ships", cli: "", error: new Error(failures[0].text) },
+    { name: "a failure that is no Error", cli: "/opt/claude", error: failures[0].text },
+  ])("leaves $name as it is", async ({ cli, error }) => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", cli);
+    const { outdatedCliError } = await load();
+
+    expect(outdatedCliError(error)).toBeUndefined();
   });
 });
 

@@ -75,11 +75,11 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
   afterAll(() => child?.kill());
 
   /**
-   * Whether the adapter sends MCP servers and settings to Claude Code over
-   * stdin (see `cliDelivery`), and `ps` can show that: not for a
-   * CLAUDE_CODE_EXECUTABLE CLI, and not on Windows.
+   * Whether `ps` lists the command lines of the adapter's processes: not on
+   * Windows. The tests read them to check that MCP servers and settings go to
+   * Claude Code over stdin (see `cliDelivery`).
    */
-  const takesOptionsOverStdin = process.platform !== "win32" && !process.env.CLAUDE_CODE_EXECUTABLE;
+  const canReadCommandLines = process.platform !== "win32";
 
   /** The command lines of the processes that the adapter started. */
   const adapterCommandLines = () =>
@@ -236,7 +236,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     await until(() => served.includes("tools/list"), 30_000);
     expect(served[0]).toBe("server/discover");
     // The server's bearer token went to Claude Code over stdin.
-    if (takesOptionsOverStdin) {
+    if (canReadCommandLines) {
       const commandLines = adapterCommandLines();
       // Claude Code's session process is one of them.
       expect(commandLines.some((line) => line.includes("stream-json"))).toBe(true);
@@ -245,7 +245,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
   }, 60_000);
 
   // No prompt: it costs no API usage.
-  it.skipIf(!takesOptionsOverStdin)(
+  it.skipIf(!canReadCommandLines)(
     "sends a session's settings to Claude Code over stdin",
     async () => {
       const marker = `v2-integration-${randomUUID()}`;
