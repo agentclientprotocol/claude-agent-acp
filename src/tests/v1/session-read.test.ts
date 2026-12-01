@@ -208,6 +208,31 @@ describe("_session/read on v1", () => {
     }
   });
 
+  it("invalidates a saved cursor after a title in the replay changes", async () => {
+    const storeTitle = (customTitle: string) =>
+      store([...history, { type: "custom-title", customTitle }]);
+    await storeTitle("Original");
+    const { agent, updates } = captureUpdates();
+    try {
+      await initializeClient(agent, { session: { cursors: {} } });
+      const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+      expect(cursorId).toEqual(expect.any(String));
+      expect(updates).toContainEqual({
+        sessionId,
+        update: { sessionUpdate: "session_info_update", title: "Original" },
+      });
+
+      await storeTitle("Renamed");
+      updates.length = 0;
+      await expect(
+        agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } }),
+      ).rejects.toMatchObject(invalidCursor);
+      expect(updates).toEqual([]);
+    } finally {
+      await agent.dispose();
+    }
+  });
+
   it("replays a saved background task without a stop control", async () => {
     const toolId = "toolu_bash";
     await store([

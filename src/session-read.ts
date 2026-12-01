@@ -250,7 +250,7 @@ export class SessionReads {
     const replay = async () => {
       try {
         const view = await options.replay(sessionId, cwd ?? undefined);
-        if (view.title)
+        if (options.protocol === 1 && view.title)
           view.frames.push({
             sessionId,
             update: { sessionUpdate: "session_info_update", title: view.title },
@@ -272,11 +272,12 @@ export class SessionReads {
       }
     };
     try {
-      const { frames, cwd: effectiveCwd, historyEnd } = await replay();
+      const { frames, cwd: effectiveCwd, historyEnd, title } = await replay();
       check();
       let outgoing = frames;
       let cursorId: string | undefined;
-      if (options.cursors && replayFrom) {
+      const useCursor = options.cursors && replayFrom != null;
+      if (useCursor) {
         const scope = json([
           sessionId,
           effectiveCwd,
@@ -317,6 +318,13 @@ export class SessionReads {
             },
           });
         }
+      }
+      // On v2 the title is current session info, outside the replay cursor.
+      if (options.protocol === 2 && (title || useCursor)) {
+        outgoing.push({
+          sessionId,
+          update: { sessionUpdate: "session_info_update", title: title || null },
+        });
       }
       for (const frame of outgoing) {
         check();

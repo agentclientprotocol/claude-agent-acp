@@ -46,6 +46,7 @@ import {
   runMcpToolHooks,
   setModelRefusal,
   startupFailure,
+  writeTranscript,
 } from "../helpers.js";
 import packageJson from "../../../package.json" with { type: "json" };
 
@@ -1215,6 +1216,7 @@ describe("ACP v2 sessions", () => {
           { sessionId: childId, update: { sessionUpdate: "replay_complete" } },
           { sessionId, update: { sessionUpdate: "cursor_update", cursorId: next.cursorId } },
           { sessionId, update: { sessionUpdate: "replay_complete" } },
+          { sessionId, update: { sessionUpdate: "session_info_update", title: "Stored history" } },
         ]);
 
         const newPrompt = randomUUID();
@@ -1250,8 +1252,61 @@ describe("ACP v2 sessions", () => {
           },
           { sessionId, update: { sessionUpdate: "cursor_update", cursorId: latest.cursorId } },
           { sessionId, update: { sessionUpdate: "replay_complete" } },
+          { sessionId, update: { sessionUpdate: "session_info_update", title: "Stored history" } },
         ]);
         expect(sdk.queryOptions).toEqual([]);
+      });
+    });
+
+    it("delivers the current title after replay without changing the saved cursor", async () => {
+      const sessionId = randomUUID();
+      const project = path.join(tempDir, "claude", "projects", "-project");
+      const prompt = transcriptRecord(sessionId, randomUUID(), null, {
+        role: "user",
+        content: "Build it",
+      });
+      const store = (title?: string) =>
+        writeTranscript(
+          project,
+          sessionId,
+          title ? [prompt, { type: "custom-title", customTitle: title }] : [prompt],
+        );
+      await store("Original");
+      const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+        "@anthropic-ai/claude-agent-sdk",
+      );
+      vi.mocked(getSessionInfo).mockImplementationOnce(async (...args) => {
+        const info = await actual.getSessionInfo(...args);
+        // Rename between the first render and its confirmation.
+        await store("Renamed");
+        return info;
+      });
+
+      const client = v2Client();
+      let saved!: { type: "cursor"; cursorId: string };
+      const titleUpdates = (title: string | null) => [
+        { sessionId, update: { sessionUpdate: "replay_complete" } },
+        { sessionId, update: { sessionUpdate: "session_info_update", title } },
+      ];
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const { cursorId } = await read(agent, sessionId, { type: "start" });
+        expect(cursorId).toEqual(expect.any(String));
+        expect(client.sessionUpdates.slice(-2)).toEqual(titleUpdates("Original"));
+        saved = { type: "cursor", cursorId: cursorId! };
+        for (const title of ["Renamed", "Renamed", null]) {
+          if (title === null) await store();
+          client.sessionUpdates.length = 0;
+          expect(await read(agent, sessionId, saved)).toEqual({ cursorId });
+          expect(client.sessionUpdates).toEqual(titleUpdates(title));
+        }
+      });
+
+      const reconnect = v2Client();
+      await reconnect.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        expect(await read(agent, sessionId, saved)).toEqual({ cursorId: saved.cursorId });
+        expect(reconnect.sessionUpdates).toEqual(titleUpdates(null));
       });
     });
 
