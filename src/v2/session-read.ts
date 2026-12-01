@@ -12,8 +12,13 @@ export async function renderSessionRead(
   dir: string | undefined,
   logger: Logger,
   capabilities: v2.ClientCapabilities | null | undefined,
-): Promise<{ frames: SessionReadFrame[]; cwd: string; historyEnd: number; title?: string }> {
-  const { messages, cwd, transcript, title } = await readSessionTranscript(sessionId, dir);
+  observeStorage: boolean,
+) {
+  const { messages, cwd, transcript, title, storage } = await readSessionTranscript(
+    sessionId,
+    dir,
+    observeStorage,
+  );
   const frames: SessionReadFrame[] = [];
   const translator = new V2UpdateTranslator();
   const send = (notification: v2.UpdateSessionNotification): void => {
@@ -42,5 +47,5 @@ export async function renderSessionRead(
   const end = replayEndUpdate(capabilities);
   if (end) send({ sessionId, update: end });
   subagents?.reportMissingHistory();
-  return { frames, cwd, historyEnd, title };
+  return { frames, cwd, historyEnd, title, storage };
 }

@@ -46,10 +46,10 @@ export class V1SessionReads {
       capabilities: options.capabilities,
       cursors: options.capabilities?.session?.cursors != null,
       isOpen: options.isOpen,
+      assertRoot: options.assertRoot,
       signal,
-      replay: async (sessionId, cwd) => {
-        options.assertRoot(sessionId);
-        const transcript = await readSessionTranscript(sessionId, cwd);
+      replay: async (sessionId, cwd, observeStorage) => {
+        const transcript = await readSessionTranscript(sessionId, cwd, observeStorage);
         signal.throwIfAborted();
         const frames: SessionReadFrame[] = [];
         let historyEnd: number | undefined;
@@ -79,6 +79,7 @@ export class V1SessionReads {
         return {
           frames,
           cwd: transcript.cwd,
+          storage: transcript.storage,
           historyEnd,
           title: transcript.title === undefined ? undefined : options.clientTitle(transcript.title),
         };

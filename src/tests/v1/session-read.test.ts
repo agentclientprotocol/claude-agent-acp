@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { client, methods, type InitializeResponse } from "@agentclientprotocol/sdk/unstable";
@@ -132,6 +132,9 @@ describe("_session/read on v1", () => {
       transcriptAssistant("a2", "Second answer"),
     ];
     await store(first);
+    const transcript = path.join(project, `${sessionId}.jsonl`);
+    const mtime = new Date("2026-10-11T00:00:00Z");
+    await utimes(transcript, mtime, mtime);
     const { connection, agent, updates } = connect();
     try {
       const init = (await connection.agent.request("initialize", {
@@ -169,10 +172,14 @@ describe("_session/read on v1", () => {
       });
       const poll = (cursorId: string, dir?: string) => read({ type: "cursor", cursorId }, dir);
       updates.length = 0;
+      vi.mocked(getSessionMessages).mockClear();
       expect(await poll(initial.cursorId, cwd)).toEqual(initial);
       expect(updates).toEqual([]);
+      expect(getSessionMessages).not.toHaveBeenCalled();
 
+      // Rewriting the same number of bytes and restoring mtime still changes ctime.
       await store([...history, first[2]!, transcriptAssistant("a2", "Edited answer")]);
+      await utimes(transcript, mtime, mtime);
       await expect(poll(initial.cursorId)).rejects.toMatchObject(invalidCursor);
       expect(updates).toEqual([]);
 
@@ -191,7 +198,6 @@ describe("_session/read on v1", () => {
         },
       ]);
 
-      const transcript = path.join(project, `${sessionId}.jsonl`);
       const previousContents = await readFile(transcript, "utf8");
       await writeRewindPoint(sessionId, { resumeSessionAt: "a1", droppedPromptUuid: "u2" });
       updates.length = 0;
@@ -206,6 +212,103 @@ describe("_session/read on v1", () => {
     } finally {
       connection.close();
       await agent().dispose();
+    }
+  });
+
+  it("finds an append that arrives after the confirmation transcript was read", async () => {
+    await store(history);
+    const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+      "@anthropic-ai/claude-agent-sdk",
+    );
+    vi.mocked(getSessionMessages)
+      .mockImplementationOnce(actual.getSessionMessages)
+      .mockImplementationOnce(async (...args) => {
+        const messages = await actual.getSessionMessages(...args);
+        await store([...history, transcriptUser("u2", "Second question")]);
+        return messages;
+      });
+
+    const { agent, updates } = captureUpdates();
+    try {
+      await initializeClient(agent, { session: { cursors: {} } });
+      const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+      expect(
+        updates.flatMap(({ update }) => ("content" in update ? [update.content] : [])),
+      ).toEqual([
+        { type: "text", text: "First question" },
+        { type: "text", text: "First answer" },
+      ]);
+
+      updates.length = 0;
+      const next = await agent.readSession({
+        sessionId,
+        replayFrom: { type: "cursor", cursorId },
+      });
+      expect(next.cursorId).not.toBe(cursorId);
+      expect(
+        updates.flatMap(({ update }) => ("content" in update ? [update.content] : [])),
+      ).toEqual([{ type: "text", text: "Second question" }]);
+
+      await rm(path.join(project, `${sessionId}.jsonl`));
+      updates.length = 0;
+      await expect(
+        agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId: next.cursorId } }),
+      ).rejects.toMatchObject({ code: -32002 });
+      expect(updates).toEqual([]);
+    } finally {
+      await agent.dispose();
+    }
+  });
+
+  it.each([
+    ["Read", false],
+    ["Skill", true],
+  ])("checks whether %s replay needs a full scan", async (name, needsReplay) => {
+    const toolId = "toolu_saved";
+    await store([
+      history[0]!,
+      {
+        ...transcriptAssistant("use", ""),
+        message: {
+          role: "assistant",
+          id: "msg_use",
+          content: [
+            {
+              type: "tool_use",
+              id: toolId,
+              name,
+              input:
+                name === "Read" ? { file_path: path.join(cwd, "saved.txt") } : { skill: "example" },
+            },
+          ],
+        },
+      },
+    ]);
+    const { agent, updates } = captureUpdates();
+    try {
+      await initializeClient(agent, { session: { cursors: {} } });
+      const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+      expect(updates.some(({ update }) => update.sessionUpdate === "tool_call")).toBe(true);
+
+      updates.length = 0;
+      vi.mocked(getSessionMessages).mockClear();
+      expect(
+        await agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } }),
+      ).toEqual({ cursorId });
+      expect(updates).toEqual([]);
+      expect(getSessionMessages).toHaveBeenCalledTimes(needsReplay ? 1 : 0);
+      if (!needsReplay) {
+        await expect(
+          agent.readSession({
+            sessionId,
+            cwd: path.join(cwd, "other"),
+            replayFrom: { type: "cursor", cursorId },
+          }),
+        ).rejects.toMatchObject(invalidCursor);
+        expect(updates).toEqual([]);
+      }
+    } finally {
+      await agent.dispose();
     }
   });
 
