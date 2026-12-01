@@ -17987,8 +17987,9 @@ describe("foreground fork tool results", () => {
           ],
           parent,
         );
-        // The fork inherits a result for its own launch. It cannot complete
-        // that call: the launching side sends the actual report later.
+        // The fork inherits a result for its own launch, which Claude Code
+        // before 2.1.332 streams. It cannot complete that call: the
+        // launching side sends the actual report later.
         yield user([toolResult("toolu_fork", "Fork started — that fork is you.")], "toolu_fork");
         yield assistant(
           [
