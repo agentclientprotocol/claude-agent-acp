@@ -263,8 +263,8 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     60_000,
   );
 
-  // The session's requests go to two local servers: it costs no API usage.
-  it("keeps a provider's route when Claude Code does not load the client's settings", async () => {
+  // A model request would go to one of two local servers: it costs no API usage.
+  it("starts no session with a provider when Claude Code skips the client's settings, and sends no model request", async () => {
     const servers: Server[] = [];
     /** Starts a local server that records the paths of its POST requests in `posts`. */
     const serve = async (posts: string[]): Promise<string> => {
@@ -299,16 +299,21 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
         apiType: "anthropic",
         baseUrl: await serve(providerPosts),
       });
-      const { sessionId } = await agent.request(v2.methods.agent.session.new, {
-        cwd,
-        // `allow` must be a list, so Claude Code leaves the whole `settings` option out.
-        _meta: { claudeCode: { options: { settings: { permissions: { allow: "Bash" } } } } },
+      // `allow` must be a list, so Claude Code leaves the whole `settings` option out,
+      // and with it the route that the option holds (see `applyProviderRoute`).
+      await expect(
+        agent.request(v2.methods.agent.session.new, {
+          cwd,
+          _meta: { claudeCode: { options: { settings: { permissions: { allow: "Bash" } } } } },
+        }),
+      ).rejects.toMatchObject({
+        code: -32603,
+        message: expect.stringMatching(
+          /Claude Code skipped the invalid settings file .*permissions\.allow: Expected array/,
+        ),
       });
-      await prompt(sessionId, "Reply with exactly the single word: pong");
-      await until(() => states(sessionId).some((update) => update.state === "idle"));
 
-      expect(providerPosts.some((url) => url.startsWith("/v1/messages"))).toBe(true);
-      expect(projectPosts).toEqual([]);
+      expect({ providerPosts, projectPosts }).toEqual({ providerPosts: [], projectPosts: [] });
     } finally {
       for (const server of servers) server.close();
     }
