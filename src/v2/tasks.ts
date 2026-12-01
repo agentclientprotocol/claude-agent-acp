@@ -631,9 +631,11 @@ export class SessionTasks {
   /** Reads the subagents that the history `messages` launched, for its replay. */
   loadReplay(messages: SessionMessage[]): Promise<SubagentReplay | undefined> {
     return SubagentReplay.load(this.host, messages, {
-      working: (sessionId) => this.children.get(sessionId)?.working === true,
-      configuration: (sessionId) =>
-        this.hasChild(sessionId) ? this.configs.published(sessionId) : undefined,
+      live: {
+        working: (sessionId) => this.children.get(sessionId)?.working === true,
+        configuration: (sessionId) =>
+          this.hasChild(sessionId) ? this.configs.published(sessionId) : undefined,
+      },
     });
   }
 
@@ -1650,7 +1652,7 @@ export class SessionTasks {
       this.host.translator,
       (update) => this.host.send({ sessionId: child.sessionId, update }),
       this.host.logger,
-      true,
+      { subagent: true },
     );
     output.route = (notification) => this.route(output, notification, child);
     child.output = output;

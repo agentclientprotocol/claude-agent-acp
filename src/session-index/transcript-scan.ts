@@ -16,6 +16,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { backgroundTasksOf, type BackgroundTasks } from "./background-tasks.js";
 import { firstPrompt, isUserPrompt, mediaPrompt, promptOf } from "./first-prompt.js";
+import { errorCode } from "./project-dirs.js";
 
 const CHUNK_SIZE = 64 * 1024;
 /** The largest tail window read to find the last message. */
@@ -621,10 +622,31 @@ export function customTitleSidecarPath(transcriptPath: string): string {
   return path.join(path.dirname(transcriptPath), sessionId, "custom-title.json");
 }
 
-/** The title of the CLI's sidecar, if it has a readable title. */
-export async function readSidecarTitle(transcriptPath: string): Promise<string | undefined> {
+/** The custom title that the SDK reads first: the tail's, else the CLI's
+ *  sidecar's. A strict read throws when the sidecar cannot be read. */
+export async function readRecentCustomTitle(
+  transcriptPath: string,
+  headTail: HeadTail,
+  options?: { strict: boolean },
+): Promise<string | undefined> {
+  return tailCustomTitle(headTail) ?? (await readSidecarTitle(transcriptPath, options));
+}
+
+/** The title of the CLI's sidecar, if it has a readable title. A strict read
+ *  throws when the sidecar exists but cannot be read. */
+export async function readSidecarTitle(
+  transcriptPath: string,
+  options?: { strict: boolean },
+): Promise<string | undefined> {
+  const file = customTitleSidecarPath(transcriptPath);
+  let text: string;
   try {
-    const text = await fs.readFile(customTitleSidecarPath(transcriptPath), "utf8");
+    text = await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (options?.strict && errorCode(error) !== "ENOENT") throw error;
+    return undefined;
+  }
+  try {
     const title = (JSON.parse(text) as { customTitle?: unknown }).customTitle;
     return typeof title === "string" && title.trim() ? title : undefined;
   } catch {
@@ -684,10 +706,11 @@ export function sdkTitles(headTail: HeadTail, sidecarTitle?: string): SdkTitles 
 export async function readTranscriptTitles(
   transcriptPath: string,
   headTail: HeadTail,
+  options?: { strict: boolean },
 ): Promise<SdkTitles> {
   const customTitle = tailCustomTitle(headTail);
   if (customTitle !== undefined) return { customTitle, summary: customTitle };
-  return sdkTitles(headTail, await readSidecarTitle(transcriptPath));
+  return sdkTitles(headTail, await readSidecarTitle(transcriptPath, options));
 }
 
 /** The title of a transcript without a custom title, in the SDK's order: AI

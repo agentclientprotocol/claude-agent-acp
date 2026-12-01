@@ -744,3 +744,25 @@ describe("a pending rewind point", () => {
     expect(await uuids()).toEqual(["u1", "a1", "u2", "a2", "alt"]);
   });
 });
+
+describe("rewind read of a resolved transcript", () => {
+  it("reports an unreadable rewind file instead of showing the dropped branch", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-strict-rewind-"));
+    try {
+      const transcript = path.join(dir, `${SESSION_ID}.jsonl`);
+      const rewindFile = path.join(dir, SESSION_ID, "rewind.json");
+      await mkdir(rewindFile, { recursive: true });
+      await expect(
+        cutAtRewindPoint(SESSION_ID, visible, undefined, { transcript }),
+      ).rejects.toMatchObject({
+        path: rewindFile,
+      });
+      await rm(rewindFile, { recursive: true });
+      await expect(
+        cutAtRewindPoint(SESSION_ID, visible, undefined, { transcript }),
+      ).resolves.toEqual(visible);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
