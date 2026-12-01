@@ -1291,12 +1291,17 @@ describe("ACP v2 sessions", () => {
         expect(cursorId).toEqual(expect.any(String));
         expect(client.sessionUpdates.slice(-2)).toEqual(titleUpdates("Original"));
         saved = { type: "cursor", cursorId: cursorId! };
-        for (const title of ["Renamed", "Renamed", null]) {
-          if (title === null) await rm(customTitleSidecarPath(transcript));
+        const expectTitle = async (title: string | null) => {
           client.sessionUpdates.length = 0;
           expect(await read(agent, sessionId, saved)).toEqual({ cursorId });
           expect(client.sessionUpdates).toEqual(titleUpdates(title));
-        }
+        };
+        await expectTitle("Renamed");
+        vi.mocked(getSessionMessages).mockClear();
+        await expectTitle("Renamed");
+        expect(getSessionMessages).not.toHaveBeenCalled();
+        await rm(customTitleSidecarPath(transcript));
+        await expectTitle(null);
       });
 
       const reconnect = v2Client();

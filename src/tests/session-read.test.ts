@@ -1,5 +1,13 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { SessionReads, type SessionReadFrame } from "../session-read.js";
+import { writeCustomTitleSidecar } from "../session-index/service.js";
+import * as transcriptScan from "../session-index/transcript-scan.js";
+import { readSessionTranscript, SessionReads, type SessionReadFrame } from "../session-read.js";
+import { writeRewindPoint } from "../session-rewind.js";
+import { transcriptAssistant, transcriptUser, writeTranscript } from "./helpers.js";
 
 describe("session read cursors", () => {
   const message = (messageId: string): SessionReadFrame => ({
@@ -74,4 +82,64 @@ describe("session read cursors", () => {
       "cursor_update",
     ]);
   });
+
+  it.each(["title", "rewind"] as const)(
+    "validates the %s observed while a sidecar briefly exists during each render",
+    async (kind) => {
+      const sessionId = randomUUID();
+      const dir = await mkdtemp(path.join(tmpdir(), "claude-acp-read-race-"));
+      const project = path.join(dir, "projects", "-project");
+      const transcript = path.join(project, `${sessionId}.jsonl`);
+      const sidecar =
+        kind === "title"
+          ? transcriptScan.customTitleSidecarPath(transcript)
+          : path.join(project, sessionId, "rewind.json");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+      const readHeadTail = transcriptScan.readHeadTailOf;
+      const race = vi
+        .spyOn(transcriptScan, "readHeadTailOf")
+        .mockImplementation(async (...args) => {
+          if (kind === "title") await writeCustomTitleSidecar(transcript, "Temporary title");
+          else
+            await writeRewindPoint(sessionId, { resumeSessionAt: "u1", droppedPromptUuid: "a1" });
+          return readHeadTail(...args);
+        });
+      try {
+        await writeTranscript(project, sessionId, [
+          transcriptUser("u1", "Prompt", { cwd: dir }),
+          transcriptAssistant("a1", "Answer"),
+        ]);
+        const reads = new SessionReads();
+        const options = {
+          ...reader([]),
+          protocol: 2 as const,
+          replay: async (id: string, cwd: string | undefined, observeStorage: boolean) => {
+            const view = await readSessionTranscript(id, cwd, observeStorage);
+            await rm(sidecar, { force: true });
+            return {
+              ...view,
+              frames: view.messages.map(({ uuid }) => ({ ...message(uuid), sessionId })),
+            };
+          },
+        };
+        const { cursorId } = await reads.read({ ...start, sessionId }, options);
+        expect(cursorId).toBeTruthy();
+        expect(race).toHaveBeenCalledTimes(2);
+        race.mockRestore();
+        options.send.mockClear();
+
+        const next = await reads.read({ ...poll(cursorId), sessionId }, options);
+        if (kind === "title") expect(next.cursorId).toBe(cursorId);
+        else expect(next.cursorId).not.toBe(cursorId);
+        expect(options.send.mock.calls.at(-1)?.[0]).toEqual({
+          sessionId,
+          update: { sessionUpdate: "session_info_update", title: null },
+        });
+      } finally {
+        race.mockRestore();
+        vi.unstubAllEnvs();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

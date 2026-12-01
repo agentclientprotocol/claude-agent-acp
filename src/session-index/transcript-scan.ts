@@ -623,13 +623,13 @@ export function customTitleSidecarPath(transcriptPath: string): string {
 }
 
 /** The custom title that the SDK reads first: the tail's, else the CLI's
- *  sidecar's. A strict read throws when the sidecar cannot be read. */
+ *  sidecar's, read by `readSidecar`. */
 export async function readRecentCustomTitle(
   transcriptPath: string,
   headTail: HeadTail,
-  options?: { strict: boolean },
+  readSidecar: (transcriptPath: string) => Promise<string | undefined> = readSidecarTitle,
 ): Promise<string | undefined> {
-  return tailCustomTitle(headTail) ?? (await readSidecarTitle(transcriptPath, options));
+  return tailCustomTitle(headTail) ?? (await readSidecar(transcriptPath));
 }
 
 /** The title of the CLI's sidecar, if it has a readable title. A strict read

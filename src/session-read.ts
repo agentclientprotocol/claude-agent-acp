@@ -1,7 +1,8 @@
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { getSessionMessages, type SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
 import { createHash } from "node:crypto";
-import { open } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import packageJson from "../package.json" with { type: "json" };
@@ -15,10 +16,11 @@ import { LastReportedEntity } from "./session-cursors.js";
 import {
   readHeadTailOf,
   readRecentCustomTitle,
+  readSidecarTitle,
   type HeadTail,
 } from "./session-index/transcript-scan.js";
 import { sanitizeTitle } from "./session-titles.js";
-import { cutAtRewindPoint } from "./session-rewind.js";
+import { activeSessionMessages, readRewindPoint } from "./session-rewind.js";
 
 export const SESSION_READ_METHOD = "_session/read";
 export const SESSION_READ_CAPABILITY = { supported: true } as const;
@@ -47,15 +49,85 @@ type ReadOptions = {
   cursors: boolean;
   signal?: AbortSignal;
   isOpen(sessionId: string): boolean;
+  assertRoot?(sessionId: string): void;
   replay(
     sessionId: string,
     cwd: string | undefined,
-  ): Promise<{ frames: SessionReadFrame[]; cwd: string; historyEnd?: number; title?: string }>;
+    observeStorage: boolean,
+  ): Promise<{
+    frames: SessionReadFrame[];
+    cwd: string;
+    historyEnd?: number;
+    title?: string;
+    storage?: SessionReadStorage;
+  }>;
   send(frame: SessionReadFrame): Promise<void> | void;
 };
 
+export type SessionReadStorage = {
+  transcript: string;
+  version: string;
+  /** Undefined when replay skipped the sidecar, null when it had no title. */
+  sidecarTitle?: string | null;
+};
+
+function fileVersion(stats: BigIntStats): string {
+  const { dev, ino, mode, size, mtimeNs, ctimeNs } = stats;
+  return [dev, ino, mode, size, mtimeNs, ctimeNs].join(":");
+}
+
+/** Checks the transcript's metadata and the sidecar inputs read by the replay. */
+async function storageUnchanged(sessionId: string, storage: SessionReadStorage): Promise<boolean> {
+  try {
+    // A move or a different matching project must go through the ordinary lookup.
+    const transcript = await findTranscript(sessionId, { strict: true });
+    if (transcript !== storage.transcript) return false;
+    const matchesTranscript = async () => {
+      const root = await lstat(transcript, { bigint: true });
+      return root.isFile() && fileVersion(root) === storage.version;
+    };
+    if (!(await matchesTranscript())) return false;
+    if (storage.sidecarTitle !== undefined) {
+      const title = await readSidecarTitle(transcript, { strict: true });
+      if ((title ?? null) !== storage.sidecarTitle) return false;
+    }
+    if (await readRewindPoint(sessionId, undefined, { transcript })) return false;
+    return await matchesTranscript();
+  } catch {
+    // An uncertain probe leaves validation and errors to the ordinary replay.
+    return false;
+  }
+}
+
+/** These tools render their stored input and result, with no child or workspace reads. */
+const ROOT_ONLY_TOOLS = new Set(["Bash", "PowerShell", "Read", "Write", "Edit", "Glob", "Grep"]);
+
+function hasIndependentHistory(content: unknown): boolean {
+  return (
+    Array.isArray(content) &&
+    content.some(
+      (block) =>
+        ["tool_use", "server_tool_use", "mcp_tool_use"].includes(block?.type) &&
+        !ROOT_ONLY_TOOLS.has(block.name),
+    )
+  );
+}
+
+function currentDirectory(): string | undefined {
+  try {
+    return process.cwd();
+  } catch {
+    // The working directory could be gone; a replay with a stored cwd may still work.
+    return undefined;
+  }
+}
+
 /** The SDK follows parent links in these records, including the branch selected by rewind.json. */
-export async function readSessionTranscript(sessionId: string, cwd?: string) {
+export async function readSessionTranscript(
+  sessionId: string,
+  cwd?: string,
+  observeStorage = false,
+) {
   if (!isSessionId(sessionId)) {
     throw RequestError.invalidParams({ sessionId }, "Read the root Claude session by its UUID.");
   }
@@ -64,17 +136,26 @@ export async function readSessionTranscript(sessionId: string, cwd?: string) {
   const handle = await open(transcript, "r");
   let headTail: HeadTail;
   let records: SessionStoreEntry[];
+  let version: string | undefined;
   try {
-    const { size } = await handle.stat();
+    const stat = await handle.stat({ bigint: true });
+    if (observeStorage) version = fileVersion(stat);
+    const size = Number(stat.size);
     headTail = await readHeadTailOf(handle, size);
     records = await readTranscriptEntriesOf(transcript, handle, size);
   } finally {
     await handle.close();
   }
+  let sidecarTitle: string | null | undefined;
+  const readTitle = async (file: string) => {
+    const title = await readSidecarTitle(file, { strict: true });
+    sidecarTitle = title ?? null;
+    return title;
+  };
   const title =
     records[0]?.isSidechain === true
       ? undefined
-      : ((await readRecentCustomTitle(transcript, headTail, { strict: true })) ??
+      : ((await readRecentCustomTitle(transcript, headTail, readTitle)) ??
         lastRecordedTitle(records, "custom-title", "customTitle") ??
         lastRecordedTitle(records, "ai-title", "aiTitle"));
   const dir = cwd ?? records.find((r) => typeof r.cwd === "string" && path.isAbsolute(r.cwd))?.cwd;
@@ -84,7 +165,8 @@ export async function readSessionTranscript(sessionId: string, cwd?: string) {
     sessionStore: { append: async () => {}, load: async () => records },
   };
   const chain = await getSessionMessages(sessionId, options);
-  const retained = await cutAtRewindPoint(sessionId, chain, undefined, { transcript });
+  const rewind = await readRewindPoint(sessionId, undefined, { transcript });
+  const retained = activeSessionMessages(chain, rewind);
   const messages = await readHistoryAcrossCompactions(
     sessionId,
     retained,
@@ -97,6 +179,14 @@ export async function readSessionTranscript(sessionId: string, cwd?: string) {
     cwd: effectiveCwd,
     transcript,
     title: title && sanitizeTitle(title),
+    storage:
+      version &&
+      !rewind &&
+      !messages.some((message) =>
+        hasIndependentHistory((message.message as { content?: unknown } | null)?.content),
+      )
+        ? { transcript, version, sidecarTitle }
+        : undefined,
   };
 }
 
@@ -237,11 +327,24 @@ function snapshot(
   return { outgoing, anchor, cursorId: anchor ? cursor(false) : undefined };
 }
 
+type Checkpoint = {
+  cursorId: string;
+  scope: string;
+  requestedCwd: string | undefined;
+  cwd: string;
+  processCwd: string;
+  storage: SessionReadStorage;
+  boundaries: SessionReadFrame[];
+  title?: string;
+};
+
 /** A read owns only a replay on this connection. Closing it invalidates the pending delivery. */
 export class SessionReads {
   private readonly active = new Map<string, { invalidated: boolean }>();
 
   private readonly transitions = new Map<string, number>();
+
+  private readonly checkpoints = new Map<string, Checkpoint>();
 
   /** Reserve a session before load, resume, close or delete can yield. */
   async transition<T>(
@@ -255,6 +358,7 @@ export class SessionReads {
       if (kind === "open") throw alreadyOpen(sessionId);
       read.invalidated = true;
     }
+    this.checkpoints.delete(sessionId);
     this.transitions.set(sessionId, (this.transitions.get(sessionId) ?? 0) + 1);
     try {
       return await run();
@@ -269,7 +373,8 @@ export class SessionReads {
     const parsed = request.safeParse(params);
     if (!parsed.success)
       throw RequestError.invalidParams(undefined, parsed.error.issues[0]?.message);
-    const { sessionId, cwd, replayFrom } = parsed.data;
+    const { sessionId, replayFrom } = parsed.data;
+    const cwd = parsed.data.cwd ?? undefined;
     const previous = replayFrom?.type === "cursor" ? replayFrom.cursorId : undefined;
     if (
       replayFrom?.type === "cursor" &&
@@ -285,10 +390,22 @@ export class SessionReads {
         throw alreadyOpen(sessionId);
     };
     check();
+    options.assertRoot?.(sessionId);
     this.active.set(sessionId, read);
+    const useCursor = options.cursors && replayFrom != null;
+    const processCwd = useCursor ? currentDirectory() : undefined;
+    const scopeFor = (effectiveCwd: string) =>
+      json([
+        sessionId,
+        effectiveCwd,
+        claudeConfigDir(),
+        options.protocol,
+        options.capabilities,
+        packageJson.version,
+      ]);
     const replay = async () => {
       try {
-        const view = await options.replay(sessionId, cwd ?? undefined);
+        const view = await options.replay(sessionId, cwd, useCursor);
         if (options.protocol === 1 && view.title)
           view.frames.push({
             sessionId,
@@ -310,67 +427,108 @@ export class SessionReads {
         );
       }
     };
-    try {
-      const { frames, cwd: effectiveCwd, historyEnd, title } = await replay();
-      check();
-      let outgoing = frames;
-      let cursorId: string | undefined;
-      const useCursor = options.cursors && replayFrom != null;
-      if (useCursor) {
-        const scope = json([
-          sessionId,
-          effectiveCwd,
-          claudeConfigDir(),
-          options.protocol,
-          options.capabilities,
-          packageJson.version,
-        ]);
-        const next = snapshot(frames, sessionId, options.protocol, scope, cursor, historyEnd);
-        outgoing = next.outgoing;
-        cursorId = next.cursorId;
-        if (cursorId && cursorId !== cursor) {
-          // A terminal can append or rewind between the reads of the root and a child.
-          const again = await replay();
-          check();
-          if (
-            again.cwd !== effectiveCwd ||
-            again.historyEnd !== historyEnd ||
-            frames.length !== again.frames.length ||
-            frames.some((frame, i) => json(frame) !== json(again.frames[i]))
-          ) {
-            throw RequestError.internalError(
-              { sessionId, retryable: true },
-              "History changed during the read. Retry with the last successful cursor.",
-            );
-          }
-          const end = outgoing.findIndex(
-            (frame) =>
-              frame.sessionId === sessionId && frame.update.sessionUpdate === "replay_complete",
-          );
-          outgoing.splice(end < 0 ? outgoing.length : end, 0, {
-            sessionId,
-            update: {
-              sessionUpdate: "cursor_update",
-              cursorId,
-              anchor: next.anchor,
-              capabilities: { read: {} },
-            },
-          });
-        }
-      }
-      // On v2 the title is current session info, outside the replay cursor.
-      if (options.protocol === 2 && (title || useCursor)) {
-        outgoing.push({
-          sessionId,
-          update: { sessionUpdate: "session_info_update", title: title || null },
-        });
-      }
+    const deliver = async (
+      outgoing: SessionReadFrame[],
+      cursorId: string | undefined,
+      title: string | undefined,
+    ) => {
       for (const frame of outgoing) {
         check();
         await options.send(frame);
       }
+      // On v2 the title is current session info, outside the replay cursor.
+      if (options.protocol === 2 && (title || useCursor)) {
+        check();
+        await options.send({
+          sessionId,
+          update: { sessionUpdate: "session_info_update", title: title || null },
+        });
+      }
       check();
       return cursorId ? { cursorId } : {};
+    };
+    try {
+      const cached = cursor ? this.checkpoints.get(sessionId) : undefined;
+      if (
+        cached &&
+        cached.cursorId === cursor &&
+        (cached.requestedCwd === cwd || cached.cwd === cwd) &&
+        cached.processCwd === processCwd &&
+        cached.scope === scopeFor(cached.cwd) &&
+        (await storageUnchanged(sessionId, cached.storage)) &&
+        cached.processCwd === currentDirectory()
+      ) {
+        return await deliver(cached.boundaries, cached.cursorId, cached.title);
+      }
+      check();
+      if (useCursor) this.checkpoints.delete(sessionId);
+      const { frames, cwd: effectiveCwd, historyEnd, title, storage } = await replay();
+      check();
+      if (!useCursor) return await deliver(frames, undefined, title);
+      const scope = scopeFor(effectiveCwd);
+      const { outgoing, cursorId, anchor } = snapshot(
+        frames,
+        sessionId,
+        options.protocol,
+        scope,
+        cursor,
+        historyEnd,
+      );
+      let verifiedStorage = storage;
+      const isRootBoundary = (frame: SessionReadFrame) =>
+        frame.sessionId === sessionId && frame.update.sessionUpdate === "replay_complete";
+      if (cursorId && cursorId !== cursor) {
+        // A terminal can append or rewind between the reads of the root and a child.
+        const again = await replay();
+        check();
+        if (
+          again.cwd !== effectiveCwd ||
+          again.historyEnd !== historyEnd ||
+          frames.length !== again.frames.length ||
+          frames.some((frame, i) => json(frame) !== json(again.frames[i]))
+        ) {
+          throw RequestError.internalError(
+            { sessionId, retryable: true },
+            "History changed during the read. Retry with the last successful cursor.",
+          );
+        }
+        if (
+          again.storage?.transcript !== storage?.transcript ||
+          again.storage?.version !== storage?.version ||
+          again.storage?.sidecarTitle !== storage?.sidecarTitle
+        ) {
+          verifiedStorage = undefined;
+        }
+        const end = outgoing.findIndex(isRootBoundary);
+        outgoing.splice(end < 0 ? outgoing.length : end, 0, {
+          sessionId,
+          update: {
+            sessionUpdate: "cursor_update",
+            cursorId,
+            anchor,
+            capabilities: { read: {} },
+          },
+        });
+      }
+      // Pair the cursor only with the inputs read by its render, never a later append.
+      const result = await deliver(outgoing, cursorId, title);
+      check();
+      if (cursorId && verifiedStorage && processCwd && processCwd === currentDirectory()) {
+        this.checkpoints.set(sessionId, {
+          cursorId,
+          scope,
+          requestedCwd: cwd,
+          cwd: effectiveCwd,
+          processCwd,
+          storage: verifiedStorage,
+          boundaries: frames.filter(isRootBoundary),
+          title,
+        });
+        if (this.checkpoints.size > 32) {
+          this.checkpoints.delete(this.checkpoints.keys().next().value!);
+        }
+      }
+      return result;
     } finally {
       this.active.delete(sessionId);
     }
