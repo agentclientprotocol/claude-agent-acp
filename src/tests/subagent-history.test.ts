@@ -1,12 +1,14 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parallelToolCallRecords } from "./helpers.js";
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   stripForkPrefix,
   subagentLineage,
   subagentHistory,
+  readSubagentMessages,
   readSubagentMessagesOrFail,
 } from "../subagent-history.js";
 
@@ -374,6 +376,36 @@ describe("strict subagent history", () => {
     expect(messages.map((message) => message.uuid)).toEqual(["child-1", "child-2"]);
   });
 
+  it.each(["results", "third call", "streamed call", "skill text"] as const)(
+    "keeps each record of parallel tool calls in file order: %s",
+    async (variant) => {
+      const file = path.join(dir, "agent-child.jsonl");
+      const records = parallelToolCallRecords(variant).map((record): Record<string, unknown> => ({
+        ...base,
+        ...record,
+        isSidechain: true,
+        agentId: "child",
+      }));
+      const history = { agents: new Map(), directory: dir };
+      let previous: string[] = [];
+      for (let count = 1; count <= records.length; count++) {
+        await writeFile(
+          file,
+          records
+            .slice(0, count)
+            .map((record) => JSON.stringify(record) + "\n")
+            .join(""),
+        );
+        const uuids = (await readSubagentMessagesOrFail(sessionId, "child", history, "launch")).map(
+          (message) => message.uuid,
+        );
+        expect(uuids.slice(0, previous.length)).toEqual(previous);
+        previous = uuids;
+      }
+      expect(previous).toEqual(records.map((record) => record.uuid));
+    },
+  );
+
   it("fails rather than silently accepting an unreadable child transcript", async () => {
     const file = path.join(dir, "agent-bad.jsonl");
     await mkdir(file);
@@ -381,4 +413,68 @@ describe("strict subagent history", () => {
       readSubagentMessagesOrFail(sessionId, "bad", { agents: new Map(), directory: dir }, "launch"),
     ).rejects.toMatchObject({ path: file });
   });
+});
+
+describe("subagent load replay", () => {
+  let config: string;
+  beforeEach(async () => {
+    config = await mkdtemp(path.join(os.tmpdir(), "claude-acp-subagent-load-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", config);
+  });
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await rm(config, { recursive: true, force: true });
+  });
+
+  it.each(["results", "third call", "streamed call", "skill text"] as const)(
+    "loads each record of parallel tool calls in file order: %s",
+    async (variant) => {
+      const cwd = path.join(config, "work");
+      await mkdir(cwd);
+      const project = path.join(config, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+      const children = path.join(project, sessionId, "subagents");
+      await mkdir(children, { recursive: true });
+      await writeFile(
+        path.join(project, `${sessionId}.jsonl`),
+        [
+          { ...user("u1", "Go"), parentUuid: null, cwd },
+          { ...launch("a1", "toolu_agent"), parentUuid: "u1", cwd },
+        ]
+          .map((record) => JSON.stringify(record) + "\n")
+          .join(""),
+      );
+      await writeFile(
+        path.join(children, "agent-child.meta.json"),
+        JSON.stringify({ agentType: "Explore", toolUseId: "toolu_agent", description: "Work" }),
+      );
+      const records = parallelToolCallRecords(variant).map((record): Record<string, unknown> => ({
+        ...base,
+        cwd,
+        ...record,
+        isSidechain: true,
+        agentId: "child",
+      }));
+      const logger = { error: vi.fn() };
+      let previous: string[] = [];
+      for (let count = 1; count <= records.length; count++) {
+        await writeFile(
+          path.join(children, "agent-child.jsonl"),
+          records
+            .slice(0, count)
+            .map((record) => JSON.stringify(record) + "\n")
+            .join(""),
+        );
+        const history = await subagentHistory(sessionId);
+        const messages = await readSubagentMessages(sessionId, "child", history, logger);
+        expect(messages.every((message) => message.parent_tool_use_id === "toolu_agent")).toBe(
+          true,
+        );
+        const uuids = messages.map((message) => message.uuid);
+        expect(uuids.slice(0, previous.length)).toEqual(previous);
+        previous = uuids;
+      }
+      expect(previous).toEqual(records.map((record) => record.uuid));
+      expect(logger.error).not.toHaveBeenCalled();
+    },
+  );
 });

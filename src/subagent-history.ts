@@ -2,6 +2,7 @@ import {
   getSessionInfo,
   getSubagentMessages,
   type SessionMessage,
+  type SessionStoreEntry,
 } from "@anthropic-ai/claude-agent-sdk";
 import { createReadStream } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
@@ -9,6 +10,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { isNativeSubagentControlTool, type HistoricalSubagent } from "./native-subagents.js";
 import { findTranscript, readTranscriptEntries } from "./resumed-session.js";
+import { withReplyBranches } from "./transcript-branches.js";
 
 /** What the metadata file of a subagent says about it. */
 export interface SubagentRecord {
@@ -307,13 +309,64 @@ export async function readSubagentMessages(
   try {
     if (history.dir) {
       const messages = await getSubagentMessages(sessionId, agentId, { dir: history.dir });
-      if (messages.length > 0) return stripForkPrefix(messages);
+      if (messages.length > 0) {
+        return stripForkPrefix(await withSubagentBranches(sessionId, agentId, history, messages));
+      }
     }
-    return stripForkPrefix(await getSubagentMessages(sessionId, agentId));
+    const messages = await getSubagentMessages(sessionId, agentId);
+    return stripForkPrefix(await withSubagentBranches(sessionId, agentId, history, messages));
   } catch (error) {
     logger.error(`Failed to read the history of subagent ${agentId}:`, error);
     return [];
   }
+}
+
+/**
+ * The chain of the subagent `agentId` in its transcript records `entries`,
+ * with the branches of its model replies (see {@link withReplyBranches}).
+ */
+async function readSubagentChain(
+  sessionId: string,
+  agentId: string,
+  entries: SessionStoreEntry[],
+): Promise<SessionMessage[]> {
+  const read = (records: SessionStoreEntry[]) =>
+    getSubagentMessages(sessionId, agentId, {
+      sessionStore: { append: async () => {}, load: async () => records },
+    });
+  return withReplyBranches(entries, await read(entries), read);
+}
+
+/**
+ * `messages`, the chain that the SDK read from the files of the subagent
+ * `agentId`, with the branches of its model replies. It is `messages` when
+ * the transcript in `history.directory` cannot be read.
+ */
+async function withSubagentBranches(
+  sessionId: string,
+  agentId: string,
+  history: SubagentHistory,
+  messages: SessionMessage[],
+): Promise<SessionMessage[]> {
+  if (messages.length === 0 || !history.directory) return messages;
+  let entries: SessionStoreEntry[];
+  try {
+    entries = await readTranscriptEntries(path.join(history.directory, `agent-${agentId}.jsonl`));
+  } catch {
+    return messages;
+  }
+  const read = async (records: SessionStoreEntry[]) =>
+    (
+      await getSubagentMessages(sessionId, agentId, {
+        sessionStore: { append: async () => {}, load: async () => records },
+      })
+    ).map((message) => ({
+      ...message,
+      // The SDK reads these fields from agent-*.meta.json only with its filesystem store.
+      parent_tool_use_id: messages[0]!.parent_tool_use_id,
+      parent_agent_id: messages[0]!.parent_agent_id,
+    }));
+  return withReplyBranches(entries, messages, read);
 }
 
 /** Whether a filesystem error means a file does not exist. */
@@ -340,8 +393,7 @@ export async function readSubagentMessagesOrFail(
   const file = path.join(history.directory, `agent-${agentId}.jsonl`);
   try {
     const entries = await readTranscriptEntries(file);
-    const sessionStore = { append: async () => {}, load: async () => entries };
-    const messages = await getSubagentMessages(sessionId, agentId, { sessionStore });
+    const messages = await readSubagentChain(sessionId, agentId, entries);
     // The SDK reads these fields from agent-*.meta.json only with its filesystem store.
     const parent = history.agents.get(launchId)?.parentAgentId ?? null;
     return stripForkPrefix(
