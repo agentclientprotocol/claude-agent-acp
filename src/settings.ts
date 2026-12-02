@@ -40,6 +40,13 @@ export interface SettingsManagerOptions {
 
 type ModelSelectionSettings = Pick<Settings, "availableModels" | "modelOverrides">;
 
+/**
+ * Reads the policy tier that the session's Claude Code applies now (see
+ * `SettingsManager.followCliPolicy`). Undefined when it reports none, or when
+ * it cannot be asked.
+ */
+export type CliPolicyReader = () => Promise<Settings | undefined>;
+
 /** The settings that decide whether Claude Code compacts (see `idle-compaction.ts`). */
 export type CompactionSettings = {
   idleCompaction?: boolean;
@@ -64,6 +71,12 @@ export class SettingsManager {
   private managedApiKeyHelper?: string;
   private managedCompactionSettings: CompactionSettings = {};
   private managedShowClearContextOnPlanAccept?: boolean;
+  /** Asked at every load once the session's CLI runs (see {@link followCliPolicy}). */
+  private readCliPolicy?: CliPolicyReader;
+  /** Whether the last load resolved with a policy tier that the CLI reported. */
+  private cliPolicyApplied = false;
+  /** The load that was started last. The next one starts when it has ended. */
+  private loading: Promise<void> = Promise.resolve();
   /** The policy sources last logged as not loaded (see {@link unloadedPolicySources}). */
   private unloadedPolicy?: string;
   private watchers: fs.FSWatcher[] = [];
@@ -92,7 +105,7 @@ export class SettingsManager {
     }
 
     this.disposed = false;
-    this.initPromise = this.loadAllSettings().then(() => {
+    this.initPromise = this.load().then(() => {
       if (!this.disposed) {
         this.setupWatchers();
         this.initialized = true;
@@ -116,12 +129,33 @@ export class SettingsManager {
   }
 
   /**
+   * Loads the settings after every load that was started before this one.
+   * Loads that overlap could end in another order than they started in, and
+   * the settings of the older one would stay.
+   */
+  private load(readCliPolicy: CliPolicyReader | undefined = this.readCliPolicy): Promise<void> {
+    // `loadAllSettings` does not reject.
+    this.loading = this.loading.then(() => this.loadAllSettings(readCliPolicy));
+    return this.loading;
+  }
+
+  /**
    * Resolves the effective settings via the SDK and applies the CLI's trust
    * filter for escalating `permissions.defaultMode` values.
    */
-  private async loadAllSettings(): Promise<void> {
+  private async loadAllSettings(readCliPolicy?: CliPolicyReader): Promise<void> {
+    let cliPolicy: Settings | undefined;
     try {
-      const resolved = await resolveSettings({ cwd: this.cwd });
+      cliPolicy = await readCliPolicy?.();
+    } catch (error) {
+      this.logger.error("Failed to read the policy that Claude Code applies:", error);
+    }
+    this.cliPolicyApplied = cliPolicy !== undefined;
+    try {
+      const resolved = await resolveSettings({
+        cwd: this.cwd,
+        ...(cliPolicy && { serverManagedSettings: cliPolicy }),
+      });
       // Once per change: a reload after each settings file edit would repeat it.
       const unloaded = unloadedPolicySources(resolved);
       if (unloaded !== this.unloadedPolicy) {
@@ -217,7 +251,7 @@ export class SettingsManager {
         return;
       }
       try {
-        await this.loadAllSettings();
+        await this.load();
         if (!this.disposed) {
           this.onChange?.();
         }
@@ -225,6 +259,29 @@ export class SettingsManager {
         this.logger.error("Failed to reload settings:", error);
       }
     }, 100);
+  }
+
+  /**
+   * Resolves the settings with the policy tier that the session's CLI
+   * reports, now (`current`, which the caller has just read) and at every
+   * later load (`read`). `resolveSettings` in this process does not read the
+   * remote managed settings that the CLI applies (SDK 0.3.333), and then
+   * every value read here (the model, the effort, the bypass and auto mode
+   * locks, the model allowlist) is the user's own instead of the policy's.
+   * What the CLI reports is the tier that it applies, so it goes in as the
+   * server-managed tier.
+   *
+   * `read` is asked again at each load and its last answer is not kept, so a
+   * load after a settings file change resolves with the policy of that
+   * moment. Without an answer the load resolves the settings of this process
+   * alone.
+   */
+  async followCliPolicy(read: CliPolicyReader, current: Settings | undefined): Promise<void> {
+    if (this.disposed) return;
+    this.readCliPolicy = read;
+    // Nothing to resolve again: no policy to add, and none to take out.
+    if (current === undefined && !this.cliPolicyApplied) return;
+    await this.load(async () => current);
   }
 
   /**

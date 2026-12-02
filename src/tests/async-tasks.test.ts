@@ -1,3 +1,4 @@
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { describe, expect, it } from "vitest";
 import type { AcpSessionNotification } from "../acp-subagents.js";
 import {
@@ -5,6 +6,13 @@ import {
   backgroundBashTaskFromToolResult,
   clientSupportsAsyncTasks,
 } from "../async-tasks.js";
+
+const result = (aborted: boolean, origin?: { kind: string }) =>
+  ({
+    type: "result",
+    terminal_reason: aborted ? "aborted_streaming" : "completed",
+    origin,
+  }) as unknown as Extract<SDKMessage, { type: "result" }>;
 
 describe("AsyncTaskRuntime", () => {
   it("keeps an autonomous turn open across the SDK task list and fails it at shutdown", async () => {
@@ -23,6 +31,41 @@ describe("AsyncTaskRuntime", () => {
     expect(
       updates.map(({ update }) => (update as { state?: string }).state ?? update.sessionUpdate),
     ).toEqual(["async_task_spawned", "failed"]);
+  });
+
+  // [aborted, answersPrompt] per result, in stream order.
+  it.each([
+    ["an aborted result that names no waiting prompt", false, [[true, false]], [true]],
+    ["a non-aborted result", false, [[false, false]], [false]],
+    ["an aborted result that names a waiting prompt", false, [[true, true]], [false]],
+    [
+      "only the first result",
+      false,
+      [
+        [false, false],
+        [true, false],
+      ],
+      [false, false],
+    ],
+    ["a failed interrupt", true, [[true, false]], [false]],
+  ] as const)("owes the stopped turn's result to %s", (_name, failed, results, expected) => {
+    const runtime = new AsyncTaskRuntime(true, "root", async () => {});
+    runtime.autonomousTurnInterrupting();
+    if (failed) runtime.autonomousTurnInterruptFailed();
+
+    expect(
+      results.map(([aborted, answers]) => runtime.startedByClaudeCode(result(aborted), answers)),
+    ).toEqual(expected);
+  });
+
+  it("clears the debt on a result with an autonomous origin", () => {
+    const runtime = new AsyncTaskRuntime(true, "root", async () => {});
+    runtime.autonomousTurnInterrupting();
+
+    expect(runtime.startedByClaudeCode(result(false, { kind: "task-notification" }), false)).toBe(
+      true,
+    );
+    expect(runtime.startedByClaudeCode(result(true), false)).toBe(false);
   });
 
   it("recovers a background Bash task from its structured tool result", async () => {

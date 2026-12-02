@@ -5,10 +5,11 @@ import {
   type SessionStore,
   type SessionStoreEntry,
 } from "@anthropic-ai/claude-agent-sdk";
-import { access, open, readdir } from "node:fs/promises";
+import { access, open, readdir, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { isCompactSummaryMessage } from "./context-compaction.js";
-import { claudeConfigDir } from "./paths.js";
+import { projectsRoot } from "./paths.js";
+import { errorCode } from "./session-index/project-dirs.js";
 import { SessionTiming } from "./session-timing.js";
 
 /** The size of one backward read of a transcript. */
@@ -104,10 +105,13 @@ export async function readHistoryAcrossCompactions(
   messages: SessionMessage[],
   logger?: ResumeLogger,
   dir?: string,
+  snapshot?: SessionStoreEntry[],
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
-    const entries = (await loadFullSessionHistory(sessionId, dir)).map(linkCompactBoundary);
+    const entries = (snapshot ?? (await loadFullSessionHistory(sessionId, dir))).map(
+      linkCompactBoundary,
+    );
     const history = await getSessionMessages(sessionId, {
       dir,
       sessionStore: { append: async () => {}, load: async () => entries },
@@ -115,6 +119,7 @@ export async function readHistoryAcrossCompactions(
     const leaf = messages.at(-1)?.uuid;
     const end = history.findIndex((message) => message.uuid === leaf);
     if (end < 0) {
+      if (snapshot) throw new Error("Compacted history does not reach the active branch");
       logger?.error(
         `The history before the last compaction of session ${sessionId} does not reach message ${leaf}: replaying the messages after it`,
       );
@@ -122,6 +127,7 @@ export async function readHistoryAcrossCompactions(
     }
     return history.slice(0, end + 1);
   } catch (error) {
+    if (snapshot) throw error;
     logger?.error(
       `Failed to read the history before the last compaction of session ${sessionId}:`,
       error,
@@ -209,24 +215,65 @@ export async function readResumedTail(
 }
 
 /** The local transcript of a session in any project directory, as the SDK looks it up. */
-export async function findTranscript(sessionId: string): Promise<string | undefined> {
-  const projects = path.join(claudeConfigDir(), "projects");
+export async function findTranscript(
+  sessionId: string,
+  options?: { strict: boolean },
+): Promise<string | undefined> {
+  const projects = projectsRoot();
   let directories: string[];
   try {
     directories = await readdir(projects);
-  } catch {
+  } catch (error) {
+    if (options?.strict && errorCode(error) !== "ENOENT") throw error;
     return undefined;
   }
+  let lookupError: unknown;
   for (const directory of directories) {
     const candidate = path.join(projects, directory, `${sessionId}.jsonl`);
     try {
       await access(candidate);
       return candidate;
-    } catch {
+    } catch (error) {
+      if (options?.strict && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR")
+        lookupError ??= error;
       // Not in this project directory.
     }
   }
+  if (lookupError) throw lookupError;
   return undefined;
+}
+
+/** Read the records once so the SDK projects the active branch and its compactions
+ * from the same bytes. An unfinished JSON line can be completed by the next poll. */
+export async function readTranscriptEntries(file: string): Promise<SessionStoreEntry[]> {
+  const handle = await open(file, "r");
+  try {
+    return await readTranscriptEntriesOf(file, handle, (await handle.stat()).size);
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function readTranscriptEntriesOf(
+  file: string,
+  handle: FileHandle,
+  size: number,
+): Promise<SessionStoreEntry[]> {
+  if (size === 0) return [];
+  try {
+    const records: SessionStoreEntry[] = [];
+    for await (const line of handle.readLines({ start: 0, end: size - 1 })) {
+      try {
+        const record = JSON.parse(line);
+        if (record && typeof record.type === "string") records.push(record);
+      } catch {
+        // Claude's transcript reader skips lines that do not parse.
+      }
+    }
+    return records;
+  } catch (error) {
+    throw Object.assign(new Error(`Could not read ${file}`, { cause: error }), { path: file });
+  }
 }
 
 /** The model of the last real assistant record and the last permission mode

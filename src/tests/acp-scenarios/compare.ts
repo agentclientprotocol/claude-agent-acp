@@ -41,6 +41,8 @@
  *   `agentCapabilities.sessionCapabilities.options`, which origin/main did
  *   not: the agent now serves `session/options` and takes `configOptions` on
  *   session setup requests.
+ * - The `initialize` response also advertises `_meta.sessionRead` for
+ *   `_session/read`.
  * - The `initialize` response also advertises
  *   `agentCapabilities.mcpCapabilities.acp`, which origin/main did not: the
  *   agent now takes MCP servers that the client serves over the ACP
@@ -288,6 +290,15 @@ function withoutAgentCapability(record: Recorded, group: string, key: string): R
   } as Recorded;
 }
 
+/** Drops the new `_session/read` capability from an `initialize` response. */
+function withoutSessionReadCapability(record: Recorded): Recorded {
+  if (record.kind !== "initialize") return record;
+  const payload = record.payload as Json;
+  const meta = payload._meta as Json | undefined;
+  if (!meta || !("sessionRead" in meta)) return record;
+  return { ...record, payload: { ...payload, _meta: without(meta, "sessionRead") } };
+}
+
 /**
  * Returns the differences between the baseline and the current traffic that
  * the compatibility rule does not allow. An empty list means compatible.
@@ -303,17 +314,19 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
       return !(update?.sessionUpdate === "session_info_update" && Object.keys(update).length === 1);
     });
   const current = withoutSandboxNetworkSettlements(
-    traffic.map((record) =>
-      withoutAgentCapability(
+    traffic
+      .map(withoutSessionReadCapability)
+      .map((record) =>
         withoutAgentCapability(
-          withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
-          "auth",
-          "status",
+          withoutAgentCapability(
+            withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
+            "auth",
+            "status",
+          ),
+          "mcpCapabilities",
+          "acp",
         ),
-        "mcpCapabilities",
-        "acp",
       ),
-    ),
   );
   const violations: string[] = [];
   const state = new Map<string, Map<string, string>>();

@@ -9,7 +9,7 @@
  * `session_state_changed`.
  */
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -31,6 +31,7 @@ import type { AgentHandle } from "../../v2/agent.js";
 import { v2ElicitationRequest } from "../../v2/elicitation.js";
 import { StoppedWork } from "../../v2/stopped-work.js";
 import {
+  cliSettingsReport,
   transcriptAssistant,
   transcriptCompactBoundary,
   transcriptCompactSummary,
@@ -90,6 +91,10 @@ const sdk = vi.hoisted(() => ({
   enableRemoteControl: undefined as ((...args: unknown[]) => Promise<unknown>) | undefined,
   /** Whether Claude Code asks at `initialize` for Remote Control to start with the query. */
   remoteControlAtStartup: false,
+  /** Claude Code's answer to `get_settings`, with a policy that this process has not loaded. */
+  settingsReport: undefined as ReturnType<typeof cliSettingsReport> | undefined,
+  /** When set, `reconnectMcpServer` waits for it. */
+  reconnectGate: undefined as Promise<void> | undefined,
 }));
 
 vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
@@ -175,11 +180,18 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         cancelAsyncMessage: fake.cancelAsyncMessage,
         setPermissionMode: fake.setPermissionMode,
         setModel: fake.setModel,
+        ...(sdk.settingsReport ? { getSettings: async () => sdk.settingsReport } : {}),
         stopTask: fake.stopTask,
         close: fake.close,
         applyFlagSettings: fake.applyFlagSettings,
         rewindFiles: fake.rewindFiles,
         mcpServerStatus: async () => sdk.mcpServers,
+        // As Claude Code: a server that needs OAuth does not reconnect.
+        reconnectMcpServer: async (name: string) => {
+          await sdk.reconnectGate;
+          const server = sdk.mcpServers.find((candidate) => candidate.name === name);
+          if (server?.status === "needs-auth") throw new Error("Server status: needs-auth");
+        },
         ...(sdk.enableRemoteControl ? { enableRemoteControl: sdk.enableRemoteControl } : {}),
         setMcpServers: fake.setMcpServers,
         // A server that needs OAuth: Claude Code returns its authorization URL.
@@ -252,6 +264,8 @@ beforeEach(async () => {
   sdk.startGate = undefined;
   sdk.enableRemoteControl = undefined;
   sdk.remoteControlAtStartup = false;
+  sdk.settingsReport = undefined;
+  sdk.reconnectGate = undefined;
   vi.mocked(forkSession).mockClear();
 });
 
@@ -417,6 +431,12 @@ function assistant(id: string, content: unknown[]) {
     parent_tool_use_id: null,
     uuid: randomUUID(),
   };
+}
+
+/** Claude Code's answer to a local command such as `/mcp`, before its result with the same text. */
+function syntheticAssistant(text: string) {
+  const message = assistant(`local-${randomUUID()}`, [{ type: "text", text }]);
+  return { ...message, message: { ...message.message, model: "<synthetic>" } };
 }
 
 function result(overrides: Record<string, unknown> = {}) {
@@ -613,6 +633,110 @@ describe("ACP v2 core", () => {
     expect((response.authMethods ?? []).map((method) => method.methodId)).toContain(
       "console-login",
     );
+  });
+
+  describe("under a policy that only Claude Code reports", () => {
+    /** The user settings, which this process resolves, and Claude Code's report of them under `policy`. */
+    const settingsUnderPolicy = async (user: Settings, policy: Settings, model?: string) => {
+      const configDir = path.join(tempDir, "claude");
+      await mkdir(configDir, { recursive: true });
+      await writeFile(path.join(configDir, "settings.json"), JSON.stringify(user));
+      sdk.settingsReport = cliSettingsReport({ user, policy, model });
+    };
+    const option = (response: v2.NewSessionResponse, id: string) =>
+      response.configOptions?.find((entry) => entry.configId === id) as {
+        currentValue: string;
+        options: Array<{ value: string }>;
+      };
+
+    it("reports the policy's model instead of the user's", async () => {
+      sdk.models = [
+        {
+          value: "default",
+          resolvedModel: "claude-opus-5-5",
+          displayName: "Default",
+          description: "Opus 5.5",
+        },
+        {
+          value: "sonnet",
+          resolvedModel: "claude-sonnet-5-5",
+          displayName: "Sonnet 5.5",
+          description: "",
+        },
+        {
+          value: "fable",
+          resolvedModel: "claude-fable-5-2",
+          displayName: "Fable 5.2",
+          description: "",
+        },
+      ];
+      await settingsUnderPolicy(
+        { model: "fable" },
+        { model: "claude-sonnet-5-5[1m]" },
+        "claude-sonnet-5-5",
+      );
+      await v2Client().connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        expect(option(response, "model").currentValue).toBe("sonnet");
+        expect(claude.setModel).not.toHaveBeenCalled();
+      });
+    });
+
+    it("reports the policy's effort instead of the user's", async () => {
+      sdk.models = [
+        {
+          value: "default",
+          displayName: "Default",
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high"],
+        },
+      ];
+      await settingsUnderPolicy({ effortLevel: "high" }, { effortLevel: "low" });
+      await v2Client().connect(async (agent) => {
+        const { response } = await openSession(agent);
+        expect(option(response, "effort").currentValue).toBe("low");
+      });
+    });
+
+    it.each([
+      {
+        policy: { permissions: { disableBypassPermissionsMode: "disable" as const } },
+        mode: "auto",
+        sets: [],
+        withholds: "bypassPermissions",
+      },
+      {
+        policy: { permissions: { disableAutoMode: "disable" as const } },
+        mode: "default",
+        sets: [["default"]],
+        withholds: "auto",
+      },
+      {
+        policy: { permissions: { defaultMode: "plan" as const } },
+        mode: "plan",
+        sets: [["plan"]],
+        withholds: undefined,
+      },
+    ])("starts in $mode under $policy.permissions", async ({ policy, mode, sets, withholds }) => {
+      sdk.models = [
+        { value: "default", displayName: "Default", description: "", supportsAutoMode: true },
+      ];
+      const offered = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
+      await settingsUnderPolicy({}, policy);
+      await v2Client().connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        // This process resolved no policy: the query starts in the built-in default.
+        expect(claude.options.permissionMode).toBe("auto");
+        expect(claude.setPermissionMode.mock.calls).toEqual(sets);
+        expect(option(response, "mode").currentValue).toBe(mode);
+        expect(
+          option(response, "mode")
+            .options.map((entry) => entry.value)
+            .sort(),
+        ).toEqual(offered.filter((entry) => entry !== withholds).sort());
+      });
+    });
   });
 
   it.each(["environment", "caller object", "caller file"])(
@@ -1224,23 +1348,11 @@ describe("ACP v2 core", () => {
   });
 
   it.each([
-    { name: "sends MCP servers as the CLI takes them", option: "mcpServersDelivery" },
-    {
-      name: "lets the client choose the MCP delivery",
-      option: "mcpServersDelivery",
-      own: "initialize",
-    },
-    { name: "sends settings as the CLI takes them", option: "settingsDelivery" },
-    {
-      name: "lets the client choose settings delivery",
-      option: "settingsDelivery",
-      own: "initialize",
-    },
+    { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
+    { name: "lets the client choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },
+    { name: "sends settings over stdin", option: "settingsDelivery" },
+    { name: "lets the client choose settings delivery", option: "settingsDelivery", own: "argv" },
   ])("$name", async ({ option, own }) => {
-    // A CLI that CLAUDE_CODE_EXECUTABLE names gets both in flags.
-    // `vitest.config.ts` sets the variable for unit runs only.
-    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false");
-
     const client = v2Client();
     await client.connect(async (agent) => {
       await agent.request(v2.methods.agent.initialize, {
@@ -1254,7 +1366,7 @@ describe("ACP v2 core", () => {
       });
     });
 
-    expect((sdk.processes[0].options as Record<string, unknown>)[option]).toBe(own ?? "argv");
+    expect((sdk.processes[0].options as Record<string, unknown>)[option]).toBe(own ?? "initialize");
   });
 
   it("answers a prompt when Claude Code starts it, and reports the work until the turn's result", async () => {
@@ -1707,6 +1819,52 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it("records the mode that Claude Code names after a mode change, not the one asked for", async () => {
+    const client = v2Client();
+    const { claude, configOptions } = await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent);
+      // What Claude Code 2.1.333 answers, with another mode than the request's.
+      claude.setPermissionMode.mockResolvedValue({ mode: "acceptEdits" });
+      const { configOptions } = await agent.request(v2.methods.agent.session.setConfigOption, {
+        sessionId: response.sessionId,
+        configId: "mode",
+        type: "id",
+        value: "plan",
+      } as v2.SetSessionConfigOptionRequest);
+      return { claude, configOptions };
+    });
+
+    expect(claude.setPermissionMode).toHaveBeenCalledWith("plan");
+    expect(configOptions.find((option) => option.configId === "mode")).toMatchObject({
+      currentValue: "acceptEdits",
+    });
+    expect(client.sessionUpdates).toContainEqual({
+      sessionUpdate: "config_option_update",
+      configOptions,
+    });
+  });
+
+  it.each([
+    // What Claude Code 2.1.333 sends after a mode change, also one of its own.
+    ["a status frame", { type: "system", subtype: "status", status: null, permissionMode: "plan" }],
+    // The start of a turn. Claude Code does not always send the status frame of a change.
+    ["the init frame of a turn", { type: "system", subtype: "init", permissionMode: "plan" }],
+  ])("records the mode that Claude Code reports in %s", async (_name, frame) => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude } = await openSession(agent);
+      claude.send({ ...frame, uuid: randomUUID(), mcp_servers: [] });
+      await vi.waitFor(() =>
+        expect(client.sessionUpdates).toContainEqual({
+          sessionUpdate: "config_option_update",
+          configOptions: expect.arrayContaining([
+            expect.objectContaining({ configId: "mode", currentValue: "plan" }),
+          ]),
+        }),
+      );
+    });
+  });
+
   it("stays idle at the echo of a model change's local command output", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {
@@ -1934,7 +2092,9 @@ describe("ACP v2 core", () => {
       const prompt = await claude.prompt(0);
       claude.send(lifecycle(prompt, "started"));
       await answer;
-      claude.send(result({ result: "1 MCP server connected. Run /mcp in the terminal." }));
+      const text = "1 MCP server connected. Run /mcp in the terminal.";
+      claude.send(syntheticAssistant(text));
+      claude.send(result({ result: text }));
       claude.send(sessionState("idle"));
       await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
     });
@@ -1948,6 +2108,69 @@ describe("ACP v2 core", () => {
     );
     expect(output).toEqual(["running", expect.stringContaining("linear"), "idle"]);
     expect(output.join()).not.toContain("in the terminal");
+  });
+
+  it("starts OAuth after the idle of a /mcp reconnect of a server that is not from the ACP request", async () => {
+    // A server of Claude Code's settings or of the project's `.mcp.json`.
+    sdk.mcpServers = [{ name: "linear", status: "needs-auth" }];
+    let statesAtElicitation: unknown[] | undefined;
+    const client = v2Client({
+      answerElicitation: () => {
+        statesAtElicitation = client.states();
+        return { action: "cancel" };
+      },
+    });
+    await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent, { elicitation: { url: {} } });
+      const answer = agent.request(v2.methods.agent.session.prompt, {
+        sessionId: response.sessionId,
+        prompt: [{ type: "text", text: "/mcp reconnect linear" }],
+      });
+      const prompt = await claude.prompt(0);
+      claude.send(lifecycle(prompt, "started"));
+      await answer;
+      const text = "Reconnect, enable, and disable aren't available in this session.";
+      claude.send(syntheticAssistant(text));
+      claude.send(result({ result: text }));
+      claude.send(sessionState("idle"));
+      await vi.waitFor(() => expect(client.elicitations).toHaveLength(1));
+    });
+
+    expect(client.elicitations[0]).toMatchObject({
+      mode: "url",
+      message: "Authenticate with MCP server linear",
+      url: "https://mcp.example.com/authorize",
+    });
+    expect(statesAtElicitation).toEqual(["running", "idle"]);
+  });
+
+  it("starts no OAuth for a /mcp reconnect whose turn was cancelled", async () => {
+    sdk.mcpServers = [{ name: "linear", status: "needs-auth" }];
+    let releaseReconnect!: () => void;
+    sdk.reconnectGate = new Promise((resolve) => (releaseReconnect = resolve));
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent, { elicitation: { url: {} } });
+      const sessionId = response.sessionId;
+      const answer = agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "/mcp reconnect linear" }],
+      });
+      const prompt = await claude.prompt(0);
+      claude.send(lifecycle(prompt, "started"));
+      await answer;
+      const text = "Reconnect, enable, and disable aren't available in this session.";
+      claude.send(syntheticAssistant(text));
+      claude.send(result({ result: text }));
+      await agent.notify(v2.methods.agent.session.cancel, { sessionId });
+      await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
+      claude.send(sessionState("idle"));
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+      releaseReconnect();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(client.elicitations).toEqual([]);
   });
 
   it("fails the pending prompts and ends the work when Claude Code exits", async () => {
@@ -5961,7 +6184,7 @@ describe("ACP v2 core", () => {
           capabilities,
         }),
       );
-      expect(response._meta).toEqual(expected);
+      expect(response._meta?.jetbrains).toEqual(expected?.jetbrains);
     });
 
     it.each([

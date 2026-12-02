@@ -474,7 +474,7 @@ export function toAcpNotifications(
         // Resolve the server tool through the normal result path without rendering
         // opaque ciphertext. Server tools have no later PostToolUse hook to await.
         const result = chunk.content;
-        unregisterHookCallback(chunk.tool_use_id);
+        if (registerHooks) unregisterHookCallback(chunk.tool_use_id);
         output.push(
           ...toAcpNotifications(
             [
@@ -511,7 +511,7 @@ export function toAcpNotifications(
       case "mcp_tool_result": {
         const wasEmitted = options?.emittedToolCalls?.has(chunk.tool_use_id) === true;
         options?.emittedToolCalls?.delete(chunk.tool_use_id);
-        completeHookCallback(chunk.tool_use_id);
+        if (registerHooks) completeHookCallback(chunk.tool_use_id);
         finishedToolCallId = chunk.tool_use_id;
         // Why this is_error result carries harness prose instead of tool
         // output (user-rejected / interrupted / …), when the SDK said so.
