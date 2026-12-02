@@ -1,5 +1,4 @@
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import { PROVIDER_ID } from "./providers.js";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 // matchDeniedModels is marked @alpha in the SDK; API may shift in a future release.
 import {
@@ -9,7 +8,7 @@ import {
   type Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY, withAirMeta } from "./air-extension.js";
-import { bedrockRegionPrefix } from "./gateway-models.js";
+import { bedrockRegionPrefix, PROVIDER_ID } from "./gateway-models.js";
 import { modelReasoningEffortsMeta } from "./session-effort.js";
 import type { QuerySettings } from "./query-settings.js";
 
@@ -444,7 +443,7 @@ export function aliasResumedModelRow(
  *  `anthropic/claude-opus-5.5:batch[1m]`, which normalizes
  *  to `claude-opus-5-5`; `anthropic/openai/gpt-5` keeps its `openai/` prefix and
  *  matches no Claude id. */
-function normalizeModelId(value: string): string {
+export function normalizeModelId(value: string): string {
   let id = stripContextHints(value.trim().toLowerCase());
   const providerPrefix = id.lastIndexOf("anthropic.");
   if (providerPrefix !== -1) id = id.slice(providerPrefix + "anthropic.".length);
@@ -645,6 +644,14 @@ export function narrowToGatewayModels(
   if (narrowed.some((model) => listed.has(normalizeModelId(model.resolvedModel ?? model.value)))) {
     return narrowed;
   }
+  return noCompatibleModels(models);
+}
+
+/**
+ * The result when the provider serves none of `models`: session setup fails
+ * when every row has a nonempty `resolvedModel`, else no row is offered.
+ */
+export function noCompatibleModels(models: ModelInfo[]): ModelInfo[] {
   if (models.length > 0 && models.every((model) => model.resolvedModel?.trim())) {
     throw RequestError.internalError(
       { providerId: PROVIDER_ID },
@@ -885,6 +892,11 @@ export async function getAvailableModels(
     }
   }
 
+  return { availableModels: modelRows(models), currentModelId: currentModel.value };
+}
+
+/** The rows of the `model` option for `models`, each with a name that no other row has. */
+function modelRows(models: ModelInfo[]): SessionModelState["availableModels"] {
   const displayNames = models.map(versionedModelDisplayName);
   const displayNameCounts = new Map<string, number>();
   for (const name of displayNames) {
@@ -897,17 +909,13 @@ export async function getAvailableModels(
   for (const name of names) {
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
   }
-
-  return {
-    availableModels: models.map((model, index) => ({
-      modelId: model.value,
-      // Allowlisted aliases can inherit the same SDK label. Keep every ID
-      // selectable, but distinguish the rows for clients that show only names.
-      name: nameCounts.get(names[index]) === 1 ? names[index] : `${names[index]} (${model.value})`,
-      description: model.description,
-    })),
-    currentModelId: currentModel.value,
-  };
+  return models.map((model, index) => ({
+    modelId: model.value,
+    // Allowlisted aliases can inherit the same SDK label. Keep every ID
+    // selectable, but distinguish the rows for clients that show only names.
+    name: nameCounts.get(names[index]) === 1 ? names[index] : `${names[index]} (${model.value})`,
+    description: model.description,
+  }));
 }
 
 /** The display name of the model id `model` in `modelInfos`, if it is there. */

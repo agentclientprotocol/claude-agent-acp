@@ -484,7 +484,12 @@ describe("ACP protocol routing", () => {
     // The core lists only the AIR extensions that v2 does not cover (see
     // "ACP v2" in docs/air-extensions.md).
     const air = (response._meta as any)?.jetbrains?.air;
-    expect(air.capabilities).toEqual(["agentFileChangeReport", "recommendedValue", "knownModels"]);
+    expect(air.capabilities).toEqual([
+      "agentFileChangeReport",
+      "recommendedValue",
+      "modelList",
+      "knownModels",
+    ]);
     expect(air.capabilities).not.toContain("asyncTasks");
     expect(air).not.toHaveProperty("goal");
   });
@@ -12794,6 +12799,166 @@ describe("ACP v2 providers", () => {
       undefined,
       GATEWAY,
     ]);
+  });
+
+  it("offers the models of the model list in the listed order, and lists them again for a new model list revision", async () => {
+    const OPUS = { value: "claude-opus-4-6", displayName: "Opus", description: "" };
+    const SONNET = { value: "claude-sonnet-4-6", displayName: "Sonnet", description: "" };
+    sdk.initializationResult = async () => ({
+      models: [{ value: "default", displayName: "Default", description: "" }, SONNET, OPUS],
+    });
+    // Revision 2 renames Sonnet.
+    const sonnetLabels = ["Sonnet", "Sonnet (new)"];
+    const fetchMock = vi.fn(async () => {
+      const label = sonnetLabels.length > 1 ? sonnetLabels.shift()! : sonnetLabels[0];
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: SONNET.value, display_name: label, x_air: { v: 1, key: "sonnet" } },
+            { id: OPUS.value, x_air: { v: 1, key: "opus" } },
+          ],
+          has_more: false,
+          x_air: { v: 1 },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const models: Array<string | undefined> = [];
+    sdk.setModel = async (model) => {
+      models.push(model);
+    };
+    const setModelList = (agent: v2.ClientContext, revision: number) =>
+      agent.request(v2.methods.agent.providers.set, {
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: GATEWAY,
+        _meta: { jetbrains: { air: { modelList: { revision } } } },
+      });
+    const modelValues = (configOptions: v2.SessionConfigOption[] | undefined) =>
+      (
+        configOptions?.find((option) => option.configId === "model") as
+          { options: { value: string }[] } | undefined
+      )?.options.map((entry) => entry.value);
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await setModelList(agent, 1);
+      const { sessionId, configOptions } = await agent.request(v2.methods.agent.session.new, {
+        cwd,
+      });
+      expect(modelValues(configOptions)).toEqual([SONNET.value, OPUS.value]);
+      // A new session starts on the first model of the model list.
+      expect(models).toEqual([SONNET.value]);
+      await agent.request(v2.methods.agent.session.setConfigOption, {
+        sessionId,
+        configId: "model",
+        type: "id",
+        value: OPUS.value,
+      });
+
+      await setModelList(agent, 1);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      await setModelList(agent, 2);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await client.authUpdate(1);
+    });
+
+    // The listing also probes Claude Code for the own match of each entry.
+    // A probe keeps no session file.
+    const sessionQueries = sdk.queryOptions.filter((options) => options.persistSession !== false);
+    // The built-in rows of Claude Code stay: no allowlist, and no replaceBuiltInOptions.
+    // The last query restarted with the model list of revision 2.
+    expect(sessionQueries.at(-1)?.settings).toMatchObject({
+      modelPicker: {
+        options: [{ model: SONNET.value, label: "Sonnet (new)" }, { model: OPUS.value }],
+      },
+    });
+    const settings = sessionQueries.at(-1)?.settings as { modelPicker?: object } | undefined;
+    expect(settings).not.toHaveProperty("availableModels");
+    expect(settings?.modelPicker).not.toHaveProperty("replaceBuiltInOptions");
+    // Each providers/set restarts the session.
+    expect(sessionQueries).toHaveLength(3);
+    // The session keeps the model of the client under the new model list.
+    expect(models.at(-1)).toBe(OPUS.value);
+  });
+
+  describe("a new model list of the same route", () => {
+    const OPUS = { value: "claude-opus-4-6", displayName: "Opus", description: "" };
+    const SONNET = { value: "claude-sonnet-4-6", displayName: "Sonnet", description: "" };
+
+    /** The listing gives the `n`th list at its `n`th call, then the last one. */
+    function stubModelLists(...lists: string[][]) {
+      const fetchMock = vi.fn(async () => {
+        const ids = lists.length > 1 ? lists.shift()! : lists[0];
+        return new Response(
+          JSON.stringify({
+            data: ids.map((id) => ({ id, x_air: { v: 1, key: id } })),
+            has_more: false,
+            x_air: { v: 1 },
+          }),
+        );
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    const setModelList = (agent: v2.ClientContext, revision: number, baseUrl = GATEWAY) =>
+      agent.request(v2.methods.agent.providers.set, {
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl,
+        _meta: { jetbrains: { air: { modelList: { revision } } } },
+      });
+
+    beforeEach(() => {
+      sdk.initializationResult = async () => ({
+        models: [{ value: "default", displayName: "Default", description: "" }, SONNET, OPUS],
+      });
+    });
+
+    it("restarts the sessions with the new picker for a new revision", async () => {
+      stubModelLists([SONNET.value, OPUS.value], [OPUS.value]);
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        await setModelList(agent, 1);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+
+        await setModelList(agent, 2);
+
+        expect(sdk.queryOptions).toHaveLength(2);
+        expect(sdk.queryOptions[1]).toMatchObject({
+          resume: sessionId,
+          settings: { modelPicker: { options: [{ model: OPUS.value }] } },
+        });
+        expect(sdk.flagSettings).not.toContainEqual(
+          expect.objectContaining({ modelPicker: expect.anything() }),
+        );
+        await client.authUpdate(1);
+      });
+    });
+
+    it("restarts the sessions for a new base URL", async () => {
+      stubModelLists([SONNET.value, OPUS.value]);
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        await setModelList(agent, 1);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+
+        await setModelList(agent, 1, "https://other-gateway.example.com");
+
+        expect(sdk.queryOptions).toHaveLength(2);
+        expect(sdk.queryOptions[1]).toMatchObject({
+          resume: sessionId,
+          env: { ANTHROPIC_BASE_URL: "https://other-gateway.example.com" },
+        });
+        expect(sdk.flagSettings).not.toContainEqual(
+          expect.objectContaining({ modelPicker: expect.anything() }),
+        );
+        await client.authUpdate(1);
+      });
+    });
   });
 });
 

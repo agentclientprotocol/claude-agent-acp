@@ -413,7 +413,6 @@ import {
   MODEL_CONFIG_ID,
   modelDisplayName,
   modelEntryFor,
-  narrowToGatewayModels,
   resolveModelPreference,
   type SessionModelState,
   withCurrentModelInfo,
@@ -431,9 +430,11 @@ import {
   type ProviderConfig,
   providerConfigFromSetRequest,
   providerRouteSettings,
+  routedSettings,
   validatedGatewayAuthRequest,
   withListedModels,
 } from "../providers.js";
+import { AIR_MODEL_LIST_CAPABILITY, routedModels } from "../model-list.js";
 import {
   AIR_KNOWN_MODELS_CAPABILITY,
   parseProviderModelsRequest,
@@ -2049,6 +2050,7 @@ export class ClaudeAcpAgent {
                 AIR_DIFF_PATCH_CAPABILITY,
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
+                AIR_MODEL_LIST_CAPABILITY,
                 AIR_KNOWN_MODELS_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
@@ -10815,13 +10817,16 @@ export class ClaudeAcpAgent {
     );
     // An active ACP route goes into the programmatic settings tier too (see
     // `providerRouteSettings`).
-    const route = resolvedProvider ? providerRouteSettings(providerEnv) : undefined;
+    const route = resolvedProvider
+      ? providerRouteSettings(providerEnv, resolvedProvider)
+      : undefined;
     const settings = route
-      ? {
-          ...configuredSettingsObject,
-          ...route,
-          env: { ...configuredSettingsObject?.env, ...route.env },
-        }
+      ? routedSettings(
+          configuredSettingsObject,
+          route,
+          settingsManager.getModelSelectionSettings(configuredSettingsObject).availableModels !==
+            undefined,
+        )
       : configuredSettingsObject;
     const env = {
       ...process.env,
@@ -11206,8 +11211,10 @@ export class ClaudeAcpAgent {
       // values passed to `setModel`, keeping configOptions, the current-model
       // resolver, and the stored modelInfos consistent with what the user
       // configured. Managed `deniedModels` drops entries the CLI would refuse.
+      // The allowlist is that of the settings the query got: the listed ids
+      // of a model list join an allowlist of the user (`routedSettings`).
       const { availableModels: settingsAvailableModels, modelOverrides: settingsModelOverrides } =
-        settingsManager.getModelSelectionSettings(configuredSettingsObject);
+        settingsManager.getModelSelectionSettings(settings);
       const resumedModel = await resumedModelHint;
       // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new
       // session does (see `aliasResumedModelRow`).
@@ -11223,14 +11230,9 @@ export class ClaudeAcpAgent {
             settingsManager.getManagedDeniedModels(),
           )
         : sdkModels;
-      // Then keep only the models the `providers/set` gateway listed.
-      const allowedModels = resolvedProvider?.listedModels
-        ? narrowToGatewayModels(
-            settingsAllowedModels,
-            resolvedProvider.listedModels,
-            resolvedProvider.bedrockRegionPrefix,
-          )
-        : settingsAllowedModels;
+      // Then keep only the models of the `providers/set` gateway: its model
+      // list, else the models it listed.
+      const allowedModels = routedModels(resolvedProvider, settingsAllowedModels, this.logger);
 
       const models = await getAvailableModels(
         q,

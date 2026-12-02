@@ -289,6 +289,7 @@ describe("sessionIndex negotiation", () => {
     "diffPatch",
     "planFile",
     "backgroundSubagents",
+    "modelList",
     "knownModels",
   ];
 

@@ -17,6 +17,7 @@ import {
   supportsAgentFileChangeReport,
 } from "../file-change-audit.js";
 import { AIR_KNOWN_MODELS_CAPABILITY } from "../known-models.js";
+import { AIR_MODEL_LIST_CAPABILITY } from "../model-list.js";
 
 /** What the connection's client takes of the AIR extensions. */
 export interface AirSupport {
@@ -63,6 +64,7 @@ export function airInitializeMeta(air: AirSupport): Record<string, unknown> | un
   return airCapabilityMeta(
     AGENT_FILE_CHANGE_REPORT_CAPABILITY,
     AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
+    AIR_MODEL_LIST_CAPABILITY,
     AIR_KNOWN_MODELS_CAPABILITY,
   );
 }

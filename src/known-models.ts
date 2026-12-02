@@ -55,7 +55,7 @@ export type KnownCandidate = KnownModel & { knownId: string };
 export type ProviderModelsRequest = { candidateModels?: string[] };
 
 /** The answer of {@link PROVIDER_MODELS_METHOD}. */
-export type ProviderModelsResponse = KnownModels;
+export type ProviderModelsResponse = Pick<KnownModels, "knownModels" | "knownCandidates">;
 
 /** What a probe needs beyond the models to test. */
 export type ProbeOptions = {
@@ -80,6 +80,12 @@ export type KnownModels = {
    * the order of the request, with its Claude Code display name.
    */
   knownCandidates: KnownCandidate[];
+  /**
+   * The probe row of each probed ID that has one: the row that Claude Code
+   * gives the ID as a picker row of its own, with the settings of its model.
+   * A built-in ID has none.
+   */
+  rows: ReadonlyMap<string, ModelInfo>;
 };
 
 /**
@@ -119,7 +125,11 @@ export async function providerModels(
   options: ProbeOptions = {},
 ): Promise<ProviderModelsResponse> {
   try {
-    return await probeKnownModels(request.candidateModels ?? [], options);
+    const { knownModels, knownCandidates } = await probeKnownModels(
+      request.candidateModels ?? [],
+      options,
+    );
+    return { knownModels, knownCandidates };
   } catch (error) {
     logger.error(`[${PROVIDER_MODELS_METHOD}] The probe of Claude Code failed:`, error);
     throw (
@@ -213,7 +223,7 @@ export async function probeKnownModels(
     knownIds.add(id);
     return [{ id, name, knownId: id }];
   });
-  return { knownModels, knownCandidates };
+  return { knownModels, knownCandidates, rows };
 }
 
 /**
