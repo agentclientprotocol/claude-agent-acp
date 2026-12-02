@@ -21,6 +21,7 @@ import {
 } from "./session-index/transcript-scan.js";
 import { sanitizeTitle } from "./session-titles.js";
 import { activeSessionMessages, readRewindPoint } from "./session-rewind.js";
+import { withReplyBranches } from "./transcript-branches.js";
 
 export const SESSION_READ_METHOD = "_session/read";
 export const SESSION_READ_CAPABILITY = { supported: true } as const;
@@ -160,11 +161,13 @@ export async function readSessionTranscript(
         lastRecordedTitle(records, "ai-title", "aiTitle"));
   const dir = cwd ?? records.find((r) => typeof r.cwd === "string" && path.isAbsolute(r.cwd))?.cwd;
   const effectiveCwd = typeof dir === "string" ? dir : process.cwd();
-  const options = {
-    dir: effectiveCwd,
-    sessionStore: { append: async () => {}, load: async () => records },
-  };
-  const chain = await getSessionMessages(sessionId, options);
+  const read = (entries: SessionStoreEntry[]) =>
+    getSessionMessages(sessionId, {
+      dir: effectiveCwd,
+      sessionStore: { append: async () => {}, load: async () => entries },
+    });
+  // A poll must see the earlier history as a prefix (see `withReplyBranches`).
+  const chain = await withReplyBranches(records, await read(records), read);
   const rewind = await readRewindPoint(sessionId, undefined, { transcript });
   const retained = activeSessionMessages(chain, rewind);
   const messages = await readHistoryAcrossCompactions(

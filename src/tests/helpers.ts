@@ -203,6 +203,94 @@ export function transcriptCompactSummary(
   return transcriptUser(uuid, content, { isCompactSummary: true });
 }
 
+/**
+ * A prompt and one model reply with parallel Read calls, in the record order
+ * of Claude Code 2.1.332. Each tool_use block is a record of its own whose
+ * parent is the record before it, and each result has the record of its call
+ * as parent:
+ *
+ * - `results`: two calls, then the result of each call;
+ * - `third call`: a third call of the same reply, whose parent is the second result;
+ * - `streamed call`: the first result comes while the reply streams a third
+ *   call, which then has that result as parent.
+ *
+ * Each record has its `parentUuid`, for {@link writeTranscript}.
+ */
+export function parallelToolCallRecords(
+  variant: "results" | "third call" | "streamed call" | "skill text",
+): Record<string, unknown>[] {
+  let clock = 0;
+  const at = () => new Date(Date.UTC(2026, 9, 11, 0, 0, clock++)).toISOString();
+  const call = (uuid: string, parentUuid: string, id: string) => ({
+    type: "assistant",
+    uuid,
+    parentUuid,
+    timestamp: at(),
+    message: {
+      id: "msg_parallel",
+      role: "assistant",
+      model: "claude-opus-5",
+      content: [{ type: "tool_use", id, name: "Read", input: { file_path: `/work/${id}.txt` } }],
+    },
+  });
+  const result = (uuid: string, parentUuid: string, id: string) => ({
+    type: "user",
+    uuid,
+    parentUuid,
+    sourceToolAssistantUUID: parentUuid,
+    timestamp: at(),
+    message: {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: id, content: `Text of ${id}` }],
+    },
+  });
+  const prompt = { ...transcriptUser("p132", "Read the files"), parentUuid: null, timestamp: at() };
+  if (variant === "skill text") {
+    // Three calls; the third result has a Skill text; a fourth call streams in.
+    return [
+      prompt,
+      call("p133", "p132", "toolu_1"),
+      call("p134", "p133", "toolu_2"),
+      call("p135", "p134", "toolu_3"),
+      result("p136", "p135", "toolu_3"),
+      {
+        type: "user",
+        uuid: "p137",
+        parentUuid: "p136",
+        isMeta: true,
+        timestamp: at(),
+        message: { role: "user", content: [{ type: "text", text: "Text of the Skill" }] },
+      },
+      result("p138", "p134", "toolu_2"),
+      call("p139", "p138", "toolu_4"),
+      result("p140", "p133", "toolu_1"),
+      result("p141", "p139", "toolu_4"),
+    ];
+  }
+  const records: Record<string, unknown>[] = [
+    prompt,
+    call("p133", "p132", "toolu_1"),
+    call("p134", "p133", "toolu_2"),
+    result("p135", "p133", "toolu_1"),
+  ];
+  if (variant === "results") records.push(result("p136", "p134", "toolu_2"));
+  if (variant === "third call") {
+    records.push(
+      result("p136", "p134", "toolu_2"),
+      call("p137", "p136", "toolu_3"),
+      result("p138", "p137", "toolu_3"),
+    );
+  }
+  if (variant === "streamed call") {
+    records.push(
+      call("p136", "p135", "toolu_3"),
+      result("p137", "p134", "toolu_2"),
+      result("p138", "p136", "toolu_3"),
+    );
+  }
+  return records;
+}
+
 /** Writes `<directory>/<sessionId>.jsonl` as Claude Code does: each record
  *  links to the record before it, except a record that sets its own
  *  `parentUuid`. */

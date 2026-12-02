@@ -46,6 +46,7 @@ import { customTitleSidecarPath } from "../../session-index/transcript-scan.js";
 import {
   claudeCodeMcpRequest,
   cliSettingsReport,
+  parallelToolCallRecords,
   runMcpToolHooks,
   setModelRefusal,
   startupFailure,
@@ -1260,6 +1261,53 @@ describe("ACP v2 sessions", () => {
         expect(sdk.queryOptions).toEqual([]);
       });
     });
+
+    it.each(["results", "third call", "streamed call"] as const)(
+      "keeps a cursor valid while the results of parallel tool calls of a child arrive: %s",
+      async (variant) => {
+        const sessionId = randomUUID();
+        const childId = "abc123";
+        const prompt = randomUUID();
+        const root = [
+          transcriptRecord(sessionId, prompt, null, { role: "user", content: "Explore it" }),
+          transcriptRecord(sessionId, randomUUID(), prompt, {
+            id: "msg_launch",
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_agent",
+                name: "Agent",
+                input: { prompt: "Read the files", description: "Explore" },
+              },
+            ],
+          }),
+        ];
+        const records = parallelToolCallRecords(variant).map((record) => ({
+          sessionId,
+          cwd,
+          ...record,
+        }));
+        const meta = { agentType: "Explore", toolUseId: "toolu_agent" };
+        // The prompt and the two tool_use records: the cursor comes after `p134`.
+        await writeSubagentHistory(sessionId, root, childId, meta, records.slice(0, 3));
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent);
+          let { cursorId } = await read(agent, sessionId, { type: "start" });
+          for (let count = 4; count <= records.length; count++) {
+            await writeSubagentHistory(sessionId, root, childId, meta, records.slice(0, count));
+            ({ cursorId } = await read(agent, sessionId, { type: "cursor", cursorId: cursorId! }));
+          }
+          const completed = client.sessionUpdates.flatMap(({ update }) =>
+            update.sessionUpdate === "tool_call_update" && update.status === "completed"
+              ? [update.toolCallId]
+              : [],
+          );
+          expect(completed).toEqual(expect.arrayContaining(["toolu_1", "toolu_2"]));
+        });
+      },
+    );
 
     it("delivers the current title after replay without changing the saved cursor", async () => {
       const sessionId = randomUUID();
