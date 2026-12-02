@@ -53,7 +53,8 @@ export function withClientHooks(
 /**
  * The models of a session, as the v1 core picks them: the SDK's models, with
  * a resumed session's model row under its family alias (`aliasResumedModelRow`),
- * narrowed by the settings' `availableModels` allowlist and then by the
+ * narrowed by the `availableModels` allowlist of `configuredSettings`, the
+ * settings that the query got, and then by the
  * provider (`narrow`), with the current model from `ANTHROPIC_MODEL`, the
  * settings' `model`, or the transcript of a resumed session
  * (`getAvailableModels`, which sets it on the query when needed), and the

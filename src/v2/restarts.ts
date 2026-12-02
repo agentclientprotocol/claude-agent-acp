@@ -22,6 +22,8 @@
  *   setup response went out.
  *   A session that cannot start again stops: its requests then fail with
  *   what happened, until a resume starts it again.
+ *   A `providers/set` that keeps the env and changes only the model list
+ *   restarts no session (see {@link SessionRestarts.refreshModels}).
  * - The additional directories: a resume can replace them only at a work
  *   boundary. It waits for the restart before reporting success. Claude Code
  *   reads workspace roots at process start; flag settings cannot replace them.
@@ -159,6 +161,38 @@ export class SessionRestarts {
    */
   async reroute(): Promise<void> {
     await Promise.all([...this.setups.keys()].map((sessionId) => this.rerouteSession(sessionId)));
+  }
+
+  /**
+   * The route got another model list, and kept its env: each live session at
+   * a turn boundary takes it in its running query (`refresh`). A busy
+   * session, one whose restart runs, or one whose query refuses the model
+   * list restarts as for a new route ({@link reroute}): the
+   * `config_option_update` of a refresh must not land in a turn. Resolves
+   * once each session took the model list, or once its restart ran or
+   * became due.
+   */
+  async refreshModels(refresh: (session: V2Session) => Promise<void>): Promise<void> {
+    await Promise.all(
+      [...this.setups.keys()].map(async (sessionId) => {
+        const session = this.host.active(sessionId);
+        if (session && !this.swaps.has(sessionId) && session.atTurnBoundary(true)) {
+          try {
+            await refresh(session);
+            return;
+          } catch (error) {
+            if (!this.setups.has(sessionId) || this.host.active(sessionId) !== session) return;
+            const logger = this.host.logger;
+            (logger.warn ?? logger.error).call(
+              logger,
+              `Session ${sessionId}: Claude Code did not take the new model list; restarting the session`,
+              error,
+            );
+          }
+        }
+        await this.rerouteSession(sessionId);
+      }),
+    );
   }
 
   /** The session's account may have changed: its next prompt at a turn boundary restarts it. */

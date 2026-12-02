@@ -422,3 +422,44 @@ describe("the current model under Claude Code's settings report", () => {
     expect(setModel.mock.calls).toEqual(scenario.sets);
   });
 });
+
+// The rule of `known-models.ts`: Claude Code gives a picker row of a model that
+// it knows the name of its catalog, and an unknown model its own ID. It needs
+// no sign-in and no network.
+it.skipIf(!process.env.RUN_INTEGRATION_TESTS)(
+  "the real SDK names a known gateway spelling from its catalog and an unknown ID by the ID",
+  async () => {
+    let finishInput!: () => void;
+    const inputGate = new Promise<void>((resolve) => {
+      finishInput = resolve;
+    });
+    // eslint-disable-next-line require-yield
+    async function* input() {
+      await inputGate;
+    }
+    const abortController = new AbortController();
+    const timeout = setTimeout(() => abortController.abort(), 25000);
+    const known = "anthropic/claude-opus-4.8";
+    const unknown = "claude-opus-99";
+    const q = query({
+      prompt: input(),
+      options: {
+        persistSession: false,
+        settingSources: [],
+        abortController,
+        settings: { modelPicker: { options: [{ model: known }, { model: unknown }] } },
+      },
+    });
+    try {
+      const { models } = await q.initializationResult();
+      const row = (value: string) => models.find((model) => model.value === value);
+      expect(row(known)?.displayName).toMatch(/^Opus 4\.8\b/);
+      expect(row(unknown)?.displayName).toBe(unknown);
+    } finally {
+      clearTimeout(timeout);
+      finishInput();
+      q.close();
+    }
+  },
+  30000,
+);

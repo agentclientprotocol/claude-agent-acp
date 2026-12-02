@@ -1,5 +1,4 @@
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import { PROVIDER_ID } from "./providers.js";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 // matchDeniedModels is marked @alpha in the SDK; API may shift in a future release.
 import {
@@ -9,9 +8,10 @@ import {
   type Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY, withAirMeta } from "./air-extension.js";
-import { bedrockRegionPrefix } from "./gateway-models.js";
+import { bedrockRegionPrefix, PROVIDER_ID } from "./gateway-models.js";
 import { modelReasoningEffortsMeta } from "./session-effort.js";
 import type { QuerySettings } from "./query-settings.js";
+import type { SettingsManager } from "./settings.js";
 
 export const MODEL_CONFIG_ID = "model";
 
@@ -444,7 +444,7 @@ export function aliasResumedModelRow(
  *  `anthropic/claude-opus-5.5:batch[1m]`, which normalizes
  *  to `claude-opus-5-5`; `anthropic/openai/gpt-5` keeps its `openai/` prefix and
  *  matches no Claude id. */
-function normalizeModelId(value: string): string {
+export function normalizeModelId(value: string): string {
   let id = stripContextHints(value.trim().toLowerCase());
   const providerPrefix = id.lastIndexOf("anthropic.");
   if (providerPrefix !== -1) id = id.slice(providerPrefix + "anthropic.".length);
@@ -645,6 +645,14 @@ export function narrowToGatewayModels(
   if (narrowed.some((model) => listed.has(normalizeModelId(model.resolvedModel ?? model.value)))) {
     return narrowed;
   }
+  return noCompatibleModels(models);
+}
+
+/**
+ * The result when the provider serves none of `models`: session setup fails
+ * when every row has a nonempty `resolvedModel`, else no row is offered.
+ */
+export function noCompatibleModels(models: ModelInfo[]): ModelInfo[] {
   if (models.length > 0 && models.every((model) => model.resolvedModel?.trim())) {
     throw RequestError.internalError(
       { providerId: PROVIDER_ID },
@@ -885,6 +893,11 @@ export async function getAvailableModels(
     }
   }
 
+  return { availableModels: modelRows(models), currentModelId: currentModel.value };
+}
+
+/** The rows of the `model` option for `models`, each with a name that no other row has. */
+function modelRows(models: ModelInfo[]): SessionModelState["availableModels"] {
   const displayNames = models.map(versionedModelDisplayName);
   const displayNameCounts = new Map<string, number>();
   for (const name of displayNames) {
@@ -897,16 +910,85 @@ export async function getAvailableModels(
   for (const name of names) {
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
   }
+  return models.map((model, index) => ({
+    modelId: model.value,
+    // Allowlisted aliases can inherit the same SDK label. Keep every ID
+    // selectable, but distinguish the rows for clients that show only names.
+    name: nameCounts.get(names[index]) === 1 ? names[index] : `${names[index]} (${model.value})`,
+    description: model.description,
+  }));
+}
 
+/** What {@link refreshedSessionModels} needs of the running session. */
+export type ModelRefresh = {
+  query: Pick<Query, "applyFlagSettings" | "initializationResult" | "setModel">;
+  /** The model keys of the new route, for the flag settings layer. */
+  flagSettings: Parameters<Query["applyFlagSettings"]>[0];
+  /** The settings that the session started with: the allowlist of the user reads them. */
+  settings: Pick<SettingsManager, "getModelSelectionSettings" | "getManagedDeniedModels">;
+  configured: Settings | undefined;
+  /** The models of the new route (`routedModels`). */
+  narrow: (models: ModelInfo[]) => ModelInfo[];
+  sessionId: string;
+  logger: ModelLogger;
+};
+
+/**
+ * The models of a running session after its route got another model list, as
+ * a new session picks them. The flag settings layer of the query takes the
+ * model keys of the new route first. Then the rows come from the SDK models of
+ * the session, narrowed by the allowlist of the user and by the new route.
+ *
+ * The SDK models are those of the first `initialize` answer: they have the
+ * built-in rows, which do not change, but no row of a model that is not built
+ * in and that only the new model list names. A model list row of such a model
+ * takes the settings of its probe row (`targetRows`, `resolveModelList`).
+ * `reinitialize()` would give the new rows, but it also re-registers the hooks
+ * of the query, and that cancels a hook that a running turn waits for.
+ *
+ * A session whose current model is not in the new rows switches to the first
+ * row with `setModel`. A session that has no row keeps its model. Throws when
+ * Claude Code refuses the settings or the switch: the caller then restarts the
+ * session.
+ */
+export async function refreshedSessionModels(
+  refresh: ModelRefresh,
+  currentModelId: string,
+): Promise<{
+  models: SessionModelState;
+  modelInfos: ModelInfo[];
+  currentModelInfo: ModelInfo | undefined;
+}> {
+  const { query, settings, logger, sessionId } = refresh;
+  await query.applyFlagSettings(refresh.flagSettings);
+  const sdkModels = (await query.initializationResult()).models;
+  // The allowlist of the flag settings: the listed ids of the new model list
+  // join an allowlist of the user (`routedSettings`).
+  const flagAllowlist = refresh.flagSettings.availableModels;
+  const { availableModels, modelOverrides } = settings.getModelSelectionSettings(
+    flagAllowlist ? { ...refresh.configured, availableModels: flagAllowlist } : refresh.configured,
+  );
+  const allowed = Array.isArray(availableModels)
+    ? await applyAvailableModelsAllowlist(
+        sdkModels,
+        availableModels,
+        modelOverrides,
+        settings.getManagedDeniedModels(),
+      )
+    : sdkModels;
+  const models = refresh.narrow(allowed);
+  let current = currentModelId;
+  const first = models[0];
+  if (first !== undefined && !models.some((model) => model.value === current)) {
+    await query.setModel(first.value);
+    logger.log(
+      `[session/models] sessionId=${sessionId} phase=model-list-refresh model=${first.value} previous=${current}`,
+    );
+    current = first.value;
+  }
   return {
-    availableModels: models.map((model, index) => ({
-      modelId: model.value,
-      // Allowlisted aliases can inherit the same SDK label. Keep every ID
-      // selectable, but distinguish the rows for clients that show only names.
-      name: nameCounts.get(names[index]) === 1 ? names[index] : `${names[index]} (${model.value})`,
-      description: model.description,
-    })),
-    currentModelId: currentModel.value,
+    models: { availableModels: modelRows(models), currentModelId: current },
+    ...withCurrentModelInfo(models, sdkModels, current),
   };
 }
 

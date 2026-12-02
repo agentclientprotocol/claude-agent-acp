@@ -41,6 +41,13 @@ import { claudeCliPath, cliDelivery } from "../claude-cli.js";
 import { clientSystemPrompt, sessionSystemPrompt } from "../client-system-prompt.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { forkSession } from "../fork-session.js";
+import {
+  parseProviderModelsRequest,
+  PROVIDER_MODELS_METHOD,
+  providerModels,
+  type ProviderModelsRequest,
+  type ProviderModelsResponse,
+} from "../known-models.js";
 import { supportsMcpOAuth } from "../mcp-oauth.js";
 import {
   McpOverAcp,
@@ -57,7 +64,7 @@ import {
   promptSuggestionOptions,
   type PromptSuggestionForms,
 } from "../prompt-suggestions.js";
-import { applyProviderRoute } from "../providers.js";
+import { applyProviderRoute, routedSettings } from "../providers.js";
 import {
   readHistoryAcrossCompactions,
   readResumedTail,
@@ -142,6 +149,11 @@ export function v2AgentApp(
       .onRequest(v2.methods.agent.providers.set, ({ params }) => agent.auth.setProvider(params))
       .onRequest(v2.methods.agent.providers.disable, ({ params }) =>
         agent.auth.disableProvider(params),
+      )
+      .onRequest<ProviderModelsRequest, ProviderModelsResponse>(
+        PROVIDER_MODELS_METHOD,
+        parseProviderModelsRequest,
+        ({ params }) => providerModels(params, logger ?? console),
       )
       .onRequest(v2.methods.agent.session.new, ({ params }) => agent.newSession(params))
       .onRequest(v2.methods.agent.session.resume, ({ params }) => agent.resumeSession(params))
@@ -239,6 +251,26 @@ class V2Agent implements AgentHandle, SessionConnection {
   ) {
     this.auth = new V2Auth(ctx, logger, {
       routeChanged: () => this.restarts.reroute(),
+      modelListChanged: () => {
+        const routing = this.auth.routing();
+        const flagSettings = routing.modelSettings;
+        if (!flagSettings) return this.restarts.reroute();
+        const route = {
+          flagSettings,
+          narrow: routing.models,
+          narrowsModels: routing.narrowsModels,
+        };
+        return this.restarts.refreshModels(async (session) => {
+          await session.config.refreshModels(route);
+          this.send({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: session.config.options(),
+            },
+          });
+        });
+      },
       probed: (kind) => this.guard.probed(kind),
     });
     this.guard = new SubscriptionGuard(this.auth, logger, (sessionId) =>
@@ -1273,6 +1305,16 @@ class V2Agent implements AgentHandle, SessionConnection {
         definesAgent: (name) => session.tasks.configs.definesAgent(name),
       },
     );
+    // Claude Code applies the env of settings.json after the process env: the
+    // route goes into the programmatic settings too. The allowlist of the
+    // session models reads the same settings (`sessionModels`).
+    const querySettings = routing.settings
+      ? routedSettings(
+          configured,
+          routing.settings,
+          settings.getModelSelectionSettings(configured).availableModels !== undefined,
+        )
+      : configured;
     const options: Options = {
       systemPrompt: sessionSystemPrompt(clientPrompt, params._meta?.systemPrompt),
       settingSources: ["user", "project", "local"],
@@ -1293,17 +1335,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       // The checkpoints that AIR's file-change reports read (see
       // `file-changes.ts`), only for a client that declared them, as on v1.
       ...(this.air.fileChangeReport ? { enableFileCheckpointing: true } : {}),
-      // Claude Code applies the env of settings.json after the process env:
-      // the route goes into the programmatic settings too.
-      ...(routing.settings
-        ? {
-            settings: {
-              ...configured,
-              ...routing.settings,
-              env: { ...configured?.env, ...routing.settings.env },
-            },
-          }
-        : configured && { settings: configured }),
+      ...(querySettings && { settings: querySettings }),
       cwd: request.cwd,
       additionalDirectories,
       includePartialMessages: true,
@@ -1442,7 +1474,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         resumed,
         sessionId,
         this.logger,
-        configured,
+        querySettings,
         cliSettings,
       );
     } catch (error) {
@@ -1474,6 +1506,7 @@ class V2Agent implements AgentHandle, SessionConnection {
           recommendedValue: this.air.recommendedValue,
           airClient: this.air.client,
           narrowsModels: routing.narrowsModels,
+          modelSelection: { settings, configured },
         },
         (notification) => session.output.emitV1([notification]),
         this.logger,
