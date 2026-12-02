@@ -324,6 +324,53 @@ export async function applyProviderRoute(
   }
 }
 
+/**
+ * Whether the live sessions take `next` without a restart: `current` and
+ * `next` give the same env (`createEnvForProvider`), and only the model list
+ * revision or the model list changed. Claude Code reads the env once, when its
+ * process starts. Call it after {@link withListedModels}: the listing of
+ * `bedrock` sets the region prefix of the env. Without `current` or `next`, the
+ * route changes. The same configuration again restarts the sessions, as
+ * before.
+ */
+export function refreshesModelsInPlace(
+  current: ProviderConfig | null | undefined,
+  next: ProviderConfig | null | undefined,
+): boolean {
+  return (
+    current != null &&
+    next != null &&
+    sameHeaders(createEnvForProvider(current), createEnvForProvider(next)) &&
+    (current.modelListRevision !== next.modelListRevision ||
+      JSON.stringify(current.modelList) !== JSON.stringify(next.modelList))
+  );
+}
+
+/**
+ * The model keys of the `settings` option of a session under `config`
+ * (`routedSettings`), for the flag settings layer of a running session. The
+ * `modelPicker` is `null` when neither the route nor `configured` has one:
+ * `null` clears the picker of the previous model list. The `availableModels`
+ * key is present only when the settings have an allowlist. Claude Code unions
+ * the allowlists, so an ID of the previous list stays allowed, but no row
+ * offers it.
+ */
+export function modelListFlagSettings(
+  configured: Settings | undefined,
+  config: ProviderConfig,
+  allowlisted: boolean,
+): Pick<Settings, "availableModels"> & { modelPicker: Settings["modelPicker"] | null } {
+  const settings = routedSettings(
+    configured,
+    providerRouteSettings(createEnvForProvider(config), config),
+    allowlisted,
+  );
+  return {
+    modelPicker: settings.modelPicker ?? null,
+    ...(settings.availableModels ? { availableModels: settings.availableModels } : {}),
+  };
+}
+
 function sameHeaders(a: Record<string, string>, b: Record<string, string>): boolean {
   const aKeys = Object.keys(a);
   return aKeys.length === Object.keys(b).length && aKeys.every((key) => b[key] === a[key]);

@@ -251,6 +251,26 @@ class V2Agent implements AgentHandle, SessionConnection {
   ) {
     this.auth = new V2Auth(ctx, logger, {
       routeChanged: () => this.restarts.reroute(),
+      modelListChanged: () => {
+        const routing = this.auth.routing();
+        const flagSettings = routing.modelSettings;
+        if (!flagSettings) return this.restarts.reroute();
+        const route = {
+          flagSettings,
+          narrow: routing.models,
+          narrowsModels: routing.narrowsModels,
+        };
+        return this.restarts.refreshModels(async (session) => {
+          await session.config.refreshModels(route);
+          this.send({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: session.config.options(),
+            },
+          });
+        });
+      },
       probed: (kind) => this.guard.probed(kind),
     });
     this.guard = new SubscriptionGuard(this.auth, logger, (sessionId) =>
@@ -1486,6 +1506,7 @@ class V2Agent implements AgentHandle, SessionConnection {
           recommendedValue: this.air.recommendedValue,
           airClient: this.air.client,
           narrowsModels: routing.narrowsModels,
+          modelSelection: { settings, configured },
         },
         (notification) => session.output.emitV1([notification]),
         this.logger,

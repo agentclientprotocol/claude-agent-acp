@@ -11,6 +11,7 @@ import { AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY, withAirMeta } from "./air-exte
 import { bedrockRegionPrefix, PROVIDER_ID } from "./gateway-models.js";
 import { modelReasoningEffortsMeta } from "./session-effort.js";
 import type { QuerySettings } from "./query-settings.js";
+import type { SettingsManager } from "./settings.js";
 
 export const MODEL_CONFIG_ID = "model";
 
@@ -916,6 +917,79 @@ function modelRows(models: ModelInfo[]): SessionModelState["availableModels"] {
     name: nameCounts.get(names[index]) === 1 ? names[index] : `${names[index]} (${model.value})`,
     description: model.description,
   }));
+}
+
+/** What {@link refreshedSessionModels} needs of the running session. */
+export type ModelRefresh = {
+  query: Pick<Query, "applyFlagSettings" | "initializationResult" | "setModel">;
+  /** The model keys of the new route, for the flag settings layer. */
+  flagSettings: Parameters<Query["applyFlagSettings"]>[0];
+  /** The settings that the session started with: the allowlist of the user reads them. */
+  settings: Pick<SettingsManager, "getModelSelectionSettings" | "getManagedDeniedModels">;
+  configured: Settings | undefined;
+  /** The models of the new route (`routedModels`). */
+  narrow: (models: ModelInfo[]) => ModelInfo[];
+  sessionId: string;
+  logger: ModelLogger;
+};
+
+/**
+ * The models of a running session after its route got another model list, as
+ * a new session picks them. The flag settings layer of the query takes the
+ * model keys of the new route first. Then the rows come from the SDK models of
+ * the session, narrowed by the allowlist of the user and by the new route.
+ *
+ * The SDK models are those of the first `initialize` answer: they have the
+ * built-in rows, which do not change, but no row of a model that is not built
+ * in and that only the new model list names. A model list row of such a model
+ * takes the settings of its probe row (`targetRows`, `resolveModelList`).
+ * `reinitialize()` would give the new rows, but it also re-registers the hooks
+ * of the query, and that cancels a hook that a running turn waits for.
+ *
+ * A session whose current model is not in the new rows switches to the first
+ * row with `setModel`. A session that has no row keeps its model. Throws when
+ * Claude Code refuses the settings or the switch: the caller then restarts the
+ * session.
+ */
+export async function refreshedSessionModels(
+  refresh: ModelRefresh,
+  currentModelId: string,
+): Promise<{
+  models: SessionModelState;
+  modelInfos: ModelInfo[];
+  currentModelInfo: ModelInfo | undefined;
+}> {
+  const { query, settings, logger, sessionId } = refresh;
+  await query.applyFlagSettings(refresh.flagSettings);
+  const sdkModels = (await query.initializationResult()).models;
+  // The allowlist of the flag settings: the listed ids of the new model list
+  // join an allowlist of the user (`routedSettings`).
+  const flagAllowlist = refresh.flagSettings.availableModels;
+  const { availableModels, modelOverrides } = settings.getModelSelectionSettings(
+    flagAllowlist ? { ...refresh.configured, availableModels: flagAllowlist } : refresh.configured,
+  );
+  const allowed = Array.isArray(availableModels)
+    ? await applyAvailableModelsAllowlist(
+        sdkModels,
+        availableModels,
+        modelOverrides,
+        settings.getManagedDeniedModels(),
+      )
+    : sdkModels;
+  const models = refresh.narrow(allowed);
+  let current = currentModelId;
+  const first = models[0];
+  if (first !== undefined && !models.some((model) => model.value === current)) {
+    await query.setModel(first.value);
+    logger.log(
+      `[session/models] sessionId=${sessionId} phase=model-list-refresh model=${first.value} previous=${current}`,
+    );
+    current = first.value;
+  }
+  return {
+    models: { availableModels: modelRows(models), currentModelId: current },
+    ...withCurrentModelInfo(models, sdkModels, current),
+  };
 }
 
 /** The display name of the model id `model` in `modelInfos`, if it is there. */

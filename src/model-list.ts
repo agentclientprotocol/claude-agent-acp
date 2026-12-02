@@ -72,8 +72,8 @@ export type ModelList = {
   keepOrder: boolean;
   /**
    * The probe row of each target that is not a built-in model of Claude Code
-   * (see {@link withKnownIds}). A session that has no row of such a target
-   * takes its settings from here.
+   * (see {@link withKnownIds}). A session that has no row of such a target,
+   * such as a running session after a refresh, takes its settings from here.
    */
   targetRows?: Record<string, ModelInfo>;
   /**
@@ -283,7 +283,10 @@ export type ModelListSettings = {
  * `allowlistAdditions`: Claude Code refuses `setModel` of an id outside an
  * allowlist, and a new session then stays on its `default` row.
  *
- * These settings go into the launch of the session.
+ * These settings go into the launch of the session. A new model list of the
+ * same route goes to a running session through `applyFlagSettings`
+ * (`modelListFlagSettings` in `providers.ts`), and Claude Code takes the new
+ * picker at once.
  */
 export function modelListSettings(modelList: ModelList): ModelListSettings {
   return {

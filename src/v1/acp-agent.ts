@@ -413,6 +413,7 @@ import {
   MODEL_CONFIG_ID,
   modelDisplayName,
   modelEntryFor,
+  refreshedSessionModels,
   resolveModelPreference,
   type SessionModelState,
   withCurrentModelInfo,
@@ -426,10 +427,12 @@ import {
   isGatewayAuthMethod,
   listProvidersResponse,
   loggableBaseUrl,
+  modelListFlagSettings,
   PROVIDER_ID,
   type ProviderConfig,
   providerConfigFromSetRequest,
   providerRouteSettings,
+  refreshesModelsInPlace,
   routedSettings,
   validatedGatewayAuthRequest,
   withListedModels,
@@ -11498,6 +11501,9 @@ export class ClaudeAcpAgent {
    * Provider routing is baked into the environment of each SDK Query. Wait for
    * all submitted turns to settle, close every query, then resume each Claude
    * session with the same ID so subsequent turns inherit the new environment.
+   * A `providers/set` that keeps the env and changes only the model list
+   * closes no query (`refreshesModelsInPlace`, `refreshSessionModelList`),
+   * after the same wait: its `config_option_update` must not land in a turn.
    */
   private async enqueueProviderUpdate(config: ProviderConfig | undefined): Promise<void> {
     const previous = this.providerUpdate?.catch(() => undefined) ?? Promise.resolve();
@@ -11508,6 +11514,7 @@ export class ClaudeAcpAgent {
       if (config) {
         await withListedModels(config, this.providerConfig, this.logger);
       }
+      const inPlace = config !== undefined && refreshesModelsInPlace(this.providerConfig, config);
       const sessions = Object.entries(this.sessions);
       const activeTurns = sessions.flatMap(([, session]) =>
         (session.turnQueue ?? []).flatMap((turn) => (turn.completion ? [turn.completion] : [])),
@@ -11522,7 +11529,10 @@ export class ClaudeAcpAgent {
       this.providerConfig = config;
       for (const [sessionId] of sessions) {
         await this.serializeConfigurationChange(sessionId, () =>
-          this.restartSessionForProvider(sessionId),
+          // The same route with another model list: the session keeps its query.
+          inPlace
+            ? this.refreshSessionModelList(sessionId, config)
+            : this.restartSessionForProvider(sessionId),
         );
       }
     });
@@ -11541,6 +11551,73 @@ export class ClaudeAcpAgent {
         this.providerUpdate = null;
       }
     }
+  }
+
+  /**
+   * Gives the running query of the session the models of `config`, which has
+   * the route of the query (`refreshedSessionModels`), and sends the new
+   * options. When Claude Code refuses them, the session restarts, as for
+   * another route.
+   */
+  private async refreshSessionModelList(sessionId: string, config: ProviderConfig): Promise<void> {
+    const session = this.sessions[sessionId];
+    if (!session || session.queryClosed || session.tornDown) return;
+    const configured = session.effortSettingsOverride;
+    let refreshed;
+    try {
+      refreshed = await refreshedSessionModels(
+        {
+          query: session.query,
+          flagSettings: modelListFlagSettings(
+            configured,
+            config,
+            session.settingsManager.getModelSelectionSettings(configured).availableModels !==
+              undefined,
+          ),
+          settings: session.settingsManager,
+          configured,
+          narrow: (models) => routedModels(config, models, this.logger),
+          sessionId,
+          logger: this.logger,
+        },
+        session.models.currentModelId,
+      );
+    } catch (error) {
+      if (this.sessions[sessionId] !== session || session.tornDown) return;
+      (this.logger.warn ?? this.logger.error).call(
+        this.logger,
+        `Session ${sessionId}: Claude Code did not take the new model list; restarting the session:`,
+        error,
+      );
+      await this.restartSessionForProvider(sessionId);
+      return;
+    }
+    if (this.sessions[sessionId] !== session || session.tornDown) return;
+    session.modelInfos = refreshed.modelInfos;
+    session.modelsNarrowedByGateway = config.listedModels !== undefined;
+    // The previous current model, so that a switch seeds the context window again.
+    session.models = { ...refreshed.models, currentModelId: session.models.currentModelId };
+    try {
+      await this.applyConfigOptionValue(
+        sessionId,
+        session,
+        MODEL_CONFIG_ID,
+        refreshed.models.currentModelId,
+      );
+    } catch (error) {
+      this.logger.error(`Session ${sessionId}: could not rebuild the options of the model:`, error);
+    }
+    await this.client
+      .sessionUpdate({
+        sessionId,
+        update: { sessionUpdate: "config_option_update", configOptions: session.configOptions },
+      })
+      .catch((error) => {
+        this.logger.error(
+          `Session ${sessionId}: could not publish the options of the new model list:`,
+          error,
+        );
+      });
   }
 
   /** Starts a new query for the session under the new provider and restores its choices. */

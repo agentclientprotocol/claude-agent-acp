@@ -14,10 +14,13 @@
  * a gateway login also route the live sessions: each one's query restarts at
  * its next turn boundary (see `restarts.ts`). The request answers once the
  * sessions at a turn boundary restarted, and does not wait for the busy ones.
+ * A `providers/set` that keeps the env of the route and changes only the model
+ * list restarts no session: each running query takes the new model list
+ * (`SessionRestarts.refreshModels`).
  */
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
-import type { AccountInfo, ModelInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { AccountInfo, ModelInfo, Settings } from "@anthropic-ai/claude-agent-sdk";
 import type { AuthStatusKind } from "../auth-status.js";
 import type { Logger } from "../logger.js";
 import { terminalAuthMethods } from "../auth-methods.js";
@@ -37,11 +40,13 @@ import {
   gatewayRequestToProviderConfig,
   isGatewayAuthMethod,
   listProvidersResponse,
+  modelListFlagSettings,
   PROVIDER_ID,
   type ProviderConfig,
   providerConfigFromSetRequest,
   type ProviderRouteSettings,
   providerRouteSettings,
+  refreshesModelsInPlace,
   validatedGatewayAuthRequest,
   withListedModels,
 } from "../providers.js";
@@ -62,6 +67,15 @@ export interface SessionRouting {
   models(models: ModelInfo[]): ModelInfo[];
   /** Whether {@link models} narrows the models to a gateway's list. */
   narrowsModels: boolean;
+  /**
+   * The model keys of the route, for the flag settings layer of a running
+   * session (see `modelListFlagSettings`). Absent without a gateway login or a
+   * provider.
+   */
+  modelSettings?(
+    configured: Settings | undefined,
+    allowlisted: boolean,
+  ): ReturnType<typeof modelListFlagSettings>;
 }
 
 /** What the auth state tells the rest of the core. */
@@ -71,6 +85,11 @@ export interface AuthEvents {
    * boundary restarted (see `SessionRestarts.reroute`).
    */
   routeChanged(): Promise<void>;
+  /**
+   * The provider kept its route and got another model list: resolves once
+   * the live sessions took it (see `SessionRestarts.refreshModels`).
+   */
+  modelListChanged(): Promise<void>;
   /** An auth status probe read the identity `kind`. */
   probed(kind: AuthStatusKind): void;
 }
@@ -198,10 +217,20 @@ export class V2Auth {
 
   async setProvider(params: v2.SetProviderRequest): Promise<v2.SetProviderResponse> {
     const config = providerConfigFromSetRequest(params);
+    let inPlace = false;
     await this.updateProvider(async () => {
-      this.provider = await withListedModels(config, this.provider, this.logger);
+      const previous = this.provider;
+      this.provider = await withListedModels(config, previous, this.logger);
+      inPlace = refreshesModelsInPlace(previous, this.provider);
     });
-    await this.rerouted();
+    if (inPlace) {
+      // A session that is still starting read the previous model list: it
+      // restarts once its setup answered (see `SessionRestarts.track`).
+      this.routeChanges++;
+      await this.events.modelListChanged();
+    } else {
+      await this.rerouted();
+    }
     return {};
   }
 
@@ -239,13 +268,22 @@ export class V2Auth {
     await this.providerUpdate.catch(() => undefined);
   }
 
-  /** The route of a session that starts now: the provider, else the gateway login. */
+  /**
+   * The route of a session that starts now: the provider, else the gateway
+   * login.
+   */
   routing(): SessionRouting {
     const config = this.provider ?? gatewayRequestToProviderConfig(this.gatewayLogin);
-    const env = createEnvForProvider(config);
+    const providerEnv = createEnvForProvider(config);
     return {
-      env,
-      ...(config ? { settings: providerRouteSettings(env, config) } : {}),
+      env: providerEnv,
+      ...(config
+        ? {
+            settings: providerRouteSettings(providerEnv, config),
+            modelSettings: (configured: Settings | undefined, allowlisted: boolean) =>
+              modelListFlagSettings(configured, config, allowlisted),
+          }
+        : {}),
       models: (models) => routedModels(config, models, this.logger),
       narrowsModels: config?.listedModels !== undefined,
     };

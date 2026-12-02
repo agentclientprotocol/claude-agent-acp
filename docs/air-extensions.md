@@ -1077,7 +1077,17 @@ A malformed `modelList` does not reject the request.
 A `providers/set` of the same route with another revision lists the gateway again.
 With the same revision, the adapter uses the listing that it has.
 
-A `providers/set` restarts the sessions, also with another revision only, as do a `providers/disable` and a logout.
+A `providers/set` with the same `apiType`, `baseUrl` and `headers` and another revision restarts no session.
+Each running session gets the picker of the new model list through `applyFlagSettings`.
+The session then sends a `config_option_update` with the new model rows.
+A session keeps its model when the new list has it.
+Otherwise, the session switches to the first entry of the list.
+The change does not land in a turn.
+On ACP v1, it waits for the active turns, as a restart for another route does.
+On ACP v2, a session in a turn restarts with the new model list at its turn boundary instead, and `providers/set` does not wait for it.
+When Claude Code refuses the new settings for a session, only that session restarts, and the adapter logs a warning.
+Any other `providers/set`, a `providers/disable`, and a logout restart the sessions.
+The same `providers/set` again also restarts them.
 After a restart, the sessions keep the model that the client chose.
 
 The listing has the header `X-Air-Model-List-Revision`.
@@ -1150,6 +1160,8 @@ The target of an entry is the first Claude Code row of these ids:
 2. The own match of the entry.
 
 The row of an id is the first row other than `default` whose `resolvedModel` is the id, else whose value is the id, else the probe row of the id.
+A running session has the rows of its first `initialize` answer.
+A model that is not built in and that only a later model list names has only its probe row there.
 When no row has the `behavesAs`, the adapter logs a warning and uses the own match.
 An entry without a row for either id has no target.
 

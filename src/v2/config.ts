@@ -78,9 +78,12 @@ import {
   MODEL_CONFIG_ID,
   modelDisplayName,
   modelEntryFor,
+  type ModelRefresh,
+  refreshedSessionModels,
   resolveModelPreference,
   type SessionModelState,
 } from "../session-model.js";
+import type { SettingsManager } from "../settings.js";
 import {
   MODE_CONFIG_ID,
   SessionModeManager,
@@ -99,7 +102,11 @@ import { v1SetSessionConfigOptionRequest, v2ConfigOptions } from "./session-requ
 
 type ConfigQuery = Pick<
   Query,
-  "setPermissionMode" | "setModel" | "applyFlagSettings" | "supportedAgents"
+  | "setPermissionMode"
+  | "setModel"
+  | "applyFlagSettings"
+  | "supportedAgents"
+  | "initializationResult"
 >;
 
 /** Every v2 client takes boolean config options. */
@@ -127,6 +134,24 @@ export interface ConfigSetup {
   airClient: boolean;
   /** A `providers/set` gateway listed the models, so only those can run. */
   narrowsModels: boolean;
+  /** The settings that the query started with: a model list refresh reads the allowlist of the user in them. */
+  modelSelection: ModelSelection;
+}
+
+/** The settings of a session that its model selection reads. */
+type ModelSelection = { settings: SettingsManager; configured: Settings | undefined };
+
+/** The model list of a route that kept its env (see {@link SessionConfig.refreshModels}). */
+export interface ModelListRoute {
+  /** The model keys of the route for the flag settings layer (`modelListFlagSettings`). */
+  flagSettings(
+    configured: Settings | undefined,
+    allowlisted: boolean,
+  ): ModelRefresh["flagSettings"];
+  /** The models of the route (`routedModels`). */
+  narrow(models: ModelInfo[]): ModelInfo[];
+  /** See {@link ConfigSetup.narrowsModels}. */
+  narrowsModels: boolean;
 }
 
 export class SessionConfig {
@@ -146,7 +171,7 @@ export class SessionConfig {
   /** The end of the last change (see the module doc). */
   private changes: Promise<void> = Promise.resolve();
   /** A model id the option does not list goes to Claude Code (`configOptionValue`), unless a gateway listed the models. */
-  private readonly passUnlistedModels: boolean;
+  private passUnlistedModels: boolean;
 
   private constructor(
     private readonly sessionId: string,
@@ -154,7 +179,7 @@ export class SessionConfig {
     modes: SessionModeState,
     models: SessionModelState,
     /** What Claude Code reports of each model: its descriptions and capabilities. */
-    private readonly modelInfos: ModelInfo[],
+    private modelInfos: ModelInfo[],
     state: {
       agents: AgentInfo[];
       currentAgent: string;
@@ -166,6 +191,8 @@ export class SessionConfig {
       configOptions: SessionConfigOption[];
     },
     private readonly effortSettings: () => Settings,
+    /** See {@link ConfigSetup.modelSelection}. */
+    private readonly modelSelection: ModelSelection,
     /** The client declared AIR's `recommendedValue` (see the module doc). */
     private readonly recommendedValue: boolean,
     /** The client is AIR (see the module doc). */
@@ -312,6 +339,7 @@ export class SessionConfig {
         configOptions,
       },
       setup.effortSettings,
+      setup.modelSelection,
       setup.recommendedValue,
       setup.airClient,
       notify,
@@ -438,6 +466,39 @@ export class SessionConfig {
           await select(AGENT_CONFIG_ID, previous.currentAgent);
         }
       }
+    });
+  }
+
+  /**
+   * The route of the session got another model list: the running query takes
+   * the model keys of `route`, and the session offers its models
+   * (`refreshedSessionModels`). The options are then rebuilt for the current
+   * model, as at a model switch. Rejects when Claude Code refuses the model
+   * list, and the options stay as they were.
+   */
+  refreshModels(route: ModelListRoute): Promise<void> {
+    return this.serialized(async () => {
+      const { settings, configured } = this.modelSelection;
+      const refreshed = await refreshedSessionModels(
+        {
+          query: this.session.query,
+          flagSettings: route.flagSettings(
+            configured,
+            settings.getModelSelectionSettings(configured).availableModels !== undefined,
+          ),
+          settings,
+          configured,
+          narrow: route.narrow,
+          sessionId: this.sessionId,
+          logger: this.logger,
+        },
+        this.session.models.currentModelId,
+      );
+      this.modelInfos = refreshed.modelInfos;
+      this.session.modelInfos = refreshed.modelInfos;
+      this.passUnlistedModels = !route.narrowsModels;
+      this.session.models = refreshed.models;
+      await this.recordModel(refreshed.models.currentModelId);
     });
   }
 
