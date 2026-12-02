@@ -64,7 +64,7 @@ import {
   promptSuggestionOptions,
   type PromptSuggestionForms,
 } from "../prompt-suggestions.js";
-import { applyProviderRoute } from "../providers.js";
+import { applyProviderRoute, routedSettings } from "../providers.js";
 import {
   readHistoryAcrossCompactions,
   readResumedTail,
@@ -1291,6 +1291,16 @@ class V2Agent implements AgentHandle, SessionConnection {
         definesAgent: (name) => session.tasks.configs.definesAgent(name),
       },
     );
+    // Claude Code applies the env of settings.json after the process env: the
+    // route goes into the programmatic settings too. The allowlist of the
+    // session models reads the same settings (`sessionModels`).
+    const querySettings = routing.settings
+      ? routedSettings(
+          configured,
+          routing.settings,
+          settings.getModelSelectionSettings(configured).availableModels !== undefined,
+        )
+      : configured;
     const options: Options = {
       systemPrompt: sessionSystemPrompt(clientPrompt, params._meta?.systemPrompt),
       settingSources: ["user", "project", "local"],
@@ -1311,17 +1321,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       // The checkpoints that AIR's file-change reports read (see
       // `file-changes.ts`), only for a client that declared them, as on v1.
       ...(this.air.fileChangeReport ? { enableFileCheckpointing: true } : {}),
-      // Claude Code applies the env of settings.json after the process env:
-      // the route goes into the programmatic settings too.
-      ...(routing.settings
-        ? {
-            settings: {
-              ...configured,
-              ...routing.settings,
-              env: { ...configured?.env, ...routing.settings.env },
-            },
-          }
-        : configured && { settings: configured }),
+      ...(querySettings && { settings: querySettings }),
       cwd: request.cwd,
       additionalDirectories,
       includePartialMessages: true,
@@ -1460,7 +1460,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         resumed,
         sessionId,
         this.logger,
-        configured,
+        querySettings,
         cliSettings,
       );
     } catch (error) {

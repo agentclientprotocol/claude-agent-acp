@@ -290,6 +290,7 @@ describe("sessionIndex negotiation", () => {
     "planFile",
     "backgroundSubagents",
     "sessionWriterGuard",
+    "modelList",
     "knownModels",
   ];
 

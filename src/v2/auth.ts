@@ -45,7 +45,7 @@ import {
   validatedGatewayAuthRequest,
   withListedModels,
 } from "../providers.js";
-import { narrowToGatewayModels } from "../session-model.js";
+import { routedModels } from "../model-list.js";
 import { v2AuthMethod } from "./initialize.js";
 
 /** The route of a session that starts now. */
@@ -58,7 +58,7 @@ export interface SessionRouting {
    * Absent without a gateway login or a provider.
    */
   settings?: ProviderRouteSettings;
-  /** The models the session offers: those the provider's gateway listed. */
+  /** The models the session offers: those of the provider's model list or listing. */
   models(models: ModelInfo[]): ModelInfo[];
   /** Whether {@link models} narrows the models to a gateway's list. */
   narrowsModels: boolean;
@@ -245,11 +245,8 @@ export class V2Auth {
     const env = createEnvForProvider(config);
     return {
       env,
-      ...(config ? { settings: providerRouteSettings(env) } : {}),
-      models: (models) =>
-        config?.listedModels
-          ? narrowToGatewayModels(models, config.listedModels, config.bedrockRegionPrefix)
-          : models,
+      ...(config ? { settings: providerRouteSettings(env, config) } : {}),
+      models: (models) => routedModels(config, models, this.logger),
       narrowsModels: config?.listedModels !== undefined,
     };
   }

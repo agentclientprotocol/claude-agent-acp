@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, expect, it, Mock, vi, afterEach, beforeEach } from "vitest";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import { AcpClient } from "../../acp-client.js";
@@ -57,6 +60,7 @@ describe("providers", () => {
     vi.runAllTimers();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     vi.resetAllMocks();
   });
 
@@ -971,6 +975,276 @@ describe("providers", () => {
       expect((await agent.unstable_listProviders({})).providers[0].current?.baseUrl).toBe(
         "https://fast.example",
       );
+    });
+
+    it("offers the models of the model list in the listed order, and lists them again for a new model list revision", async () => {
+      // A user settings file with an allowlist would add the listed ids to it, so the test reads an empty config dir.
+      vi.stubEnv("CLAUDE_CONFIG_DIR", fs.mkdtempSync(path.join(os.tmpdir(), "claude-config-")));
+      const [agent, mockQuery] = await createAgentMock();
+      // The built-in rows of Claude Code: the picker of the model list keeps them.
+      const setModel = mockQueryWithModels(mockQuery, [
+        {
+          value: "default",
+          resolvedModel: "claude-opus-5",
+          displayName: "Default",
+          description: "",
+        },
+        { value: "claude-sonnet-5", displayName: "Sonnet", description: "" },
+        { value: "claude-opus-5", displayName: "Opus", description: "" },
+      ]);
+      const fetchMock = vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                { id: "claude-sonnet-5", x_air: { v: 1, key: "sonnet" } },
+                {
+                  id: "my-opus",
+                  display_name: "My Opus",
+                  x_air: { v: 1, key: "opus", behavesAs: "claude-opus-5" },
+                },
+                { id: "gpt-6", x_air: { v: 1, key: "gpt" } },
+              ],
+              has_more: false,
+              x_air: { v: 1 },
+            }),
+          ),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const setModelList = (revision: number) =>
+        agent.unstable_setProvider({
+          providerId: "main",
+          apiType: "anthropic",
+          baseUrl: "https://gateway.example",
+          _meta: { jetbrains: { air: { modelList: { revision } } } },
+        });
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+      await setModelList(1);
+
+      const response = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+
+      expect(modelOptionValues(response)).toEqual(["claude-sonnet-5", "my-opus", "gpt-6"]);
+      expect(setModel).toHaveBeenCalledWith("claude-sonnet-5");
+      // The built-in rows stay: no allowlist, and no replaceBuiltInOptions.
+      const settings = mockQuery.mock.calls.at(-1)![0].options.settings;
+      expect(settings).not.toHaveProperty("availableModels");
+      expect(settings.modelPicker).toEqual({
+        options: [
+          { model: "claude-sonnet-5" },
+          { model: "my-opus", label: "My Opus", behavesAs: "claude-opus-5" },
+          { model: "gpt-6" },
+        ],
+      });
+      await setModelList(1);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      await setModelList(2);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("offers no model for a model list without a valid entry, also with onlyCompatible", async () => {
+      vi.stubEnv("CLAUDE_CONFIG_DIR", fs.mkdtempSync(path.join(os.tmpdir(), "claude-config-")));
+      const [agent, mockQuery] = await createAgentMock();
+      const setModel = mockQueryWithModels(mockQuery, [
+        {
+          value: "default",
+          resolvedModel: "claude-opus-5",
+          displayName: "Default",
+          description: "",
+        },
+        { value: "claude-sonnet-5", displayName: "Sonnet", description: "" },
+      ]);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                // The gateway lists a model that Claude Code knows, but not in the model list.
+                data: [{ id: "claude-sonnet-5" }, { id: "gpt-6", x_air: { v: 2, key: "gpt" } }],
+                has_more: false,
+                x_air: { v: 1, onlyCompatible: true },
+              }),
+            ),
+        ),
+      );
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+      await agent.unstable_setProvider({
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gateway.example",
+        _meta: { jetbrains: { air: { modelList: { revision: 1 } } } },
+      });
+
+      const response = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+
+      expect(response.configOptions?.find((o: any) => o.id === "model")).toBeUndefined();
+      expect(setModel).not.toHaveBeenCalled();
+      expect(mockQuery.mock.calls.at(-1)![0].options.settings).not.toHaveProperty("modelPicker");
+    });
+
+    describe("a new model list of the same route", () => {
+      const BUILT_IN_MODELS = [
+        {
+          value: "default",
+          resolvedModel: "claude-opus-5",
+          displayName: "Default",
+          description: "",
+        },
+        { value: "claude-sonnet-5", displayName: "Sonnet", description: "" },
+        { value: "claude-opus-5", displayName: "Opus", description: "" },
+      ];
+
+      /** The listing gives the `n`th list at its `n`th call, then the last one. */
+      function stubModelLists(...lists: string[][]): Mock {
+        const fetchMock = vi.fn(async () => {
+          const ids = lists.length > 1 ? lists.shift()! : lists[0];
+          return new Response(
+            JSON.stringify({
+              data: ids.map((id) => ({ id, x_air: { v: 1, key: id } })),
+              has_more: false,
+              x_air: { v: 1 },
+            }),
+          );
+        });
+        vi.stubGlobal("fetch", fetchMock);
+        return fetchMock;
+      }
+
+      async function createAgentWithUpdates(): Promise<[ClaudeAcpAgent, Mock]> {
+        const sessionUpdate = vi.fn(async (_: any) => {});
+        return [new ClaudeAcpAgent({ sessionUpdate } as unknown as AcpClient), sessionUpdate];
+      }
+
+      const setModelList = (
+        agent: ClaudeAcpAgent,
+        revision: number,
+        baseUrl = "https://gateway.example",
+      ) =>
+        agent.unstable_setProvider({
+          providerId: "main",
+          apiType: "anthropic",
+          baseUrl,
+          _meta: { jetbrains: { air: { modelList: { revision } } } },
+        });
+
+      beforeEach(() => {
+        // An allowlist in the user settings of the machine would change the settings.
+        vi.stubEnv("CLAUDE_CONFIG_DIR", fs.mkdtempSync(path.join(os.tmpdir(), "claude-config-")));
+      });
+
+      /** The queries of the sessions, without those of the probes of the known models. */
+      function sessionQueries(): { options: any; query: any }[] {
+        return (mockQuery as Mock).mock.calls.flatMap(([params], index) =>
+          params.options.settingSources?.length === 0
+            ? []
+            : [{ options: params.options, query: (mockQuery as Mock).mock.results[index].value }],
+        );
+      }
+
+      describe("with an allowlist in the user settings", () => {
+        // Claude Code gives a listed id a row of its own: the legacy model has no built-in row.
+        const ROWS = [
+          {
+            value: "default",
+            resolvedModel: "claude-opus-5",
+            displayName: "Default",
+            description: "",
+          },
+          { value: "opus", resolvedModel: "claude-opus-5", displayName: "Opus", description: "" },
+          {
+            value: "claude-opus-4-6[1m]",
+            resolvedModel: "claude-opus-4-6[1m]",
+            displayName: "Opus 4.6 (1M context)",
+            description: "",
+          },
+        ];
+
+        beforeEach(() => {
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-config-"));
+          fs.writeFileSync(
+            path.join(dir, "settings.json"),
+            JSON.stringify({ availableModels: ["claude-opus-5"] }),
+          );
+          vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+        });
+
+        /** Like `stubModelLists`, with `onlyCompatible` in the body. */
+        function stubCompatibleLists(...lists: string[][]): void {
+          vi.stubGlobal(
+            "fetch",
+            vi.fn(async () => {
+              const ids = lists.length > 1 ? lists.shift()! : lists[0];
+              return new Response(
+                JSON.stringify({
+                  data: ids.map((id) => ({ id, x_air: { v: 1, key: id } })),
+                  has_more: false,
+                  x_air: { v: 1, onlyCompatible: true },
+                }),
+              );
+            }),
+          );
+        }
+
+        it("a new session offers a listed model outside the allowlist, after the allowed models", async () => {
+          const [agent] = await createAgentWithUpdates();
+          mockQueryWithModels(mockQuery, ROWS);
+          stubCompatibleLists(["claude-opus-4-6[1m]", "claude-opus-5"]);
+          await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+          await setModelList(agent, 1);
+
+          const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+
+          expect(modelOptionValues(session)).toEqual(["claude-opus-5", "claude-opus-4-6[1m]"]);
+        });
+      });
+
+      it("restarts the sessions with the new picker for a new revision, and keeps the model of the client", async () => {
+        const [agent] = await createAgentWithUpdates();
+        const setModel = mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
+        stubModelLists(["claude-sonnet-5", "claude-opus-5"], ["claude-opus-5", "claude-sonnet-5"]);
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+        await setModelList(agent, 1);
+        const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        await agent.setSessionConfigOption({
+          sessionId: session.sessionId,
+          configId: "model",
+          value: "claude-opus-5",
+        });
+        const [{ query }] = sessionQueries();
+
+        await setModelList(agent, 2);
+
+        expect(query.close).toHaveBeenCalledOnce();
+        expect(sessionQueries()).toHaveLength(2);
+        const [, restarted] = sessionQueries();
+        expect(restarted.options.resume).toBe(session.sessionId);
+        expect(restarted.options.settings.modelPicker).toEqual({
+          options: [{ model: "claude-opus-5" }, { model: "claude-sonnet-5" }],
+        });
+        expect(setModel).toHaveBeenLastCalledWith("claude-opus-5");
+      });
+
+      it("restarts the sessions for a new base URL", async () => {
+        const [agent] = await createAgentWithUpdates();
+        mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
+        stubModelLists(["claude-sonnet-5"]);
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+        await setModelList(agent, 1);
+        const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        const [{ query }] = sessionQueries();
+
+        await setModelList(agent, 1, "https://other-gateway.example");
+
+        expect(query.close).toHaveBeenCalledOnce();
+        expect(sessionQueries()).toHaveLength(2);
+        expect(sessionQueries()[1].options).toMatchObject({
+          resume: session.sessionId,
+          env: expect.objectContaining({ ANTHROPIC_BASE_URL: "https://other-gateway.example" }),
+        });
+        expect(query.applyFlagSettings).not.toHaveBeenCalledWith(
+          expect.objectContaining({ modelPicker: expect.anything() }),
+        );
+      });
     });
 
     it("drops the listing on providers/disable and reuses it when the same gateway is set again", async () => {

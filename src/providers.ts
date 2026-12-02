@@ -17,14 +17,34 @@ import {
   type ProviderInfo,
   type SetProviderRequest,
 } from "@agentclientprotocol/sdk/unstable";
-import type { Query } from "@anthropic-ai/claude-agent-sdk";
+import type { Query, Settings } from "@anthropic-ai/claude-agent-sdk";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
+  type GatewayListing,
   GatewayListingError,
   listBedrockModels,
   listGatewayModels,
   PROVIDER_AUTH_TOKEN_PLACEHOLDER,
+  PROVIDER_ID,
   selectBedrockRegion,
 } from "./gateway-models.js";
+import {
+  modelListRevision,
+  type ModelList,
+  modelListOf,
+  type ModelListSettings,
+  modelListSettings,
+  withKnownIds,
+} from "./model-list.js";
+import type { ProbeOptions } from "./known-models.js";
+
+export { PROVIDER_ID };
+
+/**
+ * How long a listing waits before it lists once more, when the proxy renders
+ * an older model list than the revision of `providers/set`.
+ */
+const MODEL_LIST_RETRY_DELAY_MS = 500;
 
 type ProviderLogger = { log: (...args: any[]) => void; error: (...args: any[]) => void };
 
@@ -51,7 +71,6 @@ export type GatewayAuthMeta = {
 export type GatewayAuthRequest = AuthenticateRequest & { _meta?: GatewayAuthMeta };
 
 export const SUPPORTED_PROTOCOLS: LlmProtocol[] = ["anthropic", "bedrock", "vertex"];
-export const PROVIDER_ID = "main";
 export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 export const DEFAULT_VERTEX_BASE_URL = "https://aiplatform.googleapis.com";
 
@@ -97,6 +116,19 @@ export type ProviderConfig = {
    * `ANTHROPIC_BEDROCK_REGION_PREFIX` so it calls the models under that prefix.
    */
   bedrockRegionPrefix?: string;
+  /**
+   * The revision of `_meta.jetbrains.air.modelList` of `providers/set`.
+   * A new revision lists the same gateway again. It is not a condition of the
+   * model list.
+   */
+  modelListRevision?: number;
+  /**
+   * The model list of an `anthropic` gateway listing (`model-list.ts`).
+   * Present only for a listing whose body has a valid `x_air` of version 1,
+   * also when no entry has one. The sessions then offer the models of the model
+   * list in place of the narrowed SDK models.
+   */
+  modelList?: ModelList;
 };
 
 /**
@@ -191,7 +223,10 @@ export function createEnvForProvider(config: ProviderConfig | null): Record<stri
 }
 
 /** A provider's route as settings of Claude Code (see {@link providerRouteSettings}). */
-export type ProviderRouteSettings = { apiKeyHelper: ""; env: Record<string, string> };
+export type ProviderRouteSettings = {
+  apiKeyHelper: "";
+  env: Record<string, string>;
+} & Partial<ModelListSettings>;
 
 /**
  * The route of a provider as settings of Claude Code, for the tier of the
@@ -200,14 +235,68 @@ export type ProviderRouteSettings = { apiKeyHelper: ""; env: Record<string, stri
  * Claude Code applies the `env` of settings files after the process env, so
  * without this tier the user's or the project's settings could restore another
  * `ANTHROPIC_BASE_URL`. The empty `apiKeyHelper` turns off a helper of theirs.
+ * A config with a model list adds the `allowlistAdditions` and the
+ * `modelPicker` of the model list (`modelListSettings`).
  */
-export function providerRouteSettings(env: Record<string, string>): ProviderRouteSettings {
-  return { apiKeyHelper: "", env };
+export function providerRouteSettings(
+  env: Record<string, string>,
+  config?: ProviderConfig | null,
+): ProviderRouteSettings {
+  return {
+    apiKeyHelper: "",
+    env,
+    ...(config?.modelList ? modelListSettings(config.modelList) : {}),
+  };
 }
 
 /**
- * Sends `route` to the running session, into the tier of the `settings`
- * option (`applyFlagSettings`). Call it right after the query's initialize
+ * The `settings` option of a session: the client's and the environment's
+ * `configured` settings under `route`. The route wins key by key in `env`.
+ * The `allowlistAdditions` of the route come first in `availableModels`,
+ * then the configured ones, but only when `allowlisted` is true: a settings
+ * file or `configured` has an allowlist. Claude Code unions the allowlists of
+ * these tiers, so the listed ids join that allowlist. Without one, they would
+ * make an allowlist that removes the built-in rows. A managed allowlist stays
+ * the whole allowlist. The picker rows of the route come first, then the
+ * configured rows of other models. The picker drops a `replaceBuiltInOptions`
+ * of `configured`: the model list needs the built-in rows
+ * (`modelListSettings`). Every other key of the route replaces the configured
+ * one.
+ */
+export function routedSettings(
+  configured: Settings | undefined,
+  route: ProviderRouteSettings,
+  allowlisted = Array.isArray(configured?.availableModels),
+): Settings {
+  const { allowlistAdditions, ...routeSettings } = route;
+  const settings: Settings = {
+    ...configured,
+    ...routeSettings,
+    env: { ...configured?.env, ...route.env },
+  };
+  if (allowlisted && allowlistAdditions) {
+    settings.availableModels = [
+      ...new Set([...allowlistAdditions, ...(configured?.availableModels ?? [])]),
+    ];
+  }
+  if (route.modelPicker && configured?.modelPicker) {
+    const models = new Set(route.modelPicker.options.map((option) => option.model));
+    settings.modelPicker = {
+      options: [
+        ...route.modelPicker.options,
+        ...configured.modelPicker.options.filter((option) => !models.has(option.model)),
+      ],
+    };
+  }
+  return settings;
+}
+
+/**
+ * Sends the `apiKeyHelper` and the `env` of `route` to the running session,
+ * into the tier of the `settings` option (`applyFlagSettings`). The model
+ * keys of `route` stay in the `settings` option only, where
+ * {@link routedSettings} merged them with the configured ones. Call it right
+ * after the query's initialize
  * response, before a request of the session reaches the provider:
  * `getContextUsage()` sends one (`count_tokens`).
  *
@@ -225,7 +314,7 @@ export async function applyProviderRoute(
   route: ProviderRouteSettings,
 ): Promise<void> {
   try {
-    await query.applyFlagSettings(route);
+    await query.applyFlagSettings({ apiKeyHelper: route.apiKeyHelper, env: route.env });
   } catch (error) {
     throw RequestError.internalError(
       { details: error instanceof Error ? error.message : String(error) },
@@ -400,22 +489,30 @@ export function providerConfigFromSetRequest(params: SetProviderRequest): Provid
     }
     config.vertex = { projectId: vertex.projectId, region: vertex.region };
   }
+  const revision = modelListRevision(params._meta);
+  if (revision !== undefined) {
+    config.modelListRevision = revision;
+  }
   return config;
 }
 
 /**
  * Adds to `config` the model ids its gateway lists, and for `bedrock` the
  * region prefix picked from them, so the sessions it routes offer only those.
- * Setting the same gateway as `current` again reuses its listing. `vertex`
- * gateways are not listed. A failed listing throws an `internal_error`.
+ * It also adds the model list of a listing with a valid `x_air` of version 1,
+ * with the own match of each entry (`withKnownIds`). `probe` goes to that
+ * probe of Claude Code. Setting the same gateway with the same revision as `current` again reuses
+ * its listing, and probes again when the probe of its model list failed. `vertex` gateways are not listed. A failed listing throws an
+ * `internal_error`.
  */
 export async function withListedModels(
   config: ProviderConfig,
   current: ProviderConfig | undefined,
   logger: ProviderLogger,
+  probe: ProbeOptions = {},
 ): Promise<ProviderConfig> {
   try {
-    Object.assign(config, await listProviderModels(config, current, logger));
+    Object.assign(config, await listProviderModels(config, current, logger, probe));
   } catch (error) {
     if (error instanceof GatewayListingError) {
       throw RequestError.internalError(
@@ -426,7 +523,7 @@ export async function withListedModels(
     throw error;
   }
   logger.log(
-    `[providers/set] listedModels=${config.listedModels?.length ?? "none"} bedrockRegionPrefix=${config.bedrockRegionPrefix ?? "none"}`,
+    `[providers/set] listedModels=${config.listedModels?.length ?? "none"} bedrockRegionPrefix=${config.bedrockRegionPrefix ?? "none"} modelList=${config.modelList?.entries.length ?? "none"}`,
   );
   return config;
 }
@@ -435,23 +532,37 @@ async function listProviderModels(
   config: ProviderConfig,
   current: ProviderConfig | undefined,
   logger: ProviderLogger,
-): Promise<Pick<ProviderConfig, "listedModels" | "bedrockRegionPrefix">> {
+  probe: ProbeOptions,
+): Promise<Pick<ProviderConfig, "listedModels" | "bedrockRegionPrefix" | "modelList">> {
   // Reuse needs the very same headers, so a rotated token lists again, and a
   // failed listing then fails that `providers/set`. Deliberate: AIR keeps its
-  // proxy key for the IDE's lifetime and does not rotate it.
+  // proxy key for the IDE's lifetime and does not rotate it. A new model list
+  // revision lists the same gateway again: AIR changed its model list.
   if (
     current?.listedModels &&
     current.apiType === config.apiType &&
     current.baseUrl === config.baseUrl &&
-    sameHeaders(current.headers, config.headers)
+    sameHeaders(current.headers, config.headers) &&
+    current.modelListRevision === config.modelListRevision
   ) {
+    // A probe of Claude Code that failed for the current model list runs again.
+    const modelList = current.modelList?.unprobed
+      ? await withKnownIds(current.modelList, logger, probe)
+      : current.modelList;
     return {
       listedModels: current.listedModels,
       bedrockRegionPrefix: current.bedrockRegionPrefix,
+      modelList,
     };
   }
   if (config.apiType === "anthropic") {
-    return { listedModels: await listGatewayModels(config.baseUrl, config.headers, logger) };
+    const listing = await listAnthropicGateway(config, logger);
+    if (!listing) return {};
+    const modelList = modelListOf(listing, logger);
+    return {
+      listedModels: listing.models.map((model) => model.id),
+      ...(modelList ? { modelList: await withKnownIds(modelList, logger, probe) } : {}),
+    };
   }
   if (config.apiType === "bedrock") {
     const modelIds = await listBedrockModels(config.baseUrl, config.headers, logger);
@@ -465,4 +576,30 @@ async function listProviderModels(
     return { listedModels: region.modelIds, bedrockRegionPrefix: region.regionPrefix };
   }
   return {};
+}
+
+/**
+ * Lists an `anthropic` gateway. The AIR proxy can still render an older model
+ * list than the `modelListRevision` of `config`: its
+ * `X-Air-Model-List-Revision` header is lower. The listing then runs once
+ * more after 500 ms, and its result is used, whatever its revision.
+ */
+async function listAnthropicGateway(
+  config: ProviderConfig,
+  logger: ProviderLogger,
+): Promise<GatewayListing | undefined> {
+  const listing = await listGatewayModels(config.baseUrl, config.headers, logger);
+  const revision = config.modelListRevision;
+  if (
+    revision === undefined ||
+    listing?.modelListRevision === undefined ||
+    listing.modelListRevision >= revision
+  ) {
+    return listing;
+  }
+  logger.log(
+    `[providers/set] Model listing has model list revision ${listing.modelListRevision}, expected ${revision}; listing again in ${MODEL_LIST_RETRY_DELAY_MS} ms`,
+  );
+  await sleep(MODEL_LIST_RETRY_DELAY_MS);
+  return listGatewayModels(config.baseUrl, config.headers, logger);
 }
