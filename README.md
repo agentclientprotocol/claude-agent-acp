@@ -52,6 +52,10 @@ A CLI named with `CLAUDE_CODE_EXECUTABLE` must be Claude Code 2.1.328 or newer:
 the adapter sends a session's MCP servers and settings to Claude Code over
 stdin. With an older one, a session that has either does not start.
 
+On Windows, point `CLAUDE_CODE_EXECUTABLE` at `claude.exe` or at the
+`claude.cmd` that npm generates for a native Claude Code install. If you use a
+custom batch file, set the variable to the path of the executable it launches.
+
 To build one for your machine (needs [Bun](https://bun.sh)) and check it:
 
 ```sh

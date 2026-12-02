@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Fresh module state per test: the bundled CLI directory is process-wide.
@@ -28,9 +28,74 @@ describe("claudeCliPath", () => {
     const { claudeCliPath, useBundledClaudeCli } = await load();
     writeFileSync(join(dir, cliFileName), "");
     useBundledClaudeCli(dir);
-    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/opt/claude");
+    const named = join(dir, process.platform === "win32" ? "custom.exe" : "custom.cmd");
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", named);
 
-    expect(await claudeCliPath()).toBe("/opt/claude");
+    expect(await claudeCliPath()).toBe(named);
+  });
+
+  describe("Windows batch files", () => {
+    // Captured from npm's cmd-shim for @anthropic-ai/claude-code's native bin.
+    const npmShim = readFileSync(
+      new URL("./fixtures/npm-claude.cmd", import.meta.url),
+      "utf8",
+    ).replaceAll("\r\n", "\n");
+    let prefix: string;
+    let native: string;
+
+    beforeEach(() => {
+      vi.stubGlobal("process", { ...process, platform: "win32" });
+      prefix = join(dir, "npm prefix");
+      native = join(prefix, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+      mkdirSync(dirname(native), { recursive: true });
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    function useShim(path: string, contents: string) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, contents.replaceAll("\n", "\r\n"));
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", path);
+    }
+
+    it.each([
+      ["global", ".", "node_modules"],
+      ["project-local", "node_modules/.bin", ".."],
+    ])("resolves the %s npm shim to its own native CLI", async (_layout, binDir, targetPrefix) => {
+      writeFileSync(native, "MZ");
+      useShim(join(prefix, binDir, "claude.cmd"), npmShim.replace("node_modules", targetPrefix));
+      const { claudeCliPath } = await load();
+
+      expect(await claudeCliPath()).toBe(native);
+    });
+
+    it.each([
+      [
+        "a modified npm shim",
+        "claude.cmd",
+        npmShim.replace("SETLOCAL", "SETLOCAL\nSET CUSTOM=1"),
+        "MZ",
+      ],
+      ["a batch wrapper", "claude.BAT", npmShim, "MZ"],
+      ["a missing native CLI", "claude.cmd", npmShim, undefined],
+      [
+        "a skipped postinstall",
+        "claude.cmd",
+        npmShim,
+        'echo "Error: claude native binary not installed." >&2',
+      ],
+    ] as const)("explains how to fix %s", async (_reason, name, contents, bin) => {
+      const shim = join(prefix, name);
+      useShim(shim, contents);
+      if (bin) writeFileSync(native, bin);
+      const { claudeCliPath } = await load();
+
+      await expect(claudeCliPath()).rejects.toMatchObject({
+        code: -32603,
+        message: expect.stringContaining(
+          `(${shim}). Set CLAUDE_CODE_EXECUTABLE to the native claude.exe, or unset CLAUDE_CODE_EXECUTABLE`,
+        ),
+      });
+    });
   });
 
   it("returns the CLI next to the executable", async () => {

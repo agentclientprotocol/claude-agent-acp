@@ -10678,6 +10678,8 @@ export class ClaudeAcpAgent {
       );
     }
 
+    // Resolve the CLI before opening settings watchers that a failed start would leave behind.
+    const pathToClaudeCodeExecutable = await claudeCliPath();
     const input = new Pushable<SDKUserMessage>();
 
     const settingsManager = new SettingsManager(params.cwd, {
@@ -10917,7 +10919,7 @@ export class ClaudeAcpAgent {
             supportedDialogKinds: [REFUSAL_FALLBACK_DIALOG_KIND],
           }
         : {}),
-      pathToClaudeCodeExecutable: await claudeCliPath(),
+      pathToClaudeCodeExecutable,
       extraArgs: {
         ...userProvidedOptions?.extraArgs,
         "replay-user-messages": "",
