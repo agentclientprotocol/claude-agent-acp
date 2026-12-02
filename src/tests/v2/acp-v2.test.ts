@@ -555,6 +555,47 @@ const SESSION_COMMANDS: v2.AvailableCommand[] = [
 ];
 
 describe("ACP v2 sessions", () => {
+  it("reports the explicit startup model in a new session", async () => {
+    vi.stubEnv("ANTHROPIC_MODEL", undefined);
+    sdk.initializationResult = async () => ({
+      models: [
+        { value: "default", displayName: "Default", description: "" },
+        {
+          value: "sonnet",
+          resolvedModel: "claude-sonnet-5-5",
+          displayName: "Sonnet",
+          description: "",
+        },
+        {
+          value: "opus",
+          resolvedModel: "claude-opus-5-5",
+          displayName: "Opus",
+          description: "",
+        },
+      ],
+    });
+    sdk.getSettings = async () =>
+      cliSettingsReport({ user: { model: "opus[1m]" }, model: "claude-sonnet-5-5" });
+    const setModel = vi.fn();
+    sdk.setModel = setModel;
+    const client = v2Client();
+    const response = await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const created = await agent.request(v2.methods.agent.session.new, {
+        cwd,
+        _meta: { claudeCode: { options: { model: "sonnet" } } },
+      });
+      await client.authUpdate(1);
+      return created;
+    });
+
+    expect(sdk.queryOptions[0].model).toBe("sonnet");
+    expect({
+      reported: response.configOptions?.find((option) => option.configId === "model")?.currentValue,
+      switches: setModel.mock.calls,
+    }).toEqual({ reported: "sonnet", switches: [] });
+  });
+
   it("creates a session with v2 MCP servers, config options, and commands", async () => {
     const client = v2Client();
     const response = await client.app.connectWith(connectRouter(), async (agent) => {
