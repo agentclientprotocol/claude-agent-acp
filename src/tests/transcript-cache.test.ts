@@ -42,10 +42,10 @@ describe("TranscriptCache", () => {
     await appendFile(file, "}\n");
     expect((await cache.read(file)).entries).toEqual(await readTranscriptEntries(file));
 
-    const handle = await open(file, "r");
+    const handle = await open(file, "a+");
     try {
       const { size } = await handle.stat();
-      await appendFile(file, line("c"));
+      await handle.appendFile(line("c"));
       // The read ends at the size of the open handle, as `readTranscriptEntriesOf` does.
       expect((await cache.read(file, { handle, size })).entries.map((e) => e.uuid)).toEqual([
         "a",
