@@ -420,8 +420,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       signal,
       isOpen: (sessionId) =>
         this.sessions.has(sessionId) || this.stopped.has(sessionId) || this.starting.has(sessionId),
-      replay: (sessionId, cwd, observeStorage) =>
-        renderSessionRead(sessionId, cwd, this.logger, capabilities, observeStorage),
+      replay: (sessionId, cwd, observeStorage, cache) =>
+        renderSessionRead(sessionId, cwd, this.logger, capabilities, observeStorage, cache),
       send: (frame) =>
         this.ctx.notify(v2.methods.client.session.update, frame as v2.UpdateSessionNotification),
     });
@@ -958,6 +958,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.stopped.clear();
     this.promptKeys.clear();
     await Promise.all(sessions.map((session) => session.close()));
+    this.sessionReads.dispose();
   }
 
   // --- Session setup -----------------------------------------------------------

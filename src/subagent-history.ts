@@ -2,13 +2,16 @@ import {
   getSessionInfo,
   getSubagentMessages,
   type SessionMessage,
+  type SessionStoreEntry,
 } from "@anthropic-ai/claude-agent-sdk";
 import { createReadStream } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline";
+import { isDeepStrictEqual } from "node:util";
 import { isNativeSubagentControlTool, type HistoricalSubagent } from "./native-subagents.js";
 import { findTranscript, readTranscriptEntries } from "./resumed-session.js";
+import type { TranscriptCache } from "./transcript-cache.js";
 
 /** What the metadata file of a subagent says about it. */
 export interface SubagentRecord {
@@ -329,21 +332,27 @@ function withPath(error: unknown, file: string): Error & { path: string } {
   return Object.assign(new Error(`Failed to read ${file}`, { cause: error }), { path: file });
 }
 
-/** Read a child from the resolved project without silently omitting read failures. */
+/**
+ * Read a child from the resolved project without silently omitting read failures.
+ *
+ * With `cache`, the records come from the kept parse of the transcript, and
+ * the messages of an unchanged transcript come from the last read (see
+ * {@link TranscriptCache}). The result is the same as without it.
+ */
 export async function readSubagentMessagesOrFail(
   sessionId: string,
   agentId: string,
   history: SubagentHistory,
   launchId: string,
+  cache?: TranscriptCache,
 ): Promise<SessionMessage[]> {
   if (!history.directory) throw new Error("Subagent directory was not resolved");
   const file = path.join(history.directory, `agent-${agentId}.jsonl`);
-  try {
-    const entries = await readTranscriptEntries(file);
+  // The SDK reads these fields from agent-*.meta.json only with its filesystem store.
+  const parent = history.agents.get(launchId)?.parentAgentId ?? null;
+  const messagesOf = async (entries: SessionStoreEntry[]) => {
     const sessionStore = { append: async () => {}, load: async () => entries };
     const messages = await getSubagentMessages(sessionId, agentId, { sessionStore });
-    // The SDK reads these fields from agent-*.meta.json only with its filesystem store.
-    const parent = history.agents.get(launchId)?.parentAgentId ?? null;
     return stripForkPrefix(
       messages.map((message) => ({
         ...message,
@@ -351,10 +360,41 @@ export async function readSubagentMessagesOrFail(
         parent_agent_id: parent,
       })),
     );
+  };
+  try {
+    if (!cache) return await messagesOf(await readTranscriptEntries(file));
+    const { entries, version } = await cache.read(file);
+    return await cache.memo(
+      file,
+      version,
+      JSON.stringify([sessionId, launchId, parent]),
+      async () => shareRecords(await messagesOf(entries), entries),
+    );
   } catch (error) {
     if (isMissing(error)) return [];
     throw withPath(error, file);
   }
+}
+
+/**
+ * `messages` with the `message` of the record of `entries` that each one
+ * equals. The SDK copies the `message` of each subagent record, so a kept
+ * list of messages would hold the transcript a second time.
+ */
+function shareRecords(messages: SessionMessage[], entries: SessionStoreEntry[]): SessionMessage[] {
+  const records = new Map<unknown, SessionStoreEntry>();
+  for (const entry of entries) records.set(entry.uuid, entry);
+  for (const message of messages) {
+    const record = records.get(message.uuid);
+    if (
+      record &&
+      record.message !== message.message &&
+      isDeepStrictEqual(record.message, message.message)
+    ) {
+      message.message = record.message;
+    }
+  }
+  return messages;
 }
 
 /** How Claude Code opens the directive message of a `subagent_type: "fork"` child. */

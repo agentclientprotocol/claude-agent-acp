@@ -75,6 +75,7 @@ import {
   type ReplayChild as SharedReplayChild,
 } from "../subagent-replay.js";
 import { taskNotificationsOf } from "../task-notifications.js";
+import type { TranscriptCache } from "../transcript-cache.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
 import { REPLAY_COMPLETE } from "./setup.js";
 import { SessionOutput, type ReplayHooks } from "./stream.js";
@@ -150,7 +151,8 @@ export class SubagentReplay {
     {
       live = NO_LIVE_CHILDREN,
       transcript: transcriptPath,
-    }: { live?: LiveChildren; transcript?: string } = {},
+      cache,
+    }: { live?: LiveChildren; transcript?: string; cache?: TranscriptCache } = {},
   ): Promise<SubagentReplay | undefined> {
     if (!messages.some((message) => launchIdsOf(message).length > 0)) return undefined;
     const history = await subagentHistory(
@@ -166,7 +168,7 @@ export class SubagentReplay {
       const transcript = (
         await (transcriptPath === undefined
           ? readSubagentMessages(host.sessionId, record.agentId, history, host.logger)
-          : readSubagentMessagesOrFail(host.sessionId, record.agentId, history, launchId))
+          : readSubagentMessagesOrFail(host.sessionId, record.agentId, history, launchId, cache))
       ).map((message) => ({ ...message, parent_tool_use_id: null }));
       transcripts.set(record.agentId, transcript);
       queue.push(...transcript.flatMap(launchIdsOf));

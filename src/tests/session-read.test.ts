@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -7,6 +7,8 @@ import { writeCustomTitleSidecar } from "../session-index/service.js";
 import * as transcriptScan from "../session-index/transcript-scan.js";
 import { readSessionTranscript, SessionReads, type SessionReadFrame } from "../session-read.js";
 import { writeRewindPoint } from "../session-rewind.js";
+import { readSubagentMessagesOrFail, subagentHistory } from "../subagent-history.js";
+import { TranscriptCache } from "../transcript-cache.js";
 import { transcriptAssistant, transcriptUser, writeTranscript } from "./helpers.js";
 
 describe("session read cursors", () => {
@@ -142,4 +144,123 @@ describe("session read cursors", () => {
       }
     },
   );
+});
+
+describe("transcript cache of session reads", () => {
+  it.each(["open", "close"] as const)(
+    "drops the parsed transcripts of a session on %s, and all of them on dispose",
+    async (kind) => {
+      const forget = vi.spyOn(TranscriptCache.prototype, "forgetSession");
+      const clear = vi.spyOn(TranscriptCache.prototype, "clear");
+      try {
+        const reads = new SessionReads();
+        expect(await reads.transition("session-1", kind, async () => "done")).toBe("done");
+        expect(forget).toHaveBeenCalledWith("session-1");
+        reads.dispose();
+        expect(clear).toHaveBeenCalledTimes(1);
+      } finally {
+        forget.mockRestore();
+        clear.mockRestore();
+      }
+    },
+  );
+
+  it("reads what a read without the cache reads after each change of the files", async () => {
+    const sessionId = randomUUID();
+    const dir = await mkdtemp(path.join(tmpdir(), "claude-acp-read-cache-"));
+    const project = path.join(dir, "projects", "-project");
+    const children = path.join(project, sessionId, "subagents");
+    const child = path.join(children, "agent-child.jsonl");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+    try {
+      const root: Record<string, unknown>[] = [
+        { cwd: dir, ...transcriptUser("u1", "Explore it") },
+        {
+          cwd: dir,
+          type: "assistant",
+          uuid: "launch",
+          message: {
+            id: "msg_launch",
+            role: "assistant",
+            model: "claude-opus-5",
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_agent",
+                name: "Agent",
+                input: { prompt: "Look around", description: "Explore" },
+              },
+            ],
+          },
+        },
+      ];
+      const childLine = (uuid: string, parentUuid: string | null, text: string) =>
+        JSON.stringify({
+          ...(parentUuid === null ? transcriptUser(uuid, text) : transcriptAssistant(uuid, text)),
+          parentUuid,
+          sessionId,
+          cwd: dir,
+          isSidechain: true,
+          agentId: "child",
+          timestamp: "2026-10-11T00:00:00.000Z",
+        }) + "\n";
+      await mkdir(children, { recursive: true });
+      await writeFile(
+        path.join(children, "agent-child.meta.json"),
+        JSON.stringify({ agentType: "Explore", toolUseId: "toolu_agent" }),
+      );
+      await writeTranscript(project, sessionId, root);
+      await writeFile(child, childLine("c1", null, "Look around"));
+      const transcript = path.join(project, `${sessionId}.jsonl`);
+
+      const cache = new TranscriptCache({ files: 8, bytes: 1024 * 1024 });
+      const compare = async () => {
+        expect(await readSessionTranscript(sessionId, undefined, true, cache)).toEqual(
+          await readSessionTranscript(sessionId, undefined, true),
+        );
+        const history = await subagentHistory(sessionId, { strict: true, transcript });
+        const cached = await readSubagentMessagesOrFail(
+          sessionId,
+          "child",
+          history,
+          "toolu_agent",
+          cache,
+        );
+        expect(cached).toEqual(
+          await readSubagentMessagesOrFail(sessionId, "child", history, "toolu_agent"),
+        );
+        expect(cached.length).toBeGreaterThan(0);
+      };
+      const changes: (() => Promise<unknown>)[] = [
+        async () => {},
+        // Appends to the root and to the subagent.
+        () => writeTranscript(project, sessionId, [...root, transcriptUser("u2", "Go on")]),
+        () => appendFile(child, childLine("c2", "c1", "Found one")),
+        // A line that the writer has not ended yet, then its end.
+        () => appendFile(child, childLine("c3", "c2", "Found two").slice(0, 40)),
+        () => appendFile(child, childLine("c3", "c2", "Found two").slice(40)),
+        // A new file with other records, as after a rewrite of the transcript.
+        () => writeTranscript(project, sessionId, [...root, transcriptUser("u3", "Other")]),
+        async () => {
+          await writeFile(
+            `${child}.new`,
+            childLine("c1", null, "Look around") + childLine("d2", "c1", "Again"),
+          );
+          await rename(`${child}.new`, child);
+        },
+        // A shorter file.
+        () => writeTranscript(project, sessionId, root),
+        () => writeRewindPoint(sessionId, { resumeSessionAt: "u1", droppedPromptUuid: "u2" }),
+      ];
+      for (const change of changes) {
+        await change();
+        await compare();
+        // A second read of the same files.
+        await compare();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
