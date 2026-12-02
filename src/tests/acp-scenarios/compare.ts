@@ -316,6 +316,7 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
   const current = withoutSandboxNetworkSettlements(
     traffic
       .map(withoutSessionReadCapability)
+      .map((record) => withoutAgentCapability(record, "_meta", "_claude/context_usage"))
       .map((record) =>
         withoutAgentCapability(
           withoutAgentCapability(

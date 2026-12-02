@@ -32,6 +32,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import packageJson from "../../package.json" with { type: "json" };
 import { sessionAdapterOptions } from "../adapter-command.js";
+import { CONTEXT_USAGE_METHOD } from "../context-window.js";
 import { messageIdForGrouping } from "../sdk-to-acp.js";
 import type { Logger } from "../logger.js";
 import { customAgents } from "../session-config-options.js";
@@ -72,6 +73,7 @@ import { sanitizeTitle } from "../session-titles.js";
 import { renameSession } from "../session-index/rename.js";
 import {
   parseRenameSessionRequest,
+  parseSessionIdRequest,
   transcriptWriter,
   type SessionIndexService,
 } from "../session-index/service.js";
@@ -142,6 +144,9 @@ export function v2AgentApp(
       .onRequest(v2.methods.agent.providers.set, ({ params }) => agent.auth.setProvider(params))
       .onRequest(v2.methods.agent.providers.disable, ({ params }) =>
         agent.auth.disableProvider(params),
+      )
+      .onRequest(CONTEXT_USAGE_METHOD, { parse: parseSessionIdRequest }, ({ params }) =>
+        agent.session(params.sessionId, "read context usage of").contextUsage(),
       )
       .onRequest(v2.methods.agent.session.new, ({ params }) => agent.newSession(params))
       .onRequest(v2.methods.agent.session.resume, ({ params }) => agent.resumeSession(params))
@@ -401,7 +406,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         // `providers/list`, `set`, and `disable`, served for every client.
         providers: {},
         auth,
-        _meta,
+        _meta: { ..._meta, [CONTEXT_USAGE_METHOD]: {} },
       },
       authMethods,
     };
