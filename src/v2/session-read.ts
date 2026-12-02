@@ -1,6 +1,7 @@
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { Logger } from "../logger.js";
 import { readSessionTranscript, type SessionReadFrame } from "../session-read.js";
+import type { TranscriptCache } from "../transcript-cache.js";
 import { replayEndUpdate } from "./setup.js";
 import { SessionOutput } from "./stream.js";
 import { replaySessionHistory, SubagentReplay } from "./subagent-replay.js";
@@ -13,11 +14,13 @@ export async function renderSessionRead(
   logger: Logger,
   capabilities: v2.ClientCapabilities | null | undefined,
   observeStorage: boolean,
+  cache?: TranscriptCache,
 ) {
   const { messages, cwd, transcript, title, storage } = await readSessionTranscript(
     sessionId,
     dir,
     observeStorage,
+    cache,
   );
   const frames: SessionReadFrame[] = [];
   const translator = new V2UpdateTranslator();
@@ -35,7 +38,7 @@ export async function renderSessionRead(
   const subagents = await SubagentReplay.load(
     { sessionId, cwd, logger, translator, send },
     messages,
-    { transcript },
+    { transcript, cache },
   );
   let historyEnd = 0;
   replaySessionHistory(send, output, messages, subagents, {

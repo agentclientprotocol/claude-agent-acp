@@ -15,6 +15,7 @@ import {
   forkSession,
   getSessionInfo,
   getSessionMessages,
+  getSubagentMessages,
   type McpHttpServerConfig,
   type Options,
   type SDKUserMessage,
@@ -191,6 +192,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
       },
     ]),
     getSessionMessages: vi.fn(async () => []),
+    getSubagentMessages: vi.fn(actual.getSubagentMessages),
     getSessionInfo: vi.fn(async () => undefined),
     forkSession: vi.fn(async () => ({ sessionId: "99999999-8888-4777-8666-555555555555" })),
     deleteSession: vi.fn(async () => {}),
@@ -1258,6 +1260,88 @@ describe("ACP v2 sessions", () => {
           { sessionId, update: { sessionUpdate: "session_info_update", title: "Stored history" } },
         ]);
         expect(sdk.queryOptions).toEqual([]);
+      });
+    });
+
+    it("reads again only the transcripts that changed since the last read", async () => {
+      const sessionId = randomUUID();
+      const childId = "abc123";
+      const prompt = randomUUID();
+      const launch = randomUUID();
+      const childPrompt = randomUUID();
+      const root = [
+        transcriptRecord(sessionId, prompt, null, { role: "user", content: "Explore it" }),
+        transcriptRecord(sessionId, launch, prompt, {
+          id: "msg_launch",
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_agent",
+              name: "Agent",
+              input: { prompt: "Look around", description: "Explore" },
+            },
+          ],
+        }),
+      ];
+      const child = [
+        transcriptRecord(sessionId, childPrompt, null, { role: "user", content: "Look around" }),
+      ];
+      const meta = { agentType: "Explore", toolUseId: "toolu_agent" };
+      await writeSubagentHistory(sessionId, root, childId, meta, child);
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const poll = async (cursorId: string) => {
+          vi.mocked(getSessionMessages).mockClear();
+          vi.mocked(getSubagentMessages).mockClear();
+          client.sessionUpdates.length = 0;
+          return (await read(agent, sessionId, { type: "cursor", cursorId })).cursorId!;
+        };
+        let cursorId = (await read(agent, sessionId, { type: "start" })).cursorId!;
+
+        expect(await poll(cursorId)).toBe(cursorId);
+        expect(getSessionMessages).not.toHaveBeenCalled();
+        expect(getSubagentMessages).not.toHaveBeenCalled();
+
+        root.push(
+          transcriptRecord(sessionId, randomUUID(), launch, { role: "user", content: "Go on" }),
+        );
+        await writeSubagentHistory(sessionId, root, childId, meta, child);
+        cursorId = await poll(cursorId);
+        expect(getSessionMessages).toHaveBeenCalledTimes(1);
+        expect(getSubagentMessages).not.toHaveBeenCalled();
+
+        child.push(
+          transcriptRecord(sessionId, randomUUID(), childPrompt, {
+            id: "msg_child",
+            role: "assistant",
+            content: text("Found it"),
+          }),
+        );
+        await writeSubagentHistory(sessionId, root, childId, meta, child);
+        await poll(cursorId);
+        expect(client.sessionUpdates).toContainEqual({
+          sessionId: childId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "msg_child",
+            content: text("Found it")[0],
+          },
+        });
+        expect(getSessionMessages).not.toHaveBeenCalled();
+        expect(getSubagentMessages).toHaveBeenCalledTimes(1);
+
+        // A read from the start equals the read of a new connection.
+        client.sessionUpdates.length = 0;
+        const warm = await read(agent, sessionId, { type: "start" });
+        const warmUpdates = [...client.sessionUpdates];
+        const cold = v2Client();
+        await cold.app.connectWith(connectRouter(), async (coldAgent) => {
+          await initializeV2(coldAgent);
+          expect(await read(coldAgent, sessionId, { type: "start" })).toEqual(warm);
+          expect(cold.sessionUpdates).toEqual(warmUpdates);
+        });
       });
     });
 

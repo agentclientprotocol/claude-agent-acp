@@ -8599,7 +8599,7 @@ export class ClaudeAcpAgent {
         : subagentHistory(sessionId);
     const readChildMessages = (agentId: string, history: SubagentHistory, launchId: string) =>
       detached
-        ? readSubagentMessagesOrFail(sessionId, agentId, history, launchId)
+        ? readSubagentMessagesOrFail(sessionId, agentId, history, launchId, detached.cache)
         : readSubagentMessages(sessionId, agentId, history, this.logger);
 
     // Registers the Agent and Task launches of `list`, and the terminal state

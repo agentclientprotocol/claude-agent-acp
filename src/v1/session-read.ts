@@ -3,6 +3,7 @@ import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { AcpClient } from "../acp-client.js";
 import type { AcpSessionNotification } from "../acp-subagents.js";
 import { readSessionTranscript, SessionReads, type SessionReadFrame } from "../session-read.js";
+import type { TranscriptCache } from "../transcript-cache.js";
 import { ChangedMetaFilter } from "./tool-calls/changed-meta-filter.js";
 
 /** A render whose updates are held until the read cursor is validated. */
@@ -12,6 +13,8 @@ export type DetachedReplay = {
   publish: AcpClient["sessionUpdate"];
   endHistory: () => void;
   signal: AbortSignal;
+  /** The parsed transcripts of the connection's reads (see `SessionReads`). */
+  cache?: TranscriptCache;
 };
 
 export class V1SessionReads {
@@ -22,6 +25,7 @@ export class V1SessionReads {
 
   dispose(): void {
     this.closed.abort();
+    this.reads.dispose();
   }
 
   readonly transition = this.reads.transition.bind(this.reads);
@@ -48,14 +52,15 @@ export class V1SessionReads {
       isOpen: options.isOpen,
       assertRoot: options.assertRoot,
       signal,
-      replay: async (sessionId, cwd, observeStorage) => {
-        const transcript = await readSessionTranscript(sessionId, cwd, observeStorage);
+      replay: async (sessionId, cwd, observeStorage, cache) => {
+        const transcript = await readSessionTranscript(sessionId, cwd, observeStorage, cache);
         signal.throwIfAborted();
         const frames: SessionReadFrame[] = [];
         let historyEnd: number | undefined;
         const filter = options.airClient ? new ChangedMetaFilter() : undefined;
         await options.render(sessionId, transcript.cwd, {
           ...transcript,
+          cache,
           signal,
           endHistory: () => {
             historyEnd = frames.length;

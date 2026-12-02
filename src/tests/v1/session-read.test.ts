@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { client, methods, type InitializeResponse } from "@agentclientprotocol/sdk/unstable";
-import { getSessionMessages, query } from "@anthropic-ai/claude-agent-sdk";
+import { getSessionMessages, getSubagentMessages, query } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AIR_ASYNC_TASKS_CAPABILITY,
@@ -15,6 +15,7 @@ import type { AcpClient } from "../../acp-client.js";
 import { AuthStatusReporter } from "../../auth-status-reporter.js";
 import { writeCustomTitleSidecar } from "../../session-index/service.js";
 import { writeRewindPoint } from "../../session-rewind.js";
+import { TranscriptCache } from "../../transcript-cache.js";
 import { ClaudeAcpAgent, v1AgentApp } from "../../v1/acp-agent.js";
 import {
   initializeClient,
@@ -25,7 +26,12 @@ import {
 
 vi.mock("@anthropic-ai/claude-agent-sdk", async (load) => {
   const sdk = await load<typeof import("@anthropic-ai/claude-agent-sdk")>();
-  return { ...sdk, query: vi.fn(), getSessionMessages: vi.fn(sdk.getSessionMessages) };
+  return {
+    ...sdk,
+    query: vi.fn(),
+    getSessionMessages: vi.fn(sdk.getSessionMessages),
+    getSubagentMessages: vi.fn(sdk.getSubagentMessages),
+  };
 });
 
 const logger = { log() {}, error() {} };
@@ -217,15 +223,13 @@ describe("_session/read on v1", () => {
 
   it("finds an append that arrives after the confirmation transcript was read", async () => {
     await store(history);
-    const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
-      "@anthropic-ai/claude-agent-sdk",
-    );
-    vi.mocked(getSessionMessages)
-      .mockImplementationOnce(actual.getSessionMessages)
-      .mockImplementationOnce(async (...args) => {
-        const messages = await actual.getSessionMessages(...args);
+    const read = TranscriptCache.prototype.read;
+    vi.spyOn(TranscriptCache.prototype, "read")
+      .mockImplementationOnce(read)
+      .mockImplementationOnce(async function (this: TranscriptCache, ...args) {
+        const snapshot = await read.apply(this, args);
         await store([...history, transcriptUser("u2", "Second question")]);
-        return messages;
+        return snapshot;
       });
 
     const { agent, updates } = captureUpdates();
@@ -291,12 +295,12 @@ describe("_session/read on v1", () => {
       expect(updates.some(({ update }) => update.sessionUpdate === "tool_call")).toBe(true);
 
       updates.length = 0;
-      vi.mocked(getSessionMessages).mockClear();
+      const transcriptReads = vi.spyOn(TranscriptCache.prototype, "read");
       expect(
         await agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } }),
       ).toEqual({ cursorId });
       expect(updates).toEqual([]);
-      expect(getSessionMessages).toHaveBeenCalledTimes(needsReplay ? 1 : 0);
+      expect(transcriptReads).toHaveBeenCalledTimes(needsReplay ? 1 : 0);
       if (!needsReplay) {
         await expect(
           agent.readSession({
@@ -521,6 +525,120 @@ describe("_session/read on v1", () => {
       }
     },
   );
+
+  it("reuses the parse of each unchanged transcript and reads what a new connection reads", async () => {
+    const children = ["a1111111111111111", "a2222222222222222"];
+    const launch = (index: number) => ({
+      ...transcriptAssistant(`launch${index}`, ""),
+      message: {
+        role: "assistant",
+        model: "claude-opus-5",
+        id: `msg_launch${index}`,
+        content: [
+          {
+            type: "tool_use",
+            id: `toolu_launch${index}`,
+            name: "Agent",
+            input: { prompt: `Check part ${index}`, description: `Part ${index}` },
+          },
+        ],
+      },
+    });
+    const root = [...history, launch(0), launch(1)];
+    await store(root);
+    const directory = path.join(project, sessionId, "subagents");
+    await mkdir(directory, { recursive: true });
+    const childRecords = children.map((childId, index) => [
+      transcriptUser(`c${index}u1`, `Check part ${index}`),
+      transcriptAssistant(`c${index}a1`, `Part ${index} is fine`),
+    ]);
+    const writeChild = async (index: number) => {
+      const childId = children[index]!;
+      await writeFile(
+        path.join(directory, `agent-${childId}.meta.json`),
+        JSON.stringify({ toolUseId: `toolu_launch${index}`, description: `Part ${index}` }),
+      );
+      await writeTranscript(
+        directory,
+        `agent-${childId}`,
+        childRecords[index]!.map((record) => ({
+          sessionId,
+          cwd,
+          agentId: childId,
+          isSidechain: true,
+          ...record,
+        })),
+      );
+    };
+    await writeChild(0);
+    await writeChild(1);
+    const capabilities = {
+      session: { cursors: {} },
+      _meta: {
+        jetbrains: { air: { version: 1, capabilities: [AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY] } },
+      },
+    };
+    const childReads = () =>
+      vi.mocked(getSubagentMessages).mock.calls.map(([, agentId]) => agentId);
+    const poll = async (cursorId: string | undefined) => {
+      vi.mocked(getSessionMessages).mockClear();
+      vi.mocked(getSubagentMessages).mockClear();
+      updates.length = 0;
+      return (await agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } }))
+        .cursorId;
+    };
+    const { agent, updates } = captureUpdates();
+    try {
+      await initializeClient(agent, capabilities);
+      let cursorId = (await agent.readSession({ sessionId, replayFrom: start })).cursorId;
+      expect(childReads().sort()).toEqual(children);
+
+      // The Agent calls rule out the saved checkpoint, so the poll replays the kept messages.
+      expect(await poll(cursorId)).toBe(cursorId);
+      expect(updates).toEqual([]);
+      expect(getSessionMessages).not.toHaveBeenCalled();
+      expect(childReads()).toEqual([]);
+
+      await store([...root, transcriptUser("u2", "Keep going")]);
+      cursorId = await poll(cursorId);
+      expect(updates).toContainEqual(
+        expect.objectContaining({
+          sessionId,
+          update: expect.objectContaining({ content: { type: "text", text: "Keep going" } }),
+        }),
+      );
+      // The check replay of the new cursor reads the same bytes: one SDK read.
+      expect(getSessionMessages).toHaveBeenCalledTimes(1);
+      expect(childReads()).toEqual([]);
+
+      childRecords[1]!.push(transcriptAssistant("c1a2", "Part 1 has one more note"));
+      await writeChild(1);
+      cursorId = await poll(cursorId);
+      expect(updates).toContainEqual(
+        expect.objectContaining({
+          update: expect.objectContaining({
+            content: { type: "text", text: "Part 1 has one more note" },
+          }),
+        }),
+      );
+      expect(getSessionMessages).not.toHaveBeenCalled();
+      expect(childReads()).toEqual([children[1]]);
+
+      updates.length = 0;
+      const warm = await agent.readSession({ sessionId, replayFrom: start });
+      const warmUpdates = [...updates];
+      const cold = captureUpdates();
+      try {
+        await initializeClient(cold.agent, capabilities);
+        expect(await cold.agent.readSession({ sessionId, replayFrom: start })).toEqual(warm);
+        expect(cold.updates).toEqual(warmUpdates);
+      } finally {
+        await cold.agent.dispose();
+      }
+    } finally {
+      await agent.dispose();
+    }
+  });
 
   it.each(["close", "cancel"] as const)("releases a fenced read after %s", async (action) => {
     await store(history);

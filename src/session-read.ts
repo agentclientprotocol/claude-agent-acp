@@ -21,6 +21,7 @@ import {
 } from "./session-index/transcript-scan.js";
 import { sanitizeTitle } from "./session-titles.js";
 import { activeSessionMessages, readRewindPoint } from "./session-rewind.js";
+import { TranscriptCache, type TranscriptSnapshot } from "./transcript-cache.js";
 
 export const SESSION_READ_METHOD = "_session/read";
 export const SESSION_READ_CAPABILITY = { supported: true } as const;
@@ -54,6 +55,7 @@ type ReadOptions = {
     sessionId: string,
     cwd: string | undefined,
     observeStorage: boolean,
+    cache: TranscriptCache,
   ): Promise<{
     frames: SessionReadFrame[];
     cwd: string;
@@ -122,11 +124,18 @@ function currentDirectory(): string | undefined {
   }
 }
 
-/** The SDK follows parent links in these records, including the branch selected by rewind.json. */
+/**
+ * The SDK follows parent links in these records, including the branch selected by rewind.json.
+ *
+ * With `cache`, the records come from the kept parse of the transcript, and
+ * the messages of an unchanged transcript come from the last read (see
+ * {@link TranscriptCache}). The result is the same as without it.
+ */
 export async function readSessionTranscript(
   sessionId: string,
   cwd?: string,
   observeStorage = false,
+  cache?: TranscriptCache,
 ) {
   if (!isSessionId(sessionId)) {
     throw RequestError.invalidParams({ sessionId }, "Read the root Claude session by its UUID.");
@@ -137,12 +146,18 @@ export async function readSessionTranscript(
   let headTail: HeadTail;
   let records: SessionStoreEntry[];
   let version: string | undefined;
+  let snapshot: TranscriptSnapshot | undefined;
   try {
     const stat = await handle.stat({ bigint: true });
     if (observeStorage) version = fileVersion(stat);
     const size = Number(stat.size);
     headTail = await readHeadTailOf(handle, size);
-    records = await readTranscriptEntriesOf(transcript, handle, size);
+    if (cache) {
+      snapshot = await cache.read(transcript, { handle, size });
+      records = snapshot.entries;
+    } else {
+      records = await readTranscriptEntriesOf(transcript, handle, size);
+    }
   } finally {
     await handle.close();
   }
@@ -164,16 +179,22 @@ export async function readSessionTranscript(
     dir: effectiveCwd,
     sessionStore: { append: async () => {}, load: async () => records },
   };
-  const chain = await getSessionMessages(sessionId, options);
   const rewind = await readRewindPoint(sessionId, undefined, { transcript });
-  const retained = activeSessionMessages(chain, rewind);
-  const messages = await readHistoryAcrossCompactions(
-    sessionId,
-    retained,
-    undefined,
-    effectiveCwd,
-    records,
-  );
+  const history = async () => {
+    const chain = await getSessionMessages(sessionId, options);
+    const retained = activeSessionMessages(chain, rewind);
+    return readHistoryAcrossCompactions(sessionId, retained, undefined, effectiveCwd, records);
+  };
+  // The messages depend only on the records, the directory and the rewind point.
+  const messages =
+    cache && snapshot
+      ? await cache.memo(
+          transcript,
+          snapshot.version,
+          json(["root", effectiveCwd, rewind ?? null]),
+          history,
+        )
+      : await history();
   return {
     messages,
     cwd: effectiveCwd,
@@ -327,6 +348,12 @@ function snapshot(
   return { outgoing, anchor, cursorId: anchor ? cursor(false) : undefined };
 }
 
+/** How many transcript files a connection keeps parsed: the root and the subagent transcripts. */
+const KEPT_TRANSCRIPTS = 1024;
+
+/** How many bytes of transcript lines a connection keeps parsed, all files together. */
+const KEPT_TRANSCRIPT_BYTES = 256 * 1024 * 1024;
+
 type Checkpoint = {
   cursorId: string;
   scope: string;
@@ -346,6 +373,21 @@ export class SessionReads {
 
   private readonly checkpoints = new Map<string, Checkpoint>();
 
+  /**
+   * The parsed transcripts of the reads on this connection. A poll parses
+   * only the lines that Claude Code appended since the last read, and reuses
+   * the messages of each transcript that did not change.
+   */
+  private readonly cache = new TranscriptCache({
+    files: KEPT_TRANSCRIPTS,
+    bytes: KEPT_TRANSCRIPT_BYTES,
+  });
+
+  /** Drops the parsed transcripts of the connection. */
+  dispose(): void {
+    this.cache.clear();
+  }
+
   /** Reserve a session before load, resume, close or delete can yield. */
   async transition<T>(
     sessionId: string | undefined,
@@ -359,6 +401,8 @@ export class SessionReads {
       read.invalidated = true;
     }
     this.checkpoints.delete(sessionId);
+    // An open session refuses reads, and a closed one changes its files.
+    this.cache.forgetSession(sessionId);
     this.transitions.set(sessionId, (this.transitions.get(sessionId) ?? 0) + 1);
     try {
       return await run();
@@ -405,7 +449,7 @@ export class SessionReads {
       ]);
     const replay = async () => {
       try {
-        const view = await options.replay(sessionId, cwd, useCursor);
+        const view = await options.replay(sessionId, cwd, useCursor, this.cache);
         if (options.protocol === 1 && view.title)
           view.frames.push({
             sessionId,
