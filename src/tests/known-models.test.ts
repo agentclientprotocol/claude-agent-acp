@@ -103,7 +103,10 @@ function fakeQuery(overrides: Record<string, unknown> = {}) {
   return { query: query as unknown as QueryFunction, calls: query, options, close };
 }
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  forgetKnownModels();
+});
 
 describe("probeKnownModels", () => {
   it("knows a candidate that has a row with a display name that is not its ID", async () => {
@@ -188,7 +191,7 @@ describe("probeKnownModels", () => {
     ]);
   });
 
-  it("runs the probe of the built-in models once for each query function, and probes only the new IDs", async () => {
+  it("runs the probe of the built-in models once, and probes only the new IDs", async () => {
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
     const { query, calls, options } = fakeQuery();
 
@@ -219,24 +222,13 @@ describe("probeKnownModels", () => {
     expect(second.knownCandidates).toEqual([...first.knownCandidates].reverse());
   });
 
-  it.each([
-    [
-      "another env",
-      (query: QueryFunction) => probeKnownModels(["gpt-6"], { query, env: { A: "1" } }),
-    ],
-    [
-      "forgetKnownModels",
-      (query: QueryFunction) => {
-        forgetKnownModels();
-        return probeKnownModels(["gpt-6"], { query });
-      },
-    ],
-  ])("probes the built-in models and the IDs again after %s", async (_, again) => {
+  it("probes the built-in models and the IDs again after forgetKnownModels", async () => {
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
     const { query, options } = fakeQuery();
 
     await probeKnownModels(["gpt-6"], { query });
-    await again(query);
+    forgetKnownModels();
+    await probeKnownModels(["gpt-6"], { query });
 
     expect(options.map(pickerModels).slice(2)).toEqual([
       [],
@@ -270,9 +262,10 @@ describe("probeKnownModels", () => {
 
   it("starts Claude Code without settings files, without a session file and with the user env", async () => {
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
+    vi.stubEnv("USER_VAR", "1");
     const { query, options } = fakeQuery();
 
-    await probeKnownModels(["gpt-6"], { query, env: { USER_VAR: "1" } });
+    await probeKnownModels(["gpt-6"], { query });
 
     for (const probe of options) {
       expect(probe).toMatchObject({

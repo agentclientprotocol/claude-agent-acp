@@ -61,8 +61,6 @@ export type ProviderModelsResponse = KnownModels;
 export type ProbeOptions = {
   /** The SDK `query` by default. */
   query?: QueryFunction;
-  /** Added to the process env. Give no provider env here. */
-  env?: Record<string, string | undefined>;
 };
 
 /** The result of {@link probeKnownModels}. */
@@ -130,8 +128,7 @@ export async function providerModels(
 }
 
 /**
- * The answers of the probes of each `query` function and `env`: the built-in
- * models, and the probe row of each probed ID, or undefined when Claude Code
+ * The answers of the probes: the built-in models, and the probe row of each probed ID, or undefined when Claude Code
  * gave the ID no row. The answers stay until {@link forgetKnownModels}, so a
  * later call probes only the IDs that no earlier call probed. A failed probe
  * does not stay, so the next call tries again.
@@ -141,7 +138,7 @@ type ProbeCache = {
   rows: Map<string, Promise<ModelInfo | undefined>>;
 };
 
-let probeCache = new WeakMap<QueryFunction, Map<string, ProbeCache>>();
+let probeCache: ProbeCache | undefined;
 
 /**
  * Drops the answers of all probes. The built-in rows of Claude Code can
@@ -149,7 +146,7 @@ let probeCache = new WeakMap<QueryFunction, Map<string, ProbeCache>>();
  * `auth/status` calls it (`AuthStatusReporter`).
  */
 export function forgetKnownModels(): void {
-  probeCache = new WeakMap();
+  probeCache = undefined;
 }
 
 /**
@@ -158,8 +155,7 @@ export function forgetKnownModels(): void {
  *
  * The first call runs a probe without candidates: its rows give the built-in
  * models (see {@link builtInModels}). Each call then probes those of the
- * candidates and the built-in IDs that no earlier call with the same `query`
- * probed (see {@link probeCache}), and runs no probe when all are known.
+ * candidates and the built-in IDs that no earlier call probed (see {@link probeCache}), and runs no probe when all are known.
  * Claude Code gives a picker row of a built-in ID no row of its own, so a
  * candidate that is a built-in ID is known with the name of its built-in
  * model.
@@ -183,12 +179,12 @@ export async function probeKnownModels(
   options: ProbeOptions = {},
 ): Promise<KnownModels> {
   const query = options.query ?? sdkQuery;
-  const cache = probeCacheOf(query, options);
+  const cache = probeCacheOf(query);
   const builtIns = await cache.builtIns;
   const builtInIds = builtIns.map((model) => model.id);
   const ids = [...new Set([...candidates, ...builtInIds])];
   const rows = new Map<string, ModelInfo>();
-  for (const [id, row] of await cachedRows(query, options, cache, ids)) {
+  for (const [id, row] of await cachedRows(query, cache, ids)) {
     if (row !== undefined) rows.set(id, row);
   }
   const knownName = (id: string) => {
@@ -235,24 +231,14 @@ function builtInModels(rows: readonly ModelInfo[]): KnownModel[] {
   return [...models].map(([id, name]) => ({ id, name }));
 }
 
-function probeCacheOf(query: QueryFunction, options: ProbeOptions): ProbeCache {
-  let caches = probeCache.get(query);
-  if (caches === undefined) {
-    caches = new Map();
-    probeCache.set(query, caches);
-  }
-  const envKey = JSON.stringify(options.env ?? {});
-  let cache = caches.get(envKey);
-  if (cache === undefined) {
-    const builtIns = probeRows(query, options, undefined).then(builtInModels);
-    const created: ProbeCache = { builtIns, rows: new Map() };
-    const owner = caches;
-    owner.set(envKey, created);
-    builtIns.catch(() => {
-      if (owner.get(envKey) === created) owner.delete(envKey);
-    });
-    cache = created;
-  }
+function probeCacheOf(query: QueryFunction): ProbeCache {
+  if (probeCache !== undefined) return probeCache;
+  const builtIns = probeRows(query, undefined).then(builtInModels);
+  const cache: ProbeCache = { builtIns, rows: new Map() };
+  probeCache = cache;
+  builtIns.catch(() => {
+    if (probeCache === cache) probeCache = undefined;
+  });
   return cache;
 }
 
@@ -263,13 +249,12 @@ function probeCacheOf(query: QueryFunction, options: ProbeOptions): ProbeCache {
  */
 async function cachedRows(
   query: QueryFunction,
-  options: ProbeOptions,
   cache: ProbeCache,
   ids: readonly string[],
 ): Promise<[string, ModelInfo | undefined][]> {
   const missing = ids.filter((id) => !cache.rows.has(id));
   if (missing.length > 0) {
-    const probed = probeRows(query, options, missing);
+    const probed = probeRows(query, missing);
     for (const id of missing) {
       const row = probed.then((rows) => rows.findLast((model) => model.value === id));
       cache.rows.set(id, row);
@@ -295,7 +280,6 @@ function pickerSettings(ids: readonly string[]) {
  */
 async function probeRows(
   query: QueryFunction,
-  options: ProbeOptions,
   ids: readonly string[] | undefined,
 ): Promise<ModelInfo[]> {
   let release!: () => void;
@@ -314,7 +298,7 @@ async function probeRows(
       settingSources: [],
       persistSession: false,
       ...(ids !== undefined ? { settings: pickerSettings(ids) } : {}),
-      env: { ...process.env, ...options.env, ...STARTUP_FAILURE_RESULTS_ENV },
+      env: { ...process.env, ...STARTUP_FAILURE_RESULTS_ENV },
       pathToClaudeCodeExecutable: await claudeCliPath(),
       abortController,
     };
