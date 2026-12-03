@@ -19,3 +19,83 @@ A reader with a cached cursor for a root transcript checks the root file identit
 The title is the custom title from the transcript tail or `custom-title.json`, as in Claude’s session index. Otherwise it is the last `custom-title` record, or else the last `ai-title` record, of the whole captured transcript. The index reads only the first and last 64 KB of the file, so a large tool result would otherwise hide an unchanged title. The quiet check assumes the local filesystem updates file identity or timestamps on rewrites. The cursor describes the rendered transcript. For current session activity, AIR clients can use the [session index](air-extensions.md#session-index). For clients also talking to older adapters, a successful cursor request that returns `{}` means a full replay. Replace the saved view and clear the cursor.
 
 A client switching from a live load to polling closes the session on its own connection and starts a fresh read.
+
+## Read subagents lazily
+
+By default each read renders the root and the whole transcript of every subagent. A client with native subagent sessions can read the root with only the status of each subagent, and read the stream of one subagent when it needs it. The initialize response then has `_meta.sessionRead.subagents: {}`. V1 clients get it with the RFD form (`clientCapabilities.subagents`) or AIR's native subagent sessions. V2 clients always get it.
+
+### Status read
+
+Send `_meta.subagents: "status"` with a root read:
+
+```json
+{ "sessionId": "…", "replayFrom": { "type": "start" }, "_meta": { "subagents": "status" } }
+```
+
+The read renders the root history as a default read does, with the same lifecycle updates of each child on its parent's stream: `subagent_spawned` and `subagent_state_update` for AIR clients on v1, `subagent_update` on the RFD form and on v2. A child's stream gets at most the prompt of its launch, the lifecycle updates of its own children and, on v2, its `replay_complete`. No message or tool call of a child's own history is sent.
+
+The read parses no child transcript. Of each child it reads the metadata file and the last 64 KB of the transcript. The transcript of a child that launched children is searched as bytes for the lines that name those launches, and only those lines are parsed. A v1 connection without native subagent sessions ignores `_meta.subagents` and sends a default read. A status cursor belongs to status reads: a default read refuses it as `invalid_cursor`, and the reverse.
+
+After the replay and its cursor update, and before the v2 title, each status read sends one update with the current status of every announced child. It is outside the cursor: it comes on every poll, also when the cursor stays the same, and replaces the previous one.
+
+```json
+{
+  "sessionId": "<root>",
+  "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+      "claudeCode": {
+        "subagents": [
+          {
+            "sessionId": "a1b2c3d4e5f6a7b8c",
+            "state": { "state": "running" },
+            "background": true,
+            "agentType": "general-purpose",
+            "model": "claude-haiku-5",
+            "updatedAt": "2026-12-01T10:15:02.120Z",
+            "size": 48211
+          },
+          {
+            "sessionId": "c3d4e5f6a7b8c9d0e",
+            "parentSessionId": "a1b2c3d4e5f6a7b8c",
+            "state": { "state": "idle", "stopReason": "end_turn" },
+            "agentType": "Explore",
+            "size": 9120
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
+- `sessionId` is the child session id of the lifecycle updates: the agent id, or `<root>:replay-subagent:<launch id>` for AIR clients on v1. `parentSessionId` is absent for a child of the root.
+- `state` uses the vocabulary of the lifecycle updates. On v1 AIR clients it is a string: `running`, `idle`, `completed`, `failed`, `cancelled` or `disconnected`. Otherwise it is a `subagent_update` state: `{"state":"running"}`, `{"state":"idle"}`, or `{"state":"idle","stopReason":"end_turn" | "cancelled" | "error"}`. The end comes from the last task notification of the child, then from a stop by the user, then from the result of a foreground launch. A background launch's result is no end. A launch whose parent cannot be restored is `disconnected` on v1 AIR clients. Without an end, a child is `idle` when the last user or assistant record of its transcript is an `end_turn` answer, else `running`.
+- `background`, `agentType` and `cwd` come from the metadata file. `model`, `updatedAt` (the `timestamp` of the last record) and `size` (bytes) come from the transcript. A child without a transcript yet has no `size`.
+
+A child that continues after its end, such as one resumed by `SendMessage`, keeps its end in `state`, and its `size` and `updatedAt` grow. Compare `size` with the previous status to see new work. A cached status cursor also covers sessions with Agent and Task calls: it checks the metadata of every child and the file version of each child transcript.
+
+Limits:
+
+- A permission or input request of a child is not in any file, so the status cannot show that a child waits for the user.
+- `running` cannot tell a child whose writer process died from one that still works.
+- A status read sees a nested launch only through its metadata file. A launch without one, such as a launch that the permission classifier denied, is not announced to v1 AIR clients, which get it in a default read. The RFD form and v2 do not count it in the missing-history notice.
+- The status read does not replay a child's `SubagentHandback` report on the parent stream. A foreground child's reply to its parent comes from its launch result.
+
+### Child read
+
+Send the root session and one child session id that the client got:
+
+```json
+{
+  "sessionId": "<root>",
+  "subagentSessionId": "a1b2c3d4e5f6a7b8c",
+  "replayFrom": { "type": "start" }
+}
+```
+
+The response and the updates are those of a root read, restricted to the child's stream: every update has the child's session id, including the `cursor_update` and, on v2, the `replay_complete`. They are the updates of that stream in a default read. A child read sends no title. The child id can be the agent id, the agent id with a `:generation:<n>` suffix of a live child, or AIR's `<root>:replay-subagent:<launch id>`. All ids of one child share its stream and cursor.
+
+The cursor belongs to that child: its scope includes the stream, so a root cursor, or another child's, returns `invalid_cursor`. A rewritten child transcript, such as after a compaction, invalidates it too. The read renders only the transcripts of the child and its ancestors, and of the children it launched. A child that sends or gets a `SendMessage` renders every transcript, because the messages link both streams. A cached child cursor checks the child's transcript, the subagent metadata and the root's rewind file. It skips the render when they are unchanged, unless the child used a tool other than Bash, PowerShell, Read, Write, Edit, Glob, Grep or SubagentHandback.
+
+An unknown child returns `-32002` with `data.reason: "subagent_not_found"`. Read the root again for the current children. A child read on a v1 connection without native subagent sessions, or with `_meta.subagents: "status"`, returns `-32602`.
