@@ -85,10 +85,8 @@ export async function subagentHistory(
           .map(text)
           .find((value) => value && path.isAbsolute(value));
         const cwd = placement
-          ? ((await recordedCwd(
-              path.join(directory, `agent-${match[1]!}.jsonl`),
-              options.strict,
-            )) ?? placement)
+          ? ((await recordedCwd(subagentTranscript(directory, match[1]!), options.strict)) ??
+            placement)
           : undefined;
         agents.set(meta.toolUseId, {
           agentId: match[1]!,
@@ -144,6 +142,11 @@ function subagentsDirectory(transcript: string, sessionId: string): string {
   return path.join(path.dirname(transcript), sessionId, "subagents");
 }
 
+/** The transcript of the child `agentId` in the subagent folder `directory`. */
+export function subagentTranscript(directory: string, agentId: string): string {
+  return path.join(directory, `agent-${agentId}.jsonl`);
+}
+
 /**
  * The agent that the Agent or Task call `launchId` launched, from the subagent
  * history of the session `sessionId`.
@@ -191,7 +194,7 @@ export async function subagentLineage(
       let launches = agentLaunches.get(candidate);
       if (!launches) {
         launches = await readLaunchIdsFromTranscript(
-          path.join(subagentsDirectory(transcript, sessionId), `agent-${candidate}.jsonl`),
+          subagentTranscript(subagentsDirectory(transcript, sessionId), candidate),
           candidate,
           logger,
         );
@@ -351,7 +354,7 @@ async function withSubagentBranches(
   if (messages.length === 0 || !history.directory) return messages;
   let entries: SessionStoreEntry[];
   try {
-    entries = await readTranscriptEntries(path.join(history.directory, `agent-${agentId}.jsonl`));
+    entries = await readTranscriptEntries(subagentTranscript(history.directory, agentId));
   } catch {
     return messages;
   }
@@ -390,7 +393,7 @@ export async function readSubagentMessagesOrFail(
   launchId: string,
 ): Promise<SessionMessage[]> {
   if (!history.directory) throw new Error("Subagent directory was not resolved");
-  const file = path.join(history.directory, `agent-${agentId}.jsonl`);
+  const file = subagentTranscript(history.directory, agentId);
   try {
     const entries = await readTranscriptEntries(file);
     const messages = await readSubagentChain(sessionId, agentId, entries);

@@ -16,11 +16,11 @@
  */
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { open, readFile } from "node:fs/promises";
-import path from "node:path";
 import type { SubagentState } from "./acp-subagents.js";
 import type { WorkState } from "./native-subagents.js";
 import {
   isMissing,
+  subagentTranscript,
   withPath,
   type SubagentHistory,
   type SubagentRecord,
@@ -202,7 +202,7 @@ export class SubagentStatus {
   }
 
   private file(agentId: string): string | undefined {
-    return this.history.directory && path.join(this.history.directory, `agent-${agentId}.jsonl`);
+    return this.history.directory && subagentTranscript(this.history.directory, agentId);
   }
 }
 

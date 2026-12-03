@@ -437,7 +437,9 @@ export class SubagentReplay {
    */
   private announceStatus(child: ReplayChild, parent: SessionOutput, status: SubagentStatus): void {
     this.announce(child);
-    if (typeof child.input.prompt === "string") this.sendPrompt(child, parent, child.input.prompt);
+    if (!child.promptSent && typeof child.input.prompt === "string") {
+      this.sendPrompt(child, parent, child.input.prompt);
+    }
     const launches = status.launches(child.record.agentId, child.launchId);
     for (const nested of this.transcript.scanLaunches(launches, child.sessionId)) {
       if (!nested.announced) this.announceStatus(nested, child.output!, status);

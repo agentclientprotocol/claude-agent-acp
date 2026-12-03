@@ -64,6 +64,9 @@ export class V1SessionReads {
       replay: async (sessionId, cwd, observeStorage, scope) => {
         const transcript = await readSessionTranscript(sessionId, cwd, observeStorage, scope);
         const { child, subagentStatus } = transcript;
+        const form = options.subagentForm;
+        // `SessionReads` refuses a child read without native subagent sessions.
+        if (child && !form) throw new Error("A subagent read needs native subagent sessions");
         signal.throwIfAborted();
         const frames: SessionReadFrame[] = [];
         let historyEnd: number | undefined;
@@ -96,7 +99,7 @@ export class V1SessionReads {
           storage: child
             ? child.storage(transcript.transcript, transcript.rewound)
             : transcript.storage,
-          ...(child ? { stream: child.streamId(options.subagentForm!) } : {}),
+          ...(child && form ? { stream: child.streamId(form) } : {}),
           ...(subagentStatus ? { status: subagentStatus.frame(sessionId) } : {}),
           historyEnd,
           title: transcript.title === undefined ? undefined : options.clientTitle(transcript.title),

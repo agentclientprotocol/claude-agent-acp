@@ -27,6 +27,7 @@ import {
   isMissing,
   subagentHistory,
   subagentLaunchIds,
+  subagentTranscript,
   type SubagentHistory,
 } from "./subagent-history.js";
 import { SubagentStatus } from "./subagent-status.js";
@@ -120,14 +121,12 @@ async function fileVersionAt(name: string): Promise<string | null> {
 
 /** The versions of `names`, read in parallel. */
 async function fileVersions(names: string[]): Promise<[string, string | null][]> {
-  return Promise.all(names.map(async (name) => [name, await fileVersionAt(name)] as const)).then(
-    (versions) => versions.map(([name, version]) => [name, version]),
-  );
+  return Promise.all(names.map(async (name) => [name, await fileVersionAt(name)]));
 }
 
 /** The transcript of the child `agentId`. */
 function childFile(history: SubagentHistory, agentId: string): string | undefined {
-  return history.directory && path.join(history.directory, `agent-${agentId}.jsonl`);
+  return history.directory && subagentTranscript(history.directory, agentId);
 }
 
 /**
@@ -777,7 +776,7 @@ export class SessionReads {
         stream !== undefined,
       );
       let verifiedStorage = storage;
-      const isRootBoundary = (frame: SessionReadFrame) =>
+      const isStreamBoundary = (frame: SessionReadFrame) =>
         frame.sessionId === streamId && frame.update.sessionUpdate === "replay_complete";
       if (cursorId && cursorId !== cursor) {
         // A terminal can append or rewind between the reads of the root and a child.
@@ -799,7 +798,7 @@ export class SessionReads {
         if (json(again.storage ?? null) !== json(storage ?? null)) {
           verifiedStorage = undefined;
         }
-        const end = outgoing.findIndex(isRootBoundary);
+        const end = outgoing.findIndex(isStreamBoundary);
         outgoing.splice(end < 0 ? outgoing.length : end, 0, {
           sessionId: streamId,
           update: {
@@ -823,7 +822,7 @@ export class SessionReads {
           cwd: effectiveCwd,
           processCwd,
           storage: verifiedStorage,
-          boundaries: frames.filter(isRootBoundary),
+          boundaries: frames.filter(isStreamBoundary),
           title,
           ...(current ? { status: current } : {}),
         });
