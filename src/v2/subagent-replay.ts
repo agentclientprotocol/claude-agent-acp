@@ -70,6 +70,7 @@ import {
   missingHistoryNotice,
   ReplayTranscript,
   replayEndState,
+  startsWithPrompt,
   textOf,
   trackResponseModel,
   type ReplayChild as SharedReplayChild,
@@ -424,10 +425,11 @@ export class SubagentReplay {
       if (messages.length === 0) this.withoutHistory++;
       this.announce(child);
       this.transcript.scan(messages, child.sessionId);
+      // A transcript without its prompt at the start gets the launch's prompt first,
+      // so that new records come after it and a cursor of the child's stream continues.
+      if (!startsWithPrompt(messages)) this.sendLaunchPrompt(child, parent);
       child.output!.replay(messages, this.ownerHooks(child.output!, child));
-      if (!child.promptSent && typeof child.input.prompt === "string") {
-        this.sendPrompt(child, parent, child.input.prompt);
-      }
+      this.sendLaunchPrompt(child, parent);
     }
   }
 
@@ -437,9 +439,7 @@ export class SubagentReplay {
    */
   private announceStatus(child: ReplayChild, parent: SessionOutput, status: SubagentStatus): void {
     this.announce(child);
-    if (!child.promptSent && typeof child.input.prompt === "string") {
-      this.sendPrompt(child, parent, child.input.prompt);
-    }
+    this.sendLaunchPrompt(child, parent);
     const launches = status.launches(child.record.agentId, child.launchId);
     for (const nested of this.transcript.scanLaunches(launches, child.sessionId)) {
       if (!nested.announced) this.announceStatus(nested, child.output!, status);
@@ -533,6 +533,13 @@ export class SubagentReplay {
         },
       },
     ]);
+  }
+
+  /** The prompt of `child`'s launch, unless its prompt went out. */
+  private sendLaunchPrompt(child: ReplayChild, parent: SessionOutput): void {
+    if (!child.promptSent && typeof child.input.prompt === "string") {
+      this.sendPrompt(child, parent, child.input.prompt);
+    }
   }
 
   private sendPrompt(child: ReplayChild, parent: SessionOutput, text: string): void {

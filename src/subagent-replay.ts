@@ -394,6 +394,22 @@ export class RfdSubagentReplay {
   }
 
   /**
+   * Starts the replay of `child`'s history. When its transcript does not
+   * start with the prompt (see {@link startsWithPrompt}), the prompt of the
+   * launch goes first, so that new records come after it on the child's
+   * stream and a cursor of that stream can continue.
+   */
+  async childReplaying(child: ReplayChild, messages: readonly SessionMessage[]): Promise<void> {
+    if (
+      !child.promptSent &&
+      typeof child.input.prompt === "string" &&
+      !startsWithPrompt(messages)
+    ) {
+      await this.sendPrompt(child, child.input.prompt);
+    }
+  }
+
+  /**
    * Ends the replay of `child`'s history. `messages` is its transcript: when
    * it is empty, the replay has only the child's association, and the prompt
    * comes from the launch call.
@@ -736,6 +752,21 @@ export function isDirectory(dir: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a child's transcript `messages` starts with a user message with
+ * text, which the replay sends as the prompt. A transcript can start without
+ * it: the SDK can start a child's history after the prompt, such as after a
+ * `system` record that the next record names as its parent.
+ */
+export function startsWithPrompt(messages: readonly SessionMessage[]): boolean {
+  const [first] = messages;
+  return (
+    first?.type === "user" &&
+    !isDelivery(first) &&
+    textOf((first.message as { content?: unknown } | null)?.content).trim() !== ""
+  );
 }
 
 /** A message that a SendMessage call delivered to the child. */

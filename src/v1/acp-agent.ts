@@ -9052,6 +9052,7 @@ export class ClaudeAcpAgent {
           const childMessages = await readChildMessages(launched.sessionId, rfdHistory, toolUseId);
           await rfdReplay.announce(launched);
           rfdReplay.scan(childMessages, launched.sessionId);
+          await rfdReplay.childReplaying(launched, childMessages);
           for (const childMessage of childMessages) await replayMessage(childMessage, launched);
           await rfdReplay.childReplayed(launched, childMessages);
         }
