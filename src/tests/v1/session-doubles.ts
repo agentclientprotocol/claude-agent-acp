@@ -11,6 +11,7 @@ import type { Query } from "@anthropic-ai/claude-agent-sdk";
 import type { AdapterCommand } from "../../adapter-command.js";
 import { AdapterCommands } from "../../v1/adapter-commands.js";
 import { SessionBackgroundWork } from "../../v1/background-work.js";
+import { SessionStateReport } from "../../v1/session-state.js";
 import { clientTakesPromptSuggestions, PromptSuggestions } from "../../prompt-suggestions.js";
 import { SessionTitles } from "../../session-titles.js";
 import { DEFAULT_CONTEXT_WINDOW } from "../../session-usage.js";
@@ -157,6 +158,7 @@ export function mockSessionState(
       meta: agent?.toolCallCapabilities?.air?.client === true,
       update: clientTakesPromptSuggestions(agent?.clientCapabilities?.session),
     }),
+    sessionState: SessionStateReport.forClient(agent?.clientCapabilities),
     ...overrides,
   } as any;
 }

@@ -15517,6 +15517,7 @@ describe("logout", () => {
         "planFile",
         "backgroundSubagents",
         "knownModels",
+        "sessionState",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
@@ -15542,6 +15543,7 @@ describe("logout", () => {
         "planFile",
         "backgroundSubagents",
         "knownModels",
+        "sessionState",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });

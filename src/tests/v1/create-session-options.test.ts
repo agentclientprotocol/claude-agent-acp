@@ -722,6 +722,55 @@ describe("createSession options merging", () => {
     });
   });
 
+  describe("the Stop hook of the session state report", () => {
+    const air = (...capabilities: string[]) =>
+      ({ _meta: { jetbrains: { air: { version: 1, capabilities } } } }) as ClientCapabilities;
+    const report = (sessionId: string) =>
+      (agent as unknown as { sessions: Record<string, any> }).sessions[sessionId].sessionState;
+
+    it("is the hook of the session's report, registered after the caller's Stop hooks", async () => {
+      const ownStopHook = { hooks: [async () => ({ continue: true })] };
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: air("sessionState") });
+      const { sessionId } = await agent.newSession({
+        cwd: process.cwd(),
+        mcpServers: [],
+        _meta: { claudeCode: { options: { hooks: { Stop: [ownStopHook] } } } },
+      });
+
+      expect(capturedOptions!.hooks!.Stop).toEqual([
+        ownStopHook,
+        { hooks: [report(sessionId).stopHook] },
+      ]);
+    });
+
+    // The background tasks and the scheduled wake-ups of a session die with
+    // its Claude Code process.
+    it("feeds a new report when the session gets a new query", async () => {
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: air("sessionState") });
+      const cwd = process.cwd();
+      const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+      const first = report(sessionId);
+
+      await agent.resumeSession({
+        sessionId,
+        cwd,
+        mcpServers: [],
+        _meta: { claudeCode: { options: { maxTurns: 1 } } },
+      });
+
+      expect(report(sessionId)).not.toBe(first);
+      expect(capturedOptions!.hooks!.Stop!.at(-1)!.hooks[0]).toBe(report(sessionId).stopHook);
+    });
+
+    it("is not registered for a client that did not declare sessionState", async () => {
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: air() });
+      const { sessionId } = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+
+      expect(capturedOptions!.hooks?.Stop).toBeUndefined();
+      expect(report(sessionId)).toBeUndefined();
+    });
+  });
+
   it.each([
     { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
     { name: "lets a caller choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },

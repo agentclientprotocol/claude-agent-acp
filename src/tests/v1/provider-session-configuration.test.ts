@@ -10,6 +10,7 @@ import type { AcpClient } from "../../acp-client.js";
 import {
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
   AIR_SESSION_FAILURE_CAPABILITY,
+  AIR_SESSION_STATE_CAPABILITY,
 } from "../../air-extension.js";
 import { initializeClient, makeMockQuery } from "../helpers.js";
 import { successfulResultMessage, userEcho } from "./session-doubles.js";
@@ -716,6 +717,23 @@ describe("provider updates preserve session configuration", { timeout: 10_000 },
     const response = await prompt(sessionId);
 
     expect(response.usage).toMatchObject({ inputTokens: 0 });
+  });
+
+  it("sends no `ended` session state for the query that the restart replaces", async () => {
+    await initializeClient(agent, {
+      _meta: { jetbrains: { air: { version: 1, capabilities: [AIR_SESSION_STATE_CAPABILITY] } } },
+    });
+    const { sessionId } = await newSession();
+    await prompt(sessionId);
+    const oldReader = agent.sessions[sessionId].consumer;
+
+    await refresh();
+    await oldReader;
+
+    expect(queries).toHaveLength(2);
+    expect(updates.filter((update) => update.update._meta?.jetbrains?.air?.sessionState)).toEqual(
+      [],
+    );
   });
 
   it("reports a failed client MCP server once across a provider refresh", async () => {
