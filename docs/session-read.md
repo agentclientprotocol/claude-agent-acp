@@ -79,6 +79,8 @@ Limits:
 
 - A permission or input request of a child is not in any file, so the status cannot show that a child waits for the user.
 - `running` cannot tell a child whose writer process died from one that still works.
+- A status read places a nested child under the parent that its metadata file names in `parentAgentId`. Older Claude Code versions do not write that field, so a status read does not announce a nested child with such metadata, while a default read can show it.
+- A status read finds a nested launch anywhere in its parent's transcript. A default read shows only the launches in the parent's active history, which starts after its last compaction. So a nested launch before that compaction is announced only by a status read, and its child read returns nothing.
 - A status read sees a nested launch only through its metadata file. A launch without one, such as a launch that the permission classifier denied, is not announced to v1 AIR clients, which get it in a default read. The RFD form and v2 do not count it in the missing-history notice.
 - The status read does not replay a child's `SubagentHandback` report on the parent stream. A foreground child's reply to its parent comes from its launch result.
 
