@@ -3297,6 +3297,22 @@ describe("ACP v2 core", () => {
       );
     });
 
+    it("starts the fork of a session that is not live in the transcript's mode", async () => {
+      const forkId = randomUUID();
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      await writeTranscript(path.join(tempDir, "claude", "projects", project), forkId, [
+        transcriptUser("u1", "hi", { permissionMode: "acceptEdits" }),
+      ]);
+      vi.mocked(forkSession).mockResolvedValueOnce({ sessionId: forkId });
+      const fork = await v2Client().connect(async (agent) => {
+        await initialize(agent);
+        return agent.request(v2.methods.agent.session.fork, { sessionId: STORED, cwd });
+      });
+
+      expect(sdk.processes[0].options.permissionMode).toBe("acceptEdits");
+      expect(values(fork.configOptions).mode).toBe("acceptEdits");
+    });
+
     it("starts the fork of a live session in default when the fork cannot run its mode", async () => {
       // The fork's workspace turns Auto off; the source's does not.
       const forkCwd = path.join(tempDir, "no-auto");
