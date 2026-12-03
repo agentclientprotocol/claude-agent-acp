@@ -10,13 +10,14 @@
  * A child whose metadata file names a parent (`parentAgentId`) is announced
  * under that parent. Its launch call, launch result and task notification are
  * in the parent's transcript, which is searched for the lines that name the
- * launch. Only those lines are parsed.
+ * launch. Only those lines are parsed, and a later read searches only the
+ * bytes appended since (see `readLaunches`).
  *
  * The read reports each announced child once more, in one `session_info_update`
  * outside the cursor (see {@link SubagentStatus.frame}).
  */
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import { open, readFile } from "node:fs/promises";
+import { open, type FileHandle } from "node:fs/promises";
 import type { SubagentState } from "./acp-subagents.js";
 import { HANDBACK_TOOL, type WorkState } from "./native-subagents.js";
 import {
@@ -325,42 +326,59 @@ function handbackResults(content: { type?: unknown }[]): Set<string> | undefined
 }
 
 /**
+ * The lines of one transcript that name launches, from earlier status reads.
+ * Only their places are kept, so a later read scans only the appended bytes.
+ */
+type LaunchScan = {
+  /** The device and inode of the file. */
+  identity: string;
+  /** The launches that the scan looks for. */
+  launches: string;
+  /** The bytes scanned: up to the end of the last whole line. */
+  scanned: number;
+  /** The start and the end (the newline) of each line that names a launch, in file order. */
+  lines: [start: number, end: number][];
+};
+
+/** The scans by transcript, the most recent last. */
+const launchScans = new Map<string, LaunchScan>();
+const MAX_LAUNCH_SCANS = 256;
+
+/** The bytes that launch scans read as new, for tests. */
+export const launchScanStats = { bytes: 0 };
+
+/**
  * The launch calls `launchIds`, their results and their task notifications
  * in the transcript `file` (see {@link NestedLaunches}). The file is searched
- * as bytes; only the lines that name a launch are parsed.
+ * as bytes; only the lines that name a launch are parsed. A scan of an
+ * earlier read is continued from where it ended, while the file has the same
+ * identity and did not shrink.
  */
 async function readLaunches(
   file: string,
   launchIds: string[],
   history: SubagentHistory,
 ): Promise<NestedLaunches> {
-  let buffer: Buffer;
+  let handle;
   try {
-    buffer = await readFile(file);
+    handle = await open(file, "r");
   } catch (error) {
+    launchScans.delete(file);
     if (isMissing(error)) return NO_LAUNCHES;
     throw withPath(error, file);
   }
-  const agentIds = new Set(launchIds.map((id) => history.agents.get(id)?.agentId));
-  // By line start, so a line that names two launches is read once, in file order.
-  const lines = new Map<number, string>();
-  const collect = (needle: string) => {
-    for (let at = buffer.indexOf(needle); at >= 0;) {
-      const start = buffer.lastIndexOf(10, at) + 1;
-      const end = buffer.indexOf(10, at);
-      lines.set(start, buffer.toString("utf8", start, end < 0 ? buffer.length : end));
-      if (end < 0) break;
-      at = buffer.indexOf(needle, end);
-    }
-  };
-  for (const id of launchIds) {
-    collect(`"id":"${id}"`);
-    collect(`"tool_use_id":"${id}"`);
+  let found: string[];
+  try {
+    found = await scanLaunches(handle, file, launchIds);
+  } catch (error) {
+    throw withPath(error, file);
+  } finally {
+    await handle.close();
   }
-  collect(`<task-notification>`);
+  const agentIds = new Set(launchIds.map((id) => history.agents.get(id)?.agentId));
   const messages: SessionMessage[] = [];
   const notifications: PersistedTaskNotification[] = [];
-  for (const [, line] of [...lines].sort(([a], [b]) => a - b)) {
+  for (const line of found) {
     const record = parse(line) as {
       type?: unknown;
       uuid?: unknown;
@@ -398,6 +416,70 @@ async function readLaunches(
         launchIds.includes(notification.tool_use_id ?? "") || agentIds.has(notification.task_id),
     ),
   };
+}
+
+/** The lines of the open transcript `file` that name the launches `launchIds`, in file order. */
+async function scanLaunches(
+  handle: FileHandle,
+  file: string,
+  launchIds: string[],
+): Promise<string[]> {
+  const stats = await handle.stat({ bigint: true });
+  const identity = `${stats.dev}:${stats.ino}`;
+  const size = Number(stats.size);
+  const launches = [...launchIds].sort().join(",");
+  let scan = launchScans.get(file);
+  if (!scan || scan.identity !== identity || scan.launches !== launches || scan.scanned > size) {
+    scan = { identity, launches, scanned: 0, lines: [] };
+  }
+  // The lines found before, each still a whole line, else the file was rewritten.
+  const known: string[] = [];
+  for (const [start, end] of scan.lines) {
+    const from = Math.max(start - 1, 0);
+    const buffer = Buffer.alloc(end + 1 - from);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, from);
+    if (
+      bytesRead !== buffer.length ||
+      buffer[bytesRead - 1] !== 10 ||
+      (start > 0 && buffer[0] !== 10)
+    ) {
+      launchScans.delete(file);
+      return scanLaunches(handle, file, launchIds);
+    }
+    known.push(buffer.toString("utf8", start - from, bytesRead - 1));
+  }
+  const read = Buffer.alloc(size - scan.scanned);
+  const { bytesRead } = await handle.read(read, 0, read.length, scan.scanned);
+  launchScanStats.bytes += bytesRead;
+  // Only whole lines: a line still being written is scanned once it ends.
+  const buffer = read.subarray(0, read.subarray(0, bytesRead).lastIndexOf(10) + 1);
+  // By line start, so a line that names two launches is read once.
+  const lines = new Map<number, number>();
+  const collect = (needle: string) => {
+    for (let at = buffer.indexOf(needle); at >= 0;) {
+      const start = buffer.lastIndexOf(10, at) + 1;
+      const end = buffer.indexOf(10, at);
+      lines.set(start, end);
+      at = buffer.indexOf(needle, end);
+    }
+  };
+  for (const id of launchIds) {
+    collect(`"id":"${id}"`);
+    collect(`"tool_use_id":"${id}"`);
+  }
+  collect(`<task-notification>`);
+  const added = [...lines].sort(([a], [b]) => a - b);
+  launchScans.delete(file);
+  launchScans.set(file, {
+    ...scan,
+    scanned: scan.scanned + buffer.length,
+    lines: [
+      ...scan.lines,
+      ...added.map(([start, end]): [number, number] => [scan.scanned + start, scan.scanned + end]),
+    ],
+  });
+  if (launchScans.size > MAX_LAUNCH_SCANS) launchScans.delete(launchScans.keys().next().value!);
+  return [...known, ...added.map(([start, end]) => buffer.toString("utf8", start, end))];
 }
 
 function parse(line: string): unknown {

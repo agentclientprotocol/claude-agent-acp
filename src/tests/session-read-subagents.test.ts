@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
+import { getSessionMessages, getSubagentMessages } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY } from "../air-extension.js";
 import type { AcpClient } from "../acp-client.js";
 import { AuthStatusReporter } from "../auth-status-reporter.js";
 import * as resumedSession from "../resumed-session.js";
 import { SessionReads, type SessionReadFrame } from "../session-read.js";
+import { launchScanStats } from "../subagent-status.js";
 import { ClaudeAcpAgent } from "../v1/acp-agent.js";
 import { renderSessionRead } from "../v2/session-read.js";
 import {
@@ -20,7 +21,12 @@ import {
 
 vi.mock("@anthropic-ai/claude-agent-sdk", async (load) => {
   const sdk = await load<typeof import("@anthropic-ai/claude-agent-sdk")>();
-  return { ...sdk, query: vi.fn(), getSessionMessages: vi.fn(sdk.getSessionMessages) };
+  return {
+    ...sdk,
+    query: vi.fn(),
+    getSessionMessages: vi.fn(sdk.getSessionMessages),
+    getSubagentMessages: vi.fn(sdk.getSubagentMessages),
+  };
 });
 
 const logger = { log() {}, error() {}, warn() {}, info() {}, debug() {} };
@@ -637,11 +643,24 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
 
   it("reports every child once, outside the cursor, without reading a child transcript", async () => {
     const reads = vi.spyOn(resumedSession, "readTranscriptEntries");
+    vi.mocked(getSubagentMessages).mockClear();
     const r = await reader(form);
     try {
       const first = await r.read({ sessionId, replayFrom: start, ...status });
       expectStates(first.frames, initialStates);
       expect(reads.mock.calls.filter(([file]) => file.includes(session.directory))).toEqual([]);
+      expect(getSubagentMessages).not.toHaveBeenCalled();
+
+      // The launches of a nested child are found again in the appended bytes only.
+      const outer = path.join(session.directory, `agent-${session.agentIdOf("outer")}.jsonl`);
+      const before = (await stat(outer)).size;
+      await session.bash(session.agentIdOf("outer"));
+      const appended = (await stat(outer)).size - before;
+      const scanned = launchScanStats.bytes;
+      const again = await r.read({ sessionId, replayFrom: start, ...status });
+      expect(launchScanStats.bytes - scanned).toBe(appended);
+      expect(statesOf(again.frames)).toEqual(statesOf(first.frames));
+      expect(getSubagentMessages).not.toHaveBeenCalled();
       const entries = statusOf(first.frames);
       const byId = (name: string) => entries.find((entry) => entry.sessionId === idOf(name));
       expect(byId("bgrun")).toEqual({
