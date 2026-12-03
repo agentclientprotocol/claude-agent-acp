@@ -155,7 +155,8 @@ export function forgetKnownModels(): void {
  *
  * The first call runs a probe without candidates: its rows give the built-in
  * models (see {@link builtInModels}). Each call then probes those of the
- * candidates and the built-in IDs that no earlier call probed (see {@link probeCache}), and runs no probe when all are known.
+ * candidates and the built-in IDs that no earlier call probed (see
+ * {@link probeCache}), and runs no probe when all are known.
  * Claude Code gives a picker row of a built-in ID no row of its own, so a
  * candidate that is a built-in ID is known with the name of its built-in
  * model.
@@ -182,34 +183,58 @@ export async function probeKnownModels(
   const cache = probeCacheOf(query);
   const builtIns = await cache.builtIns;
   const builtInIds = builtIns.map((model) => model.id);
-  const ids = [...new Set([...candidates, ...builtInIds])];
-  const rows = new Map<string, ModelInfo>();
-  for (const [id, row] of await cachedRows(query, cache, ids)) {
-    if (row !== undefined) rows.set(id, row);
-  }
-  const knownName = (id: string) => {
-    const row = rows.get(id);
+  const uniqueCandidates = [...new Set(candidates)];
+
+  // Read the probe rows of the candidates and of the built-in IDs.
+  const probedIds = [...new Set([...uniqueCandidates, ...builtInIds])];
+  const rowById = await cachedRows(query, cache, probedIds);
+  const catalogName = (id: string) => {
+    const row = rowById.get(id);
     return row !== undefined && row.displayName !== row.value ? row.displayName : undefined;
   };
-  const knownModels = builtIns.map((model) => ({
+
+  // Build the built-in models.
+  const knownModels: KnownModel[] = builtIns.map((model) => ({
     id: model.id,
-    name: knownName(model.id) ?? model.name,
+    name: catalogName(model.id) ?? model.name,
   }));
-  const knownIds = new Set(builtInIds);
-  const knownCandidates = [...new Set(candidates)].flatMap((id) => {
+  const knownModelIds = new Set(builtInIds);
+
+  // Map each candidate to a known model, or make it one.
+  const knownCandidates: KnownCandidate[] = [];
+  for (const id of uniqueCandidates) {
     // Claude Code gives a built-in ID no row of its own.
-    const name = knownName(id) ?? knownModels.find((model) => model.id === id)?.name;
-    if (name === undefined) return [];
-    const knownId =
-      [rows.get(id)?.resolvedModel, id].find(
-        (model): model is string => model !== undefined && knownIds.has(model),
-      ) ?? knownModels.find((model) => model.name === name)?.id;
-    if (knownId !== undefined) return [{ id, name, knownId }];
-    knownModels.push({ id, name });
-    knownIds.add(id);
-    return [{ id, name, knownId: id }];
-  });
+    const name = catalogName(id) ?? knownModels.find((model) => model.id === id)?.name;
+    if (name === undefined) continue;
+    const knownId = knownIdOf(id, name, rowById.get(id), knownModels, knownModelIds);
+    if (knownId === undefined) {
+      knownModels.push({ id, name });
+      knownModelIds.add(id);
+    }
+    knownCandidates.push({ id, name, knownId: knownId ?? id });
+  }
   return { knownModels, knownCandidates };
+}
+
+/**
+ * The `knownId` of the candidate `id` named `name` (steps 1 to 3 of
+ * {@link probeKnownModels}), or undefined when it is a new known model.
+ */
+function knownIdOf(
+  id: string,
+  name: string,
+  row: ModelInfo | undefined,
+  knownModels: readonly KnownModel[],
+  knownModelIds: ReadonlySet<string>,
+): string | undefined {
+  // 1. The model that its row resolves to.
+  if (row?.resolvedModel !== undefined && knownModelIds.has(row.resolvedModel)) {
+    return row.resolvedModel;
+  }
+  // 2. The candidate itself.
+  if (knownModelIds.has(id)) return id;
+  // 3. The first known model of the same name.
+  return knownModels.find((model) => model.name === name)?.id;
 }
 
 /**
@@ -243,15 +268,15 @@ function probeCacheOf(query: QueryFunction): ProbeCache {
 }
 
 /**
- * The probe row of each of `ids`. The IDs without a cached answer go into one
- * new probe. The row of an ID is the last row of the probe whose value is the
- * ID: a candidate row comes after the built-in rows.
+ * The probe row of each of `ids` that has one. The IDs without a cached
+ * answer go into one new probe. The row of an ID is the last row of the
+ * probe whose value is the ID: a candidate row comes after the built-in rows.
  */
 async function cachedRows(
   query: QueryFunction,
   cache: ProbeCache,
   ids: readonly string[],
-): Promise<[string, ModelInfo | undefined][]> {
+): Promise<Map<string, ModelInfo>> {
   const missing = ids.filter((id) => !cache.rows.has(id));
   if (missing.length > 0) {
     const probed = probeRows(query, missing);
@@ -263,9 +288,12 @@ async function cachedRows(
       });
     }
   }
-  return Promise.all(
-    ids.map(async (id) => [id, await cache.rows.get(id)] as [string, ModelInfo | undefined]),
-  );
+  const rowById = new Map<string, ModelInfo>();
+  for (const id of ids) {
+    const row = await cache.rows.get(id);
+    if (row !== undefined) rowById.set(id, row);
+  }
+  return rowById;
 }
 
 /** The picker settings of a probe of `ids`. */
