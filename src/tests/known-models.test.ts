@@ -57,6 +57,7 @@ describe("probeKnownModels", () => {
         "default",
         // Claude Code gives them no row.
         "claude-3-5-haiku",
+        "opus[1m]",
         "sonnet[1m]",
         "anthropic/claude-opus-5.5",
       ],
@@ -79,7 +80,7 @@ describe("probeKnownModels", () => {
         "claude-sonnet-5-5-20260101",
         // The names that a built-in row has: its resolvedModel and its value.
         "claude-opus-5-5",
-        "opus[1m]",
+        "fable",
         "sonnet",
         // The known model of the same catalog name.
         "anthropic/claude-opus-5.5",
@@ -95,7 +96,7 @@ describe("probeKnownModels", () => {
     expect(knownCandidates).toEqual([
       { id: "claude-sonnet-5-5-20260101", knownId: "claude-sonnet-5-5" },
       { id: "claude-opus-5-5", knownId: "claude-opus-5-5" },
-      { id: "opus[1m]", knownId: "claude-opus-5-5" },
+      { id: "fable", knownId: "claude-fable-5-2" },
       { id: "sonnet", knownId: "claude-sonnet-5-5" },
       { id: "anthropic/claude-opus-5.5", knownId: "claude-opus-5-5" },
       { id: "anthropic/claude-opus-4.8", knownId: "anthropic/claude-opus-4.8" },
@@ -104,14 +105,15 @@ describe("probeKnownModels", () => {
     ]);
     expect(knownModels).toEqual([
       { id: "claude-opus-5-5", name: "Opus 5.5" },
+      { id: "claude-fable-5-2", name: "Fable 5.2" },
       { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
-      { id: "claude-haiku-5", name: "Haiku 5" },
+      { id: "claude-haiku-5-5", name: "Haiku 5.5" },
       { id: "anthropic/claude-opus-4.8", name: "Opus 4.8" },
       { id: "anthropic/claude-sonnet-4.6", name: "Sonnet 4.6" },
     ]);
   });
 
-  it("gives each built-in model once, with the name that the session model option gives its first row", async () => {
+  it("gives each built-in model once, with the versioned name of its first row", async () => {
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
     const { query } = fakeQuery();
 
@@ -119,8 +121,9 @@ describe("probeKnownModels", () => {
 
     expect(knownModels).toEqual([
       { id: "claude-opus-5-5", name: "Opus 5.5" },
+      { id: "claude-fable-5-2", name: "Fable 5.2" },
       { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
-      { id: "claude-haiku-5", name: "Haiku 5" },
+      { id: "claude-haiku-5-5", name: "Haiku 5.5" },
     ]);
   });
 
@@ -287,8 +290,9 @@ describe("providerModels", () => {
     expect(await providerModels({ candidateModels: ["gpt-6"] }, logger, { query })).toEqual({
       knownModels: [
         { id: "claude-opus-5-5", name: "Opus 5.5" },
+        { id: "claude-fable-5-2", name: "Fable 5.2" },
         { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
-        { id: "claude-haiku-5", name: "Haiku 5" },
+        { id: "claude-haiku-5-5", name: "Haiku 5.5" },
       ],
       knownCandidates: [],
     });

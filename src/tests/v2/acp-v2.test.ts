@@ -512,8 +512,9 @@ describe("ACP protocol routing", () => {
     expect(answer).toEqual({
       knownModels: [
         { id: "claude-opus-5-5", name: "Opus 5.5" },
+        { id: "claude-fable-5-2", name: "Fable 5.2" },
         { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
-        { id: "claude-haiku-5", name: "Haiku 5" },
+        { id: "claude-haiku-5-5", name: "Haiku 5.5" },
         // No built-in model has the name of Opus 4.8, so the candidate is a known model itself.
         { id: "anthropic/claude-opus-4.8", name: "Opus 4.8" },
       ],

@@ -1083,12 +1083,12 @@ The request needs no session and no sign-in, and changes no provider or session.
 - `knownModels` lists each model once: first the models Claude Code offers by default, under its own IDs,
   then each other model that a candidate names, under the first candidate that names it.
   It is not Claude Code's whole catalog: a model that no candidate names is missing.
-- `name` is Claude Code's name of the model. The name of a model that Claude Code offers by default
-  matches the name of its row in the session `model` option.
+- `name` is Claude Code's name of the model. A model that Claude Code offers by default takes the versioned name
+  that the session `model` option gives its rows, such as "Opus 5.5" for `opus`.
 - `knownCandidates` lists each known candidate once, in the request order. `knownId` is always an `id` of `knownModels`.
 - Two IDs are the same model when Claude Code gives them the same name. `anthropic/claude-opus-5.5`,
   `us.anthropic.claude-opus-5-5-v1:0` and `claude-opus-5-5` are all "Opus 5.5", so all three have the `knownId` `claude-opus-5-5`.
-  An alias such as `opus` or `opus[1m]` has the `knownId` of the model it runs.
+  An alias that Claude Code offers to the account, such as `opus`, has the `knownId` of the model it runs.
 - A candidate is missing from `knownCandidates` when Claude Code does not know it (`gpt-6`, `claude-opus-99`),
   has retired it (`claude-3-5-haiku`), or does not take it as a model name (`default`, `sonnet[1m]`).
 - Claude Code never rewrites an ID. So the `id` of a model that Claude Code does not offer by default depends
@@ -1100,10 +1100,10 @@ The answer is that of Claude Code started with no settings files, under the agen
 The provider set through `providers/set` and the user's settings, including `availableModels`, do not change it:
 under OpenRouter, `knownModels` still lists `claude-opus-5-5`.
 
-The first request starts Claude Code twice. A later one starts it only for candidates that no earlier request sent,
+The first request starts Claude Code at most twice. A later one starts it only for candidates that no earlier request sent,
 and a candidate that names a model Claude Code offers by default, such as `opus`, needs no start.
 Each start waits up to 30 s. A login, a logout, or a change of identity in `auth/status` clears what the adapter
-has learned, so the answer can change after it. A failed request keeps nothing.
+has learned, so the answer can change after it. A failed start of Claude Code keeps nothing, so the next request starts it again.
 
 ### Errors
 

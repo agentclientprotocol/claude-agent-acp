@@ -158,7 +158,7 @@ export function forgetKnownModels(): void {
  * (see {@link builtInModels}). Each call then probes the candidates that no
  * earlier call probed (see {@link probeCache}), and runs no probe when all
  * are known. A candidate takes one of two cases:
- * - A name that a built-in row has (`opus`, `opus[1m]`, `claude-opus-5-5`):
+ * - A name that a built-in row has (`opus`, `claude-opus-5-5`):
  *   its built-in model, with no probe.
  * - Any other ID: Claude Code knows it when its picker row has a name that is
  *   not the ID. A known model of the same name is the same model: Claude Code
@@ -223,8 +223,9 @@ type BuiltIns = { models: KnownModel[]; modelIdOf: Map<string, string> };
 /**
  * The built-in models of the `rows` of a probe without candidates: the
  * `resolvedModel` of each row except `default`, once per ID, in the order of
- * the rows. A model takes the name of its first row, as the session `model`
- * option names that row: "Opus 5.5" for the row `opus`.
+ * the rows. A model takes the versioned name of its first row, the name that
+ * the session `model` option gives a row unless two rows share it: "Opus 5.5"
+ * for the row `opus`.
  */
 function builtInModels(rows: readonly ModelInfo[]): BuiltIns {
   const models: KnownModel[] = [];

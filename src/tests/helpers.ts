@@ -37,14 +37,14 @@ const CATALOG: Record<string, string> = {
 
 /**
  * The models that the fake Claude Code of {@link catalogRows} gives no row: a
- * retired model, and `sonnet[1m]`.
+ * retired model, and the 1M aliases, which an account without 1M rows does
+ * not have.
  */
-const NO_ROW = new Set(["claude-3-5-haiku", "sonnet[1m]"]);
+const NO_ROW = new Set(["claude-3-5-haiku", "opus[1m]", "sonnet[1m]"]);
 
 /**
- * The built-in rows of the real Claude Code: an alias name, and the catalog
- * name at the start of the description. The description of Haiku has
- * another form.
+ * The built-in rows of the real Claude Code for an account without 1M rows:
+ * an alias name, and the catalog name at the start of the description.
  */
 const BUILT_IN_ROWS: ModelInfo[] = [
   {
@@ -60,18 +60,25 @@ const BUILT_IN_ROWS: ModelInfo[] = [
     description: "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok",
   },
   {
-    value: "opus[1m]",
-    resolvedModel: "claude-opus-5-5",
-    displayName: "Opus",
-    description: "Opus 5.5 with 1M context · $4/$20 per Mtok",
+    value: "fable",
+    resolvedModel: "claude-fable-5-2",
+    displayName: "Fable",
+    description:
+      "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok",
   },
   {
     value: "sonnet",
     resolvedModel: "claude-sonnet-5-5",
     displayName: "Sonnet",
-    description: "Sonnet 5.5 · Efficient for routine tasks",
+    description: "Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok",
   },
-  { value: "haiku", resolvedModel: "claude-haiku-5", displayName: "Haiku", description: "Fastest" },
+  {
+    value: "haiku",
+    resolvedModel: "claude-haiku-5-5",
+    displayName: "Haiku",
+    description:
+      "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)",
+  },
 ];
 
 /** The models of the `modelPicker` settings of a start of Claude Code. */
