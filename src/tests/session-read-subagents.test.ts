@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
@@ -811,6 +811,29 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
           .at(-1)!;
         expect(entryOf("handback").state).toEqual(last.update.state);
       }
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("keeps no checkpoint of a child transcript that is not a regular file", async () => {
+    // A symbolic link keeps its own file version while its target grows.
+    const file = path.join(session.directory, `agent-${session.agentIdOf("bgrun")}.jsonl`);
+    const target = path.join(configDir, "bgrun.jsonl");
+    await rename(file, target);
+    await symlink(target, file);
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      const sizeOf = (frames: SessionReadFrame[]) =>
+        statusOf(frames).find((entry) => entry.sessionId === idOf("bgrun"))!.size as number;
+      await session.bash(session.agentIdOf("bgrun"));
+      const next = await r.read({
+        sessionId,
+        replayFrom: { type: "cursor", cursorId: first.response.cursorId },
+        ...status,
+      });
+      expect(sizeOf(next.frames)).toBeGreaterThan(sizeOf(first.frames));
     } finally {
       await r.dispose();
     }

@@ -109,19 +109,27 @@ function fileVersion(stats: BigIntStats): string {
   return [dev, ino, mode, size, mtimeNs, ctimeNs].join(":");
 }
 
-/** The version of the file `name`, `null` when it is missing. */
-async function fileVersionAt(name: string): Promise<string | null> {
+/**
+ * The version of the file `name`, `null` when it is missing. Undefined when
+ * it is not a regular file, such as a symbolic link, whose version does not
+ * change when its target does: as for the root, no checkpoint can rely on it.
+ */
+async function fileVersionAt(name: string): Promise<string | null | undefined> {
   try {
-    return fileVersion(await lstat(name, { bigint: true }));
+    const stats = await lstat(name, { bigint: true });
+    return stats.isFile() ? fileVersion(stats) : undefined;
   } catch (error) {
     if (isMissing(error)) return null;
     throw error;
   }
 }
 
-/** The versions of `names`, read in parallel. */
-async function fileVersions(names: string[]): Promise<[string, string | null][]> {
-  return Promise.all(names.map(async (name) => [name, await fileVersionAt(name)]));
+/** The versions of `names`, read in parallel; undefined when one is not a regular file. */
+async function fileVersions(names: string[]): Promise<[string, string | null][] | undefined> {
+  const versions = await Promise.all(names.map(async (name) => [name, await fileVersionAt(name)]));
+  return versions.every(([, version]) => version !== undefined)
+    ? (versions as [string, string | null][])
+    : undefined;
 }
 
 /** The transcript of the child `agentId`. */
@@ -150,7 +158,8 @@ async function storageUnchanged(sessionId: string, storage: SessionReadStorage):
         if (!root.isFile() || fileVersion(root) !== storage.version) return false;
       }
       for (const [file, version] of storage.files ?? []) {
-        if ((await fileVersionAt(file)) !== version) return false;
+        const current = await fileVersionAt(file);
+        if (current === undefined || current !== version) return false;
       }
       return true;
     };
@@ -418,8 +427,9 @@ export async function readSessionTranscript(
       ? await SubagentStatus.read(history ?? { agents: new Map() })
       : undefined,
     title: title && sanitizeTitle(title),
+    // A status read depends on the children's files: without their versions it keeps no checkpoint.
     storage:
-      !child && quiet
+      !child && quiet && (!history || files)
         ? {
             transcript,
             version,
