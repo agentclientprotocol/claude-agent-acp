@@ -15648,6 +15648,7 @@ describe("logout", () => {
         "historyTail",
         "lazySubagentHistory",
         "sessionWriterGuard",
+        "knownModels",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
@@ -15675,6 +15676,7 @@ describe("logout", () => {
         "historyTail",
         "lazySubagentHistory",
         "sessionWriterGuard",
+        "knownModels",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
