@@ -18,6 +18,7 @@ import { writeRewindPoint } from "../../session-rewind.js";
 import { ClaudeAcpAgent, v1AgentApp } from "../../v1/acp-agent.js";
 import {
   initializeClient,
+  parallelToolCallRecords,
   transcriptAssistant,
   transcriptUser,
   writeTranscript,
@@ -516,6 +517,75 @@ describe("_session/read on v1", () => {
           { sessionId, update: { sessionUpdate: "cursor_update", capabilities: { fork: {} } } },
           { sessionId, update: { sessionUpdate: "cursor_update", capabilities: { read: {} } } },
         ]);
+      } finally {
+        await agent.dispose();
+      }
+    },
+  );
+
+  it.each(["results", "third call", "streamed call"] as const)(
+    "keeps a cursor valid while the results of parallel tool calls of a child arrive: %s",
+    async (variant) => {
+      const childId = "a1122334455667788";
+      const launchId = "toolu_review";
+      const launched = {
+        ...transcriptAssistant("launch", ""),
+        message: {
+          role: "assistant",
+          model: "claude-opus-5",
+          id: "msg_launch",
+          content: [
+            {
+              type: "tool_use",
+              id: launchId,
+              name: "Agent",
+              input: { prompt: "Read the files", description: "Read files" },
+            },
+          ],
+        },
+      };
+      await store([...history, launched]);
+      const directory = path.join(project, sessionId, "subagents");
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        path.join(directory, `agent-${childId}.meta.json`),
+        JSON.stringify({ toolUseId: launchId, description: "Read files" }),
+      );
+      const records = parallelToolCallRecords(variant).map((record) => ({
+        sessionId,
+        cwd,
+        agentId: childId,
+        isSidechain: true,
+        ...record,
+      }));
+      const writeChild = (count: number) =>
+        writeTranscript(directory, `agent-${childId}`, records.slice(0, count));
+      // The prompt and the two tool_use records: the cursor comes after `p134`.
+      await writeChild(3);
+      const { agent, updates } = captureUpdates();
+      try {
+        await initializeClient(agent, {
+          session: { cursors: {} },
+          _meta: {
+            jetbrains: {
+              air: { version: 1, capabilities: [AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY] },
+            },
+          },
+        });
+        let { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+        for (let count = 4; count <= records.length; count++) {
+          await writeChild(count);
+          ({ cursorId } = await agent.readSession({
+            sessionId,
+            replayFrom: { type: "cursor", cursorId },
+          }));
+        }
+        const completed = updates.flatMap(({ update }) =>
+          update.sessionUpdate === "tool_call_update" && update.status === "completed"
+            ? [update.toolCallId]
+            : [],
+        );
+        expect(completed).toEqual(expect.arrayContaining(["toolu_1", "toolu_2"]));
       } finally {
         await agent.dispose();
       }

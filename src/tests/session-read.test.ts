@@ -7,7 +7,12 @@ import { writeCustomTitleSidecar } from "../session-index/service.js";
 import * as transcriptScan from "../session-index/transcript-scan.js";
 import { readSessionTranscript, SessionReads, type SessionReadFrame } from "../session-read.js";
 import { writeRewindPoint } from "../session-rewind.js";
-import { transcriptAssistant, transcriptUser, writeTranscript } from "./helpers.js";
+import {
+  parallelToolCallRecords,
+  transcriptAssistant,
+  transcriptUser,
+  writeTranscript,
+} from "./helpers.js";
 
 describe("session read cursors", () => {
   const message = (messageId: string): SessionReadFrame => ({
@@ -137,6 +142,64 @@ describe("session read cursors", () => {
         });
       } finally {
         race.mockRestore();
+        vi.unstubAllEnvs();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "leaves out a prompt that the user left for another prompt (rewind point: %s)",
+    async (rewind) => {
+      const sessionId = randomUUID();
+      const dir = await mkdtemp(path.join(tmpdir(), "claude-acp-read-left-prompt-"));
+      const project = path.join(dir, "projects", "-project");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+      try {
+        await writeTranscript(project, sessionId, [
+          { cwd: dir, ...transcriptUser("u1", "One") },
+          { cwd: dir, ...transcriptAssistant("a1", "Answer one") },
+          { cwd: dir, ...transcriptUser("uA", "A prompt with a typo") },
+          { cwd: dir, ...transcriptUser("uB", "The same prompt"), parentUuid: "a1" },
+          { cwd: dir, ...transcriptAssistant("a2", "Answer two") },
+        ]);
+        if (rewind) {
+          await writeRewindPoint(sessionId, { resumeSessionAt: "a1", droppedPromptUuid: "uA" });
+        }
+        const { messages } = await readSessionTranscript(sessionId);
+        expect(messages.map((message) => message.uuid)).toEqual(["u1", "a1", "uB", "a2"]);
+      } finally {
+        vi.unstubAllEnvs();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["results", "third call", "streamed call", "skill text"] as const)(
+    "reads each record of parallel tool calls of the root in file order: %s",
+    async (variant) => {
+      const sessionId = randomUUID();
+      const dir = await mkdtemp(path.join(tmpdir(), "claude-acp-read-parallel-"));
+      const project = path.join(dir, "projects", "-project");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+      try {
+        const records = parallelToolCallRecords(variant).map((record): Record<string, unknown> => ({
+          cwd: dir,
+          ...record,
+        }));
+        let previous: string[] = [];
+        for (let count = 1; count <= records.length; count++) {
+          await writeTranscript(project, sessionId, records.slice(0, count));
+          const { messages } = await readSessionTranscript(sessionId);
+          const uuids = messages.map((message) => message.uuid);
+          expect(uuids.slice(0, previous.length)).toEqual(previous);
+          previous = uuids;
+        }
+        // The SDK leaves out a meta record of the main thread, such as a Skill text.
+        expect(previous).toEqual(
+          records.filter((record) => record.isMeta !== true).map((record) => record.uuid),
+        );
+      } finally {
         vi.unstubAllEnvs();
         await rm(dir, { recursive: true, force: true });
       }

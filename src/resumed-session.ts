@@ -11,6 +11,7 @@ import { isCompactSummaryMessage } from "./context-compaction.js";
 import { projectsRoot } from "./paths.js";
 import { errorCode } from "./session-index/project-dirs.js";
 import { SessionTiming } from "./session-timing.js";
+import { withReplyBranches } from "./transcript-branches.js";
 
 /** The size of one backward read of a transcript. */
 const TAIL_CHUNK_BYTES = 64 * 1024;
@@ -119,10 +120,16 @@ export async function readHistoryAcrossCompactions(
     const linked = (entries ?? (await loadFullSessionHistory(sessionId, dir))).map(
       linkCompactBoundary,
     );
-    const history = await getSessionMessages(sessionId, {
-      dir,
-      sessionStore: { append: async () => {}, load: async () => linked },
-    });
+    const read = (records: SessionStoreEntry[]) =>
+      getSessionMessages(sessionId, {
+        dir,
+        sessionStore: { append: async () => {}, load: async () => records },
+      });
+    // `_session/read` gives `messages` with the branches of each model reply,
+    // and passes its records: the history before it gets them too.
+    const history = entries
+      ? await withReplyBranches(linked, await read(linked), read)
+      : await read(linked);
     const leaf = messages.at(-1)?.uuid;
     const end = history.findIndex((message) => message.uuid === leaf);
     if (end < 0) {
