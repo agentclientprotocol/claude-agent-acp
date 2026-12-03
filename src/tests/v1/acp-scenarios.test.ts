@@ -555,6 +555,7 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
       expect(initialize._meta).toEqual({
         sessionRead: { supported: true },
         steering: { supported: true },
+        sideQuestion: { supported: true },
       });
     });
 
@@ -609,6 +610,7 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
         },
         sessionRead: { supported: true },
         steering: { supported: true },
+        sideQuestion: { supported: true },
       });
       const session = air("session-setup").find((record) => record.kind === "newSession")!
         .payload as Record<string, any>;

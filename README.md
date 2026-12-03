@@ -87,6 +87,12 @@ local command, keeps its key until `session/close` or the end of the connection.
 
 A client can [read and follow a stored session](docs/session-read.md) through `_session/read` while a terminal continues writing it.
 
+A v1 client can ask a side question, the CLI's `/btw`, through `_session/side_question`
+(`{sessionId, question}` answers `{answer}`), also while a turn runs. Claude answers from the
+session's context without tools. The question and its answer stay out of the transcript, and the
+request sends no `session/update`. The `initialize` response advertises it as
+`_meta.sideQuestion = {supported: true}`.
+
 The adapter announces a session cursor (`cursor_update`) before each user message that follows
 another entry of the conversation, live and in a replay. `session/fork` with its `cursorId` copies
 the history before that message, and fails with `-32602` for any other `cursorId`. A v1 client gets
