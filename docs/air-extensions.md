@@ -30,6 +30,7 @@ It describes only this adapter.
 - [Native subagent sessions](#native-subagent-sessions)
 - [Session index](#session-index)
 - [Background subagents](#background-subagents)
+- [Session state report](#session-state-report)
 - [Context compaction](#context-compaction)
 - [Question custom answers](#question-custom-answers)
 - [Load replay end](#load-replay-end)
@@ -131,7 +132,8 @@ The `initialize` response of an AIR client carries the agent side of the extensi
           "diffPatch",
           "planFile",
           "backgroundSubagents",
-          "knownModels"
+          "knownModels",
+          "sessionState"
         ],
         "goal": {
           "version": 1,
@@ -161,7 +163,7 @@ The v2 core (`src/v2/`) serves an AIR client only the extensions that ACP v2 doe
 Its `initialize` response lists `agentFileChangeReport`, `recommendedValue` and `knownModels`.
 It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
-ACP v2 covers subagents, background work, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
+ACP v2 covers subagents, background work, the session state, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `sessionState`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
 It does not serve the [tool call contract](#tool-call-contract) yet.
 
 ### Capabilities
@@ -177,6 +179,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `planFile`               | yes                 | Sends the path of the plan file in place of the plan text of an ExitPlanMode.                                   | [Plan file](#plan-file)                                 |
 | `backgroundSubagents`    | yes                 | Ends a prompt turn at its result while background subagents still run.                                          | [Background subagents](#background-subagents)           |
 | `knownModels`            | yes                 | Nothing on its own: the agent lists it to tell that it serves `_providers/models` without a session.            | [Known models](#known-models)                           |
+| `sessionState`           | yes                 | Sends the state of Claude Code in a session, at `idle` the pending background work, and the end of its process. | [Session state report](#session-state-report)           |
 | `sessionIndex`           | on request          | Pages, orders and annotates `session/list`; adds rename, archive and a list subscription.                       | [Session index](#session-index)                         |
 | `sessionBatchGet`        | with `sessionIndex` | Supports `_session/batch_get` for metadata of known session IDs.                                                | [Batch get](#batch-get)                                 |
 | `sessionArchive`         | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/archive` and `_session/unarchive`.    | [Archive](#archive)                                     |
@@ -223,6 +226,7 @@ The adapter sends these keys only to an AIR client. "AIR" in the Gate column mea
 | `kind`                         | available command `_meta.jetbrains.air` of a skill                                    | `skill`                                                                | AIR, when the skill's `SKILL.md` is found; not for a built-in command or an MCP prompt |
 | `skillPath`                    | available command `_meta.jetbrains.air` of a skill                                    | absolute path of the skill's `SKILL.md`                                | AIR, together with `kind: "skill"`                                                     |
 | `loadReplayEnd`                | `session_info_update._meta.jetbrains.air`                                             | `true`                                                                 | `loadReplayEnd`                                                                        |
+| `sessionState`                 | `session_info_update._meta.jetbrains.air`                                             | `{state, background?}`                                                 | `sessionState`                                                                         |
 | `fork`                         | `session/fork` request `_meta.jetbrains.air` (client to agent)                        | `{version: 1, messageId, messageFingerprint?, messageOccurrence?}`     | none                                                                                   |
 
 ## JetBrains shared keys
@@ -1827,6 +1831,68 @@ The request has no clear-context option, because the fresh query must continue a
 A prompt turn owns the request when the turn is active, or when Claude Code asks before the echo of its prompt.
 Then the request has the clear-context option, when `showClearContextOnPlanAccept` is on.
 A turn that took over a followup cycle also owns the request of that cycle, and the accepted plan continues in that turn.
+
+## Session state report
+
+Claude Code can work in a session after the prompt response.
+A background command that ends starts a model cycle, and so does a scheduled wake-up.
+ACP v1 has no update for the state of the agent in a session, and none for the work that can still start such a cycle.
+ACP v2 has both in `state_update`, which the adapter sends to every v2 client.
+
+The client declares `sessionState` in its capabilities, and the agent advertises it.
+The agent then sends one update for each `session_state_changed` message, in which Claude Code reports the state of the root session:
+
+```json
+{
+  "sessionId": "<session>",
+  "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+      "jetbrains": {
+        "air": {
+          "version": 1,
+          "sessionState": {
+            "state": "idle",
+            "background": [
+              { "type": "shell", "title": "Sleep for 25 seconds" },
+              { "type": "scheduled", "title": "Reply with the single word DONE." }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+- The update has no `title` and no `updatedAt`. A `null` there would clear the value.
+- `state` is the state that Claude Code reports: `running`, `idle`, or `requires_action`. The adapter sends one more state itself: `ended`.
+- `background` comes only with `idle`. It lists the work that can still start a model cycle in the session.
+  `[]` means that no such work is pending. An `idle` update without `background` means that the adapter does not know the whole list.
+- An item has a `type` and a `title`. Both are display text. The client must not branch on `type`.
+- A live background task has the display name of its SDK task type as `type` (`shell`, `workflow`, `monitor`, `task`, or the SDK value, such as `local_agent` for a subagent) and its description as `title`.
+  The tasks are those of the last SDK `background_tasks_changed` message, without the tasks that the SDK marks `ambient`.
+- A scheduled wake-up (a ScheduleWakeup, a cron task, or a `/loop`) has the `type` `scheduled` and its prompt as `title`.
+  Claude Code names the wake-ups only in `session_crons` of the `Stop` hook input, so the adapter registers an SDK `Stop` callback for a client with the capability.
+  The wake-ups are those of the `Stop` hook of the model cycle whose result came last.
+  The adapter pairs a `Stop` hook with the next result that it reads. When it reads a result a whole model cycle late, the list can have the wake-ups of the next cycle.
+- An `idle` update has no `background` in these cases:
+  - No result came since the last `running` or `requires_action` update.
+  - The model cycle of the last result ran no `Stop` hook. Claude Code runs none when an API error or an interrupt ends the cycle, none for `/compact`, and none for a command that it answers without the model, such as `/context`.
+  - The `Stop` hook input had no `session_crons`, as from a Claude Code that predates the field.
+- Each update replaces the previous one. The order of an update and the `session/prompt` response is not fixed: the `idle` update usually follows the response of the prompt whose turn ended.
+- Claude Code reports `running` when it starts to work in a session, before the response of a prompt in which it worked.
+  So before its first update a session is `idle`, and the adapter knows no background work in it.
+- A change of the list alone brings no update. Claude Code starts a model cycle when a background task ends or a wake-up fires, so a `running` update follows at once, and the next `idle` update has the new list.
+  An update at the change of the list would say that no work is pending just before that cycle starts.
+- `ended` means that the session lost its Claude Code process: the stream of the process ended or failed, and the adapter did not close it.
+  Claude Code runs nothing in the session then, and no work can start a model cycle: a background command that outlives the process wakes nothing.
+  The update has no `background`, and it is the last update of that process.
+  To go on, the client closes the session and loads or resumes it, or starts a new session.
+- The adapter sends no `ended` for a process that it ends itself.
+  A restart of the session's Claude Code process (a rewind, a provider change, a sign-out) ends its background work and brings no update: the last update stays until the new process reports a state.
+  A session that the client closes brings no update either.
+- A client without the capability gets no such update, and its session gets no `Stop` callback.
 
 ## Context compaction
 

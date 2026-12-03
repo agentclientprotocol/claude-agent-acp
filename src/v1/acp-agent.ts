@@ -144,6 +144,7 @@ import {
   AIR_DIFF_PATCH_CAPABILITY,
   AIR_PLAN_FILE_CAPABILITY,
   AIR_SESSION_REWIND_CAPABILITY,
+  AIR_SESSION_STATE_CAPABILITY,
   AIR_GOAL_KEY,
   AIR_LOAD_REPLAY_END_CAPABILITY,
   AIR_LOAD_REPLAY_END_KEY,
@@ -152,6 +153,7 @@ import {
   withAirMeta,
 } from "../air-extension.js";
 import * as sessionIndex from "./session-index.js";
+import { SessionStateReport } from "./session-state.js";
 import type {
   BatchGetSessionsRequest,
   RenameSessionRequest,
@@ -956,6 +958,8 @@ export type Session = {
   /** The follow-up prompt the client holds, for an AIR client and for one that
    *  advertised `session.promptSuggestions`. Undefined for any other client. */
   promptSuggestions?: PromptSuggestions;
+  /** Undefined for a client that did not declare `sessionState`. */
+  sessionState?: SessionStateReport;
   /** Count of result messages the consumer should treat as orphans and skip
    *  (not promote/attribute to the current head). When cancel() settles+removes
    *  a queued turn, that turn's user message was already pushed to the SDK, so
@@ -2050,6 +2054,7 @@ export class ClaudeAcpAgent {
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
                 AIR_KNOWN_MODELS_CAPABILITY,
+                AIR_SESSION_STATE_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
                   request.clientCapabilities,
@@ -4849,6 +4854,25 @@ export class ClaudeAcpAgent {
       }
     };
 
+    // Called when the stream ended on its own: the reader then finds
+    // `queryClosed` unset, because `closeQueryStream` sets it before it closes
+    // a stream. Called after the reader's own `closeQueryStream`: an await
+    // before that call would let a prompt queue a turn that nothing settles.
+    const reportEnded = async () => {
+      if (!session.sessionState) return;
+      try {
+        await this.client.sessionUpdate({
+          sessionId: params.sessionId,
+          update: session.sessionState.ended(),
+        });
+      } catch (error) {
+        this.logger.error(
+          `Session ${params.sessionId}: failed to report the end of Claude Code`,
+          error,
+        );
+      }
+    };
+
     // The wake-up channel cancel()/teardown aborts to force the active turn to
     // settle "cancelled" even when query.next() is wedged (issue #680). Re-armed
     // after each fire so the consumer keeps serving later turns.
@@ -5023,7 +5047,9 @@ export class ClaudeAcpAgent {
           // (marks queryClosed, drops the consumer handle, releases the dead
           // subprocess/settings resources) — a later prompt() then rejects up
           // front rather than restarting a consumer on the exhausted stream.
+          const endedOnItsOwn = !session.queryClosed;
           this.closeQueryStream(session);
+          if (endedOnItsOwn) await reportEnded();
           return;
         }
 
@@ -5557,6 +5583,14 @@ export class ClaudeAcpAgent {
                 // autonomous cycles count as work until it settles them, and no
                 // further idle arrives to arm the timer.
                 if (message.state === "idle") session.idleCompaction?.onIdle();
+                // Last: an await before the turn handling above would let a
+                // cancel or a prompt run between this message and that handling.
+                if (session.sessionState) {
+                  await sendUpdate({
+                    sessionId: params.sessionId,
+                    update: session.sessionState.stateChanged(message.state),
+                  });
+                }
                 break;
               }
               case "memory_recall": {
@@ -6026,6 +6060,7 @@ export class ClaudeAcpAgent {
               case "control_request_progress":
                 break;
               case "background_tasks_changed": {
+                session.sessionState?.backgroundTasksChanged(message.tasks);
                 await asyncTasks.backgroundTasksChanged(message.tasks);
                 // A level signal: the full live background-task set on every
                 // membership change, with REPLACE semantics. Used only to
@@ -6081,6 +6116,7 @@ export class ClaudeAcpAgent {
             // The CLI predicts the next prompt right after this result, so a
             // `prompt_suggestion` from here on belongs to the turn just ended.
             session.promptSuggestions?.resultArrived();
+            session.sessionState?.resultArrived();
             // The result ends the model turn. A background task that still
             // waits for its tool call id gets its spawn now, without the id.
             await asyncTasks.releaseHeld();
@@ -7721,6 +7757,7 @@ export class ClaudeAcpAgent {
       // death is unrecoverable, so additionally evict the session so the client
       // starts fresh; other stream errors keep the session so prompt()/cancel()
       // can answer with a clear "session ended" error.
+      const endedOnItsOwn = !session.queryClosed;
       if (processDied) {
         this.logger.error(`Session ${params.sessionId}: Claude Agent process died: ${message}`);
         failAllTurns(
@@ -7746,6 +7783,7 @@ export class ClaudeAcpAgent {
         );
         this.closeQueryStream(session);
       }
+      if (endedOnItsOwn) await reportEnded();
     }
   }
 
@@ -10868,6 +10906,7 @@ export class ClaudeAcpAgent {
       meta: this.toolCallCapabilities.air.client,
       update: clientTakesPromptSuggestions(this.clientCapabilities?.session),
     };
+    const sessionState = SessionStateReport.forClient(this.clientCapabilities);
     const options: Options = {
       systemPrompt,
       settingSources: ["user", "project", "local"],
@@ -11068,6 +11107,14 @@ export class ClaudeAcpAgent {
             ],
           },
         ],
+        ...(sessionState
+          ? {
+              Stop: [
+                ...(userProvidedOptions?.hooks?.Stop || []),
+                { hooks: [sessionState.stopHook] },
+              ],
+            }
+          : {}),
       },
       ...(creationOpts.resume !== undefined && { resume: creationOpts.resume }),
       ...(creationOpts.resume !== undefined &&
@@ -11450,6 +11497,7 @@ export class ClaudeAcpAgent {
         )?.kind,
         fileChangeReporter,
         promptSuggestions: PromptSuggestions.forClient(suggestionForms),
+        sessionState,
         remoteControlAtStartup: new RemoteControlAtStartup(
           startsWithRemoteControl(initializationResult),
         ),

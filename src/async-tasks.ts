@@ -1121,7 +1121,7 @@ function textContent(value: unknown): string | undefined {
   return value.content === value ? undefined : textContent(value.content);
 }
 
-function friendlyTaskType(value: unknown): string {
+export function friendlyTaskType(value: unknown): string {
   if (value === "local_bash") return "shell";
   if (value === "local_workflow") return "workflow";
   if (value === "local_monitor" || value === "mcp") return "monitor";

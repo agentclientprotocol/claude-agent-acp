@@ -63,6 +63,7 @@ export const AIR_SESSION_REWIND_CAPABILITY = "sessionRewind";
  * advertise it.
  */
 export const AIR_LOAD_REPLAY_END_CAPABILITY = "loadReplayEnd";
+export const AIR_SESSION_STATE_CAPABILITY = "sessionState";
 
 /** The `_meta.jetbrains.air` keys that the ACP tool call contract defines. */
 export const AIR_COMMAND_TITLE_KEY = "commandTitle";
