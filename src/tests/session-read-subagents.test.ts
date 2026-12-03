@@ -360,6 +360,21 @@ describe.each(["rfd", "air", "v2"] as const)("child _session/read (%s)", (form) 
       await r.dispose();
     }
   });
+
+  it("returns no cursor for a child without a transcript until its first record", async () => {
+    await rm(path.join(directory, `agent-${childB}.jsonl`));
+    const r = await reader(form);
+    try {
+      const stream = streamOf(childB, "toolu_b");
+      const empty = await r.read({ sessionId, subagentSessionId: stream, replayFrom: start });
+      expect(empty.response).toEqual({});
+      await writeChild(childB, 1);
+      const written = await r.read({ sessionId, subagentSessionId: stream, replayFrom: start });
+      expect(written.response.cursorId).toMatch(/^read:v1:/);
+    } finally {
+      await r.dispose();
+    }
+  });
 });
 
 /**
