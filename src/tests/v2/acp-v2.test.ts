@@ -1141,7 +1141,7 @@ describe("ACP v2 sessions", () => {
 
       await client.app.connectWith(stream, async (agent) => {
         const initialized = await initializeV2(agent);
-        expect(initialized._meta?.sessionRead).toEqual({ supported: true });
+        expect(initialized._meta?.sessionRead).toEqual({ supported: true, subagents: {} });
         const { cursorId } = await read(agent, sessionId, { type: "start" });
         expect(cursorId).toEqual(expect.any(String));
         expect(client.sessionUpdates.slice(-5)).toMatchObject([

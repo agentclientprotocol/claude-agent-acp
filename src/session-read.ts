@@ -33,6 +33,8 @@ import { SubagentStatus } from "./subagent-status.js";
 
 export const SESSION_READ_METHOD = "_session/read";
 export const SESSION_READ_CAPABILITY = { supported: true } as const;
+/** The capability of a connection that can read subagents lazily (see `docs/session-read.md`). */
+export const SESSION_READ_SUBAGENTS_CAPABILITY = { supported: true, subagents: {} } as const;
 
 export type SessionReadFrame = {
   sessionId: string;

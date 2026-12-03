@@ -234,7 +234,11 @@ import {
   promptGetsCursor,
   withRewindCapability,
 } from "../session-cursors.js";
-import { SESSION_READ_CAPABILITY, SESSION_READ_METHOD } from "../session-read.js";
+import {
+  SESSION_READ_CAPABILITY,
+  SESSION_READ_METHOD,
+  SESSION_READ_SUBAGENTS_CAPABILITY,
+} from "../session-read.js";
 import {
   cutAtRewindPoint,
   loadRewindableHistory,
@@ -2029,7 +2033,10 @@ export class ClaudeAcpAgent {
       // Only AIR gets the AIR capabilities and the goal capability, under
       // `jetbrains.air`.
       _meta: {
-        sessionRead: SESSION_READ_CAPABILITY,
+        // The status and child reads need native subagent sessions.
+        sessionRead: subagentForm(this.clientCapabilities)
+          ? SESSION_READ_SUBAGENTS_CAPABILITY
+          : SESSION_READ_CAPABILITY,
         ...(this.toolCallCapabilities.air.client
           ? withAirMeta(
               airSessionFailureCapabilityMeta(
