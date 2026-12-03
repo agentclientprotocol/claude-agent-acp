@@ -10,6 +10,8 @@ import { writeRewindPoint } from "../session-rewind.js";
 import {
   parallelToolCallRecords,
   transcriptAssistant,
+  transcriptCompactBoundary,
+  transcriptCompactSummary,
   transcriptUser,
   writeTranscript,
 } from "./helpers.js";
@@ -174,6 +176,33 @@ describe("session read cursors", () => {
       }
     },
   );
+
+  it("warns on the console about a compaction boundary that cuts the history", async () => {
+    const sessionId = randomUUID();
+    const dir = await mkdtemp(path.join(tmpdir(), "claude-acp-read-cut-boundary-"));
+    const project = path.join(dir, "projects", "-project");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await writeTranscript(project, sessionId, [
+        { cwd: dir, ...transcriptUser("u1", "One") },
+        { cwd: dir, ...transcriptAssistant("a1", "Answer one") },
+        { cwd: dir, ...transcriptCompactBoundary("b1", "a1") },
+        { cwd: dir, ...transcriptCompactSummary("s1") },
+        { cwd: dir, ...transcriptUser("u2", "Two") },
+        { cwd: dir, ...transcriptCompactBoundary("b2", "gone") },
+        { cwd: dir, ...transcriptCompactSummary("s2") },
+        { cwd: dir, ...transcriptUser("u3", "Three") },
+      ]);
+      const { messages } = await readSessionTranscript(sessionId);
+      expect(messages.map((message) => message.uuid)).toEqual(["s2", "u3"]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("b2"));
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 
   it.each(["results", "third call", "streamed call", "skill text"] as const)(
     "reads each record of parallel tool calls of the root in file order: %s",

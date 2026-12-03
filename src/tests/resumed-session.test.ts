@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   findTranscript,
+  loadFullSessionHistory,
   readHistoryAcrossCompactions,
   readResumedTail,
   readTranscriptEntries,
@@ -407,6 +408,102 @@ describe("readHistoryAcrossCompactions", () => {
       chain,
     );
     expect(error).toHaveBeenCalledOnce();
+  });
+
+  describe("a boundary whose logicalParentUuid is not in the transcript", () => {
+    // Claude Code 2.1.332 can name a record that it never wrote. The preserved
+    // messages of the compaction then end at the last message before the
+    // boundary, as in this record of a real transcript.
+    type Kept = { segmentTail?: string; keptTail?: string };
+    const records = (b2: string, { segmentTail, keptTail }: Kept) => [
+      user("u1", "hi"),
+      assistant("a1", "Hello"),
+      boundary("b1", "a1"),
+      summary("s1"),
+      user("u2", "next"),
+      assistant("a2", "Next"),
+      user("u2b", "go on"),
+      boundary(b2, "gone", {
+        ...(segmentTail
+          ? { preservedSegment: { headUuid: "a2", anchorUuid: "s2", tailUuid: segmentTail } }
+          : {}),
+        ...(keptTail
+          ? {
+              preservedMessages: {
+                anchorUuid: "s2",
+                uuids: ["a2", keptTail],
+                allUuids: ["a2", keptTail, "gone"],
+              },
+            }
+          : {}),
+      }),
+      summary("s2"),
+      user("u3", "identify yourself"),
+      assistant("a3", "Claude"),
+    ];
+    const full = [
+      "hi",
+      "Hello",
+      "Summary s1",
+      "next",
+      "Next",
+      "go on",
+      "Summary s2",
+      "identify yourself",
+      "Claude",
+    ];
+    const cut = ["Summary s2", "identify yourself", "Claude"];
+    const logger = () => ({ log: vi.fn(), error: vi.fn(), warn: vi.fn() });
+    type Log = Parameters<typeof readHistoryAcrossCompactions>[2];
+    const read = async (kept: Kept, log: Log, given = false) => {
+      const b2 = crypto.randomUUID();
+      await transcript(records(b2, kept));
+      const chain = await getSessionMessages(sessionId);
+      const snapshot = given ? await loadFullSessionHistory(sessionId) : undefined;
+      return {
+        b2,
+        texts: texts(
+          await readHistoryAcrossCompactions(sessionId, chain, log, undefined, snapshot),
+        ),
+      };
+    };
+
+    it.each([false, true])("links it to the preserved tail (records given: %s)", async (given) => {
+      const log = logger();
+      expect((await read({ segmentTail: "u2b", keptTail: "u2b" }, log, given)).texts).toEqual(full);
+      expect(log.warn).not.toHaveBeenCalled();
+    });
+
+    it("links it to the last preserved message without a preserved segment", async () => {
+      const log = logger();
+      expect((await read({ keptTail: "u2b" }, log)).texts).toEqual(full);
+      expect(log.warn).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["without a preserved tail", {}],
+      [
+        "when the preserved tail is not in the transcript either",
+        { segmentTail: "lost", keptTail: "lost" },
+      ],
+    ])("starts the history at it and warns once %s", async (_, kept: Kept) => {
+      const log = logger();
+      const { b2, texts } = await read(kept, log);
+      expect(texts).toEqual(cut);
+      expect(log.warn).toHaveBeenCalledOnce();
+      expect(log.warn).toHaveBeenCalledWith(expect.stringContaining(b2));
+
+      const chain = await getSessionMessages(sessionId);
+      await readHistoryAcrossCompactions(sessionId, chain, log);
+      expect(log.warn).toHaveBeenCalledOnce();
+    });
+
+    it("reports the cut as an error to a logger without warn", async () => {
+      const log = { log: vi.fn(), error: vi.fn() };
+      const { b2, texts } = await read({}, log);
+      expect(texts).toEqual(cut);
+      expect(log.error).toHaveBeenCalledWith(expect.stringContaining(b2));
+    });
   });
 
   it("reads the transcript in the project directory it is given", async () => {

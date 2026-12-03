@@ -33,6 +33,7 @@ import { isReplayHiddenMetaMessage } from "./message-filters.js";
 import {
   findTranscript,
   loadFullSessionHistory,
+  logicalParentOf,
   readHistoryAcrossCompactions,
 } from "./resumed-session.js";
 import { cursorMessageId, forkPointOf } from "./session-cursors.js";
@@ -328,9 +329,10 @@ export async function withoutRewoundBranch(
   const point = await readRewindPoint(sessionId, logger);
   if (!point) return entries;
   const dropped = new Set<string>([point.droppedPromptUuid]);
+  const known = new Set(entries.map((entry) => entry.uuid));
   return entries.filter((entry) => {
     if (typeof entry.uuid !== "string") return true;
-    const parent = entry.parentUuid || entry.logicalParentUuid;
+    const parent = entry.parentUuid || logicalParentOf(entry, (uuid) => known.has(uuid));
     const inDropped =
       entry.uuid === point.droppedPromptUuid || (typeof parent === "string" && dropped.has(parent));
     if (inDropped) dropped.add(entry.uuid);
@@ -581,7 +583,7 @@ function newestMainChainUuid(entries: SessionStoreEntry[]): string | undefined {
 }
 
 /** The uuids of `leaf` and of every entry it descends from. A compaction
- *  boundary has no `parentUuid`; its `logicalParentUuid` carries the chain on. */
+ *  boundary has no `parentUuid`; {@link logicalParentOf} carries the chain on. */
 function chainUuids(
   leaf: string | undefined,
   byUuid: ReadonlyMap<string, SessionStoreEntry>,
@@ -592,7 +594,7 @@ function chainUuids(
     const entry = byUuid.get(cursor);
     if (!entry) break;
     chain.add(cursor);
-    const parent = entry.parentUuid || entry.logicalParentUuid;
+    const parent = entry.parentUuid || logicalParentOf(entry, (uuid) => byUuid.has(uuid));
     cursor = typeof parent === "string" ? parent : undefined;
   }
   return chain;

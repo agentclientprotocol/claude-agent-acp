@@ -19,6 +19,7 @@ const TAIL_CHUNK_BYTES = 64 * 1024;
 type ResumeLogger = {
   log: (...args: unknown[]) => void;
   error: (...args: unknown[]) => void;
+  warn?: (...args: unknown[]) => void;
 };
 
 export type ResumedSessionSnapshot = {
@@ -110,9 +111,15 @@ export async function readHistoryAcrossCompactions(
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
-    const entries = (snapshot ?? (await loadFullSessionHistory(sessionId, dir))).map(
-      linkCompactBoundary,
+    const records = snapshot ?? (await loadFullSessionHistory(sessionId, dir));
+    const known = new Set(
+      records.flatMap((entry) => (typeof entry.uuid === "string" ? [entry.uuid] : [])),
     );
+    const warn = (message: string) => {
+      const target = logger ?? console;
+      (target.warn ?? target.error).call(target, message);
+    };
+    const entries = records.map((entry) => linkCompactBoundary(entry, known, sessionId, warn));
     const read = (records: SessionStoreEntry[]) =>
       getSessionMessages(sessionId, {
         dir,
@@ -161,8 +168,27 @@ export async function loadFullSessionHistory(
   return entries;
 }
 
-/** The record unchanged, or a compaction boundary linked to the message before it. */
-function linkCompactBoundary(entry: SessionStoreEntry): SessionStoreEntry {
+/** The `${sessionId}/${boundaryUuid}` keys of the cut boundaries that a warning reported. */
+const reportedCuts = new Set<string>();
+
+/**
+ * The record unchanged, or a compaction boundary linked to the message before it.
+ *
+ * The boundary names that message in `logicalParentUuid`. Claude Code can
+ * write a boundary whose `logicalParentUuid` names a record that is not in the
+ * transcript. The link then goes to the last preserved message of the
+ * compaction when the transcript has it (see {@link logicalParentOf}): it is
+ * the last message before the boundary. Without it, the link goes to the
+ * missing record and the history starts at the boundary. `warn` then reports
+ * the cut, once per boundary in this process: each status poll reads the same
+ * boundary again.
+ */
+function linkCompactBoundary(
+  entry: SessionStoreEntry,
+  known: ReadonlySet<string>,
+  sessionId: string,
+  warn: (message: string) => void,
+): SessionStoreEntry {
   if (
     entry.type !== "system" ||
     entry.subtype !== "compact_boundary" ||
@@ -174,9 +200,45 @@ function linkCompactBoundary(entry: SessionStoreEntry): SessionStoreEntry {
     typeof entry.compactMetadata === "object" && entry.compactMetadata !== null
       ? { ...entry.compactMetadata }
       : {};
+  const parentUuid = logicalParentOf(entry, (uuid) => known.has(uuid))!;
+  const key = `${sessionId}/${String(entry.uuid)}`;
+  if (!known.has(parentUuid) && !reportedCuts.has(key)) {
+    reportedCuts.add(key);
+    warn(
+      `The compaction boundary ${String(entry.uuid)} of session ${sessionId} links to message ${entry.logicalParentUuid}, which is not in the transcript: the history starts at this boundary`,
+    );
+  }
   delete compactMetadata.preservedSegment;
   delete compactMetadata.preservedMessages;
-  return { ...entry, parentUuid: entry.logicalParentUuid, compactMetadata };
+  return { ...entry, parentUuid, compactMetadata };
+}
+
+/**
+ * The message before a record that has no `parentUuid`, such as a compaction
+ * boundary. This is `logicalParentUuid` when `has` finds it. Else it is the
+ * first that `has` finds of `compactMetadata.preservedSegment.tailUuid` and
+ * the last uuid of `compactMetadata.preservedMessages.uuids`. Else it is
+ * `logicalParentUuid` as it is, or undefined without one.
+ */
+export function logicalParentOf(
+  entry: SessionStoreEntry,
+  has: (uuid: string) => boolean,
+): string | undefined {
+  const logical = entry.logicalParentUuid;
+  if (typeof logical !== "string") return undefined;
+  if (has(logical)) return logical;
+  const metadata = entry.compactMetadata as {
+    preservedSegment?: { tailUuid?: unknown } | null;
+    preservedMessages?: { uuids?: unknown } | null;
+  } | null;
+  const uuids = metadata?.preservedMessages?.uuids;
+  const candidates = [
+    metadata?.preservedSegment?.tailUuid,
+    Array.isArray(uuids) ? (uuids.at(-1) as unknown) : undefined,
+  ];
+  return (
+    candidates.find((uuid): uuid is string => typeof uuid === "string" && has(uuid)) ?? logical
+  );
 }
 
 /** What a resume restores from the end of the local transcript. */

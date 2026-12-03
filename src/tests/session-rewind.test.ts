@@ -745,6 +745,47 @@ describe("a pending rewind point", () => {
   });
 });
 
+describe("a rewind point before a boundary whose logicalParentUuid is not in the transcript", () => {
+  // Claude Code 2.1.332 can name a record that it never wrote. The preserved
+  // tail of the compaction then carries the chain on.
+  const point = { resumeSessionAt: "a1", droppedPromptUuid: "u2" };
+
+  beforeEach(async () => {
+    await writeTranscript(projectDir(), SESSION_ID, [
+      transcriptUser("u1", "first"),
+      transcriptAssistant("a1", "one"),
+      transcriptUser("u2", "second"),
+      transcriptAssistant("a2", "two"),
+      transcriptCompactBoundary("b1", "gone", {
+        preservedSegment: { headUuid: "u2", anchorUuid: "s1", tailUuid: "a2" },
+        preservedMessages: {
+          anchorUuid: "s1",
+          uuids: ["u2", "a2"],
+          allUuids: ["u2", "a2", "gone"],
+        },
+      }),
+      transcriptCompactSummary("s1"),
+      transcriptUser("u3", "third"),
+      transcriptAssistant("a3", "three"),
+    ]);
+    await writeRewindPoint(SESSION_ID, point);
+  });
+
+  it("drops the records after the boundary with the dropped prompt", async () => {
+    const full = await loadFullSessionHistory(SESSION_ID);
+    expect(
+      (await withoutRewoundBranch(SESSION_ID, full)).flatMap((entry) =>
+        typeof entry.uuid === "string" ? [entry.uuid] : [],
+      ),
+    ).toEqual(["u1", "a1"]);
+  });
+
+  it("keeps the point pending for a resume", async () => {
+    expect(await prepareRewoundResume(SESSION_ID)).toBe("a1");
+    expect(await readRewindPoint(SESSION_ID)).toEqual(point);
+  });
+});
+
 describe("rewind read of a resolved transcript", () => {
   it("reports an unreadable rewind file instead of showing the dropped branch", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-strict-rewind-"));
