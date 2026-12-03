@@ -3321,6 +3321,13 @@ describe("ACP v2 core", () => {
         path.join(forkCwd, ".claude", "settings.json"),
         JSON.stringify({ disableAutoMode: "disable" }),
       );
+      // The copy records a mode that the fork can run.
+      const forkId = randomUUID();
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      await writeTranscript(path.join(tempDir, "claude", "projects", project), forkId, [
+        transcriptUser("u1", "hi", { permissionMode: "acceptEdits" }),
+      ]);
+      vi.mocked(forkSession).mockResolvedValueOnce({ sessionId: forkId });
       const client = v2Client();
       const fork = await client.connect(async (agent) => {
         await initialize(agent);
