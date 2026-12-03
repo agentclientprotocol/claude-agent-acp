@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { client as acpClient } from "@agentclientprotocol/sdk/unstable";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeAcpAgent, v1AgentApp } from "../../v1/acp-agent.js";
-import { makeMockQuery } from "../helpers.js";
+import { catalogRows, makeMockQuery } from "../helpers.js";
 
 const sdk = vi.hoisted(() => ({ query: vi.fn() }));
 vi.mock("@anthropic-ai/claude-agent-sdk", async () => ({
@@ -12,32 +12,9 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => ({
   ...sdk,
 }));
 
-/** The catalog names of the models that the fake Claude Code knows. */
-const CATALOG: Record<string, string> = {
-  "claude-opus-5-5": "Opus 5.5",
-  "anthropic/claude-opus-5.5": "Opus 5.5",
-  "anthropic/claude-opus-4.8": "Opus 4.8",
-};
-
-/**
- * A Claude Code that gives the built-in rows, then a row for each picker row
- * of its settings. A known model gets its catalog name, an unknown model its ID.
- */
+/** A Claude Code that answers the rows of `catalogRows`. */
 function catalogQuery({ options }: { options: Options }) {
-  const picker = (options.settings as { modelPicker?: { options: { model: string }[] } })
-    ?.modelPicker;
-  return makeMockQuery({
-    initializationResult: async () => ({
-      models: [
-        { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default" },
-        { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus" },
-        ...(picker?.options ?? []).map(({ model }) => ({
-          value: model,
-          displayName: CATALOG[model] ?? model,
-        })),
-      ],
-    }),
-  });
+  return makeMockQuery({ initializationResult: async () => ({ models: catalogRows(options) }) });
 }
 
 describe("_providers/models over ACP v1", () => {
@@ -79,6 +56,8 @@ describe("_providers/models over ACP v1", () => {
     expect(answer).toEqual({
       knownModels: [
         { id: "claude-opus-5-5", name: "Opus 5.5" },
+        { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
+        { id: "claude-haiku-5", name: "Haiku" },
         // No built-in model has the name of Opus 4.8, so the candidate is a known model itself.
         { id: "anthropic/claude-opus-4.8", name: "Opus 4.8" },
       ],
@@ -90,14 +69,12 @@ describe("_providers/models over ACP v1", () => {
     expect(Object.keys((created as any).sessions)).toEqual([]);
   });
 
-  it.each([
-    ["params that are not an object", null],
-    ["candidateModels that is not an array", { candidateModels: "gpt-6" }],
-    ["candidateModels with a value that is not a string", { candidateModels: ["gpt-6", 6] }],
-  ])("fails with -32602 for %s", async (_, params) => {
+  it("fails with -32602 for params that parseProviderModelsRequest refuses", async () => {
     sdk.query.mockImplementation(catalogQuery);
 
-    await expect(withConnection((request) => request(params))).rejects.toMatchObject({
+    await expect(
+      withConnection((request) => request({ candidateModels: "gpt-6" })),
+    ).rejects.toMatchObject({
       code: -32602,
     });
   });

@@ -9,7 +9,12 @@ import {
   type ClientCapabilities,
   type InitializeRequest,
 } from "@agentclientprotocol/sdk/unstable";
-import type { HookCallbackMatcher, Settings } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  HookCallbackMatcher,
+  ModelInfo,
+  Options,
+  Settings,
+} from "@anthropic-ai/claude-agent-sdk";
 import { mkdir, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import path from "node:path";
@@ -19,6 +24,83 @@ import path from "node:path";
  *  DEFAULT_CONTEXT_WINDOW, so a test can tell a window that was read from the
  *  default. */
 export const DEFAULT_CONTEXT_USAGE = { totalTokens: 0, rawMaxTokens: 200000 };
+
+/** The catalog names of the models that the fake Claude Code of {@link catalogRows} knows. */
+const CATALOG: Record<string, string> = {
+  "anthropic/claude-opus-5.5": "Opus 5.5",
+  "us.anthropic.claude-opus-5-5-v1:0": "Opus 5.5",
+  "claude-sonnet-5-5-20260101": "Sonnet 5.5",
+  "anthropic/claude-opus-4.8": "Opus 4.8",
+  "claude-opus-4-8": "Opus 4.8",
+  "anthropic/claude-sonnet-4.6": "Sonnet 4.6",
+};
+
+/** The models that the fake Claude Code of {@link catalogRows} retired: they get no row. */
+const RETIRED = new Set(["claude-3-5-haiku"]);
+
+/**
+ * The built-in rows of the real Claude Code: an alias name, and the catalog
+ * name at the start of the description. The description of Haiku has
+ * another form.
+ */
+const BUILT_IN_ROWS: ModelInfo[] = [
+  {
+    value: "default",
+    resolvedModel: "claude-opus-5-5",
+    displayName: "Default (recommended)",
+    description: "Use the default model (currently Opus 5.5) · $4/$20 per Mtok",
+  },
+  {
+    value: "opus",
+    resolvedModel: "claude-opus-5-5",
+    displayName: "Opus",
+    description: "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok",
+  },
+  {
+    value: "opus[1m]",
+    resolvedModel: "claude-opus-5-5",
+    displayName: "Opus",
+    description: "Opus 5.5 with 1M context · $4/$20 per Mtok",
+  },
+  {
+    value: "sonnet",
+    resolvedModel: "claude-sonnet-5-5",
+    displayName: "Sonnet",
+    description: "Sonnet 5.5 · Efficient for routine tasks",
+  },
+  { value: "haiku", resolvedModel: "claude-haiku-5", displayName: "Haiku", description: "Fastest" },
+];
+
+/** The models of the `modelPicker` settings of a start of Claude Code. */
+export function pickerModels(options: Options): string[] {
+  const settings = options.settings as { modelPicker?: { options: { model: string }[] } };
+  return settings?.modelPicker?.options.map((option) => option.model) ?? [];
+}
+
+/**
+ * The model rows of a fake Claude Code started with `options`, in the shape
+ * of the real CLI: the built-in rows, then a row for each picker row of the
+ * settings. A picker row of a name that a built-in row already has (its
+ * `value` or `resolvedModel`) gets no row, and neither does a retired model.
+ * A known model gets its catalog name, an unknown model its own ID. A picker
+ * row resolves to its own ID.
+ */
+export function catalogRows(options: Options): ModelInfo[] {
+  const builtInNames = new Set(
+    BUILT_IN_ROWS.flatMap((row) => [row.value, row.resolvedModel ?? row.value]),
+  );
+  return [
+    ...BUILT_IN_ROWS,
+    ...pickerModels(options)
+      .filter((model) => !RETIRED.has(model) && !builtInNames.has(model))
+      .map((model) => ({
+        value: model,
+        resolvedModel: model,
+        displayName: CATALOG[model] ?? model,
+        description: `Custom model (${model})`,
+      })),
+  ];
+}
 
 /**
  * Base stub for the SDK `query()` return object, covering the surface

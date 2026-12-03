@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ModelInfo, Options } from "@anthropic-ai/claude-agent-sdk";
+import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import {
   forgetKnownModels,
   parseProviderModelsRequest,
@@ -7,76 +7,14 @@ import {
   providerModels,
   type QueryFunction,
 } from "../known-models.js";
-import { makeMockQuery, startupFailure } from "./helpers.js";
+import { catalogRows, makeMockQuery, pickerModels, startupFailure } from "./helpers.js";
 
 vi.mock("../claude-cli.js", async () => ({
   ...(await vi.importActual<typeof import("../claude-cli.js")>("../claude-cli.js")),
   claudeCliPath: async () => "/fake/claude",
 }));
 
-/** The catalog names of the models that the fake Claude Code knows. */
-const CATALOG: Record<string, string> = {
-  "anthropic/claude-opus-5.5": "Opus 5.5",
-  "us.anthropic.claude-opus-5-5-v1:0": "Opus 5.5",
-  "claude-sonnet-5-5-20260101": "Sonnet 5.5 (2026-01-01)",
-  "anthropic/claude-opus-4.8": "Opus 4.8",
-  "claude-opus-4-8": "Opus 4.8",
-  "anthropic/claude-sonnet-4.6": "Sonnet 4.6",
-};
-
-/** The `resolvedModel` that the fake Claude Code gives the row of a picker row. */
-const RESOLVED: Record<string, string> = {
-  "claude-sonnet-5-5-20260101": "claude-sonnet-5-5",
-};
-
-/** The models that the fake Claude Code retired: they get no row. */
-const RETIRED = new Set(["claude-3-5-haiku"]);
-
-/**
- * The rows of the real Claude Code: an alias name, and the catalog name at
- * the start of the description. The description of Haiku has another form.
- */
-const BUILT_IN_ROWS: ModelInfo[] = [
-  {
-    value: "default",
-    resolvedModel: "claude-opus-5-5",
-    displayName: "Default (recommended)",
-    description: "Use the default model (currently Opus 5.5) · $4/$20 per Mtok",
-  },
-  {
-    value: "opus",
-    resolvedModel: "claude-opus-5-5",
-    displayName: "Opus",
-    description: "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok",
-  },
-  {
-    value: "opus[1m]",
-    resolvedModel: "claude-opus-5-5",
-    displayName: "Opus",
-    description: "Opus 5.5 with 1M context · $4/$20 per Mtok",
-  },
-  {
-    value: "sonnet",
-    resolvedModel: "claude-sonnet-5-5",
-    displayName: "Sonnet",
-    description: "Sonnet 5.5 · Efficient for routine tasks",
-  },
-  { value: "haiku", resolvedModel: "claude-haiku-5", displayName: "Haiku", description: "Fastest" },
-];
-
-/** The real Claude Code gives a picker row of a built-in model no row. */
-const BUILT_IN_IDS = new Set(BUILT_IN_ROWS.map((row) => row.resolvedModel));
-
-function pickerModels(options: Options): string[] {
-  const settings = options.settings as { modelPicker?: { options: { model: string }[] } };
-  return settings?.modelPicker?.options.map((option) => option.model) ?? [];
-}
-
-/**
- * A fake `query` of Claude Code: the built-in rows, then a row for each picker
- * row of its settings. A known model gets its catalog name, an unknown model
- * its ID, and a retired model no row.
- */
+/** A fake `query` of Claude Code that answers the rows of `catalogRows`. */
 function fakeQuery(overrides: Record<string, unknown> = {}) {
   const close = vi.fn();
   const options: Options[] = [];
@@ -84,17 +22,7 @@ function fakeQuery(overrides: Record<string, unknown> = {}) {
     options.push(probeOptions);
     return makeMockQuery({
       initializationResult: async () => ({
-        models: [
-          ...BUILT_IN_ROWS,
-          ...pickerModels(probeOptions)
-            .filter((model) => !RETIRED.has(model) && !BUILT_IN_IDS.has(model))
-            .map((model) => ({
-              value: model,
-              ...(RESOLVED[model] !== undefined ? { resolvedModel: RESOLVED[model] } : {}),
-              displayName: CATALOG[model] ?? model,
-              description: "",
-            })),
-        ],
+        models: catalogRows(probeOptions),
       }),
       close,
       ...overrides,
@@ -137,7 +65,7 @@ describe("probeKnownModels", () => {
 
     const { knownModels, knownCandidates } = await probeKnownModels(
       [
-        // The resolvedModel of its row.
+        // A dated spelling, which Claude Code names like the built-in model.
         "claude-sonnet-5-5-20260101",
         // The candidate itself: a built-in model, which gets no row.
         "claude-opus-5-5",
@@ -153,11 +81,7 @@ describe("probeKnownModels", () => {
     );
 
     expect(knownCandidates).toEqual([
-      {
-        id: "claude-sonnet-5-5-20260101",
-        name: "Sonnet 5.5 (2026-01-01)",
-        knownId: "claude-sonnet-5-5",
-      },
+      { id: "claude-sonnet-5-5-20260101", name: "Sonnet 5.5", knownId: "claude-sonnet-5-5" },
       { id: "claude-opus-5-5", name: "Opus 5.5", knownId: "claude-opus-5-5" },
       { id: "anthropic/claude-opus-5.5", name: "Opus 5.5", knownId: "claude-opus-5-5" },
       { id: "anthropic/claude-opus-4.8", name: "Opus 4.8", knownId: "anthropic/claude-opus-4.8" },

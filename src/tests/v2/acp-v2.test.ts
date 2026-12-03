@@ -44,6 +44,7 @@ import { encodeProjectPath } from "../../session-index/project-dirs.js";
 import { writeCustomTitleSidecar } from "../../session-index/service.js";
 import { customTitleSidecarPath } from "../../session-index/transcript-scan.js";
 import {
+  catalogRows,
   claudeCodeMcpRequest,
   cliSettingsReport,
   runMcpToolHooks,
@@ -490,27 +491,7 @@ describe("ACP protocol routing", () => {
   });
 
   it("answers _providers/models without a session from a probe of Claude Code", async () => {
-    sdk.initializationResult = async () => {
-      const options = sdk.queryOptions.at(-1)!;
-      const picker = (options.settings as { modelPicker?: { options: { model: string }[] } })
-        ?.modelPicker;
-      // The built-in rows, then a row for each picker row.
-      return {
-        models: [
-          { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default" },
-          { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus" },
-          ...(picker?.options ?? []).map(({ model }) => ({
-            value: model,
-            displayName:
-              model === "claude-opus-5-5" || model === "anthropic/claude-opus-5.5"
-                ? "Opus 5.5"
-                : model === "anthropic/claude-opus-4.8"
-                  ? "Opus 4.8"
-                  : model,
-          })),
-        ],
-      };
-    };
+    sdk.initializationResult = async () => ({ models: catalogRows(sdk.queryOptions.at(-1)!) });
     const { app, authUpdate } = v2Client();
     const { answer, invalid } = await app.connectWith(connectRouter(), async (agent) => {
       await initializeV2(agent, {
@@ -531,6 +512,8 @@ describe("ACP protocol routing", () => {
     expect(answer).toEqual({
       knownModels: [
         { id: "claude-opus-5-5", name: "Opus 5.5" },
+        { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
+        { id: "claude-haiku-5", name: "Haiku" },
         // No built-in model has the name of Opus 4.8, so the candidate is a known model itself.
         { id: "anthropic/claude-opus-4.8", name: "Opus 4.8" },
       ],
