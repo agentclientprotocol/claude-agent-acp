@@ -420,8 +420,9 @@ class V2Agent implements AgentHandle, SessionConnection {
       signal,
       isOpen: (sessionId) =>
         this.sessions.has(sessionId) || this.stopped.has(sessionId) || this.starting.has(sessionId),
-      replay: (sessionId, cwd, observeStorage) =>
-        renderSessionRead(sessionId, cwd, this.logger, capabilities, observeStorage),
+      subagents: true,
+      replay: (sessionId, cwd, observeStorage, scope) =>
+        renderSessionRead(sessionId, cwd, this.logger, capabilities, observeStorage, scope),
       send: (frame) =>
         this.ctx.notify(v2.methods.client.session.update, frame as v2.UpdateSessionNotification),
     });

@@ -58,7 +58,12 @@ import {
   type WorkState,
 } from "./native-subagents.js";
 import { noticeUpdate } from "./session-notices.js";
-import type { SubagentHistory, SubagentRecord } from "./subagent-history.js";
+import {
+  subagentLaunchIds,
+  type SubagentHistory,
+  type SubagentRecord,
+} from "./subagent-history.js";
+import type { NestedLaunches, SubagentStatus, SubagentStatusEntry } from "./subagent-status.js";
 
 type Publish = (notification: AcpSessionNotification) => Promise<void>;
 
@@ -185,6 +190,24 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
         }
       }
     }
+  }
+
+  /**
+   * A status read: registers the launches that the child session `owner`
+   * made (see `SubagentStatus.launches`), with the states of their task
+   * notifications. Returns the children that they launched, in launch order.
+   */
+  scanLaunches(launches: NestedLaunches, owner: string): Child[] {
+    this.scan(launches.messages, owner);
+    for (const notification of launches.notifications) {
+      const child = this.byAgentId.get(notification.task_id);
+      if (child) child.notified = nativeSubagentState(notification.status) ?? child.notified;
+    }
+    return launches.messages
+      .flatMap((message) =>
+        subagentLaunchIds((message.message as { content?: unknown } | undefined)?.content),
+      )
+      .flatMap((launchId) => this.children.get(launchId) ?? []);
   }
 
   /**
@@ -315,6 +338,26 @@ export class RfdSubagentReplay {
       child = this.transcript.byAgentId.get(child.parentSessionId);
     }
     return this.rootCwd;
+  }
+
+  /**
+   * A status read: announces `child` with the prompt of its launch, then the
+   * children that it launched, from `status` without its transcript.
+   */
+  async announceStatus(child: ReplayChild, status: SubagentStatus): Promise<void> {
+    await this.announce(child);
+    if (!child.promptSent && typeof child.input.prompt === "string") {
+      await this.sendPrompt(child, child.input.prompt);
+    }
+    const launches = status.launches(child.record.agentId, child.launchId);
+    for (const nested of this.transcript.scanLaunches(launches, child.sessionId)) {
+      if (!nested.announced) await this.announceStatus(nested, status);
+    }
+  }
+
+  /** The status of each announced child (see `SubagentStatus.transcriptEntries`). */
+  statusEntries(status: SubagentStatus, rootSessionId: string): SubagentStatusEntry[] {
+    return status.transcriptEntries(this.transcript.children.values(), rootSessionId);
   }
 
   /** Takes the model of a replayed response of the child `owner` (see {@link trackResponseModel}). */

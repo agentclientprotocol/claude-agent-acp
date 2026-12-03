@@ -370,12 +370,12 @@ async function withSubagentBranches(
 }
 
 /** Whether a filesystem error means a file does not exist. */
-function isMissing(error: unknown): boolean {
+export function isMissing(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "ENOENT";
 }
 
 /** Retain the failed file for the caller's retryable error. */
-function withPath(error: unknown, file: string): Error & { path: string } {
+export function withPath(error: unknown, file: string): Error & { path: string } {
   if (error instanceof Error && typeof (error as { path?: unknown }).path === "string") {
     return error as Error & { path: string };
   }

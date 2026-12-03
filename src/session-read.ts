@@ -2,7 +2,7 @@ import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { getSessionMessages, type SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
 import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import { lstat, open, readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import packageJson from "../package.json" with { type: "json" };
@@ -22,6 +22,14 @@ import {
 import { sanitizeTitle } from "./session-titles.js";
 import { activeSessionMessages, readRewindPoint } from "./session-rewind.js";
 import { withReplyBranches } from "./transcript-branches.js";
+import { isNativeSubagentControlTool } from "./native-subagents.js";
+import {
+  isMissing,
+  subagentHistory,
+  subagentLaunchIds,
+  type SubagentHistory,
+} from "./subagent-history.js";
+import { SubagentStatus } from "./subagent-status.js";
 
 export const SESSION_READ_METHOD = "_session/read";
 export const SESSION_READ_CAPABILITY = { supported: true } as const;
@@ -34,6 +42,8 @@ export type SessionReadFrame = {
 
 const request = z.object({
   sessionId: z.string().trim().min(1),
+  /** A child session of `sessionId`, as the client got it: reads that child's stream only. */
+  subagentSessionId: z.string().trim().min(1).nullish(),
   _meta: z.record(z.string(), z.unknown()).nullish(),
   cwd: z.string().refine(path.isAbsolute, "cwd must be an absolute path").nullish(),
   replayFrom: z
@@ -44,10 +54,19 @@ const request = z.object({
     .nullish(),
 });
 
+/**
+ * What a read renders besides the root: every subagent transcript (the
+ * default), only the status of each subagent (`subagents: "status"`), or
+ * only the stream of the child `subagentSessionId`.
+ */
+export type SessionReadScope = { subagents?: "status"; subagentSessionId?: string };
+
 type ReadOptions = {
   protocol: 1 | 2;
   capabilities: unknown;
   cursors: boolean;
+  /** Whether the client has native subagent sessions, which the status and child reads need. */
+  subagents?: boolean;
   signal?: AbortSignal;
   isOpen(sessionId: string): boolean;
   assertRoot?(sessionId: string): void;
@@ -55,19 +74,29 @@ type ReadOptions = {
     sessionId: string,
     cwd: string | undefined,
     observeStorage: boolean,
+    scope: SessionReadScope,
   ): Promise<{
     frames: SessionReadFrame[];
     cwd: string;
     historyEnd?: number;
     title?: string;
     storage?: SessionReadStorage;
+    /** For a status read: the status update, which goes out outside the cursor. */
+    status?: SessionReadFrame;
+    /** For a child read: the session id of the child's stream in `frames`. */
+    stream?: string;
   }>;
   send(frame: SessionReadFrame): Promise<void> | void;
 };
 
 export type SessionReadStorage = {
   transcript: string;
-  version: string;
+  /** The root transcript's version; undefined for a child read, which checks `files`. */
+  version?: string;
+  /** Subagent transcripts that the replay depends on, with their version, `null` for a missing one. */
+  files?: [path: string, version: string | null][];
+  /** The metadata of the session's subagents, when the replay depends on it (see {@link subagentRecords}). */
+  subagents?: string;
   /** Undefined when replay skipped the sidecar, null when it had no title. */
   sidecarTitle?: string | null;
 };
@@ -77,6 +106,37 @@ function fileVersion(stats: BigIntStats): string {
   return [dev, ino, mode, size, mtimeNs, ctimeNs].join(":");
 }
 
+/** The version of the file `name`, `null` when it is missing. */
+async function fileVersionAt(name: string): Promise<string | null> {
+  try {
+    return fileVersion(await lstat(name, { bigint: true }));
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+}
+
+/** The versions of `names`, read in parallel. */
+async function fileVersions(names: string[]): Promise<[string, string | null][]> {
+  return Promise.all(names.map(async (name) => [name, await fileVersionAt(name)] as const)).then(
+    (versions) => versions.map(([name, version]) => [name, version]),
+  );
+}
+
+/** The transcript of the child `agentId`. */
+function childFile(history: SubagentHistory, agentId: string): string | undefined {
+  return history.directory && path.join(history.directory, `agent-${agentId}.jsonl`);
+}
+
+/**
+ * The metadata of the subagents of `history`, to compare. A checkpoint
+ * compares the content, not file versions: the files are read before their
+ * versions could be.
+ */
+function subagentRecords(history: SubagentHistory): string {
+  return json([...history.agents].sort(([a], [b]) => a.localeCompare(b)));
+}
+
 /** Checks the transcript's metadata and the sidecar inputs read by the replay. */
 async function storageUnchanged(sessionId: string, storage: SessionReadStorage): Promise<boolean> {
   try {
@@ -84,10 +144,22 @@ async function storageUnchanged(sessionId: string, storage: SessionReadStorage):
     const transcript = await findTranscript(sessionId, { strict: true });
     if (transcript !== storage.transcript) return false;
     const matchesTranscript = async () => {
-      const root = await lstat(transcript, { bigint: true });
-      return root.isFile() && fileVersion(root) === storage.version;
+      if (storage.version !== undefined) {
+        const root = await lstat(transcript, { bigint: true });
+        if (!root.isFile() || fileVersion(root) !== storage.version) return false;
+      }
+      for (const [file, version] of storage.files ?? []) {
+        if ((await fileVersionAt(file)) !== version) return false;
+      }
+      return true;
     };
     if (!(await matchesTranscript())) return false;
+    if (
+      storage.subagents !== undefined &&
+      subagentRecords(await subagentHistory(sessionId, { strict: true, transcript })) !==
+        storage.subagents
+    )
+      return false;
     if (storage.sidecarTitle !== undefined) {
       const title = await readSidecarTitle(transcript, { strict: true });
       if ((title ?? null) !== storage.sidecarTitle) return false;
@@ -103,15 +175,32 @@ async function storageUnchanged(sessionId: string, storage: SessionReadStorage):
 /** These tools render their stored input and result, with no child or workspace reads. */
 const ROOT_ONLY_TOOLS = new Set(["Bash", "PowerShell", "Read", "Write", "Edit", "Glob", "Grep"]);
 
-function hasIndependentHistory(content: unknown): boolean {
+/** A child's hand-back renders from its own input and result too. */
+const CHILD_ONLY_TOOLS = new Set([...ROOT_ONLY_TOOLS, "SubagentHandback"]);
+
+/**
+ * Whether `content` has a tool call that renders from files that a
+ * checkpoint does not observe. A status read observes the subagent files, so
+ * an Agent or Task call is no such call there.
+ */
+function hasIndependentHistory(
+  content: unknown,
+  tools = ROOT_ONLY_TOOLS,
+  launches = false,
+): boolean {
   return (
     Array.isArray(content) &&
     content.some(
       (block) =>
         ["tool_use", "server_tool_use", "mcp_tool_use"].includes(block?.type) &&
-        !ROOT_ONLY_TOOLS.has(block.name),
+        !tools.has(block.name) &&
+        !(launches && isNativeSubagentControlTool(block.name)),
     )
   );
+}
+
+function contentOf(message: { message?: unknown }): unknown {
+  return (message.message as { content?: unknown } | null)?.content;
 }
 
 function currentDirectory(): string | undefined {
@@ -123,11 +212,126 @@ function currentDirectory(): string | undefined {
   }
 }
 
+/** The id that AIR's draft gives a replayed child (see `replaySessionHistory` in the v1 agent). */
+const AIR_REPLAY_CHILD = ":replay-subagent:";
+
+/** The child that a child read selects (see {@link findChild}). */
+export class SessionReadChild {
+  /** The messages of the child's transcript, once the replay read them. */
+  private messages: readonly { message?: unknown }[] | undefined;
+
+  constructor(
+    readonly agentId: string,
+    private readonly launchId: string,
+    readonly history: SubagentHistory,
+    private readonly rootSessionId: string,
+    /** The agents whose transcripts the replay reads; undefined for every agent. */
+    private readonly lineage: Set<string> | undefined,
+    /** The version of the child's transcript, read before the replay. */
+    private readonly files: [string, string | null][] | undefined,
+  ) {}
+
+  /** Whether the replay reads the transcript of the agent `agentId`. Others keep their association only. */
+  expand(agentId: string): boolean {
+    return !this.lineage || this.lineage.has(agentId);
+  }
+
+  /** Takes each child transcript that the replay read. */
+  read(agentId: string, messages: readonly { message?: unknown }[]): void {
+    if (agentId === this.agentId) this.messages = messages;
+  }
+
+  /** The session id of the child's stream: AIR's replay id, or the agent id. */
+  streamId(form: "air" | "rfd"): string {
+    return form === "air" ? this.rootSessionId + AIR_REPLAY_CHILD + this.launchId : this.agentId;
+  }
+
+  /** The storage of a checkpoint, when the child's stream renders from its own files alone. */
+  storage(transcript: string, rewound: boolean): SessionReadStorage | undefined {
+    if (!this.files || rewound || !this.messages) return undefined;
+    if (
+      this.messages.some((message) => hasIndependentHistory(contentOf(message), CHILD_ONLY_TOOLS))
+    )
+      return undefined;
+    return { transcript, files: this.files, subagents: subagentRecords(this.history) };
+  }
+}
+
+/**
+ * Finds the child `subagent` of the session `sessionId`. It is a child
+ * session id that the client got: AIR's `<root>:replay-subagent:<launch>`,
+ * an agent id, or an agent id with a live generation suffix. Every
+ * generation of an agent shares its transcript, so they are one stream.
+ */
+async function findChild(
+  sessionId: string,
+  transcript: string,
+  subagent: string,
+  rootLaunches: Set<string>,
+  observeStorage: boolean,
+): Promise<SessionReadChild> {
+  const history = await subagentHistory(sessionId, { strict: true, transcript });
+  const byAgent = new Map(
+    [...history.agents].map(([launchId, record]) => [record.agentId, { launchId, record }]),
+  );
+  const prefix = sessionId + AIR_REPLAY_CHILD;
+  const launchId = subagent.startsWith(prefix) ? subagent.slice(prefix.length) : undefined;
+  const target =
+    launchId !== undefined
+      ? history.agents.has(launchId)
+        ? { launchId, record: history.agents.get(launchId)! }
+        : undefined
+      : byAgent.get(subagent.replace(/:generation:\d+$/, ""));
+  if (!target) {
+    throw new RequestError(
+      -32002,
+      "The session has no recorded subagent with this id. Read its root again.",
+      { reason: "subagent_not_found", sessionId, subagentSessionId: subagent },
+    );
+  }
+  const { agentId } = target.record;
+  // Read before the transcripts, so that a checkpoint never pairs them with a later append.
+  const file = childFile(history, agentId);
+  const files = observeStorage && file ? await fileVersions([file]) : undefined;
+  // The child and its ancestors, by the parent that each metadata file names.
+  // Without one, a launch outside the root history replays every child.
+  let lineage: Set<string> | undefined = new Set();
+  for (let current: typeof target | undefined = target; current && lineage;) {
+    if (lineage.has(current.record.agentId)) break;
+    lineage.add(current.record.agentId);
+    const parent = current.record.parentAgentId;
+    if (parent) {
+      current = byAgent.get(parent);
+      if (!current) lineage = undefined;
+    } else {
+      if (!rootLaunches.has(current.launchId)) lineage = undefined;
+      current = undefined;
+    }
+  }
+  if (lineage && file) {
+    const text = await readFile(file, "utf8").catch(() => "");
+    // A SendMessage between agents links both streams, and the replay links
+    // them only with the other agent's transcript: such a child replays them all.
+    if (text.includes('"name":"SendMessage"') || text.includes('"kind":"coordinator"')) {
+      lineage = undefined;
+    } else {
+      // A child's hand-back is a message on this stream, so its direct children replay too.
+      for (const [launch, record] of history.agents) {
+        if (record.parentAgentId === agentId || text.includes(`"${launch}"`)) {
+          lineage.add(record.agentId);
+        }
+      }
+    }
+  }
+  return new SessionReadChild(agentId, target.launchId, history, sessionId, lineage, files);
+}
+
 /** The SDK follows parent links in these records, including the branch selected by rewind.json. */
 export async function readSessionTranscript(
   sessionId: string,
   cwd?: string,
   observeStorage = false,
+  scope: SessionReadScope = {},
 ) {
   if (!isSessionId(sessionId)) {
     throw RequestError.invalidParams({ sessionId }, "Read the root Claude session by its UUID.");
@@ -177,20 +381,59 @@ export async function readSessionTranscript(
     effectiveCwd,
     records,
   );
+  const rootLaunches = new Set(
+    messages.flatMap((message) => subagentLaunchIds(contentOf(message))),
+  );
+  const child =
+    scope.subagentSessionId === undefined
+      ? undefined
+      : await findChild(
+          sessionId,
+          transcript,
+          scope.subagentSessionId,
+          rootLaunches,
+          observeStorage,
+        );
+  const statusRead = scope.subagents === "status";
+  const history =
+    statusRead && rootLaunches.size > 0
+      ? await subagentHistory(sessionId, { strict: true, transcript })
+      : undefined;
+  const quiet =
+    version &&
+    !rewind &&
+    !messages.some((message) =>
+      hasIndependentHistory(contentOf(message), ROOT_ONLY_TOOLS, statusRead),
+    );
+  // Before the transcript ends, so that a checkpoint never pairs them with a later append.
+  const files = quiet && history ? await fileVersions(subagentFiles(history)) : undefined;
   return {
     messages,
     cwd: effectiveCwd,
     transcript,
+    child,
+    rewound: rewind !== undefined && rewind !== null,
+    subagentStatus: statusRead
+      ? await SubagentStatus.read(history ?? { agents: new Map() })
+      : undefined,
     title: title && sanitizeTitle(title),
     storage:
-      version &&
-      !rewind &&
-      !messages.some((message) =>
-        hasIndependentHistory((message.message as { content?: unknown } | null)?.content),
-      )
-        ? { transcript, version, sidecarTitle }
+      !child && quiet
+        ? {
+            transcript,
+            version,
+            sidecarTitle,
+            ...(files && history ? { files, subagents: subagentRecords(history) } : {}),
+          }
         : undefined,
   };
+}
+
+/** The child transcripts that a status read depends on, in a stable order: it reads their ends. */
+function subagentFiles(history: SubagentHistory): string[] {
+  return [...history.agents.values()]
+    .flatMap(({ agentId }) => childFile(history, agentId) ?? [])
+    .sort();
 }
 
 /**
@@ -268,6 +511,8 @@ function snapshot(
   scope: string,
   previous?: string,
   historyEnd = frames.length,
+  /** `root` is a child's stream, whose entities name their launch. */
+  child = false,
 ) {
   const saved = previous ? decodeLengths(previous) : new Map<string, number>();
   const streams = new Map<
@@ -306,7 +551,7 @@ function snapshot(
       stream.count++;
       if (stream.count === before) stream.prefix = stream.history.copy().digest("base64url");
       if (before === undefined || stream.count > before) outgoing.push(frame);
-      entities.sending(frame, protocol);
+      entities.sending(frame, protocol, child);
     }
   }
 
@@ -339,11 +584,17 @@ type Checkpoint = {
   storage: SessionReadStorage;
   boundaries: SessionReadFrame[];
   title?: string;
+  status?: SessionReadFrame;
+  /** The root session, for a child read too. */
+  root: string;
+  /** The child's stream, for a child read. */
+  stream?: string;
 };
 
 /** A read owns only a replay on this connection. Closing it invalidates the pending delivery. */
 export class SessionReads {
-  private readonly active = new Map<string, { invalidated: boolean }>();
+  /** Reads by root session, or by root, child and mode for the other scopes. */
+  private readonly active = new Map<string, { root: string; invalidated: boolean }>();
 
   private readonly transitions = new Map<string, number>();
 
@@ -356,12 +607,14 @@ export class SessionReads {
     run: () => Promise<T>,
   ): Promise<T> {
     if (sessionId === undefined) return run();
-    const read = this.active.get(sessionId);
-    if (read) {
+    const reads = [...this.active.values()].filter((read) => read.root === sessionId);
+    if (reads.length > 0) {
       if (kind === "open") throw alreadyOpen(sessionId);
-      read.invalidated = true;
+      for (const read of reads) read.invalidated = true;
     }
-    this.checkpoints.delete(sessionId);
+    for (const [key, checkpoint] of this.checkpoints) {
+      if (checkpoint.root === sessionId) this.checkpoints.delete(key);
+    }
     this.transitions.set(sessionId, (this.transitions.get(sessionId) ?? 0) + 1);
     try {
       return await run();
@@ -377,6 +630,26 @@ export class SessionReads {
     if (!parsed.success)
       throw RequestError.invalidParams(undefined, parsed.error.issues[0]?.message);
     const { sessionId, replayFrom } = parsed.data;
+    const subagent = parsed.data.subagentSessionId ?? undefined;
+    if (subagent !== undefined && !options.subagents) {
+      throw RequestError.invalidParams(
+        { subagentSessionId: subagent },
+        "Reading a subagent needs native subagent sessions. Read the root session instead.",
+      );
+    }
+    // Without native subagent sessions there are no child transcripts to leave out.
+    const status = options.subagents === true && parsed.data._meta?.subagents === "status";
+    if (subagent !== undefined && status) {
+      throw RequestError.invalidParams(
+        { subagentSessionId: subagent },
+        'A subagent read has no `_meta.subagents: "status"`. Remove one of them.',
+      );
+    }
+    const readScope: SessionReadScope = {
+      ...(status ? { subagents: "status" as const } : {}),
+      ...(subagent !== undefined ? { subagentSessionId: subagent } : {}),
+    };
+    const key = subagent === undefined && !status ? sessionId : json([sessionId, readScope]);
     const cwd = parsed.data.cwd ?? undefined;
     const previous = replayFrom?.type === "cursor" ? replayFrom.cursorId : undefined;
     if (
@@ -385,8 +658,8 @@ export class SessionReads {
     )
       throw invalidCursor();
     const cursor = typeof previous === "string" ? previous : undefined;
-    if (this.active.has(sessionId)) throw alreadyOpen(sessionId);
-    const read = { invalidated: false };
+    if (this.active.has(key)) throw alreadyOpen(sessionId);
+    const read = { root: sessionId, invalidated: false };
     const check = () => {
       if (options.signal?.aborted) throw RequestError.requestCancelled();
       if (read.invalidated || this.transitions.has(sessionId) || options.isOpen(sessionId))
@@ -394,10 +667,11 @@ export class SessionReads {
     };
     check();
     options.assertRoot?.(sessionId);
-    this.active.set(sessionId, read);
+    this.active.set(key, read);
     const useCursor = options.cursors && replayFrom != null;
     const processCwd = useCursor ? currentDirectory() : undefined;
-    const scopeFor = (effectiveCwd: string) =>
+    // A child's scope names its resolved stream, so each id of it shares a cursor.
+    const scopeFor = (effectiveCwd: string, stream?: string) =>
       json([
         sessionId,
         effectiveCwd,
@@ -405,10 +679,23 @@ export class SessionReads {
         options.protocol,
         options.capabilities,
         packageJson.version,
+        ...(status ? ["subagents:status"] : []),
+        ...(stream === undefined ? [] : [stream]),
       ]);
     const replay = async () => {
       try {
-        const view = await options.replay(sessionId, cwd, useCursor);
+        const view = await options.replay(sessionId, cwd, useCursor, readScope);
+        if (view.stream !== undefined) {
+          // The child's stream only. Other streams belong to their own reads.
+          const end = view.historyEnd ?? view.frames.length;
+          const own = (frame: SessionReadFrame) => frame.sessionId === view.stream;
+          return {
+            ...view,
+            frames: view.frames.filter(own),
+            historyEnd: view.frames.slice(0, end).filter(own).length,
+            title: undefined,
+          };
+        }
         if (options.protocol === 1 && view.title)
           view.frames.push({
             sessionId,
@@ -434,13 +721,19 @@ export class SessionReads {
       outgoing: SessionReadFrame[],
       cursorId: string | undefined,
       title: string | undefined,
+      current: SessionReadFrame | undefined,
     ) => {
       for (const frame of outgoing) {
         check();
         await options.send(frame);
       }
+      // The subagent status is current, outside the replay cursor.
+      if (current) {
+        check();
+        await options.send(current);
+      }
       // On v2 the title is current session info, outside the replay cursor.
-      if (options.protocol === 2 && (title || useCursor)) {
+      if (options.protocol === 2 && subagent === undefined && (title || useCursor)) {
         check();
         await options.send({
           sessionId,
@@ -451,35 +744,39 @@ export class SessionReads {
       return cursorId ? { cursorId } : {};
     };
     try {
-      const cached = cursor ? this.checkpoints.get(sessionId) : undefined;
+      const cached = cursor ? this.checkpoints.get(key) : undefined;
       if (
         cached &&
         cached.cursorId === cursor &&
         (cached.requestedCwd === cwd || cached.cwd === cwd) &&
         cached.processCwd === processCwd &&
-        cached.scope === scopeFor(cached.cwd) &&
+        cached.scope === scopeFor(cached.cwd, cached.stream) &&
         (await storageUnchanged(sessionId, cached.storage)) &&
         cached.processCwd === currentDirectory()
       ) {
-        return await deliver(cached.boundaries, cached.cursorId, cached.title);
+        return await deliver(cached.boundaries, cached.cursorId, cached.title, cached.status);
       }
       check();
-      if (useCursor) this.checkpoints.delete(sessionId);
-      const { frames, cwd: effectiveCwd, historyEnd, title, storage } = await replay();
+      if (useCursor) this.checkpoints.delete(key);
+      const view = await replay();
+      const { frames, cwd: effectiveCwd, historyEnd, title, storage, stream } = view;
+      let current = view.status;
+      const streamId = stream ?? sessionId;
       check();
-      if (!useCursor) return await deliver(frames, undefined, title);
-      const scope = scopeFor(effectiveCwd);
+      if (!useCursor) return await deliver(frames, undefined, title, current);
+      const scope = scopeFor(effectiveCwd, stream);
       const { outgoing, cursorId, anchor } = snapshot(
         frames,
-        sessionId,
+        streamId,
         options.protocol,
         scope,
         cursor,
         historyEnd,
+        stream !== undefined,
       );
       let verifiedStorage = storage;
       const isRootBoundary = (frame: SessionReadFrame) =>
-        frame.sessionId === sessionId && frame.update.sessionUpdate === "replay_complete";
+        frame.sessionId === streamId && frame.update.sessionUpdate === "replay_complete";
       if (cursorId && cursorId !== cursor) {
         // A terminal can append or rewind between the reads of the root and a child.
         const again = await replay();
@@ -495,16 +792,14 @@ export class SessionReads {
             "History changed during the read. Retry with the last successful cursor.",
           );
         }
-        if (
-          again.storage?.transcript !== storage?.transcript ||
-          again.storage?.version !== storage?.version ||
-          again.storage?.sidecarTitle !== storage?.sidecarTitle
-        ) {
+        // The later status, which a child's append can change without changing the frames.
+        current = again.status;
+        if (json(again.storage ?? null) !== json(storage ?? null)) {
           verifiedStorage = undefined;
         }
         const end = outgoing.findIndex(isRootBoundary);
         outgoing.splice(end < 0 ? outgoing.length : end, 0, {
-          sessionId,
+          sessionId: streamId,
           update: {
             sessionUpdate: "cursor_update",
             cursorId,
@@ -514,10 +809,12 @@ export class SessionReads {
         });
       }
       // Pair the cursor only with the inputs read by its render, never a later append.
-      const result = await deliver(outgoing, cursorId, title);
+      const result = await deliver(outgoing, cursorId, title, current);
       check();
       if (cursorId && verifiedStorage && processCwd && processCwd === currentDirectory()) {
-        this.checkpoints.set(sessionId, {
+        this.checkpoints.set(key, {
+          root: sessionId,
+          ...(stream !== undefined ? { stream } : {}),
           cursorId,
           scope,
           requestedCwd: cwd,
@@ -526,6 +823,7 @@ export class SessionReads {
           storage: verifiedStorage,
           boundaries: frames.filter(isRootBoundary),
           title,
+          ...(current ? { status: current } : {}),
         });
         if (this.checkpoints.size > 32) {
           this.checkpoints.delete(this.checkpoints.keys().next().value!);
@@ -533,7 +831,7 @@ export class SessionReads {
       }
       return result;
     } finally {
-      this.active.delete(sessionId);
+      this.active.delete(key);
     }
   }
 }
