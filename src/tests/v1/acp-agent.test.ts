@@ -46,6 +46,7 @@ import {
   stripLocalCommandMetadata,
 } from "../../message-filters.js";
 import type { AcpClient } from "../../acp-client.js";
+import { LiveSessionRegistry, type LiveWriterRecord } from "../../session-index/live-registry.js";
 import type { UnservedMcpServer } from "../../mcp-servers.js";
 import type { SDKMessageFilter } from "../../new-session-meta.js";
 import { SessionTitles } from "../../session-titles.js";
@@ -15516,6 +15517,7 @@ describe("logout", () => {
         "diffPatch",
         "planFile",
         "backgroundSubagents",
+        "sessionWriterGuard",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
@@ -15540,6 +15542,7 @@ describe("logout", () => {
         "diffPatch",
         "planFile",
         "backgroundSubagents",
+        "sessionWriterGuard",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
@@ -27539,6 +27542,167 @@ describe("turn steering (_session/steering)", () => {
     } as unknown as AcpClient;
     return new ClaudeAcpAgent(mockClient, { log: () => {}, error: () => {} });
   }
+
+  describe("session writer guard", () => {
+    const sessionId = "test-session";
+    const external = { pid: 2, sessionId, entrypoint: "cli", status: "busy" };
+    const refusal = {
+      code: -32600,
+      data: {
+        reason: "thread_active_writer",
+        sessionId,
+        retryable: true,
+        held: { entrypoint: "cli", status: "busy" },
+      },
+    };
+    const capabilities = {
+      _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionWriterGuard"] } } },
+    };
+
+    it.each(["loadSession", "resumeSession"] as const)(
+      "refuses %s before starting a query or replaying a session",
+      async (method) => {
+        using registry = vi
+          .spyOn(LiveSessionRegistry.prototype, "recordsOf")
+          .mockResolvedValue([external]);
+        const agent = createMockAgent();
+        await initializeClient(agent, capabilities);
+        await expect(
+          agent[method]({ sessionId, cwd: process.cwd(), mcpServers: [] }),
+        ).rejects.toMatchObject(refusal);
+        expect(registry).toHaveBeenCalledWith(sessionId);
+        expect(agent.sessions[sessionId]).toBeUndefined();
+      },
+    );
+
+    it.each(["prompt", "steer"] as const)(
+      "refuses an idle %s and closes its query",
+      async (method) => {
+        using registry = vi
+          .spyOn(LiveSessionRegistry.prototype, "recordsOf")
+          .mockResolvedValue([
+            { pid: 1, sessionId, entrypoint: "sdk-ts", status: "idle", parentPid: process.pid },
+            external,
+          ]);
+        const agent = createMockAgent();
+        await initializeClient(agent, capabilities);
+        const close = vi.fn();
+        const input = new Pushable<any>();
+        const push = vi.spyOn(input, "push");
+        agent.sessions[sessionId] = mockSessionState({ input, query: { close } });
+        const prompt = { sessionId, prompt: [{ type: "text" as const, text: "hello" }] };
+        if (method === "steer") {
+          await expect(
+            agent.steer({ ...prompt, _meta: { steering: { idleBehavior: "promptRequired" } } }),
+          ).resolves.toMatchObject({ outcome: "promptRequired" });
+          expect(registry).not.toHaveBeenCalled();
+        }
+        await expect(agent[method](prompt)).rejects.toMatchObject(refusal);
+        expect(push).not.toHaveBeenCalled();
+        expect(close).toHaveBeenCalledOnce();
+      },
+    );
+
+    it("refuses a second prompt while its existing turn continues", async () => {
+      using registry = vi
+        .spyOn(LiveSessionRegistry.prototype, "recordsOf")
+        .mockResolvedValue([external]);
+      const agent = createMockAgent();
+      await initializeClient(agent, capabilities);
+      const close = vi.fn();
+      agent.sessions[sessionId] = mockSessionState({
+        turnQueue: [{ settled: false }],
+        query: { close },
+      });
+      await expect(
+        agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] }),
+      ).rejects.toMatchObject(refusal);
+      expect(registry).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+    });
+
+    it("checks the live transcript after a clear-context restart", async () => {
+      const claudeSessionId = randomUUID();
+      using registry = vi
+        .spyOn(LiveSessionRegistry.prototype, "recordsOf")
+        .mockResolvedValue([{ ...external, sessionId: claudeSessionId }]);
+      const agent = createMockAgent();
+      await initializeClient(agent, capabilities);
+      agent.sessions[sessionId] = mockSessionState({
+        claudeSessionId,
+        input: new Pushable<any>(),
+        query: { close: vi.fn() },
+      });
+      await expect(
+        agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] }),
+      ).rejects.toMatchObject(refusal);
+      expect(registry).toHaveBeenCalledWith(claudeSessionId);
+    });
+
+    it("checks the legacy session/new resume option", async () => {
+      using registry = vi
+        .spyOn(LiveSessionRegistry.prototype, "recordsOf")
+        .mockResolvedValue([external]);
+      const agent = createMockAgent();
+      await initializeClient(agent, capabilities);
+      await expect(
+        agent.newSession({
+          cwd: process.cwd(),
+          mcpServers: [],
+          _meta: { claudeCode: { options: { resume: sessionId } } },
+        }),
+      ).rejects.toMatchObject(refusal);
+      expect(registry).toHaveBeenCalledOnce();
+    });
+
+    it("keeps prompt order while registry admission waits", async () => {
+      const firstCheck = Promise.withResolvers<LiveWriterRecord[]>();
+      using registry = vi
+        .spyOn(LiveSessionRegistry.prototype, "recordsOf")
+        .mockResolvedValue([])
+        .mockReturnValueOnce(firstCheck.promise);
+      const agent = createMockAgent();
+      await initializeClient(agent, capabilities);
+      const sent: string[] = [];
+      injectGeneratorSession(agent, async function* (input) {
+        for await (const message of input) {
+          sent.push(message.message.content[0].text);
+          yield userEcho(message);
+          yield successfulResultMessage();
+        }
+      });
+      const prompt = (text: string) =>
+        agent.prompt({ sessionId, prompt: [{ type: "text", text }] });
+      const first = prompt("first");
+      const second = prompt("second");
+      await vi.waitFor(() => expect(registry).toHaveBeenCalled());
+      expect(registry).toHaveBeenCalledOnce();
+      expect(sent).toEqual([]);
+      firstCheck.resolve([]);
+      await Promise.all([first, second]);
+      expect(sent).toEqual(["first", "second"]);
+      await agent.dispose();
+    });
+
+    it("keeps the existing prompt path for AIR without the capability", async () => {
+      using registry = vi
+        .spyOn(LiveSessionRegistry.prototype, "recordsOf")
+        .mockResolvedValue([external]);
+      const agent = createMockAgent();
+      await initializeClient(agent, AIR_CLIENT_CAPABILITIES);
+      injectGeneratorSession(agent, async function* (input) {
+        for await (const message of input) {
+          yield userEcho(message);
+          yield successfulResultMessage();
+        }
+      });
+      await expect(
+        agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] }),
+      ).resolves.toMatchObject({ stopReason: "end_turn" });
+      expect(registry).not.toHaveBeenCalled();
+      await agent.dispose();
+    });
+  });
 
   function createResultMessage() {
     return {

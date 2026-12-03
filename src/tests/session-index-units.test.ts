@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -652,6 +652,44 @@ describe("live registry", () => {
     await registry.readFiles(["10.json"]);
     expect(asked).toEqual([[10], [10]]);
     await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it("reads every live process for one session without using the list snapshot", async () => {
+    const dir = await registryWith({
+      "10.json": { pid: 10, sessionId: "live", updatedAt: now },
+      "11.json": { pid: 11, sessionId: "other", updatedAt: now },
+    });
+    try {
+      const isAlive = vi.fn(() => true);
+      const processParents = vi.fn(
+        async (_pids: number[]) =>
+          new Map([
+            [10, 5],
+            [12, 6],
+          ]),
+      );
+      const registry = new LiveSessionRegistry({
+        dir: () => dir,
+        now: () => now,
+        isAlive,
+        processParents,
+      });
+      await registry.snapshot();
+      isAlive.mockClear();
+      await fs.writeFile(
+        path.join(dir, "12.json"),
+        JSON.stringify({ pid: 12, sessionId: "live", updatedAt: now }),
+      );
+      const records = await registry.recordsOf("live");
+      expect(records.map(({ pid, parentPid }) => [pid, parentPid]).sort()).toEqual([
+        [10, 5],
+        [12, 6],
+      ]);
+      expect(processParents.mock.calls[0]?.[0].sort()).toEqual([10, 12]);
+      expect(isAlive).not.toHaveBeenCalledWith(11);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("is empty when the registry does not exist", async () => {

@@ -104,6 +104,7 @@ import {
   PromptSuggestions,
 } from "../prompt-suggestions.js";
 import { savedSessionStatus, SESSION_STATUS_CAPABILITY } from "../session-status.js";
+import { isSessionHeldError, SessionWriters } from "../session-writers.js";
 import {
   applyInitialConfigOptions,
   initialConfigOptions,
@@ -144,6 +145,7 @@ import {
   AIR_DIFF_PATCH_CAPABILITY,
   AIR_PLAN_FILE_CAPABILITY,
   AIR_SESSION_REWIND_CAPABILITY,
+  AIR_SESSION_WRITER_GUARD_CAPABILITY,
   AIR_GOAL_KEY,
   AIR_LOAD_REPLAY_END_CAPABILITY,
   AIR_LOAD_REPLAY_END_KEY,
@@ -1804,6 +1806,7 @@ export class ClaudeAcpAgent {
    * {@link Session}.
    */
   private readonly foregroundWork = new Map<string, ForegroundOwner>();
+  private readonly sessionWriters = new SessionWriters();
   /** The session index (docs/air-extensions.md, "Session index"). */
   private readonly sessionIndex = new sessionIndex.SessionIndexConnection({
     agent: this,
@@ -1918,6 +1921,10 @@ export class ClaudeAcpAgent {
   }
 
   async initialize(request: InitializeRequest): Promise<InitializeResponse> {
+    this.sessionWriters.enabled = clientSupportsAirCapability(
+      request.clientCapabilities,
+      AIR_SESSION_WRITER_GUARD_CAPABILITY,
+    );
     this.clientCapabilities = request.clientCapabilities;
     this.toolCallCapabilities = ToolCallClientCapabilities.from(request.clientCapabilities);
     this.sessionIndex.negotiate(request);
@@ -2041,6 +2048,7 @@ export class ClaudeAcpAgent {
                 AIR_DIFF_PATCH_CAPABILITY,
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
+                AIR_SESSION_WRITER_GUARD_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
                   request.clientCapabilities,
@@ -2064,14 +2072,27 @@ export class ClaudeAcpAgent {
     };
   }
 
+  private openStoredSession<T>(sessionId: string | undefined, run: () => Promise<T>): Promise<T> {
+    if (sessionId === undefined) return run();
+    return this.sessionReads.transition(sessionId, "open", () =>
+      this.sessionWriters.setup(sessionId, run),
+    );
+  }
+
   async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
     // Without `configOptions`: a restart of the query restores the session's choices itself.
     const { configOptions, ...request } = params;
     const initial = initialConfigOptions(configOptions);
     const resume = (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.resume;
-    return this.sessionReads.transition(resume, "open", async () => {
+    return this.openStoredSession(resume, async () => {
       while (this.providerUpdate) await this.providerUpdate;
-      const created = await this.createSession(request, { resume });
+      let created: NewSessionResponse;
+      if (typeof resume === "string" && this.sessionWriters.enabled) {
+        await this.assertSetupWritable(resume);
+        created = await this.getOrCreateSession({ ...request, sessionId: resume });
+      } else {
+        created = await this.createSession(request, { resume });
+      }
       const response = await this.withInitialConfigOptions(created, initial);
       this.afterSetupResponse(response.sessionId, params.mcpServers);
       return response;
@@ -2253,7 +2274,9 @@ export class ClaudeAcpAgent {
     const rewind = (async () => {
       // Outside the queue: a provider update queues its own restart there.
       while (this.providerUpdate) await this.providerUpdate;
-      return this.serializeConfigurationChange(sessionId, () => this.rewindLiveSession(params));
+      return this.serializeConfigurationChange(sessionId, () =>
+        this.sessionWriters.replacing(sessionId, () => this.rewindLiveSession(params)),
+      );
     })();
     const settled = rewind.then(
       () => undefined,
@@ -2321,10 +2344,11 @@ export class ClaudeAcpAgent {
     });
   }
 
-  async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-    return this.sessionReads.transition(params.sessionId, "open", async () => {
+  resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+    return this.openStoredSession(params.sessionId, async () => {
       const initial = initialConfigOptions(params.configOptions);
       while (this.providerUpdate) await this.providerUpdate;
+      if (this.sessionWriters.enabled) await this.assertSetupWritable(params.sessionId);
       const result = await this.withInitialConfigOptions(
         await this.getOrCreateSession(params),
         initial,
@@ -2335,13 +2359,14 @@ export class ClaudeAcpAgent {
   }
 
   loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
-    return this.sessionReads.transition(params.sessionId, "open", () => this.loadAndReplay(params));
+    return this.openStoredSession(params.sessionId, () => this.loadAndReplay(params));
   }
 
   private async loadAndReplay(params: LoadSessionRequest): Promise<LoadSessionResponse> {
     const timing = new SessionTiming(this.logger, "load", params.sessionId);
     const initial = initialConfigOptions(params.configOptions);
     while (this.providerUpdate) await this.providerUpdate;
+    if (this.sessionWriters.enabled) await this.assertSetupWritable(params.sessionId);
     let result: NewSessionResponse;
     if (this.sessions[params.sessionId]) {
       const resumedSession = await readResumedSession(params.sessionId, this.logger);
@@ -2645,14 +2670,6 @@ export class ClaudeAcpAgent {
    * `promptToClaude` would drop it.
    */
   async prompt(params: PromptRequest, origin: TurnOrigin = "client"): Promise<PromptResponse> {
-    for (const block of params.prompt) {
-      if (!SUPPORTED_PROMPT_CONTENT_TYPES.includes(block.type)) {
-        throw RequestError.invalidParams(
-          { type: block.type },
-          `Content blocks of type ${block.type} are not supported`,
-        );
-      }
-    }
     let events!: TurnEvents;
     const outcome = new Promise<TurnOutcome>((resolve, reject) => {
       events = { inserted() {}, ended: resolve, failed: reject };
@@ -2672,15 +2689,38 @@ export class ClaudeAcpAgent {
     events: TurnEvents,
     origin: TurnOrigin = "client",
   ): Promise<void> {
+    for (const block of params.prompt) {
+      if (!SUPPORTED_PROMPT_CONTENT_TYPES.includes(block.type)) {
+        throw RequestError.invalidParams(
+          { type: block.type },
+          `Content blocks of type ${block.type} are not supported`,
+        );
+      }
+    }
     // Before the first await below: a timer that fires during those awaits
     // would queue `/compact` right behind this prompt. The idle compaction's
     // own turn comes from that timer, which is already cleared.
     if (origin === "client") this.sessions[params.sessionId]?.idleCompaction?.disarm("prompt");
     const received = ++this.promptsReceived;
+    const start = (ready?: () => void) =>
+      this.startTurnNow(params, events, origin, received, ready);
+    return this.sessionWriters.enabled
+      ? this.sessionWriters.admit(params.sessionId, start)
+      : start();
+  }
+
+  private async startTurnNow(
+    params: PromptRequest,
+    events: TurnEvents,
+    origin: TurnOrigin,
+    received: number,
+    ready?: () => void,
+  ): Promise<void> {
     while (this.providerUpdate) await this.providerUpdate;
     // A rewind closes the session's query and resumes a new one.
     const rewinding = this.sessionRewinds.get(params.sessionId);
     if (rewinding) await rewinding;
+    if (this.sessionWriters.enabled) await this.admitPromptWriter(params.sessionId);
     let session = this.sessions[params.sessionId];
     if (!session) {
       throw RequestError.sessionNotFound(params.sessionId);
@@ -2722,7 +2762,9 @@ export class ClaudeAcpAgent {
       session = resolved.session;
       if (resolved.command) {
         const commands = this.adapterCommandsOf(params.sessionId, session);
-        await commands.begin(resolved.command, received, events);
+        const done = commands.begin(resolved.command, received, events);
+        ready?.();
+        await done;
         return;
       }
     }
@@ -2863,11 +2905,51 @@ export class ClaudeAcpAgent {
     session.input.push(userMessage);
     this.ensureConsumer(session, params.sessionId);
     if (origin === "client") session.titles.onPromptQueued(session, params.prompt);
+    ready?.();
     // The prompt is queued, so its turn goes ahead even if the client misses
     // the goal it sets; the turn's events report the outcome.
     await this.publishGoalFromPrompt(params.sessionId, firstText, promptUuid).catch((error) =>
       this.logger.error(`Session ${params.sessionId}: failed to publish the prompt's goal:`, error),
     );
+  }
+
+  private assertSessionWritable(sessionId: string, useLiveTranscript = false): Promise<unknown> {
+    const liveTranscript = () => this.sessions[sessionId]?.claudeSessionId ?? sessionId;
+    return this.sessionWriters.assertWritable(
+      sessionId,
+      (storedId) => {
+        const session = this.sessions[sessionId];
+        return !!session && !session.queryClosed && liveTranscript() === storedId;
+      },
+      useLiveTranscript ? liveTranscript : undefined,
+    );
+  }
+
+  private async assertSetupWritable(sessionId: string): Promise<void> {
+    await this.assertSessionWritable(sessionId);
+    if (this.sessions[sessionId]?.claudeSessionId !== undefined) {
+      await this.assertSessionWritable(sessionId, true);
+    }
+  }
+
+  private async admitPromptWriter(sessionId: string): Promise<void> {
+    try {
+      await this.assertSessionWritable(sessionId, true);
+    } catch (error) {
+      const session = this.sessions[sessionId];
+      if (
+        isSessionHeldError(error) &&
+        session &&
+        !session.tornDown &&
+        !this.claudeIsWorking(sessionId, session) &&
+        !session.adapterCommands?.busy
+      ) {
+        await this.teardownSession(sessionId).catch((cause: unknown) =>
+          this.logger.error(`Session ${sessionId}: could not close the query`, cause),
+        );
+      }
+      throw error;
+    }
   }
 
   /** Checked before `followRewind` so that a prompt which has nothing to follow does not yield. */
@@ -3107,12 +3189,11 @@ export class ClaudeAcpAgent {
   }
 
   private async awaitSignOutRespawn(sessionId: string, session: Session): Promise<Session> {
-    const respawn = (session.signOutRespawn ??= this.recreateSignedOutQuery(
-      sessionId,
-      session,
-    ).finally(() => {
-      session.signOutRespawn = undefined;
-    }));
+    const respawn = (session.signOutRespawn ??= this.sessionWriters
+      .replacing(sessionId, () => this.recreateSignedOutQuery(sessionId, session))
+      .finally(() => {
+        session.signOutRespawn = undefined;
+      }));
     await respawn;
     const respawned = this.sessions[sessionId];
     if (!respawned) {
@@ -3380,9 +3461,11 @@ export class ClaudeAcpAgent {
     if (!session) {
       throw RequestError.sessionNotFound(sessionId);
     }
-    const signOutRespawn = this.respawnSignedOutSession(sessionId, session);
-    if (signOutRespawn) session = await signOutRespawn;
-    if (session.queryClosed) {
+    if (!this.sessionWriters.enabled) {
+      const signOutRespawn = this.respawnSignedOutSession(sessionId, session);
+      if (signOutRespawn) session = await signOutRespawn;
+    }
+    if (session.queryClosed && !(this.sessionWriters.enabled && session.needsSignOutRespawn)) {
       throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
     }
 
@@ -3393,7 +3476,7 @@ export class ClaudeAcpAgent {
     // caller cannot see.
     let command: AdapterCommand | null = null;
     let received = 0;
-    if (mayBeAdapterCommand(params.prompt)) {
+    if (!session.queryClosed && mayBeAdapterCommand(params.prompt)) {
       // Before the await, as `startTurn` does: a `session/cancel` during it
       // finds no command in flight to abort, and must still cancel this one.
       received = ++this.promptsReceived;
@@ -3428,6 +3511,11 @@ export class ClaudeAcpAgent {
         return { outcome: "promptRequired", reason: "noRunningTurn" };
       }
 
+      if (this.sessionWriters.enabled) {
+        // Await admission so a refusal reaches the steer request itself.
+        await this.startTurn(promptRequest, { inserted() {}, ended() {}, failed });
+        return { outcome: "startedNewTurn" };
+      }
       if (command) {
         // No await since `assertCanStart`, so no prompt can enqueue a turn
         // before the command reserves the session. A refusal rejects `steer`;
@@ -8259,6 +8347,9 @@ export class ClaudeAcpAgent {
     session.queryClosed = true;
     for (const [sessionId, candidate] of Object.entries(this.sessions)) {
       if (candidate !== session) continue;
+      if (this.sessionWriters.enabled) {
+        this.sessionWriters.rememberClosing(session.claudeSessionId ?? sessionId);
+      }
       // Its list row now shows what the registry and the transcript tell.
       this.sessionIndex.onOwnSessionChanged(sessionId);
     }
@@ -10590,16 +10681,22 @@ export class ClaudeAcpAgent {
       params.mcpServers,
       (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.mcpServers,
     );
-    return startAroundRefusedMcpServers(
-      // A `session/options` probe starts no MCP servers.
-      !creationOpts.optionsOnly && names.length > 0,
-      (withoutMcpServers) =>
-        this.startSession(
-          params,
-          creationOpts,
-          withoutMcpServers ? refusedMcpServers(names) : undefined,
-        ),
-    );
+    const start = () =>
+      startAroundRefusedMcpServers(
+        // A `session/options` probe starts no MCP servers.
+        !creationOpts.optionsOnly && names.length > 0,
+        (withoutMcpServers) =>
+          this.startSession(
+            params,
+            creationOpts,
+            withoutMcpServers ? refusedMcpServers(names) : undefined,
+          ),
+      );
+    const sessionId =
+      creationOpts.optionsOnly || creationOpts.forkSession
+        ? undefined
+        : (creationOpts.publicSessionId ?? creationOpts.resume ?? creationOpts.reuseSessionId);
+    return sessionId ? this.sessionWriters.replacing(sessionId, start) : start();
   }
 
   /**
@@ -11547,7 +11644,19 @@ export class ClaudeAcpAgent {
   }
 
   /** Recreates the session's query, restores its choices and reported MCP servers, and starts reading it, unless it was closed meanwhile. */
-  private async replaceSessionQuery(
+  private replaceSessionQuery(
+    sessionId: string,
+    session: Session,
+    creationParams: NewSessionRequest,
+    resumeAt?: { resumeSessionAt: string; resumeDropsTurn?: string },
+    keepState?: ReplayState,
+  ): Promise<void> {
+    return this.sessionWriters.replacing(sessionId, () =>
+      this.replaceSessionQueryNow(sessionId, session, creationParams, resumeAt, keepState),
+    );
+  }
+
+  private async replaceSessionQueryNow(
     sessionId: string,
     session: Session,
     creationParams: NewSessionRequest,

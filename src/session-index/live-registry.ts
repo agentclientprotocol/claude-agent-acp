@@ -15,8 +15,9 @@
  *   so a reused pid does not count;
  * - a record older than 24 hours counts only when its `procStart` matches.
  *
- * A snapshot is cached for {@link SNAPSHOT_TTL_MS}. The records tell only the
- * `state` of a session list row; no operation is refused for them.
+ * A snapshot is cached for {@link SNAPSHOT_TTL_MS}. The records tell the
+ * `state` of a session list row, and {@link LiveSessionRegistry.recordsOf}
+ * tells the writer guard which processes hold the session.
  */
 
 import { execFile } from "node:child_process";
@@ -44,6 +45,8 @@ export type LiveRecord = {
   statusUpdatedAt?: number;
 };
 
+export type LiveWriterRecord = LiveRecord & { parentPid?: number };
+
 export type LiveSnapshot = ReadonlyMap<string, LiveRecord>;
 
 export type LiveRegistryDeps = {
@@ -54,6 +57,8 @@ export type LiveRegistryDeps = {
   isAlive?: (pid: number) => boolean;
   /** The `ps -o lstart=` start time of each live pid. */
   processStarts?: (pids: number[]) => Promise<Map<number, string>>;
+  /** The parent pid of each live process. */
+  processParents?: (pids: number[]) => Promise<Map<number, number>>;
   /** This machine's pid domain, as the CLI computes it. */
   pidDomain?: () => Promise<string>;
 };
@@ -95,6 +100,38 @@ function defaultProcessStarts(pids: number[]): Promise<Map<number, string>> {
   });
 }
 
+/** The parent ids of only the processes with records for the requested session. */
+function defaultProcessParents(pids: number[]): Promise<Map<number, number>> {
+  const parents = new Map<number, number>();
+  if (pids.length === 0) return Promise.resolve(parents);
+  const windows = process.platform === "win32";
+  const filter = windows ? pids.map((pid) => "ProcessId = " + pid).join(" OR ") : "";
+  const args = windows
+    ? [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance Win32_Process -Filter '" +
+          filter +
+          "' | ForEach-Object { Write-Output ([string]$_.ProcessId + ' ' + $_.ParentProcessId) }",
+      ]
+    : ["-o", "pid=,ppid=", "-p", pids.join(",")];
+  return new Promise((resolve) => {
+    execFile(
+      windows ? "powershell.exe" : "ps",
+      args,
+      { timeout: windows ? 2 * PS_TIMEOUT_MS : PS_TIMEOUT_MS, windowsHide: true },
+      (_error, stdout) => {
+        for (const line of String(stdout ?? "").split("\n")) {
+          const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+          if (match) parents.set(Number(match[1]), Number(match[2]));
+        }
+        resolve(parents);
+      },
+    );
+  });
+}
+
 function normalizeStart(value: string): string {
   return value.trim().replace(/\s+/g, " ");
 }
@@ -120,6 +157,8 @@ function defaultPidDomain(): Promise<string> {
 }
 
 type RawRecord = Record<string, unknown>;
+
+type ReadFilesOptions = { recentStarts?: boolean; sessionId?: string };
 
 async function readRecord(file: string): Promise<RawRecord | undefined> {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -155,6 +194,7 @@ export class LiveSessionRegistry {
   private readonly now: () => number;
   private readonly isAlive: (pid: number) => boolean;
   private readonly processStarts: (pids: number[]) => Promise<Map<number, string>>;
+  private readonly processParents: (pids: number[]) => Promise<Map<number, number>>;
   private readonly pidDomain: () => Promise<string>;
   /** The start times `ps` gave, by pid, and when. */
   private readonly starts = new Map<number, { start: string; at: number }>();
@@ -164,6 +204,7 @@ export class LiveSessionRegistry {
     this.now = deps.now ?? Date.now;
     this.isAlive = deps.isAlive ?? defaultIsAlive;
     this.processStarts = deps.processStarts ?? defaultProcessStarts;
+    this.processParents = deps.processParents ?? defaultProcessParents;
     this.pidDomain = deps.pidDomain ?? defaultPidDomain;
   }
 
@@ -180,15 +221,25 @@ export class LiveSessionRegistry {
     return snapshot;
   }
 
+  /**
+   * The live records of `sessionId` now, one for each process that holds it.
+   * It reads the registry again and does not use the snapshot cache.
+   */
+  async recordsOf(sessionId: string): Promise<LiveWriterRecord[]> {
+    const records = await this.read({ sessionId });
+    const parents = await this.processParents(records.map(({ pid }) => pid)).catch(() => undefined);
+    return records.map((record) => ({ ...record, parentPid: parents?.get(record.pid) }));
+  }
+
   /** Every live record, several per session when several processes hold it. */
-  private async read(): Promise<LiveRecord[]> {
+  private async read(options: ReadFilesOptions = {}): Promise<LiveRecord[]> {
     let names: string[];
     try {
       names = await fs.readdir(this.dir());
     } catch {
       return [];
     }
-    return [...(await this.readFiles(names)).values()].filter(
+    return [...(await this.readFiles(names, options)).values()].filter(
       (record): record is LiveRecord => record !== undefined,
     );
   }
@@ -199,11 +250,12 @@ export class LiveSessionRegistry {
    * is not `<pid>.json` (a `.key` file, a temporary file) is never opened and
    * not in the result. The rules of {@link read} apply. `recentStarts` takes
    * a start time that `ps` gave in the last 10 s when it matches the record,
-   * so a record that changes often does not run `ps` each time.
+   * so a record that changes often does not run `ps` each time. `sessionId`
+   * keeps only the records of that session, and runs no `ps` for the others.
    */
   async readFiles(
     names: readonly string[],
-    options: { recentStarts?: boolean } = {},
+    options: ReadFilesOptions = {},
   ): Promise<Map<string, LiveRecord | undefined>> {
     const dir = this.dir();
     const result = new Map<string, LiveRecord | undefined>();
@@ -215,8 +267,10 @@ export class LiveSessionRegistry {
         if (!match) return;
         result.set(name, undefined);
         const pid = Number(match[1]);
+        if (pid <= 0 || !Number.isSafeInteger(pid)) return;
         const raw = await readRecord(path.join(dir, name));
         if (!raw || raw.pid !== pid || typeof raw.sessionId !== "string") return;
+        if (options.sessionId !== undefined && raw.sessionId !== options.sessionId) return;
         if (typeof raw.pidDomain === "string" && raw.pidDomain !== domain) return;
         if (!this.isAlive(pid)) return;
         candidates.push({ name, pid, raw });

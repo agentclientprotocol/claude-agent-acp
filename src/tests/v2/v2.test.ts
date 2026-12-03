@@ -26,6 +26,7 @@ import { McpOverAcp } from "../../mcp-servers.js";
 import { acpProtocolRouter } from "../../serve.js";
 import { validateV2Notification } from "../acp-scenarios/schema.js";
 import { writeRewindPoint } from "../../session-rewind.js";
+import { LiveSessionRegistry, type LiveWriterRecord } from "../../session-index/live-registry.js";
 import { SettingsManager } from "../../settings.js";
 import type { AgentHandle } from "../../v2/agent.js";
 import { v2ElicitationRequest } from "../../v2/elicitation.js";
@@ -6172,7 +6173,9 @@ describe("ACP v2 core", () => {
       [
         "an AIR client the AIR capabilities that v2 does not cover",
         air("loadReplayEnd"),
-        airMeta({ capabilities: ["agentFileChangeReport", "recommendedValue"] }),
+        airMeta({
+          capabilities: ["agentFileChangeReport", "recommendedValue", "sessionWriterGuard"],
+        }),
       ],
       ["any other client no AIR key", {}, undefined],
     ])("advertises to %s", async (_, capabilities, expected) => {
@@ -6185,6 +6188,73 @@ describe("ACP v2 core", () => {
         }),
       );
       expect(response._meta?.jetbrains).toEqual(expected?.jetbrains);
+    });
+
+    it("refuses a replaying resume with an external writer and can retry after it exits", async () => {
+      const sessionId = randomUUID();
+      using registry = vi
+        .spyOn(LiveSessionRegistry.prototype, "recordsOf")
+        .mockResolvedValue([{ pid: 2, sessionId, entrypoint: "cli", status: "busy" }]);
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await openSession(agent, air("sessionWriterGuard"));
+        const resume = () =>
+          agent.request(v2.methods.agent.session.resume, {
+            cwd,
+            sessionId,
+            replayFrom: { type: "start" },
+          });
+        await expect(resume()).rejects.toMatchObject({
+          code: -32600,
+          data: { reason: "thread_active_writer", sessionId, retryable: true },
+        });
+        expect(sdk.processes).toHaveLength(1);
+        expect(
+          client.notifications.filter((notification) => notification.sessionId === sessionId),
+        ).toEqual([]);
+        registry.mockResolvedValue([]);
+        await expect(resume()).resolves.toHaveProperty("configOptions");
+      });
+    });
+
+    it.each([false, true])("guards prompts only when negotiated (%s)", async (negotiated) => {
+      const client = v2Client();
+      let records: LiveWriterRecord[] = [];
+      using registry = vi
+        .spyOn(LiveSessionRegistry.prototype, "recordsOf")
+        .mockImplementation(async () => records);
+      await client.connect(async (agent) => {
+        const {
+          response: { sessionId },
+          claude,
+        } = await openSession(agent, air(...(negotiated ? ["sessionWriterGuard"] : [])));
+        records = [
+          { pid: 1, sessionId, entrypoint: "sdk-ts", status: "idle", parentPid: process.pid },
+          { pid: 2, sessionId, entrypoint: "cli", status: "busy" },
+        ];
+        const response = agent.request(v2.methods.agent.session.prompt, {
+          sessionId,
+          prompt: [{ type: "text", text: "hello" }],
+        });
+        if (negotiated) {
+          await expect(response).rejects.toMatchObject({
+            code: -32600,
+            data: {
+              reason: "thread_active_writer",
+              sessionId,
+              retryable: true,
+              held: { entrypoint: "cli", status: "busy" },
+            },
+          });
+          expect(claude.prompts).toEqual([]);
+          expect(claude.close).toHaveBeenCalledOnce();
+        } else {
+          const sent = await claude.prompt(0);
+          claude.send(echo(sent));
+          await expect(response).resolves.toHaveProperty("messageId");
+          expect(registry).not.toHaveBeenCalled();
+        }
+      });
     });
 
     it.each([
