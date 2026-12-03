@@ -9,10 +9,15 @@ import {
 } from "../known-models.js";
 import { catalogRows, makeMockQuery, pickerModels, startupFailure } from "./helpers.js";
 
-vi.mock("../claude-cli.js", async () => ({
-  ...(await vi.importActual<typeof import("../claude-cli.js")>("../claude-cli.js")),
-  claudeCliPath: async () => "/fake/claude",
-}));
+/** Set `real` to start the bundled Claude Code instead of a fake path. */
+const cli = vi.hoisted(() => ({ real: false }));
+vi.mock("../claude-cli.js", async () => {
+  const actual = await vi.importActual<typeof import("../claude-cli.js")>("../claude-cli.js");
+  return {
+    ...actual,
+    claudeCliPath: async () => (cli.real ? actual.claudeCliPath() : "/fake/claude"),
+  };
+});
 
 /** A fake `query` of Claude Code that answers the rows of `catalogRows`. */
 function fakeQuery(overrides: Record<string, unknown> = {}) {
@@ -34,6 +39,7 @@ function fakeQuery(overrides: Record<string, unknown> = {}) {
 afterEach(() => {
   vi.unstubAllEnvs();
   forgetKnownModels();
+  cli.real = false;
 });
 
 describe("probeKnownModels", () => {
@@ -226,6 +232,33 @@ describe("probeKnownModels", () => {
 
     expect(close).toHaveBeenCalledTimes(calls.mock.calls.length);
   });
+
+  // Checks against the real CLI what `catalogRows` assumes. It needs no
+  // sign-in and no network.
+  it.skipIf(!process.env.RUN_INTEGRATION_TESTS)(
+    "the real Claude Code names a known spelling from its catalog, an unknown ID by the ID, and a built-in ID by its built-in name",
+    async () => {
+      cli.real = true;
+
+      const { knownModels, knownCandidates } = await probeKnownModels([
+        "anthropic/claude-opus-4.8",
+        "claude-opus-99",
+        "claude-opus-5-5",
+      ]);
+
+      const opus = knownModels.find((model) => model.id === "claude-opus-5-5");
+      expect(opus?.name).toMatch(/^Opus 5\.5\b/);
+      expect(knownCandidates).toEqual([
+        {
+          id: "anthropic/claude-opus-4.8",
+          name: expect.stringMatching(/^Opus 4\.8\b/),
+          knownId: "anthropic/claude-opus-4.8",
+        },
+        { id: "claude-opus-5-5", name: opus?.name, knownId: "claude-opus-5-5" },
+      ]);
+    },
+    65_000,
+  );
 });
 
 describe("parseProviderModelsRequest", () => {
