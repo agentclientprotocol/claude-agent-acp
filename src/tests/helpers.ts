@@ -35,8 +35,11 @@ const CATALOG: Record<string, string> = {
   "anthropic/claude-sonnet-4.6": "Sonnet 4.6",
 };
 
-/** The models that the fake Claude Code of {@link catalogRows} retired: they get no row. */
-const RETIRED = new Set(["claude-3-5-haiku"]);
+/**
+ * The models that the fake Claude Code of {@link catalogRows} gives no row: a
+ * retired model, and `sonnet[1m]`.
+ */
+const NO_ROW = new Set(["claude-3-5-haiku", "sonnet[1m]"]);
 
 /**
  * The built-in rows of the real Claude Code: an alias name, and the catalog
@@ -80,22 +83,26 @@ export function pickerModels(options: Options): string[] {
 /**
  * The model rows of a fake Claude Code started with `options`, in the shape
  * of the real CLI: the built-in rows, then a row for each picker row of the
- * settings. A picker row of a name that a built-in row already has (its
- * `value` or `resolvedModel`) gets no row, and neither does a retired model.
- * A known model gets its catalog name, an unknown model its own ID. A picker
- * row resolves to its own ID.
+ * settings. A picker row of a name that a built-in row other than `default`
+ * already has (its `value` or `resolvedModel`) gets no row, and neither do
+ * the models of `NO_ROW`. A known model gets its catalog name, an unknown
+ * model (`default` too) its own ID. A picker row resolves to its own ID,
+ * and `default` to the default model.
  */
 export function catalogRows(options: Options): ModelInfo[] {
   const builtInNames = new Set(
-    BUILT_IN_ROWS.flatMap((row) => [row.value, row.resolvedModel ?? row.value]),
+    BUILT_IN_ROWS.filter((row) => row.value !== "default").flatMap((row) => [
+      row.value,
+      row.resolvedModel ?? row.value,
+    ]),
   );
   return [
     ...BUILT_IN_ROWS,
     ...pickerModels(options)
-      .filter((model) => !RETIRED.has(model) && !builtInNames.has(model))
+      .filter((model) => !NO_ROW.has(model) && !builtInNames.has(model))
       .map((model) => ({
         value: model,
-        resolvedModel: model,
+        resolvedModel: model === "default" ? BUILT_IN_ROWS[0].resolvedModel : model,
         displayName: CATALOG[model] ?? model,
         description: `Custom model (${model})`,
       })),

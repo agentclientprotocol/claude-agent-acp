@@ -513,13 +513,13 @@ describe("ACP protocol routing", () => {
       knownModels: [
         { id: "claude-opus-5-5", name: "Opus 5.5" },
         { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
-        { id: "claude-haiku-5", name: "Haiku" },
+        { id: "claude-haiku-5", name: "Haiku 5" },
         // No built-in model has the name of Opus 4.8, so the candidate is a known model itself.
         { id: "anthropic/claude-opus-4.8", name: "Opus 4.8" },
       ],
       knownCandidates: [
-        { id: "anthropic/claude-opus-5.5", name: "Opus 5.5", knownId: "claude-opus-5-5" },
-        { id: "anthropic/claude-opus-4.8", name: "Opus 4.8", knownId: "anthropic/claude-opus-4.8" },
+        { id: "anthropic/claude-opus-5.5", knownId: "claude-opus-5-5" },
+        { id: "anthropic/claude-opus-4.8", knownId: "anthropic/claude-opus-4.8" },
       ],
     });
     expect(invalid).toMatchObject({ code: -32602 });

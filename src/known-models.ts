@@ -3,12 +3,16 @@
  * time. The adapter has no list of its own.
  *
  * A probe starts Claude Code with a prompt that never yields, reads the model
- * rows of its `initialize` answer, and closes it at once. The settings of the
- * probe give each model to test a picker row. Claude Code gives a row of a
- * model that it knows the display name of its catalog, such as "Opus 4.8".
- * It gives an unknown model its own ID as the display name, and a retired
- * model no row. So a model is known when its row exists and the display
- * name is not the ID.
+ * rows of its `initialize` answer, and closes it at once. A probe without
+ * candidates gives the built-in rows, such as `opus` with the `resolvedModel`
+ * `claude-opus-5-5`. The `modelPicker` settings of a probe give each other
+ * candidate a picker row after them, with the description
+ * `Custom model (<id>)` and the candidate as its `resolvedModel`. Claude Code
+ * gives the row of a model that it knows the name of its catalog, such as
+ * "Opus 4.8", an unknown model (`claude-opus-99`, `default`) its own ID as
+ * the name, and a retired model (`claude-3-5-haiku`) or `sonnet[1m]` no row.
+ * It gives no row to a picker row of a name that a built-in row already has,
+ * its `value` (`opus`) or its `resolvedModel` (`claude-opus-5-5`).
  *
  * AIR asks for the known models with {@link PROVIDER_MODELS_METHOD}.
  */
@@ -21,6 +25,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { claudeCliPath, cliDelivery } from "./claude-cli.js";
 import type { Logger } from "./logger.js";
+import { versionedModelDisplayName } from "./session-model.js";
 import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "./startup-failure.js";
 
 /**
@@ -41,7 +46,7 @@ const PROBE_TIMEOUT_MS = 30_000;
 /** The SDK `query` function, or a test double of it. */
 export type QueryFunction = typeof sdkQuery;
 
-/** A model and its Claude Code display name. */
+/** A model and its Claude Code name. */
 export type KnownModel = { id: string; name: string };
 
 /**
@@ -49,7 +54,7 @@ export type KnownModel = { id: string; name: string };
  * `knownModels` that is the same model in Claude Code (see
  * {@link probeKnownModels}).
  */
-export type KnownCandidate = KnownModel & { knownId: string };
+export type KnownCandidate = { id: string; knownId: string };
 
 /** The params of {@link PROVIDER_MODELS_METHOD}. */
 export type ProviderModelsRequest = { candidateModels?: string[] };
@@ -66,17 +71,12 @@ export type ProbeOptions = {
 /** The result of {@link probeKnownModels}. */
 export type KnownModels = {
   /**
-   * The models of Claude Code. First the built-in models: the
-   * `resolvedModel` of each built-in row except `default`, once per ID, in
-   * the order of the built-in rows, with the catalog name of that model.
-   * Then each known candidate that no earlier entry covers, in the order of
-   * the request, with its own ID and its catalog name.
+   * The models of Claude Code, each once. First the built-in models (see
+   * {@link builtInModels}), then each other model that a candidate names,
+   * under the first candidate that names it.
    */
   knownModels: KnownModel[];
-  /**
-   * Each candidate that Claude Code knows and that has a `knownId`, once, in
-   * the order of the request, with its Claude Code display name.
-   */
+  /** Each candidate that Claude Code knows, once, in the order of the request. */
   knownCandidates: KnownCandidate[];
 };
 
@@ -128,13 +128,14 @@ export async function providerModels(
 }
 
 /**
- * The answers of the probes: the built-in models, and the probe row of each probed ID, or undefined when Claude Code
+ * The answers of the probes: the built-in models (see {@link BuiltIns}), and
+ * the probe row of each probed ID, or undefined when Claude Code
  * gave the ID no row. The answers stay until {@link forgetKnownModels}, so a
  * later call probes only the IDs that no earlier call probed. A failed probe
  * does not stay, so the next call tries again.
  */
 type ProbeCache = {
-  builtIns: Promise<KnownModel[]>;
+  builtIns: Promise<BuiltIns>;
   rows: Map<string, Promise<ModelInfo | undefined>>;
 };
 
@@ -153,27 +154,16 @@ export function forgetKnownModels(): void {
  * Asks Claude Code which of `candidates` it knows, and which models it has
  * itself (see {@link KnownModels}).
  *
- * The first call runs a probe without candidates: its rows give the built-in
- * models (see {@link builtInModels}). Each call then probes those of the
- * candidates and the built-in IDs that no earlier call probed (see
- * {@link probeCache}), and runs no probe when all are known.
- * Claude Code gives a picker row of a built-in ID no row of its own, so a
- * candidate that is a built-in ID is known with the name of its built-in
- * model.
- *
- * The `knownId` of a known candidate is the first of:
- * 1. The `resolvedModel` of the probe row of the candidate, when it is the
- *    `id` of a known model. An alias such as `opus` resolves to
- *    `claude-opus-5-5`.
- * 2. The candidate itself, when it is the `id` of a known model.
- * 3. The `id` of the first known model whose `name` is the name of the
- *    candidate: Claude Code gives two spellings of one model one catalog
- *    name. `anthropic/claude-opus-5.5` and `claude-opus-5-5` both get
- *    "Opus 5.5".
- * 4. The candidate itself. The candidate then becomes a known model, after
- *    the built-in models and the earlier candidates of this kind.
- * So every `knownId` is an `id` of `knownModels`, and two spellings of one
- * model that is not built in share one known model.
+ * The first call runs a probe without candidates for the built-in models
+ * (see {@link builtInModels}). Each call then probes the candidates that no
+ * earlier call probed (see {@link probeCache}), and runs no probe when all
+ * are known. A candidate takes one of two cases:
+ * - A name that a built-in row has (`opus`, `opus[1m]`, `claude-opus-5-5`):
+ *   its built-in model, with no probe.
+ * - Any other ID: Claude Code knows it when its picker row has a name that is
+ *   not the ID. A known model of the same name is the same model: Claude Code
+ *   names `anthropic/claude-opus-5.5` and `claude-opus-5-5` both "Opus 5.5".
+ *   Else the candidate becomes a known model itself.
  */
 export async function probeKnownModels(
   candidates: readonly string[],
@@ -182,78 +172,73 @@ export async function probeKnownModels(
   const query = options.query ?? sdkQuery;
   const cache = probeCacheOf(query);
   const builtIns = await cache.builtIns;
-  const builtInIds = builtIns.map((model) => model.id);
   const uniqueCandidates = [...new Set(candidates)];
 
-  // Read the probe rows of the candidates and of the built-in IDs.
-  const probedIds = [...new Set([...uniqueCandidates, ...builtInIds])];
+  // Read the picker rows of the candidates that no built-in row names.
+  const probedIds = uniqueCandidates.filter((id) => !builtIns.modelIdOf.has(id));
   const rowById = await cachedRows(query, cache, probedIds);
-  const catalogName = (id: string) => {
-    const row = rowById.get(id);
-    return row !== undefined && row.displayName !== row.value ? row.displayName : undefined;
-  };
 
-  // Build the built-in models.
-  const knownModels: KnownModel[] = builtIns.map((model) => ({
-    id: model.id,
-    name: catalogName(model.id) ?? model.name,
-  }));
-  const knownModelIds = new Set(builtInIds);
+  // Start from the built-in models, and the first known model of each name.
+  const knownModels = [...builtIns.models];
+  const modelIdOfName = new Map<string, string>();
+  for (const model of knownModels) {
+    if (!modelIdOfName.has(model.name)) modelIdOfName.set(model.name, model.id);
+  }
 
   // Map each candidate to a known model, or make it one.
   const knownCandidates: KnownCandidate[] = [];
   for (const id of uniqueCandidates) {
-    // Claude Code gives a built-in ID no row of its own.
-    const name = catalogName(id) ?? knownModels.find((model) => model.id === id)?.name;
-    if (name === undefined) continue;
-    const knownId = knownIdOf(id, name, rowById.get(id), knownModels, knownModelIds);
+    let knownId = builtIns.modelIdOf.get(id);
     if (knownId === undefined) {
-      knownModels.push({ id, name });
-      knownModelIds.add(id);
+      const name = catalogName(rowById.get(id));
+      // An unknown or retired model.
+      if (name === undefined) continue;
+      knownId = modelIdOfName.get(name);
+      if (knownId === undefined) {
+        knownId = id;
+        modelIdOfName.set(name, id);
+        knownModels.push({ id, name });
+      }
     }
-    knownCandidates.push({ id, name, knownId: knownId ?? id });
+    knownCandidates.push({ id, knownId });
   }
   return { knownModels, knownCandidates };
 }
 
 /**
- * The `knownId` of the candidate `id` named `name` (steps 1 to 3 of
- * {@link probeKnownModels}), or undefined when it is a new known model.
+ * The catalog name of a picker row, or undefined when Claude Code does not
+ * know its model: it gave the model no row, or its own ID as the name.
  */
-function knownIdOf(
-  id: string,
-  name: string,
-  row: ModelInfo | undefined,
-  knownModels: readonly KnownModel[],
-  knownModelIds: ReadonlySet<string>,
-): string | undefined {
-  // 1. The model that its row resolves to.
-  if (row?.resolvedModel !== undefined && knownModelIds.has(row.resolvedModel)) {
-    return row.resolvedModel;
-  }
-  // 2. The candidate itself.
-  if (knownModelIds.has(id)) return id;
-  // 3. The first known model of the same name.
-  return knownModels.find((model) => model.name === name)?.id;
+function catalogName(row: ModelInfo | undefined): string | undefined {
+  return row !== undefined && row.displayName !== row.value ? row.displayName : undefined;
 }
+
+/**
+ * The built-in models of Claude Code. `modelIdOf` gives the `id` of the
+ * built-in model of each name that a built-in row has: its `value` and its
+ * `resolvedModel`.
+ */
+type BuiltIns = { models: KnownModel[]; modelIdOf: Map<string, string> };
 
 /**
  * The built-in models of the `rows` of a probe without candidates: the
  * `resolvedModel` of each row except `default`, once per ID, in the order of
- * the rows. A built-in row has an alias name such as "Opus". The catalog name
- * such as "Opus 5.5" starts its `description`, before the first " · ". The
- * name is that text when it starts with the alias name, else the alias name.
+ * the rows. A model takes the name of its first row, as the session `model`
+ * option names that row: "Opus 5.5" for the row `opus`.
  */
-function builtInModels(rows: readonly ModelInfo[]): KnownModel[] {
-  const models = new Map<string, string>();
+function builtInModels(rows: readonly ModelInfo[]): BuiltIns {
+  const models: KnownModel[] = [];
+  const modelIdOf = new Map<string, string>();
   for (const row of rows) {
-    if (row.value === "default" || !row.resolvedModel || models.has(row.resolvedModel)) continue;
-    const catalogName = row.description?.split(" · ", 1)[0]?.trim();
-    const name =
-      catalogName && catalogName.startsWith(row.displayName) ? catalogName : row.displayName;
-    models.set(row.resolvedModel, name);
+    // `default` follows the default model of the account and names no model.
+    if (row.value === "default" || !row.resolvedModel) continue;
+    if (!modelIdOf.has(row.resolvedModel)) {
+      models.push({ id: row.resolvedModel, name: versionedModelDisplayName(row) });
+      modelIdOf.set(row.resolvedModel, row.resolvedModel);
+    }
+    modelIdOf.set(row.value, row.resolvedModel);
   }
-  return [...models].map(([id, name]) => ({ id, name }));
+  return { models, modelIdOf };
 }
 
 function probeCacheOf(query: QueryFunction): ProbeCache {
@@ -268,9 +253,10 @@ function probeCacheOf(query: QueryFunction): ProbeCache {
 }
 
 /**
- * The probe row of each of `ids` that has one. The IDs without a cached
+ * The picker row of each of `ids` that has one. The IDs without a cached
  * answer go into one new probe. The row of an ID is the last row of the
- * probe whose value is the ID: a candidate row comes after the built-in rows.
+ * probe whose value is the ID: a picker row comes after the built-in rows,
+ * and the picker row of `default` after the built-in row `default`.
  */
 async function cachedRows(
   query: QueryFunction,

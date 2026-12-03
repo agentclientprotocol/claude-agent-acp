@@ -43,7 +43,7 @@ afterEach(() => {
 });
 
 describe("probeKnownModels", () => {
-  it("knows a candidate that has a row with a display name that is not its ID", async () => {
+  it("knows a candidate whose picker row has a name that is not its ID", async () => {
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
     const { query } = fakeQuery();
 
@@ -51,17 +51,21 @@ describe("probeKnownModels", () => {
       [
         "anthropic/claude-opus-5.5",
         "us.anthropic.claude-opus-5-5-v1:0",
+        // Unknown: Claude Code gives them their own ID as the name.
         "claude-opus-99",
         "gpt-6",
+        "default",
+        // Claude Code gives them no row.
         "claude-3-5-haiku",
+        "sonnet[1m]",
         "anthropic/claude-opus-5.5",
       ],
       { query },
     );
 
     expect(knownCandidates).toEqual([
-      { id: "anthropic/claude-opus-5.5", name: "Opus 5.5", knownId: "claude-opus-5-5" },
-      { id: "us.anthropic.claude-opus-5-5-v1:0", name: "Opus 5.5", knownId: "claude-opus-5-5" },
+      { id: "anthropic/claude-opus-5.5", knownId: "claude-opus-5-5" },
+      { id: "us.anthropic.claude-opus-5-5-v1:0", knownId: "claude-opus-5-5" },
     ]);
   });
 
@@ -73,8 +77,10 @@ describe("probeKnownModels", () => {
       [
         // A dated spelling, which Claude Code names like the built-in model.
         "claude-sonnet-5-5-20260101",
-        // The candidate itself: a built-in model, which gets no row.
+        // The names that a built-in row has: its resolvedModel and its value.
         "claude-opus-5-5",
+        "opus[1m]",
+        "sonnet",
         // The known model of the same catalog name.
         "anthropic/claude-opus-5.5",
         // Claude Code knows it, and no known model has its name: it becomes a known model.
@@ -87,56 +93,46 @@ describe("probeKnownModels", () => {
     );
 
     expect(knownCandidates).toEqual([
-      { id: "claude-sonnet-5-5-20260101", name: "Sonnet 5.5", knownId: "claude-sonnet-5-5" },
-      { id: "claude-opus-5-5", name: "Opus 5.5", knownId: "claude-opus-5-5" },
-      { id: "anthropic/claude-opus-5.5", name: "Opus 5.5", knownId: "claude-opus-5-5" },
-      { id: "anthropic/claude-opus-4.8", name: "Opus 4.8", knownId: "anthropic/claude-opus-4.8" },
-      { id: "claude-opus-4-8", name: "Opus 4.8", knownId: "anthropic/claude-opus-4.8" },
-      {
-        id: "anthropic/claude-sonnet-4.6",
-        name: "Sonnet 4.6",
-        knownId: "anthropic/claude-sonnet-4.6",
-      },
+      { id: "claude-sonnet-5-5-20260101", knownId: "claude-sonnet-5-5" },
+      { id: "claude-opus-5-5", knownId: "claude-opus-5-5" },
+      { id: "opus[1m]", knownId: "claude-opus-5-5" },
+      { id: "sonnet", knownId: "claude-sonnet-5-5" },
+      { id: "anthropic/claude-opus-5.5", knownId: "claude-opus-5-5" },
+      { id: "anthropic/claude-opus-4.8", knownId: "anthropic/claude-opus-4.8" },
+      { id: "claude-opus-4-8", knownId: "anthropic/claude-opus-4.8" },
+      { id: "anthropic/claude-sonnet-4.6", knownId: "anthropic/claude-sonnet-4.6" },
     ]);
     expect(knownModels).toEqual([
       { id: "claude-opus-5-5", name: "Opus 5.5" },
       { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
-      { id: "claude-haiku-5", name: "Haiku" },
+      { id: "claude-haiku-5", name: "Haiku 5" },
       { id: "anthropic/claude-opus-4.8", name: "Opus 4.8" },
       { id: "anthropic/claude-sonnet-4.6", name: "Sonnet 4.6" },
     ]);
   });
 
-  it("gives each built-in model once, with the catalog name of the description of its alias row", async () => {
+  it("gives each built-in model once, with the name that the session model option gives its first row", async () => {
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
     const { query } = fakeQuery();
 
     const { knownModels } = await probeKnownModels([], { query });
 
-    // The description of haiku does not start with "Haiku": the model keeps the name of its alias row.
     expect(knownModels).toEqual([
       { id: "claude-opus-5-5", name: "Opus 5.5" },
       { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
-      { id: "claude-haiku-5", name: "Haiku" },
+      { id: "claude-haiku-5", name: "Haiku 5" },
     ]);
   });
 
-  it("runs the probe of the built-in models once, and probes only the new IDs", async () => {
+  it("runs the probe of the built-in models once, and probes only the new IDs that no built-in row names", async () => {
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
     const { query, calls, options } = fakeQuery();
 
-    await probeKnownModels(["gpt-6"], { query });
-    await probeKnownModels(["claude-opus-99", "gpt-6"], { query });
+    await probeKnownModels(["gpt-6", "opus"], { query });
+    await probeKnownModels(["claude-opus-99", "gpt-6", "claude-opus-5-5"], { query });
 
     expect(calls).toHaveBeenCalledTimes(3);
-    expect(pickerModels(options[0])).toEqual([]);
-    expect(pickerModels(options[1])).toEqual([
-      "gpt-6",
-      "claude-opus-5-5",
-      "claude-sonnet-5-5",
-      "claude-haiku-5",
-    ]);
-    expect(pickerModels(options[2])).toEqual(["claude-opus-99"]);
+    expect(options.map(pickerModels)).toEqual([[], ["gpt-6"], ["claude-opus-99"]]);
   });
 
   it("gives the cached answer of a probed ID without a new probe", async () => {
@@ -160,10 +156,7 @@ describe("probeKnownModels", () => {
     forgetKnownModels();
     await probeKnownModels(["gpt-6"], { query });
 
-    expect(options.map(pickerModels).slice(2)).toEqual([
-      [],
-      ["gpt-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5"],
-    ]);
+    expect(options.map(pickerModels).slice(2)).toEqual([[], ["gpt-6"]]);
   });
 
   it("probes an ID again after its probe failed", async () => {
@@ -246,15 +239,17 @@ describe("probeKnownModels", () => {
         "claude-opus-5-5",
       ]);
 
-      const opus = knownModels.find((model) => model.id === "claude-opus-5-5");
-      expect(opus?.name).toMatch(/^Opus 5\.5\b/);
+      expect(knownModels).toContainEqual({
+        id: "claude-opus-5-5",
+        name: expect.stringMatching(/^Opus 5\.5\b/),
+      });
+      expect(knownModels).toContainEqual({
+        id: "anthropic/claude-opus-4.8",
+        name: expect.stringMatching(/^Opus 4\.8\b/),
+      });
       expect(knownCandidates).toEqual([
-        {
-          id: "anthropic/claude-opus-4.8",
-          name: expect.stringMatching(/^Opus 4\.8\b/),
-          knownId: "anthropic/claude-opus-4.8",
-        },
-        { id: "claude-opus-5-5", name: opus?.name, knownId: "claude-opus-5-5" },
+        { id: "anthropic/claude-opus-4.8", knownId: "anthropic/claude-opus-4.8" },
+        { id: "claude-opus-5-5", knownId: "claude-opus-5-5" },
       ]);
     },
     65_000,
@@ -293,7 +288,7 @@ describe("providerModels", () => {
       knownModels: [
         { id: "claude-opus-5-5", name: "Opus 5.5" },
         { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
-        { id: "claude-haiku-5", name: "Haiku" },
+        { id: "claude-haiku-5", name: "Haiku 5" },
       ],
       knownCandidates: [],
     });
