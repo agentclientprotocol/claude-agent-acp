@@ -76,7 +76,7 @@ function displayModelVersion(model: ModelInfo, family: string): string | undefin
  * underlying model metadata. Multi-word/custom labels remain untouched.
  * Context size remains in the option description; if normalization would
  * collide, callers fall back to the original labels. */
-function versionedModelDisplayName(model: ModelInfo): string {
+export function versionedModelDisplayName(model: ModelInfo): string {
   const versionable = model.displayName.match(VERSIONABLE_MODEL_DISPLAY_PATTERN);
   if (!versionable) return model.displayName;
   const version = displayModelVersion(model, versionable[1]);

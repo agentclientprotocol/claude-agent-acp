@@ -41,6 +41,13 @@ import { claudeCliPath, cliDelivery } from "../claude-cli.js";
 import { clientSystemPrompt, sessionSystemPrompt } from "../client-system-prompt.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { forkSession } from "../fork-session.js";
+import {
+  parseProviderModelsRequest,
+  PROVIDER_MODELS_METHOD,
+  providerModels,
+  type ProviderModelsRequest,
+  type ProviderModelsResponse,
+} from "../known-models.js";
 import { supportsMcpOAuth } from "../mcp-oauth.js";
 import {
   McpOverAcp,
@@ -142,6 +149,11 @@ export function v2AgentApp(
       .onRequest(v2.methods.agent.providers.set, ({ params }) => agent.auth.setProvider(params))
       .onRequest(v2.methods.agent.providers.disable, ({ params }) =>
         agent.auth.disableProvider(params),
+      )
+      .onRequest<ProviderModelsRequest, ProviderModelsResponse>(
+        PROVIDER_MODELS_METHOD,
+        parseProviderModelsRequest,
+        ({ params }) => providerModels(params, logger ?? console),
       )
       .onRequest(v2.methods.agent.session.new, ({ params }) => agent.newSession(params))
       .onRequest(v2.methods.agent.session.resume, ({ params }) => agent.resumeSession(params))
