@@ -100,7 +100,7 @@ export class V1SessionReads {
             ? child.storage(transcript.transcript, transcript.rewound)
             : transcript.storage,
           ...(child && form ? { stream: child.streamId(form) } : {}),
-          ...(subagentStatus ? { status: subagentStatus.frame(sessionId) } : {}),
+          ...(subagentStatus ? { status: subagentStatus.frame(sessionId, 1) } : {}),
           historyEnd,
           title: transcript.title === undefined ? undefined : options.clientTitle(transcript.title),
         };

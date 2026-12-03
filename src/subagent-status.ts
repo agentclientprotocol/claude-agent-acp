@@ -1,6 +1,6 @@
 /**
  * The status read of a session's subagents: `_session/read` with
- * `_meta.subagents: "status"`.
+ * `filters.subagents: "status"`.
  *
  * The replay renders the root transcript and announces each child from its
  * metadata file, as the full replay does, but reads no child transcript. Of
@@ -13,8 +13,8 @@
  * launch. Only those lines are parsed, and a later read searches only the
  * bytes appended since (see `readLaunches`).
  *
- * The read reports each announced child once more, in one `session_info_update`
- * outside the cursor (see {@link SubagentStatus.frame}).
+ * The read reports each announced child once more, in one update outside the
+ * cursor (see {@link SubagentStatus.frame}).
  */
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { open, type FileHandle } from "node:fs/promises";
@@ -174,14 +174,22 @@ export class SubagentStatus {
     this.reported = entries;
   }
 
-  /** The status update of the root session `sessionId`, with the {@link report}ed entries. */
-  frame(sessionId: string) {
+  /**
+   * The status update of the root session `sessionId`, with the {@link report}ed
+   * entries: `_subagent_status` on v2, which accepts custom variants that start
+   * with `_`, and `session_info_update` with `_meta.sessionRead.subagents` on v1,
+   * whose update variants are closed.
+   */
+  frame(sessionId: string, protocol: 1 | 2) {
     return {
       sessionId,
-      update: {
-        sessionUpdate: "session_info_update",
-        _meta: { claudeCode: { subagents: this.reported } },
-      },
+      update:
+        protocol === 2
+          ? { sessionUpdate: "_subagent_status", subagents: this.reported }
+          : {
+              sessionUpdate: "session_info_update",
+              _meta: { sessionRead: { subagents: this.reported } },
+            },
     };
   }
 

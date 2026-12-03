@@ -1141,7 +1141,11 @@ describe("ACP v2 sessions", () => {
 
       await client.app.connectWith(stream, async (agent) => {
         const initialized = await initializeV2(agent);
-        expect(initialized._meta?.sessionRead).toEqual({ supported: true, subagents: {} });
+        expect(initialized._meta?.sessionRead).toEqual({
+          supported: true,
+          subagents: {},
+          filters: { subagents: {} },
+        });
         const { cursorId } = await read(agent, sessionId, { type: "start" });
         expect(cursorId).toEqual(expect.any(String));
         expect(client.sessionUpdates.slice(-5)).toMatchObject([
@@ -1181,6 +1185,27 @@ describe("ACP v2 sessions", () => {
         await expect(
           agent.request(v2.methods.agent.session.status, { sessionId: childId }),
         ).rejects.toMatchObject({ code: -32002 });
+
+        // The custom `_subagent_status` variant reaches the client through the v2 SDK.
+        client.sessionUpdates.length = 0;
+        await agent.request("_session/read", {
+          sessionId,
+          replayFrom: { type: "start" },
+          filters: { subagents: "status" },
+        });
+        expect(client.sessionUpdates).toContainEqual({
+          sessionId,
+          update: {
+            sessionUpdate: "_subagent_status",
+            subagents: [
+              expect.objectContaining({
+                sessionId: childId,
+                agentType: "Explore",
+                size: expect.any(Number),
+              }),
+            ],
+          },
+        });
 
         child.push(
           transcriptRecord(sessionId, randomUUID(), childReply, {

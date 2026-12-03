@@ -35,7 +35,14 @@ import { SubagentStatus } from "./subagent-status.js";
 export const SESSION_READ_METHOD = "_session/read";
 export const SESSION_READ_CAPABILITY = { supported: true } as const;
 /** The capability of a connection that can read subagents lazily (see `docs/session-read.md`). */
-export const SESSION_READ_SUBAGENTS_CAPABILITY = { supported: true, subagents: {} } as const;
+export const SESSION_READ_SUBAGENTS_CAPABILITY = {
+  supported: true,
+  subagents: {},
+  filters: { subagents: {} },
+} as const;
+
+/** The keys of `filters` this adapter applies. A read with another key is refused. */
+const SUPPORTED_FILTERS = new Set(["subagents"]);
 
 export type SessionReadFrame = {
   sessionId: string;
@@ -47,6 +54,8 @@ const request = z.object({
   sessionId: z.string().trim().min(1),
   /** A child session of `sessionId`, as the client got it: reads that child's stream only. */
   subagentSessionId: z.string().trim().min(1).nullish(),
+  /** What the read sends: `subagents` is `"full"` (the default) or `"status"`. */
+  filters: z.record(z.string(), z.unknown()).nullish(),
   _meta: z.record(z.string(), z.unknown()).nullish(),
   cwd: z.string().refine(path.isAbsolute, "cwd must be an absolute path").nullish(),
   replayFrom: z
@@ -59,7 +68,7 @@ const request = z.object({
 
 /**
  * What a read renders besides the root: every subagent transcript (the
- * default), only the status of each subagent (`subagents: "status"`), or
+ * default), only the status of each subagent (`filters.subagents: "status"`), or
  * only the stream of the child `subagentSessionId`.
  */
 export type SessionReadScope = { subagents?: "status"; subagentSessionId?: string };
@@ -648,12 +657,31 @@ export class SessionReads {
         "Reading a subagent needs native subagent sessions. Read the root session instead.",
       );
     }
+    const filters = parsed.data.filters ?? {};
+    // An adapter that ignored an unknown filter would send more than the client asked for.
+    const unsupported = Object.keys(filters).filter((name) => !SUPPORTED_FILTERS.has(name));
+    if (unsupported.length > 0) {
+      throw RequestError.invalidParams(
+        { reason: "unsupported_filter", filters: unsupported },
+        `This adapter does not support the read filters ${unsupported.join(", ")}. Check \`_meta.sessionRead.filters\` in the initialize response and remove them.`,
+      );
+    }
+    if (
+      filters.subagents != null &&
+      filters.subagents !== "full" &&
+      filters.subagents !== "status"
+    ) {
+      throw RequestError.invalidParams(
+        { reason: "unsupported_filter", filters: ["subagents"] },
+        '`filters.subagents` is "full" or "status".',
+      );
+    }
     // Without native subagent sessions there are no child transcripts to leave out.
-    const status = options.subagents === true && parsed.data._meta?.subagents === "status";
+    const status = options.subagents === true && filters.subagents === "status";
     if (subagent !== undefined && status) {
       throw RequestError.invalidParams(
         { reason: "subagent_read_with_status", subagentSessionId: subagent },
-        'A subagent read has no `_meta.subagents: "status"`. Remove one of them.',
+        'A subagent read has no `filters.subagents: "status"`. Remove one of them.',
       );
     }
     const readScope: SessionReadScope = {
@@ -690,7 +718,8 @@ export class SessionReads {
         options.protocol,
         options.capabilities,
         packageJson.version,
-        ...(status ? ["subagents:status"] : []),
+        // The cursor belongs to the read's filters: a read with other filters refuses it.
+        ...(status ? [{ filters: { subagents: "status" } }] : []),
         ...(stream === undefined ? [] : [stream]),
       ]);
     const replay = async () => {

@@ -106,9 +106,16 @@ async function reader(form: Form): Promise<{ read: Read; dispose(): Promise<void
 }
 
 /** Whether `frame` is the status update of a status read. */
-const isStatus = (frame: SessionReadFrame) =>
-  (frame.update._meta as { claudeCode?: { subagents?: unknown } } | undefined)?.claudeCode
-    ?.subagents !== undefined;
+const isStatus = (frame: SessionReadFrame) => subagentsOf(frame) !== undefined;
+
+/** The entries of a status update: `_subagent_status` on v2, `_meta.sessionRead` on v1. */
+function subagentsOf(frame: SessionReadFrame): Record<string, unknown>[] | undefined {
+  if (frame.update.sessionUpdate === "_subagent_status")
+    return frame.update.subagents as Record<string, unknown>[];
+  if (frame.update.sessionUpdate !== "session_info_update") return undefined;
+  return (frame.update._meta as { sessionRead?: { subagents?: Record<string, unknown>[] } })
+    ?.sessionRead?.subagents;
+}
 
 const withoutCursorUpdates = (frames: SessionReadFrame[]) =>
   frames.filter((f) => f.update.sessionUpdate !== "cursor_update");
@@ -363,7 +370,7 @@ describe.each(["rfd", "air", "v2"] as const)("child _session/read (%s)", (form) 
           sessionId,
           subagentSessionId: stream,
           replayFrom: start,
-          _meta: { subagents: "status" },
+          filters: { subagents: "status" },
         }),
       ).rejects.toMatchObject({ code: -32602, data: { reason: "subagent_read_with_status" } });
     } finally {
@@ -645,7 +652,7 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
   let configDir: string;
   let session: StatusSession;
   let sessionId: string;
-  const status = { _meta: { subagents: "status" } };
+  const status = { filters: { subagents: "status" } };
 
   beforeEach(async () => {
     const folder = await configFolder();
@@ -670,11 +677,10 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
     const updates = frames.filter(isStatus);
     expect(updates).toHaveLength(1);
     expect(updates[0]!.sessionId).toBe(sessionId);
-    return (
-      updates[0]!.update._meta as {
-        claudeCode: { subagents: Record<string, unknown>[] };
-      }
-    ).claudeCode.subagents;
+    expect(updates[0]!.update.sessionUpdate).toBe(
+      form === "v2" ? "_subagent_status" : "session_info_update",
+    );
+    return subagentsOf(updates[0]!)!;
   }
 
   function statesOf(frames: SessionReadFrame[]) {
@@ -1013,11 +1019,33 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
     }
   });
 
+  it.each([
+    ["an unknown filter", { updates: ["user_message"] }, ["updates"]],
+    ["an unknown subagents value", { subagents: "none" }, ["subagents"]],
+  ])("refuses %s", async (_name, filters, names) => {
+    const r = await reader(form);
+    try {
+      await expect(r.read({ sessionId, replayFrom: start, filters })).rejects.toMatchObject({
+        code: -32602,
+        data: { reason: "unsupported_filter", filters: names },
+      });
+    } finally {
+      await r.dispose();
+    }
+  });
+
   it("keeps a status cursor and a full cursor apart", async () => {
     const r = await reader(form);
     try {
       const lazy = await r.read({ sessionId, replayFrom: start, ...status });
       const full = await r.read({ sessionId, replayFrom: start });
+      // `"full"` is the default read: it shares the default cursor.
+      const explicit = await r.read({
+        sessionId,
+        replayFrom: start,
+        filters: { subagents: "full" },
+      });
+      expect(explicit).toEqual(full);
       await expect(
         r.read({ sessionId, replayFrom: { type: "cursor", cursorId: lazy.response.cursorId } }),
       ).rejects.toMatchObject(invalidCursor);
@@ -1054,7 +1082,7 @@ describe("_session/read on v1 without native subagent sessions", () => {
     const r = await reader("plain");
     try {
       const full = await r.read({ sessionId, replayFrom: start });
-      const lazy = await r.read({ sessionId, replayFrom: start, _meta: { subagents: "status" } });
+      const lazy = await r.read({ sessionId, replayFrom: start, filters: { subagents: "status" } });
       expect(lazy).toEqual(full);
       await expect(
         r.read({ sessionId, subagentSessionId: "adone000000000000", replayFrom: start }),

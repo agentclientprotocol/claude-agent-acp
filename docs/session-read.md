@@ -22,21 +22,41 @@ A client switching from a live load to polling closes the session on its own con
 
 ## Read subagents lazily
 
-By default each read renders the root and the whole transcript of every subagent. A client with native subagent sessions can read the root with only the status of each subagent, and read the stream of one subagent when it needs it. The initialize response then has `_meta.sessionRead.subagents: {}`. V1 clients get it with the RFD form (`clientCapabilities.subagents`) or AIR's native subagent sessions. V2 clients always get it.
+By default each read renders the root and the whole transcript of every subagent. A client with native subagent sessions can read the root with only the status of each subagent, and read the stream of one subagent when it needs it. The initialize response then has `_meta.sessionRead.subagents: {}` for the child read and `_meta.sessionRead.filters.subagents: {}` for the status read. V1 clients get them with the RFD form (`clientCapabilities.subagents`) or AIR's native subagent sessions. V2 clients always get them.
+
+### Filters
+
+The optional `filters` object of a read says what the read sends. Its only key is `subagents`: `"full"`, the default, or `"status"`. A read without `filters`, or with `filters.subagents: "full"`, is the default read and shares its cursor. The keys that an adapter supports are the keys of `_meta.sessionRead.filters` in its initialize response. A read with another key, or with another value of `subagents`, returns `-32602` with `data.reason: "unsupported_filter"` and the refused keys in `data.filters`, so that a client never gets more than it asked for. A cursor belongs to the filters of the read that returned it: a read with other filters refuses it as `invalid_cursor`.
 
 ### Status read
 
-Send `_meta.subagents: "status"` with a root read:
+Send `filters.subagents: "status"` with a root read:
 
 ```json
-{ "sessionId": "…", "replayFrom": { "type": "start" }, "_meta": { "subagents": "status" } }
+{ "sessionId": "…", "replayFrom": { "type": "start" }, "filters": { "subagents": "status" } }
 ```
 
 The read renders the root history as a default read does, with the announcement of each child on its parent's stream: `subagent_spawned` for AIR clients on v1, `subagent_update` with `running` on the RFD form and on v2. It sends none of the end states that a default read sends after the history (`subagent_state_update` on v1 AIR, `subagent_update` with an end otherwise). The status update below holds the current state of each child. A child's stream gets at most the prompt of its launch, the lifecycle updates of its own children and, on v2, its `replay_complete`. No message or tool call of a child's own history is sent.
 
-The read parses no child transcript. Of each child it reads the metadata file and the end of the transcript: the last 64 KB, or twice as many bytes each time while they do not hold a whole record with the model and the end of the last turn, up to 4 MB. A child whose metadata names a working directory, such as a worktree child, also has its transcript read up to the first line with a `cwd`. The transcript of a child that launched children is searched as bytes for the lines that name those launches, and only those lines are parsed. The adapter keeps the places of those lines for each file, so a later read searches only the bytes appended since. A rewritten or replaced file is searched again from the start. A v1 connection without native subagent sessions ignores `_meta.subagents` and sends a default read. A status cursor belongs to status reads: a default read refuses it as `invalid_cursor`, and the reverse.
+The read parses no child transcript. Of each child it reads the metadata file and the end of the transcript: the last 64 KB, or twice as many bytes each time while they do not hold a whole record with the model and the end of the last turn, up to 4 MB. A child whose metadata names a working directory, such as a worktree child, also has its transcript read up to the first line with a `cwd`. The transcript of a child that launched children is searched as bytes for the lines that name those launches, and only those lines are parsed. The adapter keeps the places of those lines for each file, so a later read searches only the bytes appended since. A rewritten or replaced file is searched again from the start. A v1 connection without native subagent sessions ignores `filters.subagents` and sends a default read.
 
 After the replay and its cursor update, and before the title, each status read sends one update with the current status of every announced child. It is outside the cursor: it comes on every poll, also when the cursor stays the same, and replaces the previous one. The title follows it outside the cursor on v1 too, as on v2 in step 2 above: a null title clears the previous one.
+
+On v2 the update is the custom variant `_subagent_status`, with the entries in `subagents`:
+
+```json
+{
+  "sessionId": "<root>",
+  "update": {
+    "sessionUpdate": "_subagent_status",
+    "subagents": [
+      { "sessionId": "a1b2c3d4e5f6a7b8c", "state": { "state": "running" }, "size": 48211 }
+    ]
+  }
+}
+```
+
+V1 has no custom update variants, so on v1 the update is a `session_info_update` with the same entries in `_meta.sessionRead.subagents`:
 
 ```json
 {
@@ -44,7 +64,7 @@ After the replay and its cursor update, and before the title, each status read s
   "update": {
     "sessionUpdate": "session_info_update",
     "_meta": {
-      "claudeCode": {
+      "sessionRead": {
         "subagents": [
           {
             "sessionId": "a1b2c3d4e5f6a7b8c",
@@ -102,4 +122,4 @@ The cursor belongs to that child: its scope includes the stream, so a root curso
 
 A child that was just launched and has no transcript yet has no records on its stream: its read returns no cursor until the first record is written. Poll it from the start until then. Cached cursors of child reads and of root reads share one limit of 32 per connection; the oldest is dropped first, and its next read renders again.
 
-An unknown child returns `-32002` with `data.reason: "subagent_not_found"`. Read the root again for the current children. A child read on a v1 connection without native subagent sessions returns `-32602` with `data.reason: "subagent_read_unsupported"`. A child read with `_meta.subagents: "status"` returns `-32602` with `data.reason: "subagent_read_with_status"`.
+An unknown child returns `-32002` with `data.reason: "subagent_not_found"`. Read the root again for the current children. A child read on a v1 connection without native subagent sessions returns `-32602` with `data.reason: "subagent_read_unsupported"`. A child read with `filters.subagents: "status"` returns `-32602` with `data.reason: "subagent_read_with_status"`.
