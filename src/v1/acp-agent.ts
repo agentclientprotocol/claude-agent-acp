@@ -2204,9 +2204,10 @@ export class ClaudeAcpAgent {
    * Copies the session's transcript into a new session, then starts that
    * session, so the client can prompt it as soon as the response arrives, as
    * the schema requires of a fork. It starts like a resumed session: from the
-   * copied transcript, with the model and the permission mode it records,
-   * and then the request's `configOptions`. A later load or resume with the
-   * same settings reuses it.
+   * copied transcript, with the model it records, in the permission mode of
+   * the source session when that session is live here (else the mode the
+   * transcript records), and then the request's `configOptions`. A later load
+   * or resume with the same settings reuses it.
    */
   async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
     // Before the copy: two entries with the same `configId` fork nothing.
@@ -2224,15 +2225,22 @@ export class ClaudeAcpAgent {
     // 64 KB of the transcript only. So the fork is held back by its id too.
     this.sessionIndex.onForkCreated(params.sessionId, sessionId);
     return this.sessionReads.transition(sessionId, "open", async () => {
+      // `session/set_mode` reaches the transcript only with the next prompt,
+      // so the copy can record a mode that the user has left (#1749).
+      const sourcePermissionMode = this.sessions[params.sessionId]?.modes.currentModeId as
+        PermissionMode | undefined;
       const { modes, configOptions } = await this.withInitialConfigOptions(
-        await this.getOrCreateSession({
-          sessionId,
-          cwd: params.cwd,
-          mcpServers: params.mcpServers,
-          additionalDirectories: params.additionalDirectories,
-          systemPrompt: params.systemPrompt,
-          _meta: params._meta,
-        }),
+        await this.getOrCreateSession(
+          {
+            sessionId,
+            cwd: params.cwd,
+            mcpServers: params.mcpServers,
+            additionalDirectories: params.additionalDirectories,
+            systemPrompt: params.systemPrompt,
+            _meta: params._meta,
+          },
+          { sourcePermissionMode },
+        ),
         initial,
       );
       this.afterSetupResponse(sessionId, params.mcpServers ?? []);
@@ -10476,14 +10484,22 @@ export class ClaudeAcpAgent {
     {
       resumedSession,
       optionsOnly,
-    }: { resumedSession?: ResumedSessionSnapshot; optionsOnly?: boolean } = {},
+      sourcePermissionMode,
+    }: {
+      resumedSession?: ResumedSessionSnapshot;
+      optionsOnly?: boolean;
+      /** A fork's: the mode of its live source session (see `unstable_forkSession`). */
+      sourcePermissionMode?: PermissionMode;
+    } = {},
   ): Promise<NewSessionResponse> {
     // Reject a bad `cwd` or prompt before reusing or tearing down a live session.
     await this.validateCwd(params.cwd, params.additionalDirectories);
     clientSystemPrompt(params.systemPrompt);
     const existingSession = this.sessions[params.sessionId];
     // A recreated live session keeps its mode, not the mode of the transcript.
-    const livePermissionMode = existingSession?.modes.currentModeId as PermissionMode | undefined;
+    // So does the fork of a live session.
+    const livePermissionMode =
+      (existingSession?.modes.currentModeId as PermissionMode | undefined) ?? sourcePermissionMode;
     if (existingSession) {
       // `session/options` cannot supply MCP servers or a system prompt. Their
       // absence in a probe is not a request to replace the held session's.

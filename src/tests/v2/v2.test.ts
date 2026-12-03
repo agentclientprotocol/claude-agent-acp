@@ -3238,6 +3238,58 @@ describe("ACP v2 core", () => {
       expect(client.notifications).toEqual([]);
     });
 
+    // `session/set_mode` reaches the transcript only with the next prompt, so
+    // the copy can still record a mode that the user has left (#1749).
+    it("starts the fork of a live session in the session's mode", async () => {
+      const client = v2Client();
+      const { fork, updates } = await client.connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: STORED,
+          configId: "mode",
+          type: "id",
+          value: "plan",
+        });
+        const updates = client.sessionUpdates.length;
+        const fork = await agent.request(v2.methods.agent.session.fork, {
+          sessionId: STORED,
+          cwd,
+        });
+        return { fork, updates };
+      });
+
+      const [, forked] = sdk.processes;
+      expect(forked.options.resume).toBe(fork.sessionId);
+      expect(forked.setPermissionMode).toHaveBeenCalledWith("plan");
+      expect(values(fork.configOptions).mode).toBe("plan");
+      // The response carries the mode: the fork sends no update of it.
+      expect(client.sessionUpdates.slice(updates)).not.toContainEqual(
+        expect.objectContaining({ sessionUpdate: "config_option_update" }),
+      );
+    });
+
+    it("sets the configOptions of a session/fork over the mode of the live session", async () => {
+      const client = v2Client();
+      const fork = await client.connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: STORED,
+          configId: "mode",
+          type: "id",
+          value: "plan",
+        });
+        return agent.request(v2.methods.agent.session.fork, {
+          sessionId: STORED,
+          cwd,
+          configOptions: [{ configId: "mode", type: "id", value: "acceptEdits" }],
+        });
+      });
+
+      expect(values(fork.configOptions).mode).toBe("acceptEdits");
+    });
+
     it("sets the configOptions of a session/resume on the session, an active one too", async () => {
       const client = v2Client();
       const { started, active } = await client.connect(async (agent) => {

@@ -409,16 +409,7 @@ export class SessionConfig {
       const model = previous.session.models.currentModelId;
       if (this.session.models.currentModelId !== model) await select(MODEL_CONFIG_ID, model);
       // After the model: the start falls back from `auto` on a model without Auto.
-      const mode = previous.session.modes.currentModeId;
-      if (this.session.modes.currentModeId !== mode) {
-        await select(MODE_CONFIG_ID, mode);
-        if (this.session.modes.currentModeId === mode) {
-          this.session.autoModeFallbackWarningPending = false;
-        }
-      }
-      if (this.session.modes.currentModeId === "plan") {
-        this.session.prePlanMode = previous.session.prePlanMode;
-      }
+      await this.restoreMode(previous, select);
       // The user's intent, not the option: a model without support hides it.
       if (this.ultracodeEnabled !== previous.ultracodeEnabled) {
         await restore("ultracode", () => this.setUltracode(previous.ultracodeEnabled));
@@ -439,6 +430,43 @@ export class SessionConfig {
         }
       }
     });
+  }
+
+  /**
+   * Sets the mode of `source`, the live session that this session is a fork
+   * of, and its pre-plan mode, as {@link restoreFrom} does. The fork starts in
+   * the mode that its copy of the transcript records, and `session/set_mode`
+   * reaches the transcript only with the next prompt, so the copy can record a
+   * mode that the user has left (#1749). As in {@link setInitial}, nothing
+   * goes out. A mode the fork refuses is logged.
+   */
+  restoreModeFrom(source: SessionConfig): Promise<void> {
+    return this.serialized(() =>
+      this.restoreMode(source, async (configId, value) => {
+        try {
+          await this.apply({ sessionId: this.sessionId, configId, type: "id", value }, true);
+        } catch (error) {
+          this.logger.error(`Could not set the mode "${value}" of the fork's source:`, error);
+        }
+      }),
+    );
+  }
+
+  /** The mode part of {@link restoreFrom} and {@link restoreModeFrom}. */
+  private async restoreMode(
+    previous: SessionConfig,
+    select: (configId: string, value: string) => Promise<void>,
+  ): Promise<void> {
+    const mode = previous.session.modes.currentModeId;
+    if (this.session.modes.currentModeId !== mode) {
+      await select(MODE_CONFIG_ID, mode);
+      if (this.session.modes.currentModeId === mode) {
+        this.session.autoModeFallbackWarningPending = false;
+      }
+    }
+    if (this.session.modes.currentModeId === "plan") {
+      this.session.prePlanMode = previous.session.prePlanMode;
+    }
   }
 
   private serialized<T>(change: () => Promise<T>): Promise<T> {

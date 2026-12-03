@@ -15764,6 +15764,34 @@ describe("session/fork", () => {
     );
   });
 
+  // `session/set_mode` reaches the transcript only with the next prompt, so
+  // the copy can still record a mode that the user has left (#1749).
+  it("starts the fork in the mode of the live source session", async () => {
+    const { agent, createSession } = forkingAgent();
+    await agent.resumeSession({ sessionId: "source-id", cwd: "/workspace", mcpServers: [] });
+    agent.sessions["source-id"].modes = { ...modes, currentModeId: "default" };
+    vi.mocked(forkSession).mockResolvedValueOnce({ sessionId: "fork-id" });
+
+    await agent.unstable_forkSession({ sessionId: "source-id", cwd: "/workspace", mcpServers: [] });
+
+    expect(createSession).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ resume: "fork-id", permissionMode: "default" }),
+    );
+  });
+
+  it("starts the fork of a session that is not live in the transcript's mode", async () => {
+    const { agent, createSession } = forkingAgent();
+    vi.mocked(forkSession).mockResolvedValueOnce({ sessionId: "fork-id" });
+
+    await agent.unstable_forkSession({ sessionId: "source-id", cwd: "/workspace", mcpServers: [] });
+
+    expect(createSession).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ resume: "fork-id", permissionMode: undefined }),
+    );
+  });
+
   it("forks at an AIR message id through the current SDK", async () => {
     const { agent } = forkingAgent();
     vi.mocked(getSessionMessages).mockResolvedValueOnce([

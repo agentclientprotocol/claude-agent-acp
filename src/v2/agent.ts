@@ -480,9 +480,10 @@ class V2Agent implements AgentHandle, SessionConnection {
 
   /**
    * Copies the session's transcript into a new session (`forkSession`), and
-   * starts it from the copy, so the client can prompt it at once. The
-   * request's `configOptions` are set on the fork, over what the copy starts
-   * with.
+   * starts it from the copy, so the client can prompt it at once. When the
+   * source session is live here, the fork takes its mode (see
+   * `SessionConfig.restoreModeFrom`). The request's `configOptions` are set
+   * on the fork, over what the copy starts with.
    */
   async forkSession(params: v2.ForkSessionRequest): Promise<v2.ForkSessionResponse> {
     if (this.children.has(params.sessionId)) throw restrictedChild(params.sessionId, "fork");
@@ -494,6 +495,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       messageIdForGrouping,
     });
     const session = await this.startSession(sessionId, params, sessionId);
+    const source = this.sessions.get(params.sessionId);
+    if (source) await session.config.restoreModeFrom(source.config);
     // The entries are the fork's: only the copy gave it its id.
     await session.setInitialConfigOptions(initial.map((entry) => ({ ...entry, sessionId })));
     const response = { sessionId, ...(await this.setupFields(session)) };
