@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { getSessionMessages, getSubagentMessages } from "@anthropic-ai/claude-agent-sdk";
@@ -355,7 +365,7 @@ describe.each(["rfd", "air", "v2"] as const)("child _session/read (%s)", (form) 
           replayFrom: start,
           _meta: { subagents: "status" },
         }),
-      ).rejects.toMatchObject({ code: -32602 });
+      ).rejects.toMatchObject({ code: -32602, data: { reason: "subagent_read_with_status" } });
     } finally {
       await r.dispose();
     }
@@ -488,6 +498,23 @@ class StatusSession {
     return this.write(agentId, { type: "system", subtype: "turn_duration", durationMs: 1000 });
   }
 
+  /** The record that Claude Code writes when the API fails: no model wrote it. */
+  apiError(agentId: string) {
+    return this.write(agentId, {
+      type: "assistant",
+      isApiErrorMessage: true,
+      message: {
+        id: `msg_${this.clock}`,
+        type: "message",
+        role: "assistant",
+        model: "<synthetic>",
+        content: [{ type: "text", text: "API Error: 500 Internal server error" }],
+        stop_reason: "stop_sequence",
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    });
+  }
+
   answer(agentId: string, text = "Report") {
     return this.assistant(agentId, [{ type: "text", text }], "end_turn");
   }
@@ -547,6 +574,21 @@ class StatusSession {
       undefined,
       `<task-notification>\n<task-id>${agentId}</task-id>\n<tool-use-id>${launch}</tool-use-id>\n<status>${status}</status>\n<summary>Agent ${status}</summary>\n</task-notification>`,
       { origin: { kind: "task-notification" } },
+    );
+  }
+
+  /** The user stops the child `name`: its metadata gets `stoppedByUser`. */
+  async stop(name: string) {
+    const file = path.join(this.directory, `agent-${this.agentIdOf(name)}.meta.json`);
+    const meta = JSON.parse(await readFile(file, "utf8")) as object;
+    await writeFile(file, JSON.stringify({ ...meta, stoppedByUser: true }));
+  }
+
+  /** A custom title of the root, as Claude Code records it. */
+  title(customTitle: string) {
+    return appendFile(
+      this.fileOf(undefined),
+      JSON.stringify({ type: "custom-title", customTitle, sessionId: this.sessionId }) + "\n",
     );
   }
 
@@ -697,12 +739,17 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
       });
       expect(byId("nestedrun")).toMatchObject({ parentSessionId: idOf("outer") });
       expect(byId("done")).not.toHaveProperty("parentSessionId");
-      // After the replay and its cursor; on v2 the title follows.
+      // After the replay and its cursor; the title follows, outside the cursor on v1 too.
       const at = first.frames.findIndex(isStatus);
       expect(
         first.frames.findIndex((f) => f.update.sessionUpdate === "cursor_update"),
       ).toBeLessThan(at);
-      expect(at).toBe(first.frames.length - (form === "v2" ? 2 : 1));
+      expect(at).toBe(first.frames.length - 2);
+      // The fixture has no title, so it is cleared.
+      expect(first.frames.at(-1)!.update).toEqual({
+        sessionUpdate: "session_info_update",
+        title: null,
+      });
 
       // A full read reads them: the spy sees child transcripts.
       await r.read({ sessionId, replayFrom: start });
@@ -712,13 +759,24 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
     }
   });
 
-  it("sends the parent-stream frames of a full read, and no child history", async () => {
+  it("sends the parent-stream frames of a full read without the child ends, and no child history", async () => {
     const r = await reader(form);
     try {
       const full = await r.read({ sessionId, replayFrom: start });
       const lazy = await r.read({ sessionId, replayFrom: start, ...status });
+      // The ends that a full read sends after the history, and the title, which a status read sends outside the cursor.
+      const isEnd = (f: SessionReadFrame) =>
+        f.update.sessionUpdate === "subagent_state_update" ||
+        (f.update.sessionUpdate === "subagent_update" &&
+          (f.update.state as { state?: string } | undefined)?.state !== "running");
+      const isTitle = (f: SessionReadFrame) =>
+        f.update.sessionUpdate === "session_info_update" && "title" in f.update;
+      expect(full.frames.some(isEnd)).toBe(true);
+      expect(lazy.frames.filter(isEnd)).toEqual([]);
       const rootFrames = (frames: SessionReadFrame[]) =>
-        withoutCursorUpdates(frames).filter((f) => f.sessionId === sessionId && !isStatus(f));
+        withoutCursorUpdates(frames).filter(
+          (f) => f.sessionId === sessionId && !isStatus(f) && !isEnd(f) && !isTitle(f),
+        );
       expect(rootFrames(lazy.frames)).toEqual(rootFrames(full.frames));
       const lifecycle = (frames: SessionReadFrame[]) =>
         frames.filter((f) =>
@@ -726,7 +784,7 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
             f.update.sessionUpdate,
           ),
         );
-      expect(lifecycle(lazy.frames)).toEqual(lifecycle(full.frames));
+      expect(lifecycle(lazy.frames)).toEqual(lifecycle(full.frames).filter((f) => !isEnd(f)));
       // No message or tool call of a child's own history.
       const history = (frames: SessionReadFrame[]) =>
         frames.filter(
@@ -751,15 +809,14 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
       const first = await r.read({ sessionId, replayFrom: start, ...status });
       const cursorId = first.response.cursorId!;
       let current = cursorId;
-      // As a client polls: a changed end of an already sent child state
-      // invalidates the cursor, as in a full read, and the client reads from start.
+      // As a client polls. The ends are in the status update, outside the
+      // cursor, so no end invalidates the cursor.
       const poll = async () => {
-        const next = await r
-          .read({ sessionId, replayFrom: { type: "cursor", cursorId: current }, ...status })
-          .catch(async (error: unknown) => {
-            expect(error).toMatchObject(invalidCursor);
-            return r.read({ sessionId, replayFrom: start, ...status });
-          });
+        const next = await r.read({
+          sessionId,
+          replayFrom: { type: "cursor", cursorId: current },
+          ...status,
+        });
         current = next.response.cursorId ?? current;
         return next;
       };
@@ -807,6 +864,25 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
           [idOf("late")]: stateOf("running"),
         }),
       );
+
+      // A foreground child ends with its result in the root.
+      await session.answer(session.agentIdOf("fgrun")!);
+      await session.result(undefined, session.launchOf("fgrun"), "Report of fgrun");
+      expect(statesOf((await poll()).frames)[idOf("fgrun")]).toEqual(stateOf("completed"));
+
+      // The user stops a running child.
+      await session.stop("late");
+      expect(statesOf((await poll()).frames)[idOf("late")]).toEqual(stateOf("cancelled"));
+
+      // A title and a changed title come after the status, outside the cursor on v1 too.
+      for (const title of ["First title", "Second title"]) {
+        await session.title(title);
+        const titled = await poll();
+        expect(titled.frames.at(-1)!.update).toEqual({
+          sessionUpdate: "session_info_update",
+          title,
+        });
+      }
     } finally {
       await r.dispose();
     }
@@ -857,6 +933,62 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
       await r.dispose();
     }
   });
+
+  it("ends a turn on any final stop reason and on an API error, with the last real model", async () => {
+    for (const [name, stop] of [
+      ["maxtokens", "max_tokens"],
+      ["refusal", "refusal"],
+    ] as const) {
+      await session.agent(name, undefined, { background: true, finish: false });
+      await session.assistant(session.agentIdOf(name), [{ type: "text", text: "Cut" }], stop);
+    }
+    await session.agent("apierror", undefined, { background: true, finish: false });
+    await session.apiError(session.agentIdOf("apierror")!);
+    const r = await reader(form);
+    try {
+      const entries = statusOf((await r.read({ sessionId, replayFrom: start, ...status })).frames);
+      for (const name of ["maxtokens", "refusal", "apierror"]) {
+        expect(entries.find((entry) => entry.sessionId === idOf(name))).toMatchObject({
+          state: stateOf("idle"),
+          model: "claude-haiku-5",
+        });
+      }
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it.runIf(form === "air")(
+    "reports a launch without a metadata file or an end as disconnected, as the full read does",
+    async () => {
+      const launch = "toolu_nometa";
+      await session.assistant(undefined, [
+        {
+          type: "tool_use",
+          id: launch,
+          name: "Agent",
+          input: { description: "Task nometa", prompt: "Do nometa", subagent_type: "Explore" },
+        },
+      ]);
+      const id = `${sessionId}:replay-subagent:${launch}`;
+      const r = await reader(form);
+      try {
+        const lazy = await r.read({ sessionId, replayFrom: start, ...status });
+        const full = await r.read({ sessionId, replayFrom: start });
+        const last = full.frames
+          .filter(
+            (f) =>
+              f.update.sessionUpdate === "subagent_state_update" &&
+              f.update.subagentSessionId === id,
+          )
+          .at(-1)!;
+        expect(last.update.state).toBe("disconnected");
+        expect(statesOf(lazy.frames)[id]).toBe("disconnected");
+      } finally {
+        await r.dispose();
+      }
+    },
+  );
 
   it("keeps no checkpoint of a child transcript that is not a regular file", async () => {
     // A symbolic link keeps its own file version while its target grows.
@@ -926,7 +1058,7 @@ describe("_session/read on v1 without native subagent sessions", () => {
       expect(lazy).toEqual(full);
       await expect(
         r.read({ sessionId, subagentSessionId: "adone000000000000", replayFrom: start }),
-      ).rejects.toMatchObject({ code: -32602 });
+      ).rejects.toMatchObject({ code: -32602, data: { reason: "subagent_read_unsupported" } });
     } finally {
       await r.dispose();
     }

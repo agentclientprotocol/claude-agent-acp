@@ -9083,7 +9083,12 @@ export class ClaudeAcpAgent {
     detached?.endHistory();
     if (rfdReplay && !pending?.stopped) {
       detached?.subagentStatus?.report(rfdReplay.statusEntries(detached.subagentStatus, sessionId));
-      await rfdReplay.finish(clientSupportsNotices(this.clientCapabilities), sessionId);
+      // A status read reports the ends in its status update, outside the cursor.
+      await rfdReplay.finish(
+        clientSupportsNotices(this.clientCapabilities),
+        sessionId,
+        !detached?.subagentStatus,
+      );
       if (!detached) this.replayedSubagents.set(sessionId, rfdReplay);
     }
 
@@ -9111,7 +9116,8 @@ export class ClaudeAcpAgent {
       // but not task_started/task_updated lifecycle frames. Recover terminal
       // state from the launch tool_result. Missing results and malformed or
       // orphan lineage use the draft protocol's deterministic disconnected state.
-      for (const child of [...replayChildren.values()].reverse()) {
+      // A status read reports the states in its status update, outside the cursor.
+      for (const child of status ? [] : [...replayChildren.values()].reverse()) {
         if (!child.announced) continue;
         const parentSessionId = child.parentToolUseId
           ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)

@@ -644,7 +644,7 @@ export class SessionReads {
     const subagent = parsed.data.subagentSessionId ?? undefined;
     if (subagent !== undefined && !options.subagents) {
       throw RequestError.invalidParams(
-        { subagentSessionId: subagent },
+        { reason: "subagent_read_unsupported", subagentSessionId: subagent },
         "Reading a subagent needs native subagent sessions. Read the root session instead.",
       );
     }
@@ -652,7 +652,7 @@ export class SessionReads {
     const status = options.subagents === true && parsed.data._meta?.subagents === "status";
     if (subagent !== undefined && status) {
       throw RequestError.invalidParams(
-        { subagentSessionId: subagent },
+        { reason: "subagent_read_with_status", subagentSessionId: subagent },
         'A subagent read has no `_meta.subagents: "status"`. Remove one of them.',
       );
     }
@@ -707,7 +707,8 @@ export class SessionReads {
             title: undefined,
           };
         }
-        if (options.protocol === 1 && view.title)
+        // A status read sends the title outside the cursor, as on v2 (see `deliver`).
+        if (options.protocol === 1 && view.title && view.status === undefined)
           view.frames.push({
             sessionId,
             update: { sessionUpdate: "session_info_update", title: view.title },
@@ -743,8 +744,12 @@ export class SessionReads {
         check();
         await options.send(current);
       }
-      // On v2 the title is current session info, outside the replay cursor.
-      if (options.protocol === 2 && subagent === undefined && (title || useCursor)) {
+      // On v2, and in a v1 status read, the title is current session info, outside the replay cursor.
+      if (
+        (options.protocol === 2 || current !== undefined) &&
+        subagent === undefined &&
+        (title || useCursor)
+      ) {
         check();
         await options.send({
           sessionId,

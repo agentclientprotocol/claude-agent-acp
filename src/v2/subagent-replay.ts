@@ -233,7 +233,8 @@ export class SubagentReplay {
    */
   finish(): void {
     const announced = [...this.transcript.children.values()].filter((child) => child.announced);
-    for (const child of [...announced].reverse()) {
+    // A status read reports the ends in its status update, outside the cursor.
+    for (const child of this.status ? [] : [...announced].reverse()) {
       this.host.send({
         sessionId: child.parentSessionId,
         update: {

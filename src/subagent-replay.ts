@@ -498,11 +498,11 @@ export class RfdSubagentReplay {
   }
 
   /**
-   * Sends the end of every announced child (see `replayEndState`), and a notice when
-   * subagent history is missing.
+   * Sends the end of every announced child (see `replayEndState`) unless
+   * `endStates` is false, and a notice when subagent history is missing.
    */
-  async finish(supportsNotices: boolean, rootSessionId: string): Promise<void> {
-    for (const child of [...this.transcript.children.values()].reverse()) {
+  async finish(supportsNotices: boolean, rootSessionId: string, endStates = true): Promise<void> {
+    for (const child of endStates ? [...this.transcript.children.values()].reverse() : []) {
       if (!child.announced) continue;
       await this.publish({
         sessionId: child.parentSessionId,

@@ -40,7 +40,7 @@ type ChildTail = {
   model?: string;
   /** The `timestamp` of the last record. */
   updatedAt?: string;
-  /** Whether the last turn ended: an `end_turn` answer, or a hand-back that ends the transcript. */
+  /** Whether the last turn ended: an answer that ends it (see `endsTurn`), or a hand-back that ends the transcript. */
   turnEnded: boolean;
 };
 
@@ -121,7 +121,8 @@ export class SubagentStatus {
    * The entry of a v1 AIR child (`replaySessionHistory` in the v1 agent): its
    * end, as the full replay's `subagent_state_update` names it, or `running`
    * or `idle` while it has none. Unlike that update, a background launch's
-   * result is no end: the launch answers at once.
+   * result is no end: the launch answers at once. A launch without a metadata
+   * file and without an end is `disconnected`, as in that update.
    */
   airEntry(
     launchId: string,
@@ -139,7 +140,13 @@ export class SubagentStatus {
         (record?.stoppedByUser ? "cancelled" : undefined) ??
         (record?.background ? undefined : child.terminalState))
       : "disconnected";
-    return this.entry(child.sessionId, parentSessionId, record, end ?? this.activity(record));
+    // Without a metadata file there is no transcript to show that the child runs, as in the full replay.
+    return this.entry(
+      child.sessionId,
+      parentSessionId,
+      record,
+      end ?? (record ? this.activity(record) : "disconnected"),
+    );
   }
 
   /**
@@ -256,10 +263,26 @@ type TailRecord = {
   message?: { model?: unknown; stop_reason?: unknown; content?: unknown };
 };
 
+const SYNTHETIC_MODEL = "<synthetic>";
+
+/** Stop reasons after which the model continues the same turn. */
+const CONTINUING_STOP_REASONS = new Set(["tool_use", "pause_turn"]);
+
+/**
+ * Whether the assistant `record` ends its turn: a message that no model wrote,
+ * such as an API error, or an answer with any stop reason after which the
+ * model does not continue (`end_turn`, `max_tokens`, `refusal`, ...).
+ */
+function endsTurn(record: TailRecord): boolean {
+  if (record.message?.model === SYNTHETIC_MODEL) return true;
+  const reason = record.message?.stop_reason;
+  return typeof reason === "string" && !CONTINUING_STOP_REASONS.has(reason);
+}
+
 /**
  * What the whole `lines` at the end of a transcript say, from the last one
  * back. `done` when they had all of it. The last turn ended with an
- * `end_turn` answer, or with a successful SubagentHandback call whose result
+ * answer that ends it (see `endsTurn`), or with a successful SubagentHandback call whose result
  * is the last record: the child then waits, as after an answer.
  */
 function tailOf(lines: string[]): Omit<ChildTail, "size" | "turnEnded"> & {
@@ -279,7 +302,9 @@ function tailOf(lines: string[]): Omit<ChildTail, "size" | "turnEnded"> & {
       ? (record.message.content as { type?: unknown; id?: unknown; name?: unknown }[])
       : [];
     if (record.type === "assistant") {
-      if (typeof record.message?.model === "string") model ??= record.message.model;
+      const recordModel = record.message?.model;
+      // `<synthetic>` marks a message that no model wrote, such as an API error.
+      if (typeof recordModel === "string" && recordModel !== SYNTHETIC_MODEL) model ??= recordModel;
       if (pending) {
         for (const block of content) {
           if (block?.type !== "tool_use" || !pending.has(block.id as string)) continue;
@@ -291,7 +316,7 @@ function tailOf(lines: string[]): Omit<ChildTail, "size" | "turnEnded"> & {
           pending = undefined;
         }
       } else {
-        turnEnded ??= record.message?.stop_reason === "end_turn";
+        turnEnded ??= endsTurn(record);
       }
     } else if (record.type === "user") {
       if (turnEnded === undefined && !pending) {
