@@ -437,6 +437,28 @@ class StatusSession {
     ]);
   }
 
+  /** A hand-back of the child `agentId`: its call and the result, which ends its transcript. */
+  async handback(agentId: string, message = "Report") {
+    const id = `toolu_handback${this.clock}`;
+    await this.assistant(
+      agentId,
+      [{ type: "tool_use", id, name: "SubagentHandback", input: { message } }],
+      "tool_use",
+    );
+    const delivered = { success: true, message: "Report delivered to your caller." };
+    await this.user(
+      agentId,
+      [
+        {
+          type: "tool_result",
+          tool_use_id: id,
+          content: [{ type: "text", text: JSON.stringify(delivered) }],
+        },
+      ],
+      { toolUseResult: delivered },
+    );
+  }
+
   answer(agentId: string, text = "Report") {
     return this.assistant(agentId, [{ type: "text", text }], "end_turn");
   }
@@ -743,6 +765,52 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
           [idOf("late")]: stateOf("running"),
         }),
       );
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("reports a child that handed back its report as the full read does, past long records", async () => {
+    // A hand-back whose call is longer than the 64 KB window, and a child whose last record is.
+    await session.agent("handback", undefined, { background: true, finish: false });
+    await session.handback(session.agentIdOf("handback")!, "Long report ".repeat(10_000));
+    await session.agent("longtail", undefined, { background: true, finish: false });
+    const id = "toolu_long";
+    await session.assistant(session.agentIdOf("longtail"), [
+      { type: "tool_use", id, name: "Bash", input: { command: "cat log" } },
+    ]);
+    await session.user(
+      session.agentIdOf("longtail"),
+      [{ type: "tool_result", tool_use_id: id, content: "x".repeat(200_000) }],
+      { toolUseResult: { stdout: "x".repeat(200_000), stderr: "" } },
+    );
+    const r = await reader(form);
+    try {
+      const lazy = await r.read({ sessionId, replayFrom: start, ...status });
+      const entries = statusOf(lazy.frames);
+      const entryOf = (name: string) => entries.find((entry) => entry.sessionId === idOf(name))!;
+      expect(entryOf("handback")).toMatchObject({
+        state: stateOf("idle"),
+        model: "claude-haiku-5",
+        updatedAt: expect.stringMatching(/^2026-12-01T/),
+      });
+      expect(entryOf("longtail")).toMatchObject({
+        state: stateOf("running"),
+        model: "claude-haiku-5",
+        updatedAt: expect.stringMatching(/^2026-12-01T/),
+      });
+      if (form !== "air") {
+        // The full read's last state of the child, which has no end.
+        const full = await r.read({ sessionId, replayFrom: start });
+        const last = full.frames
+          .filter(
+            (f) =>
+              f.update.sessionUpdate === "subagent_update" &&
+              f.update.sessionId === idOf("handback"),
+          )
+          .at(-1)!;
+        expect(entryOf("handback").state).toEqual(last.update.state);
+      }
     } finally {
       await r.dispose();
     }

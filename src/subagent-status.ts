@@ -4,8 +4,9 @@
  *
  * The replay renders the root transcript and announces each child from its
  * metadata file, as the full replay does, but reads no child transcript. Of
- * each child it reads the file status and the last 64 KB of the transcript,
- * for the model, the time of the last record and whether the last turn ended.
+ * each child it reads the file status and the end of the transcript, from
+ * the last 64 KB (see `readTail`), for the model, the time of the last record
+ * and whether the last turn ended.
  * A child whose metadata file names a parent (`parentAgentId`) is announced
  * under that parent. Its launch call, launch result and task notification are
  * in the parent's transcript, which is searched for the lines that name the
@@ -17,7 +18,7 @@
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { open, readFile } from "node:fs/promises";
 import type { SubagentState } from "./acp-subagents.js";
-import type { WorkState } from "./native-subagents.js";
+import { HANDBACK_TOOL, type WorkState } from "./native-subagents.js";
 import {
   isMissing,
   subagentTranscript,
@@ -38,7 +39,7 @@ type ChildTail = {
   model?: string;
   /** The `timestamp` of the last record. */
   updatedAt?: string;
-  /** Whether the last user or assistant record is an `end_turn` answer. */
+  /** Whether the last turn ended: an `end_turn` answer, or a hand-back that ends the transcript. */
   turnEnded: boolean;
 };
 
@@ -176,7 +177,7 @@ export class SubagentStatus {
     };
   }
 
-  /** `idle` when the child's last turn ended with an answer. A writer that died stays `running`. */
+  /** `idle` when the child's last turn ended (see `tailOf`). A writer that died stays `running`. */
   private activity(record: SubagentRecord | undefined): "running" | "idle" {
     return record && this.tails.get(record.agentId)?.turnEnded ? "idle" : "running";
   }
@@ -206,7 +207,13 @@ export class SubagentStatus {
   }
 }
 
-/** The end of the transcript `file`, undefined when it is missing. */
+/**
+ * The end of the transcript `file`, undefined when it is missing. It reads
+ * the last {@link TAIL} bytes, and twice as many each time those do not hold
+ * the records it needs, up to {@link MAX_TAIL}. Past that it reports what it
+ * found: a child without a whole record there is `running`, with no model or
+ * time.
+ */
 async function readTail(file: string): Promise<ChildTail | undefined> {
   let handle;
   try {
@@ -217,43 +224,104 @@ async function readTail(file: string): Promise<ChildTail | undefined> {
   }
   try {
     const size = Number((await handle.stat()).size);
-    const length = Math.min(size, TAIL);
-    const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, size - length);
-    const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
-    // The first line of a window that starts inside the file is cut.
-    if (length < size) lines.shift();
-    let model: string | undefined;
-    let updatedAt: string | undefined;
-    let turnEnded: boolean | undefined;
-    for (
-      let i = lines.length - 1;
-      i >= 0 && (model === undefined || turnEnded === undefined);
-      i--
-    ) {
-      const record = parse(lines[i]!) as {
-        type?: unknown;
-        timestamp?: unknown;
-        message?: { model?: unknown; stop_reason?: unknown };
-      } | null;
-      if (!record) continue;
-      if (typeof record.timestamp === "string") updatedAt ??= record.timestamp;
-      if (record.type === "assistant") {
-        if (typeof record.message?.model === "string") model ??= record.message.model;
-        turnEnded ??= record.message?.stop_reason === "end_turn";
-      } else if (record.type === "user") {
-        turnEnded ??= false;
+    for (let window = TAIL; ; window *= 2) {
+      const length = Math.min(size, window, MAX_TAIL);
+      const buffer = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, size - length);
+      const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
+      // The first line of a window that starts inside the file is cut.
+      if (length < size) lines.shift();
+      const tail = tailOf(lines);
+      if (tail.done || length === size || length === MAX_TAIL) {
+        return {
+          size,
+          ...(tail.model ? { model: tail.model } : {}),
+          ...(tail.updatedAt ? { updatedAt: tail.updatedAt } : {}),
+          turnEnded: tail.turnEnded ?? false,
+        };
       }
     }
-    return {
-      size,
-      ...(model ? { model } : {}),
-      ...(updatedAt ? { updatedAt } : {}),
-      turnEnded: turnEnded ?? false,
-    };
   } finally {
     await handle.close();
   }
+}
+
+/** The most bytes that {@link readTail} reads from the end of one transcript. */
+const MAX_TAIL = 4 * 1024 * 1024;
+
+type TailRecord = {
+  type?: unknown;
+  timestamp?: unknown;
+  message?: { model?: unknown; stop_reason?: unknown; content?: unknown };
+};
+
+/**
+ * What the whole `lines` at the end of a transcript say, from the last one
+ * back. `done` when they had all of it. The last turn ended with an
+ * `end_turn` answer, or with a successful SubagentHandback call whose result
+ * is the last record: the child then waits, as after an answer.
+ */
+function tailOf(lines: string[]): Omit<ChildTail, "size" | "turnEnded"> & {
+  turnEnded?: boolean;
+  done: boolean;
+} {
+  let model: string | undefined;
+  let updatedAt: string | undefined;
+  let turnEnded: boolean | undefined;
+  /** The calls of the results in the last record, while their calls are not found yet. */
+  let pending: Set<string> | undefined;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const record = parse(lines[i]!) as TailRecord | null;
+    if (!record) continue;
+    if (typeof record.timestamp === "string") updatedAt ??= record.timestamp;
+    const content = Array.isArray(record.message?.content)
+      ? (record.message.content as { type?: unknown; id?: unknown; name?: unknown }[])
+      : [];
+    if (record.type === "assistant") {
+      if (typeof record.message?.model === "string") model ??= record.message.model;
+      if (pending) {
+        for (const block of content) {
+          if (block?.type !== "tool_use" || !pending.has(block.id as string)) continue;
+          if (block.name !== HANDBACK_TOOL) turnEnded = false;
+          pending.delete(block.id as string);
+        }
+        if (pending.size === 0) {
+          turnEnded ??= true;
+          pending = undefined;
+        }
+      } else {
+        turnEnded ??= record.message?.stop_reason === "end_turn";
+      }
+    } else if (record.type === "user") {
+      if (turnEnded === undefined && !pending) {
+        pending = handbackResults(content);
+        if (!pending) turnEnded = false;
+      } else if (pending) {
+        // Another user record before the calls: not a hand-back alone.
+        turnEnded = false;
+        pending = undefined;
+      }
+    }
+    if (model !== undefined && turnEnded !== undefined) break;
+  }
+  return {
+    ...(model ? { model } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+    ...(turnEnded !== undefined ? { turnEnded } : {}),
+    done: model !== undefined && turnEnded !== undefined,
+  };
+}
+
+/** The calls of the successful results in `content`, when it has only results; else undefined. */
+function handbackResults(content: { type?: unknown }[]): Set<string> | undefined {
+  if (content.length === 0) return undefined;
+  const ids = new Set<string>();
+  for (const block of content as { type?: unknown; tool_use_id?: unknown; is_error?: unknown }[]) {
+    if (block?.type !== "tool_result" || block.is_error === true) return undefined;
+    if (typeof block.tool_use_id !== "string") return undefined;
+    ids.add(block.tool_use_id);
+  }
+  return ids;
 }
 
 /**
