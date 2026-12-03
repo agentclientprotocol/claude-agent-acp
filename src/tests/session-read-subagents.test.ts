@@ -480,6 +480,14 @@ class StatusSession {
     );
   }
 
+  /**
+   * A `turn_duration` record that the next record names as its parent. The
+   * SDK starts a child's history after it, so that history has no prompt.
+   */
+  turnDuration(agentId: string) {
+    return this.write(agentId, { type: "system", subtype: "turn_duration", durationMs: 1000 });
+  }
+
   answer(agentId: string, text = "Report") {
     return this.assistant(agentId, [{ type: "text", text }], "end_turn");
   }
@@ -924,3 +932,131 @@ describe("_session/read on v1 without native subagent sessions", () => {
     }
   });
 });
+
+describe.each(["air", "rfd", "v2"] as const)(
+  "_session/read cursors after a child's append (%s)",
+  (form) => {
+    let configDir: string;
+    let session: StatusSession;
+    let sessionId: string;
+
+    beforeEach(async () => {
+      const folder = await configFolder();
+      ({ configDir, sessionId } = folder);
+      session = new StatusSession(sessionId, folder.project, folder.directory, folder.cwd);
+      await session.create();
+    });
+
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await rm(configDir, { recursive: true, force: true });
+    });
+
+    const idOf = (name: string) =>
+      form === "air"
+        ? `${sessionId}:replay-subagent:${session.launchOf(name)}`
+        : session.agentIdOf(name)!;
+    const isBoundary = (f: SessionReadFrame) =>
+      f.update.sessionUpdate === "cursor_update" || f.update.sessionUpdate === "replay_complete";
+
+    /** The frames of the stream `stream` in a full read from the start, without boundaries. */
+    async function fullStream(r: Awaited<ReturnType<typeof reader>>, stream: string) {
+      const full = await r.read({ sessionId, replayFrom: start });
+      return full.frames.filter((f) => f.sessionId === stream && !isBoundary(f));
+    }
+
+    /**
+     * Reads the child `name` from `cursorId` after `append`: the read sends the
+     * frames that a full read has after the `seen` ones, and a new cursor.
+     */
+    async function continues(
+      r: Awaited<ReturnType<typeof reader>>,
+      name: string,
+      cursorId: string,
+      seen: number,
+      append: () => Promise<void>,
+    ) {
+      const stream = idOf(name);
+      await append();
+      const next = await r.read({
+        sessionId,
+        subagentSessionId: stream,
+        replayFrom: { type: "cursor", cursorId },
+      });
+      const expected = await fullStream(r, stream);
+      const added = next.frames.filter((f) => !isBoundary(f));
+      expect(added.length).toBeGreaterThan(0);
+      expect(added).toEqual(expected.slice(seen));
+      expect(next.response.cursorId).toMatch(/^read:v1:/);
+      expect(next.response.cursorId).not.toBe(cursorId);
+      return { cursorId: next.response.cursorId!, seen: expected.length };
+    }
+
+    for (const prompt of [true, false]) {
+      it(`continues a child read of a running child, after its end and after more work${
+        prompt ? "" : ", with a history that does not start with the prompt"
+      }`, async () => {
+        const agentId = session.agentIdOf("fgrun")!;
+        if (!prompt) {
+          await session.turnDuration(agentId);
+          await session.bash(agentId);
+        }
+        const r = await reader(form);
+        try {
+          const stream = idOf("fgrun");
+          const first = await r.read({ sessionId, subagentSessionId: stream, replayFrom: start });
+          const own = first.frames.filter((f) => !isBoundary(f));
+          expect(own).toEqual(await fullStream(r, stream));
+          if (form !== "air") {
+            // The prompt comes first, also when the history does not start with it.
+            expect(own[0]!.update).toMatchObject({
+              sessionUpdate: "session_message",
+              messageId: session.launchOf("fgrun"),
+            });
+          }
+          let state = { cursorId: first.response.cursorId!, seen: own.length };
+          // The child still runs.
+          state = await continues(r, "fgrun", state.cursorId, state.seen, () =>
+            session.bash(agentId),
+          );
+          // The child ends: its answer, then the launch's result on the root.
+          state = await continues(r, "fgrun", state.cursorId, state.seen, async () => {
+            await session.answer(agentId, "Report of fgrun");
+            await session.result(undefined, session.launchOf("fgrun"), "Report of fgrun");
+          });
+          // The child works again after its end, as after a SendMessage.
+          await continues(r, "fgrun", state.cursorId, state.seen, () => session.bash(agentId));
+        } finally {
+          await r.dispose();
+        }
+      });
+    }
+
+    it("continues a default read after appends to a child whose history does not start with the prompt", async () => {
+      const agentId = session.agentIdOf("bgidle")!;
+      await session.turnDuration(agentId);
+      await session.bash(agentId);
+      const stream = idOf("bgidle");
+      const r = await reader(form);
+      try {
+        const first = await r.read({ sessionId, replayFrom: start });
+        let cursorId = first.response.cursorId!;
+        let seen = first.frames.filter((f) => f.sessionId === stream && !isBoundary(f)).length;
+        for (const append of [() => session.bash(agentId), () => session.answer(agentId)]) {
+          await append();
+          const next = await r.read({ sessionId, replayFrom: { type: "cursor", cursorId } });
+          const expected = await fullStream(r, stream);
+          const added = next.frames.filter((f) => f.sessionId === stream && !isBoundary(f));
+          expect(added.length).toBeGreaterThan(0);
+          expect(added).toEqual(expected.slice(seen));
+          expect(next.response.cursorId).not.toBe(cursorId);
+          cursorId = next.response.cursorId!;
+          seen = expected.length;
+        }
+      } finally {
+        await r.dispose();
+      }
+    });
+  },
+);
