@@ -1,0 +1,801 @@
+import { randomUUID } from "node:crypto";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY } from "../air-extension.js";
+import type { AcpClient } from "../acp-client.js";
+import { AuthStatusReporter } from "../auth-status-reporter.js";
+import * as resumedSession from "../resumed-session.js";
+import { SessionReads, type SessionReadFrame } from "../session-read.js";
+import { ClaudeAcpAgent } from "../v1/acp-agent.js";
+import { renderSessionRead } from "../v2/session-read.js";
+import {
+  initializeClient,
+  transcriptAssistant,
+  transcriptUser,
+  writeTranscript,
+} from "./helpers.js";
+
+vi.mock("@anthropic-ai/claude-agent-sdk", async (load) => {
+  const sdk = await load<typeof import("@anthropic-ai/claude-agent-sdk")>();
+  return { ...sdk, query: vi.fn(), getSessionMessages: vi.fn(sdk.getSessionMessages) };
+});
+
+const logger = { log() {}, error() {}, warn() {}, info() {}, debug() {} };
+const start = { type: "start" };
+const invalidCursor = { code: -32602, data: { reason: "invalid_cursor" } };
+
+/** `air` and `rfd` are the v1 subagent forms; `plain` a v1 client without native subagent sessions. */
+type Form = "air" | "rfd" | "v2" | "plain";
+
+type Read = (params: Record<string, unknown>) => Promise<{
+  response: { cursorId?: string };
+  frames: SessionReadFrame[];
+}>;
+
+/** A reader on one connection: `read` returns the response and the frames that it sent. */
+async function reader(form: Form): Promise<{ read: Read; dispose(): Promise<void> | void }> {
+  const updates: SessionReadFrame[] = [];
+  if (form === "v2") {
+    const reads = new SessionReads();
+    return {
+      read: async (params) => ({
+        response: await reads.read(params, {
+          protocol: 2,
+          capabilities: null,
+          cursors: true,
+          subagents: true,
+          isOpen: () => false,
+          replay: (id, dir, observe, scope) =>
+            renderSessionRead(id, dir, logger, null, observe, scope),
+          send: (frame) => {
+            updates.push(frame);
+          },
+        }),
+        frames: updates.splice(0),
+      }),
+      dispose: () => {},
+    };
+  }
+  const agent = new ClaudeAcpAgent(
+    {
+      sessionUpdate: async (frame) => {
+        updates.push(frame as SessionReadFrame);
+      },
+    } as AcpClient,
+    logger,
+  );
+  await initializeClient(agent, {
+    session: { cursors: {} },
+    ...(form === "rfd" ? { subagents: {} } : {}),
+    ...(form === "air"
+      ? {
+          _meta: {
+            jetbrains: {
+              air: { version: 1, capabilities: [AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY] },
+            },
+          },
+        }
+      : {}),
+  } as never);
+  return {
+    read: async (params) => ({
+      response: await agent.readSession(params),
+      frames: updates.splice(0),
+    }),
+    dispose: () => agent.dispose(),
+  };
+}
+
+/** Whether `frame` is the status update of a status read. */
+const isStatus = (frame: SessionReadFrame) =>
+  (frame.update._meta as { claudeCode?: { subagents?: unknown } } | undefined)?.claudeCode
+    ?.subagents !== undefined;
+
+const withoutCursorUpdates = (frames: SessionReadFrame[]) =>
+  frames.filter((f) => f.update.sessionUpdate !== "cursor_update");
+
+/** A temporary Claude config folder with one project, as `CLAUDE_CONFIG_DIR`. */
+async function configFolder() {
+  const configDir = await mkdtemp(path.join(tmpdir(), "claude-acp-subagent-read-"));
+  const cwd = path.join(configDir, "work");
+  await mkdir(cwd);
+  vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+  vi.spyOn(AuthStatusReporter.prototype, "probe").mockResolvedValue(undefined);
+  const project = path.join(configDir, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+  const sessionId = randomUUID();
+  return {
+    configDir,
+    cwd,
+    project,
+    sessionId,
+    directory: path.join(project, sessionId, "subagents"),
+  };
+}
+
+function launch(uuid: string, id: string, prompt: string, extra: object = {}) {
+  return {
+    ...transcriptAssistant(uuid, ""),
+    message: {
+      role: "assistant",
+      model: "claude-opus-5",
+      id: `msg_${uuid}`,
+      content: [
+        { type: "tool_use", id, name: "Agent", input: { prompt, description: prompt, ...extra } },
+      ],
+    },
+  };
+}
+
+function bash(uuid: string, id: string) {
+  return [
+    {
+      ...transcriptAssistant(uuid, ""),
+      message: {
+        role: "assistant",
+        model: "claude-opus-5",
+        id: `msg_${uuid}`,
+        content: [{ type: "tool_use", id, name: "Bash", input: { command: "date" } }],
+      },
+    },
+    {
+      type: "user",
+      uuid: `${uuid}r`,
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: id, content: "Thu" }],
+      },
+      toolUseResult: { stdout: "Thu", stderr: "" },
+    },
+  ];
+}
+
+describe.each(["rfd", "air", "v2"] as const)("child _session/read (%s)", (form) => {
+  let configDir: string;
+  let cwd: string;
+  let project: string;
+  let sessionId: string;
+  let directory: string;
+  const childA = "a1111111111111111";
+  const childB = "b2222222222222222";
+  const root = () => [
+    transcriptUser("u1", "Start"),
+    launch("l1", "toolu_a", "Check A"),
+    launch("l2", "toolu_b", "Check B"),
+    transcriptAssistant("a1", "Launched"),
+  ];
+  const childRecords = (prefix: string, count: number) => [
+    transcriptUser(`${prefix}0`, `Check ${prefix}`),
+    ...Array.from({ length: count }, (_, i) => [
+      ...bash(`${prefix}b${i}`, `toolu_${prefix}${i}`),
+      transcriptAssistant(`${prefix}t${i}`, `Report ${prefix} ${i}`),
+    ]).flat(),
+  ];
+
+  beforeEach(async () => {
+    ({ configDir, cwd, project, sessionId, directory } = await configFolder());
+    await writeTranscript(
+      project,
+      sessionId,
+      root().map((r) => ({ cwd, ...r })),
+    );
+    await mkdir(directory, { recursive: true });
+    for (const [agentId, launchId] of [
+      [childA, "toolu_a"],
+      [childB, "toolu_b"],
+    ]) {
+      await writeFile(
+        path.join(directory, `agent-${agentId}.meta.json`),
+        JSON.stringify({ toolUseId: launchId, description: launchId }),
+      );
+    }
+    await writeChild(childA, 1);
+    await writeChild(childB, 1);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await rm(configDir, { recursive: true, force: true });
+  });
+
+  function writeChild(agentId: string, count: number, edit = "") {
+    return writeTranscript(
+      directory,
+      `agent-${agentId}`,
+      childRecords(agentId.slice(0, 1) + edit, count).map((record) => ({
+        sessionId,
+        cwd,
+        agentId,
+        isSidechain: true,
+        ...record,
+      })),
+    );
+  }
+
+  const streamOf = (agentId: string, launchId: string) =>
+    form === "air" ? `${sessionId}:replay-subagent:${launchId}` : agentId;
+
+  it("reads one child's stream: the same frames as a full read, then quiet, append, and invalid", async () => {
+    const r = await reader(form);
+    try {
+      const stream = streamOf(childA, "toolu_a");
+      const full = await r.read({ sessionId, replayFrom: start });
+      const expected = withoutCursorUpdates(full.frames.filter((f) => f.sessionId === stream));
+      expect(expected.length).toBeGreaterThan(0);
+
+      const initial = await r.read({ sessionId, subagentSessionId: stream, replayFrom: start });
+      expect(initial.frames.every((f) => f.sessionId === stream)).toBe(true);
+      expect(withoutCursorUpdates(initial.frames)).toEqual(expected);
+      const cursorId = initial.response.cursorId!;
+      expect(cursorId).toMatch(/^read:v1:/);
+      expect(initial.frames.filter((f) => f.update.sessionUpdate === "cursor_update")).toEqual([
+        expect.objectContaining({ update: expect.objectContaining({ cursorId }) }),
+      ]);
+
+      // Quiet: a checkpoint of the child's files skips the render, even after the root and B grow.
+      await writeChild(childB, 3);
+      vi.mocked(getSessionMessages).mockClear();
+      const quiet = await r.read({
+        sessionId,
+        subagentSessionId: stream,
+        replayFrom: { type: "cursor", cursorId },
+      });
+      expect(quiet.response).toEqual({ cursorId });
+      expect(quiet.frames.map((f) => f.update.sessionUpdate)).toEqual(
+        form === "v2" ? ["replay_complete"] : [],
+      );
+      expect(getSessionMessages).not.toHaveBeenCalled();
+
+      // Append to the child: only its new frames.
+      await writeChild(childA, 2);
+      const appended = await r.read({
+        sessionId,
+        subagentSessionId: stream,
+        replayFrom: { type: "cursor", cursorId },
+      });
+      const next = appended.response.cursorId!;
+      expect(next).not.toBe(cursorId);
+      const fullAfter = await r.read({ sessionId, replayFrom: start });
+      const all = withoutCursorUpdates(fullAfter.frames.filter((f) => f.sessionId === stream));
+      const boundary = (f: SessionReadFrame) => f.update.sessionUpdate === "replay_complete";
+      expect(withoutCursorUpdates(appended.frames).filter((f) => !boundary(f))).toEqual(
+        all.filter((f) => !boundary(f)).slice(expected.filter((f) => !boundary(f)).length),
+      );
+
+      // A root cursor does not continue a child, nor a child cursor the root.
+      const rootCursor = fullAfter.response.cursorId!;
+      await expect(
+        r.read({
+          sessionId,
+          subagentSessionId: stream,
+          replayFrom: { type: "cursor", cursorId: rootCursor },
+        }),
+      ).rejects.toMatchObject(invalidCursor);
+      await expect(
+        r.read({ sessionId, replayFrom: { type: "cursor", cursorId: next } }),
+      ).rejects.toMatchObject(invalidCursor);
+
+      // A rewritten child history (as after a compaction) invalidates its cursor.
+      await writeChild(childA, 2, "x");
+      await expect(
+        r.read({
+          sessionId,
+          subagentSessionId: stream,
+          replayFrom: { type: "cursor", cursorId: next },
+        }),
+      ).rejects.toMatchObject(invalidCursor);
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("reads a nested child through its ancestors only, with the frames of a full read", async () => {
+    const nested = "c3333333333333333";
+    // A launches the nested child; its metadata names A as its parent.
+    await writeTranscript(
+      directory,
+      `agent-${childA}`,
+      [
+        transcriptUser("a0", "Check A"),
+        launch("al", "toolu_c", "Check C"),
+        transcriptAssistant("at", "A done"),
+      ].map((record) => ({ sessionId, cwd, agentId: childA, isSidechain: true, ...record })),
+    );
+    await writeFile(
+      path.join(directory, `agent-${nested}.meta.json`),
+      JSON.stringify({ toolUseId: "toolu_c", parentAgentId: childA, spawnDepth: 2 }),
+    );
+    await writeChild(nested, 2);
+    const r = await reader(form);
+    try {
+      const stream = streamOf(nested, "toolu_c");
+      const full = await r.read({ sessionId, replayFrom: start });
+      const expected = withoutCursorUpdates(full.frames.filter((f) => f.sessionId === stream));
+      expect(expected.length).toBeGreaterThan(2);
+      // B's transcript becomes unreadable: a full read fails, the nested read never opens it.
+      await rm(path.join(directory, `agent-${childB}.jsonl`));
+      await mkdir(path.join(directory, `agent-${childB}.jsonl`));
+      await expect(r.read({ sessionId, replayFrom: start })).rejects.toMatchObject({
+        data: { reason: "history_read_failed" },
+      });
+      const child = await r.read({ sessionId, subagentSessionId: stream, replayFrom: start });
+      expect(withoutCursorUpdates(child.frames)).toEqual(expected);
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("accepts the agent id with a generation suffix and refuses an unknown child", async () => {
+    const r = await reader(form);
+    try {
+      const stream = streamOf(childA, "toolu_a");
+      const plain = await r.read({ sessionId, subagentSessionId: stream, replayFrom: start });
+      const generation = await r.read({
+        sessionId,
+        subagentSessionId: `${childA}:generation:3`,
+        replayFrom: start,
+      });
+      expect(generation.frames).toEqual(plain.frames);
+      await expect(
+        r.read({ sessionId, subagentSessionId: "a0000000000000000", replayFrom: start }),
+      ).rejects.toMatchObject({ code: -32002, data: { reason: "subagent_not_found" } });
+      await expect(
+        r.read({
+          sessionId,
+          subagentSessionId: stream,
+          replayFrom: start,
+          _meta: { subagents: "status" },
+        }),
+      ).rejects.toMatchObject({ code: -32602 });
+    } finally {
+      await r.dispose();
+    }
+  });
+});
+
+/**
+ * A session whose children end in every recorded way, written as Claude Code
+ * 2.1.330 writes them. Each child is `a<name>` padded to 17 characters, and
+ * its launch is `toolu_<name>`.
+ */
+class StatusSession {
+  private clock = 0;
+  private readonly leaves = new Map<string, string | null>();
+  readonly agents = new Map<string, { agentId: string; launch: string }>();
+
+  constructor(
+    readonly sessionId: string,
+    private readonly project: string,
+    readonly directory: string,
+    private readonly cwd: string,
+  ) {}
+
+  private fileOf(agentId?: string): string {
+    return agentId
+      ? path.join(this.directory, `agent-${agentId}.jsonl`)
+      : path.join(this.project, `${this.sessionId}.jsonl`);
+  }
+
+  private async write(agentId: string | undefined, record: Record<string, unknown>) {
+    const uuid = `00000000-0000-4000-8000-${String(++this.clock).padStart(12, "0")}`;
+    const line = {
+      parentUuid: this.leaves.get(agentId ?? "") ?? null,
+      isSidechain: agentId !== undefined,
+      ...(agentId ? { agentId } : {}),
+      userType: "external",
+      cwd: this.cwd,
+      sessionId: this.sessionId,
+      version: "2.1.330",
+      timestamp: new Date(Date.UTC(2026, 11, 1, 0, 0, this.clock)).toISOString(),
+      uuid,
+      ...record,
+    };
+    this.leaves.set(agentId ?? "", uuid);
+    await appendFile(this.fileOf(agentId), JSON.stringify(line) + "\n");
+  }
+
+  user(agentId: string | undefined, content: unknown, extra: object = {}) {
+    return this.write(agentId, { type: "user", message: { role: "user", content }, ...extra });
+  }
+
+  assistant(agentId: string | undefined, content: unknown[], stop: string | null = null) {
+    return this.write(agentId, {
+      type: "assistant",
+      message: {
+        id: `msg_${this.clock}`,
+        type: "message",
+        role: "assistant",
+        model: agentId ? "claude-haiku-5" : "claude-opus-5",
+        content,
+        stop_reason: stop,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    });
+  }
+
+  async bash(agentId: string | undefined) {
+    const id = `toolu_bash${this.clock}`;
+    await this.assistant(agentId, [
+      { type: "tool_use", id, name: "Bash", input: { command: "date" } },
+    ]);
+    await this.user(agentId, [{ type: "tool_result", tool_use_id: id, content: "ok" }], {
+      toolUseResult: { stdout: "ok", stderr: "" },
+    });
+  }
+
+  result(owner: string | undefined, launch: string, text: string, isError = false) {
+    return this.user(owner, [
+      {
+        type: "tool_result",
+        tool_use_id: launch,
+        content: [{ type: "text", text }],
+        is_error: isError,
+      },
+    ]);
+  }
+
+  answer(agentId: string, text = "Report") {
+    return this.assistant(agentId, [{ type: "text", text }], "end_turn");
+  }
+
+  /** Launches the child `name` from `owner` (the root when undefined): metadata, prompt, work. */
+  async agent(
+    name: string,
+    owner?: string,
+    {
+      background = false,
+      stopped = false,
+      finish = true,
+    }: { background?: boolean; stopped?: boolean; finish?: boolean } = {},
+  ) {
+    const agentId = `a${name.padEnd(16, "0").slice(0, 16)}`;
+    const launch = `toolu_${name}`;
+    this.agents.set(name, { agentId, launch });
+    await this.assistant(this.agentIdOf(owner), [
+      {
+        type: "tool_use",
+        id: launch,
+        name: "Agent",
+        input: {
+          description: `Task ${name}`,
+          prompt: `Do ${name}`,
+          subagent_type: "general-purpose",
+          ...(background ? { run_in_background: true } : {}),
+        },
+      },
+    ]);
+    await writeFile(
+      path.join(this.directory, `agent-${agentId}.meta.json`),
+      JSON.stringify({
+        agentType: "general-purpose",
+        toolUseId: launch,
+        description: `Task ${name}`,
+        ...(background ? { requestShape: "background" } : {}),
+        ...(stopped ? { stoppedByUser: true } : {}),
+        ...(owner ? { parentAgentId: this.agentIdOf(owner) } : {}),
+      }),
+    );
+    await this.user(agentId, `Do ${name}`);
+    await this.bash(agentId);
+    if (finish) await this.answer(agentId, `Report of ${name}`);
+    if (background) {
+      await this.result(
+        this.agentIdOf(owner),
+        launch,
+        `Async agent launched successfully. agentId: ${agentId}`,
+      );
+    }
+  }
+
+  notify(name: string, status: string) {
+    const { agentId, launch } = this.agents.get(name)!;
+    return this.user(
+      undefined,
+      `<task-notification>\n<task-id>${agentId}</task-id>\n<tool-use-id>${launch}</tool-use-id>\n<status>${status}</status>\n<summary>Agent ${status}</summary>\n</task-notification>`,
+      { origin: { kind: "task-notification" } },
+    );
+  }
+
+  agentIdOf(name: string | undefined): string | undefined {
+    return name === undefined ? undefined : this.agents.get(name)!.agentId;
+  }
+
+  launchOf(name: string): string {
+    return this.agents.get(name)!.launch;
+  }
+
+  async create() {
+    await mkdir(this.directory, { recursive: true });
+    await this.user(undefined, "Start the work");
+    await this.agent("done");
+    await this.result(undefined, this.launchOf("done"), "Report of done");
+    await this.agent("failed", undefined, { finish: false });
+    await this.result(undefined, this.launchOf("failed"), "Agent failed: boom", true);
+    await this.agent("cancelled", undefined, { finish: false });
+    await this.result(
+      undefined,
+      this.launchOf("cancelled"),
+      "[Request interrupted by user for tool use]",
+      true,
+    );
+    await this.agent("stopped", undefined, { stopped: true, finish: false });
+    await this.result(undefined, this.launchOf("stopped"), "Stopped", true);
+    await this.agent("bgdone", undefined, { background: true });
+    await this.agent("bgkilled", undefined, { background: true, finish: false });
+    await this.agent("bgrun", undefined, { background: true, finish: false });
+    await this.agent("bgidle", undefined, { background: true });
+    // An outer child launches one nested child that finished and one that still runs.
+    await this.agent("outer", undefined, { finish: false });
+    await this.agent("nesteddone", "outer");
+    await this.result(this.agentIdOf("outer"), this.launchOf("nesteddone"), "Report");
+    await this.agent("nestedrun", "outer", { finish: false });
+    await this.bash(undefined);
+    await this.notify("bgdone", "completed");
+    await this.notify("bgkilled", "killed");
+    // A foreground child that still runs.
+    await this.agent("fgrun", undefined, { finish: false });
+  }
+}
+
+const RFD_STATES = {
+  completed: { state: "idle", stopReason: "end_turn" },
+  failed: { state: "idle", stopReason: "error" },
+  cancelled: { state: "idle", stopReason: "cancelled" },
+  running: { state: "running" },
+  idle: { state: "idle" },
+};
+
+describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form) => {
+  let configDir: string;
+  let session: StatusSession;
+  let sessionId: string;
+  const status = { _meta: { subagents: "status" } };
+
+  beforeEach(async () => {
+    const folder = await configFolder();
+    ({ configDir, sessionId } = folder);
+    session = new StatusSession(sessionId, folder.project, folder.directory, folder.cwd);
+    await session.create();
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await rm(configDir, { recursive: true, force: true });
+  });
+
+  const idOf = (name: string) =>
+    form === "air"
+      ? `${sessionId}:replay-subagent:${session.launchOf(name)}`
+      : session.agentIdOf(name)!;
+  const stateOf = (state: keyof typeof RFD_STATES) => (form === "air" ? state : RFD_STATES[state]);
+
+  function statusOf(frames: SessionReadFrame[]) {
+    const updates = frames.filter(isStatus);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.sessionId).toBe(sessionId);
+    return (
+      updates[0]!.update._meta as {
+        claudeCode: { subagents: Record<string, unknown>[] };
+      }
+    ).claudeCode.subagents;
+  }
+
+  function statesOf(frames: SessionReadFrame[]) {
+    return Object.fromEntries(statusOf(frames).map((entry) => [entry.sessionId, entry.state]));
+  }
+
+  const expectStates = (frames: SessionReadFrame[], states: Record<string, string>) =>
+    expect(statesOf(frames)).toEqual(
+      Object.fromEntries(
+        Object.entries(states).map(([name, state]) => [
+          idOf(name),
+          stateOf(state as keyof typeof RFD_STATES),
+        ]),
+      ),
+    );
+
+  const initialStates = {
+    done: "completed",
+    failed: "failed",
+    cancelled: "cancelled",
+    stopped: "cancelled",
+    bgdone: "completed",
+    bgkilled: "cancelled",
+    bgrun: "running",
+    bgidle: "idle",
+    outer: "running",
+    nesteddone: "completed",
+    nestedrun: "running",
+    fgrun: "running",
+  };
+
+  it("reports every child once, outside the cursor, without reading a child transcript", async () => {
+    const reads = vi.spyOn(resumedSession, "readTranscriptEntries");
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      expectStates(first.frames, initialStates);
+      expect(reads.mock.calls.filter(([file]) => file.includes(session.directory))).toEqual([]);
+      const entries = statusOf(first.frames);
+      const byId = (name: string) => entries.find((entry) => entry.sessionId === idOf(name));
+      expect(byId("bgrun")).toEqual({
+        sessionId: idOf("bgrun"),
+        state: stateOf("running"),
+        background: true,
+        agentType: "general-purpose",
+        model: "claude-haiku-5",
+        updatedAt: expect.stringMatching(/^2026-12-01T/),
+        size: expect.any(Number),
+      });
+      expect(byId("nestedrun")).toMatchObject({ parentSessionId: idOf("outer") });
+      expect(byId("done")).not.toHaveProperty("parentSessionId");
+      // After the replay and its cursor; on v2 the title follows.
+      const at = first.frames.findIndex(isStatus);
+      expect(
+        first.frames.findIndex((f) => f.update.sessionUpdate === "cursor_update"),
+      ).toBeLessThan(at);
+      expect(at).toBe(first.frames.length - (form === "v2" ? 2 : 1));
+
+      // A full read reads them: the spy sees child transcripts.
+      await r.read({ sessionId, replayFrom: start });
+      expect(reads.mock.calls.some(([file]) => file.includes(session.directory))).toBe(true);
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("sends the parent-stream frames of a full read, and no child history", async () => {
+    const r = await reader(form);
+    try {
+      const full = await r.read({ sessionId, replayFrom: start });
+      const lazy = await r.read({ sessionId, replayFrom: start, ...status });
+      const rootFrames = (frames: SessionReadFrame[]) =>
+        withoutCursorUpdates(frames).filter((f) => f.sessionId === sessionId && !isStatus(f));
+      expect(rootFrames(lazy.frames)).toEqual(rootFrames(full.frames));
+      const lifecycle = (frames: SessionReadFrame[]) =>
+        frames.filter((f) =>
+          ["subagent_spawned", "subagent_state_update", "subagent_update"].includes(
+            f.update.sessionUpdate,
+          ),
+        );
+      expect(lifecycle(lazy.frames)).toEqual(lifecycle(full.frames));
+      // No message or tool call of a child's own history.
+      const history = (frames: SessionReadFrame[]) =>
+        frames.filter(
+          (f) =>
+            f.sessionId !== sessionId &&
+            ["agent_message_chunk", "tool_call", "tool_call_update"].includes(
+              f.update.sessionUpdate,
+            ),
+        );
+      expect(history(full.frames).length).toBeGreaterThan(0);
+      expect(history(lazy.frames)).toEqual([]);
+      // A full read sends no status update.
+      expect(full.frames.filter(isStatus)).toEqual([]);
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("follows the children's files: quiet, resumed, nested end, new launch and background end", async () => {
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      const cursorId = first.response.cursorId!;
+      let current = cursorId;
+      // As a client polls: a changed end of an already sent child state
+      // invalidates the cursor, as in a full read, and the client reads from start.
+      const poll = async () => {
+        const next = await r
+          .read({ sessionId, replayFrom: { type: "cursor", cursorId: current }, ...status })
+          .catch(async (error: unknown) => {
+            expect(error).toMatchObject(invalidCursor);
+            return r.read({ sessionId, replayFrom: start, ...status });
+          });
+        current = next.response.cursorId ?? current;
+        return next;
+      };
+
+      // Unchanged files: the checkpoint skips the render and repeats the status.
+      vi.mocked(getSessionMessages).mockClear();
+      const quiet = await poll();
+      expect(quiet.response).toEqual({ cursorId });
+      expect(getSessionMessages).not.toHaveBeenCalled();
+      expect(statusOf(quiet.frames)).toEqual(statusOf(first.frames));
+
+      // A finished child that is resumed grows: same cursor, the same end, a larger size.
+      const sizeOf = (frames: SessionReadFrame[], name: string) =>
+        statusOf(frames).find((entry) => entry.sessionId === idOf(name))!.size as number;
+      await session.user(session.agentIdOf("done"), "Check once more", {
+        origin: { kind: "coordinator" },
+      });
+      await session.bash(session.agentIdOf("done"));
+      const resumed = await poll();
+      expect(resumed.response).toEqual({ cursorId });
+      expect(statesOf(resumed.frames)[idOf("done")]).toEqual(stateOf("completed"));
+      expect(sizeOf(resumed.frames, "done")).toBeGreaterThan(sizeOf(first.frames, "done"));
+
+      // A nested child ends in its parent's transcript.
+      await session.answer(session.agentIdOf("nestedrun")!);
+      await session.result(session.agentIdOf("outer"), session.launchOf("nestedrun"), "Report");
+      const nested = await poll();
+      expect(statesOf(nested.frames)[idOf("nestedrun")]).toEqual(stateOf("completed"));
+      expect(statesOf(nested.frames)[idOf("outer")]).toEqual(stateOf("running"));
+
+      // A new launch in the root is announced, and reported as running.
+      await session.agent("late", undefined, { finish: false });
+      const before = current;
+      const late = await poll();
+      expect(late.response.cursorId).not.toBe(before);
+      expect(statesOf(late.frames)[idOf("late")]).toEqual(stateOf("running"));
+
+      // A background child ends with its task notification in the root.
+      await session.answer(session.agentIdOf("bgrun")!);
+      await session.notify("bgrun", "completed");
+      const ended = await poll();
+      expect(statesOf(ended.frames)).toEqual(
+        expect.objectContaining({
+          [idOf("bgrun")]: stateOf("completed"),
+          [idOf("late")]: stateOf("running"),
+        }),
+      );
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("keeps a status cursor and a full cursor apart", async () => {
+    const r = await reader(form);
+    try {
+      const lazy = await r.read({ sessionId, replayFrom: start, ...status });
+      const full = await r.read({ sessionId, replayFrom: start });
+      await expect(
+        r.read({ sessionId, replayFrom: { type: "cursor", cursorId: lazy.response.cursorId } }),
+      ).rejects.toMatchObject(invalidCursor);
+      await expect(
+        r.read({
+          sessionId,
+          replayFrom: { type: "cursor", cursorId: full.response.cursorId },
+          ...status,
+        }),
+      ).rejects.toMatchObject(invalidCursor);
+    } finally {
+      await r.dispose();
+    }
+  });
+});
+
+describe("_session/read on v1 without native subagent sessions", () => {
+  let configDir: string;
+  let sessionId: string;
+
+  beforeEach(async () => {
+    const folder = await configFolder();
+    ({ configDir, sessionId } = folder);
+    await new StatusSession(sessionId, folder.project, folder.directory, folder.cwd).create();
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await rm(configDir, { recursive: true, force: true });
+  });
+
+  it("ignores the status request and refuses a child read", async () => {
+    const r = await reader("plain");
+    try {
+      const full = await r.read({ sessionId, replayFrom: start });
+      const lazy = await r.read({ sessionId, replayFrom: start, _meta: { subagents: "status" } });
+      expect(lazy).toEqual(full);
+      await expect(
+        r.read({ sessionId, subagentSessionId: "adone000000000000", replayFrom: start }),
+      ).rejects.toMatchObject({ code: -32602 });
+    } finally {
+      await r.dispose();
+    }
+  });
+});
