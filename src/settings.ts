@@ -71,6 +71,7 @@ export class SettingsManager {
   private managedApiKeyHelper?: string;
   private managedCompactionSettings: CompactionSettings = {};
   private managedShowClearContextOnPlanAccept?: boolean;
+  private managedChromeDefaultEnabled?: unknown;
   /** Asked at every load once the session's CLI runs (see {@link followCliPolicy}). */
   private readCliPolicy?: CliPolicyReader;
   /** Whether the last load resolved with a policy tier that the CLI reported. */
@@ -198,6 +199,12 @@ export class SettingsManager {
       this.managedShowClearContextOnPlanAccept = managed.findLast(
         (tier) => tier.showClearContextOnPlanAccept !== undefined,
       )?.showClearContextOnPlanAccept;
+      this.managedChromeDefaultEnabled = managed
+        .map(
+          (tier) =>
+            (tier as { claudeInChromeDefaultEnabled?: unknown }).claudeInChromeDefaultEnabled,
+        )
+        .findLast((value) => value !== undefined);
     } catch (error) {
       this.logger.error("Failed to resolve settings:", error);
       this.effective = {};
@@ -206,6 +213,7 @@ export class SettingsManager {
       this.managedApiKeyHelper = undefined;
       this.managedCompactionSettings = {};
       this.managedShowClearContextOnPlanAccept = undefined;
+      this.managedChromeDefaultEnabled = undefined;
     }
   }
 
@@ -358,6 +366,22 @@ export class SettingsManager {
       settingsOverride?.showClearContextOnPlanAccept ??
       this.effective.showClearContextOnPlanAccept ??
       false
+    );
+  }
+
+  /**
+   * Whether `claudeInChromeDefaultEnabled` is on: managed settings outrank the
+   * `--settings` override, which outranks the user/project/local files. Claude Code reads it only in its
+   * interactive mode: a headless session (the adapter's) gets no Claude in
+   * Chrome tools unless it passes `--chrome`, so the adapter asks for it here
+   * (see `chromeArgs`). The SDK's `Settings` type does not declare the key.
+   */
+  getChromeDefaultEnabled(settingsOverride?: Settings): boolean {
+    const read = (settings?: Settings) =>
+      (settings as { claudeInChromeDefaultEnabled?: unknown } | undefined)
+        ?.claudeInChromeDefaultEnabled;
+    return (
+      (this.managedChromeDefaultEnabled ?? read(settingsOverride) ?? read(this.effective)) === true
     );
   }
 

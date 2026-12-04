@@ -156,3 +156,20 @@ describe("isRemoteSession", () => {
     expect(isRemoteSession(extraArgs)).toBe(remote);
   });
 });
+
+describe("chromeArgs", () => {
+  it.each<{
+    enabled: boolean;
+    client: Record<string, string | null> | undefined;
+    expected: Record<string, null>;
+  }>([
+    { enabled: true, client: undefined, expected: { chrome: null } },
+    { enabled: true, client: { model: "opus" }, expected: { chrome: null } },
+    { enabled: false, client: undefined, expected: {} },
+    { enabled: true, client: { chrome: null }, expected: {} },
+    { enabled: true, client: { "no-chrome": null }, expected: {} },
+  ])("enabled=$enabled, client extraArgs $client", async ({ enabled, client, expected }) => {
+    const { chromeArgs } = await load();
+    expect(chromeArgs(enabled, client)).toEqual(expected);
+  });
+});

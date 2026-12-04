@@ -203,7 +203,7 @@ import {
   startAroundRefusedMcpServers,
   type UnservedMcpServer,
 } from "../mcp-servers.js";
-import { claudeCliPath, cliDelivery } from "../claude-cli.js";
+import { chromeArgs, claudeCliPath, cliDelivery } from "../claude-cli.js";
 import { ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { randomUUID } from "node:crypto";
 import { steeringPriority } from "../steering-priority.js";
@@ -10991,6 +10991,10 @@ export class ClaudeAcpAgent {
         : {}),
       pathToClaudeCodeExecutable: await claudeCliPath(),
       extraArgs: {
+        ...chromeArgs(
+          settingsManager.getChromeDefaultEnabled(configuredSettingsObject),
+          userProvidedOptions?.extraArgs,
+        ),
         ...userProvidedOptions?.extraArgs,
         "replay-user-messages": "",
       },
