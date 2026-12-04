@@ -148,9 +148,11 @@ import {
   AIR_LOAD_REPLAY_END_CAPABILITY,
   AIR_LOAD_REPLAY_END_KEY,
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
+  AIR_SESSION_WRITER_GUARD_CAPABILITY,
   clientSupportsAirCapability,
   withAirMeta,
 } from "../air-extension.js";
+import { defaultSessionWriters, type ClosingProcesses } from "./session-writers.js";
 import * as sessionIndex from "./session-index.js";
 import type {
   BatchGetSessionsRequest,
@@ -267,6 +269,7 @@ import {
   type ReplayChild,
   RfdSubagentReplay,
   ReplayTranscript,
+  isBackgroundLaunchResult,
   replaySubagentTerminalState,
 } from "../subagent-replay.js";
 import {
@@ -1732,6 +1735,9 @@ type SessionCreation = {
   optionsOnly?: boolean;
 };
 
+/** How long a writer check after a close of a query waits for the closed process of this agent to end. */
+const CLOSING_HANDOVER_MS = 10_000;
+
 export class ClaudeAcpAgent {
   sessions: {
     [key: string]: Session;
@@ -1802,6 +1808,28 @@ export class ClaudeAcpAgent {
     string,
     Map<string, { model: string; sent: ModelEntry }>
   >();
+  /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
+  private readonly sessionWriters = defaultSessionWriters();
+  /**
+   * The starts and replacements of the query of each session that run now:
+   * a load, a resume, a rewind with its recovery, a provider switch, a
+   * sign-out respawn, or a plan restart. During one, the session map
+   * holds no session or the closed one, and the old or the new Claude Code
+   * process of this agent has a live registry record. The writer checks count
+   * the session as run here (see {@link replacingQuery}).
+   */
+  private readonly queryReplacements = new Map<string, Set<Promise<unknown>>>();
+  /**
+   * The sessions whose query this agent closed in the last
+   * {@link CLOSING_HANDOVER_MS}, with the processes that end: a sign-out, a
+   * replacement of the query, or a teardown. A writer check waits for these
+   * processes to end, and a record of any other process is another writer
+   * at once.
+   */
+  private readonly closingHandovers = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; closing: ClosingProcesses }
+  >();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -1867,7 +1895,7 @@ export class ClaudeAcpAgent {
       closeQueryStream: (session) => this.closeQueryStream(session),
       restartSession: async (params, options) => {
         const previous = this.sessions[options.publicSessionId];
-        await this.createSession(params, options);
+        await this.replacingQuery(options.publicSessionId, this.createSession(params, options));
         const session = this.sessions[options.publicSessionId];
         if (!session) throw new Error("Fresh Claude context was not created");
         // Remote Control that the user turned off stays off on the fresh query,
@@ -2056,6 +2084,7 @@ export class ClaudeAcpAgent {
                 AIR_DIFF_PATCH_CAPABILITY,
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
+                AIR_SESSION_WRITER_GUARD_CAPABILITY,
                 AIR_KNOWN_MODELS_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
@@ -2290,6 +2319,19 @@ export class ClaudeAcpAgent {
     if (!creationParams || session.queryClosed) {
       throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
     }
+    // The mark holds across the replacement and the recovery after a failed one.
+    return this.replacingQuery(
+      sessionId,
+      this.rewindLiveSessionNow(params, session, creationParams),
+    );
+  }
+
+  private rewindLiveSessionNow(
+    params: SessionRewindRequest,
+    session: Session,
+    creationParams: NewSessionRequest,
+  ): Promise<SessionRewindResponse> {
+    const { sessionId } = params;
     return rewindSession(params, {
       logger: this.logger,
       clearedContext: session.claudeSessionId !== undefined,
@@ -2341,6 +2383,7 @@ export class ClaudeAcpAgent {
     return this.sessionReads.transition(params.sessionId, "open", async () => {
       const initial = initialConfigOptions(params.configOptions);
       while (this.providerUpdate) await this.providerUpdate;
+      await this.assertSoleWriter(params.sessionId);
       const result = await this.withInitialConfigOptions(
         await this.getOrCreateSession(params),
         initial,
@@ -2358,6 +2401,7 @@ export class ClaudeAcpAgent {
     const timing = new SessionTiming(this.logger, "load", params.sessionId);
     const initial = initialConfigOptions(params.configOptions);
     while (this.providerUpdate) await this.providerUpdate;
+    await this.assertSoleWriter(params.sessionId);
     let result: NewSessionResponse;
     if (this.sessions[params.sessionId]) {
       const resumedSession = await readResumedSession(params.sessionId, this.logger);
@@ -2388,6 +2432,92 @@ export class ClaudeAcpAgent {
       render: (sessionId, cwd, replay) =>
         this.replaySessionHistory(sessionId, undefined, this.pendingReplay(cwd), replay),
     });
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, refuses a second writer
+   * of the session: another live process holds it (see
+   * `SessionWriters.assertWritable`). A client that did not declare it loads
+   * and prompts such a session as before.
+   */
+  private async assertSoleWriter(sessionId: string): Promise<void> {
+    if (!this.guardsWriters()) return;
+    await this.queryReplacementsEnded(sessionId);
+    await this.sessionWriters.assertWritable(
+      sessionId,
+      this.runsQueryOf(sessionId),
+      this.closingHandovers.get(sessionId)?.closing,
+    );
+  }
+
+  /**
+   * Runs `replacement`, a replacement of the query of `sessionId`, and
+   * records it in {@link queryReplacements} until it ends.
+   */
+  private async replacingQuery<T>(sessionId: string, replacement: Promise<T>): Promise<T> {
+    let running = this.queryReplacements.get(sessionId);
+    if (!running) this.queryReplacements.set(sessionId, (running = new Set()));
+    running.add(replacement);
+    try {
+      return await replacement;
+    } finally {
+      running.delete(replacement);
+      if (running.size === 0 && this.queryReplacements.get(sessionId) === running) {
+        this.queryReplacements.delete(sessionId);
+      }
+    }
+  }
+
+  /**
+   * Waits until no replacement of the query of `sessionId` runs. A writer
+   * check then sees the new query of this agent, not the closed one.
+   */
+  private async queryReplacementsEnded(sessionId: string): Promise<void> {
+    for (let running = this.queryReplacements.get(sessionId); running?.size;) {
+      await Promise.allSettled([...running]);
+      running = this.queryReplacements.get(sessionId);
+    }
+  }
+
+  /**
+   * Whether this agent runs a Claude Code process for `sessionId`: the
+   * session has a query that is not closed. A session whose query closed
+   * keeps its record here, but its process ended, so a live registry record
+   * of the session is of another process.
+   */
+  private runsQueryOf(sessionId: string): boolean {
+    const session = this.sessions[sessionId];
+    return session !== undefined && !session.queryClosed;
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, refuses a prompt of a
+   * session that another live process holds too. That process is the newer
+   * act of the user, and the agent cannot close it, so the agent closes its
+   * own session before it throws. A prompt and an idle steer both admit
+   * their turn here.
+   */
+  private async admitPromptWriter(sessionId: string): Promise<void> {
+    if (!this.guardsWriters()) return;
+    try {
+      await this.queryReplacementsEnded(sessionId);
+      await this.sessionWriters.assertWritable(
+        sessionId,
+        this.runsQueryOf(sessionId),
+        this.closingHandovers.get(sessionId)?.closing,
+      );
+    } catch (error) {
+      await this.teardownSession(sessionId);
+      throw error;
+    }
+  }
+
+  /** Whether the client declared `sessionWriterGuard`. */
+  private guardsWriters(): boolean {
+    return clientSupportsAirCapability(
+      this.clientCapabilities,
+      AIR_SESSION_WRITER_GUARD_CAPABILITY,
+    );
   }
 
   /**
@@ -2709,6 +2839,13 @@ export class ClaudeAcpAgent {
     let session = this.sessions[params.sessionId];
     if (!session) {
       throw RequestError.sessionNotFound(params.sessionId);
+    }
+    // Only a client with the guard awaits here (see the remote control
+    // command below for why a prompt does not await without a reason).
+    if (this.guardsWriters()) {
+      await this.admitPromptWriter(params.sessionId);
+      session = this.sessions[params.sessionId];
+      if (!session) throw RequestError.sessionNotFound(params.sessionId);
     }
     // The one re-read per user prompt, fired here and never awaited: a prompt
     // must not wait on a CLI process, and its result is pushed on change
@@ -3089,8 +3226,36 @@ export class ClaudeAcpAgent {
       `Session ${sessionId}: the identity behind the cached account changed (sign-out, or a probe that found a different login); the query is recreated on the next turn`,
     );
     if (options?.endQuery !== false) {
+      // The close hands over the closed process (see `handOverClosingProcess`).
+      // The respawn records a replacement of its own.
+      if (this.sessions[sessionId] !== session) this.handOverClosingProcess(sessionId);
       this.closeQueryStream(session);
     }
+  }
+
+  /**
+   * Records that the Claude Code process of this agent for `sessionId` ends
+   * now. Call it before the close. The process can keep its registry record
+   * for a moment, so for {@link CLOSING_HANDOVER_MS} a writer check does not
+   * count that process as another writer. It waits only until that process
+   * ends.
+   */
+  private handOverClosingProcess(sessionId: string): void {
+    if (!this.guardsWriters()) return;
+    clearTimeout(this.closingHandovers.get(sessionId)?.timer);
+    const timer = setTimeout(() => {
+      if (this.closingHandovers.get(sessionId)?.timer === timer) {
+        this.closingHandovers.delete(sessionId);
+      }
+    }, CLOSING_HANDOVER_MS);
+    timer.unref?.();
+    this.closingHandovers.set(sessionId, {
+      timer,
+      closing: {
+        pids: this.sessionWriters.closingPids(sessionId),
+        until: Date.now() + CLOSING_HANDOVER_MS,
+      },
+    });
   }
 
   /** Recreate the query of a signed-out session, keeping the ACP session id and
@@ -3132,9 +3297,9 @@ export class ClaudeAcpAgent {
   }
 
   private async awaitSignOutRespawn(sessionId: string, session: Session): Promise<Session> {
-    const respawn = (session.signOutRespawn ??= this.recreateSignedOutQuery(
+    const respawn = (session.signOutRespawn ??= this.replacingQuery(
       sessionId,
-      session,
+      this.recreateSignedOutQuery(sessionId, session),
     ).finally(() => {
       session.signOutRespawn = undefined;
     }));
@@ -3469,6 +3634,9 @@ export class ClaudeAcpAgent {
       // "startedNewTurn" for a turn that never started.
       const subscriptionGuard = this.runClaudeSubscriptionGuard(sessionId, session);
       if (subscriptionGuard) await subscriptionGuard;
+      // The same for the writer guard: a refusal rejects `steer`, after the
+      // agent closed its session, and no turn starts.
+      if (this.guardsWriters()) await this.admitPromptWriter(sessionId);
 
       // Preserve the established default for Hosts that do not opt in. This is
       // intentionally detached for compatibility with the existing contract.
@@ -8284,6 +8452,7 @@ export class ClaudeAcpAgent {
     session.queryClosed = true;
     for (const [sessionId, candidate] of Object.entries(this.sessions)) {
       if (candidate !== session) continue;
+      this.handOverClosingProcess(sessionId);
       // Its list row now shows what the registry and the transcript tell.
       this.sessionIndex.onOwnSessionChanged(sessionId);
     }
@@ -8594,6 +8763,8 @@ export class ClaudeAcpAgent {
     const nativeReplayEnabled = form === "air";
     const replayCompactionUpdates = clientSupportsCompactionUpdates(this.clientCapabilities);
     const replayTerminalStates = new Map<string, "completed" | "failed" | "cancelled">();
+    // The launches whose tool_result only tells that a background child started.
+    const replayBackgroundLaunches = new Set<string>();
     const replayChildren = new Map<
       string,
       {
@@ -8604,9 +8775,14 @@ export class ClaudeAcpAgent {
         reconstructable: boolean;
         announced: boolean;
         terminalState?: "completed" | "failed" | "cancelled";
+        /** Whether the child runs in the background: only its task
+         *  notification tells its end. */
+        background?: boolean;
         /** The state of the last persisted task notification of the child.
          *  It comes after the launch tool_result, so it wins. */
         notifiedState?: SubagentState;
+        /** The state that the replay sent at the position of a task notification. */
+        sentState?: SubagentState;
         /** The model id of the child's latest response in its transcript. */
         responseModel?: string;
         /** The `model` option entry that the replay sent to the child. */
@@ -8654,7 +8830,8 @@ export class ClaudeAcpAgent {
             "tool_use_id" in block &&
             typeof block.tool_use_id === "string"
           ) {
-            replayTerminalStates.set(block.tool_use_id, replaySubagentTerminalState(block));
+            if (isBackgroundLaunchResult(block)) replayBackgroundLaunches.add(block.tool_use_id);
+            else replayTerminalStates.set(block.tool_use_id, replaySubagentTerminalState(block));
           }
           if (
             typeof block !== "object" ||
@@ -8692,12 +8869,17 @@ export class ClaudeAcpAgent {
             reconstructable: true,
             announced: false,
             terminalState: replayTerminalStates.get(block.id),
+            background: input.run_in_background === true,
           });
         }
       }
       for (const [toolUseId, terminalState] of replayTerminalStates) {
         const child = replayChildren.get(toolUseId);
         if (child) child.terminalState = terminalState;
+      }
+      for (const toolUseId of replayBackgroundLaunches) {
+        const child = replayChildren.get(toolUseId);
+        if (child) child.background = true;
       }
     };
     if (nativeReplayEnabled) registerLaunches(messages);
@@ -8808,7 +8990,32 @@ export class ClaudeAcpAgent {
       const toolUse = replayToolUses.get(toolUseId);
       if (child || (toolUse && isNativeSubagentControlTool(toolUse.name))) {
         const state = nativeSubagentState(notification.status);
-        if (child && state) child.notifiedState = state;
+        if (!child || !state) return;
+        child.notifiedState = state;
+        // The end goes at the position of the notification, as the live frame
+        // sends it. A follow of a big history then ends each child in order,
+        // and a tail after the cursor gives the end of a background child.
+        // A status read reports the states in its status update, outside the cursor.
+        if (
+          !detached?.subagentStatus &&
+          child.announced &&
+          child.reconstructable &&
+          child.sentState !== state
+        ) {
+          child.sentState = state;
+          await publish(
+            asSdkSessionNotification({
+              sessionId: child.parentToolUseId
+                ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
+                : sessionId,
+              update: {
+                sessionUpdate: "subagent_state_update",
+                subagentSessionId: child.sessionId,
+                state,
+              },
+            }),
+          );
+        }
         return;
       }
       // Like live, a task that no tool call started stays unknown.
@@ -9134,8 +9341,17 @@ export class ClaudeAcpAgent {
       // state from the launch tool_result. Missing results and malformed or
       // orphan lineage use the draft protocol's deterministic disconnected state.
       // A status read reports the states in its status update, outside the cursor.
+      // A background child ends only on its task notification. A detached
+      // replay (a `_session/read`) reads a session that another process can
+      // still run, so such a child without a notification gets no state.
       for (const child of status ? [] : [...replayChildren.values()].reverse()) {
         if (!child.announced) continue;
+        const state = child.reconstructable
+          ? (child.notifiedState ??
+            child.terminalState ??
+            (child.background && detached ? undefined : "disconnected"))
+          : "disconnected";
+        if (!state) continue;
         const parentSessionId = child.parentToolUseId
           ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
           : sessionId;
@@ -9145,9 +9361,7 @@ export class ClaudeAcpAgent {
             update: {
               sessionUpdate: "subagent_state_update",
               subagentSessionId: child.sessionId,
-              state: child.reconstructable
-                ? (child.notifiedState ?? child.terminalState ?? "disconnected")
-                : "disconnected",
+              state,
             },
           }),
         );
@@ -10658,6 +10872,20 @@ export class ClaudeAcpAgent {
     params: NewSessionRequest,
     creationOpts: SessionCreation = {},
   ): Promise<NewSessionResponse> {
+    // The process of a session with a known id starts here: until the session
+    // is in the map, its registry record is of this agent.
+    const knownId =
+      creationOpts.optionsOnly || creationOpts.forkSession
+        ? undefined
+        : (creationOpts.publicSessionId ?? creationOpts.resume);
+    const start = this.startSessionAroundRefusedMcpServers(params, creationOpts);
+    return knownId ? this.replacingQuery(knownId, start) : start;
+  }
+
+  private startSessionAroundRefusedMcpServers(
+    params: NewSessionRequest,
+    creationOpts: SessionCreation,
+  ): Promise<NewSessionResponse> {
     const names = mcpServerNames(
       params.mcpServers,
       (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.mcpServers,
@@ -11620,6 +11848,19 @@ export class ClaudeAcpAgent {
 
   /** Recreates the session's query, restores its choices and reported MCP servers, and starts reading it, unless it was closed meanwhile. */
   private async replaceSessionQuery(
+    sessionId: string,
+    session: Session,
+    creationParams: NewSessionRequest,
+    resumeAt?: { resumeSessionAt: string; resumeDropsTurn?: string },
+    keepState?: ReplayState,
+  ): Promise<void> {
+    await this.replacingQuery(
+      sessionId,
+      this.replaceSessionQueryNow(sessionId, session, creationParams, resumeAt, keepState),
+    );
+  }
+
+  private async replaceSessionQueryNow(
     sessionId: string,
     session: Session,
     creationParams: NewSessionRequest,
