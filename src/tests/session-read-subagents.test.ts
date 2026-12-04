@@ -1074,9 +1074,11 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
         return next;
       };
       const outer = path.join(session.directory, `agent-${session.agentIdOf("outer")}.jsonl`);
-      const before = (await stat(outer)).size;
+      // Sizes come from the read bytes, not `stat`, so the file is never checked and then used.
+      const sizeOf = async () => (await readFile(outer)).length;
+      const before = await sizeOf();
       await session.agent("nestedlate", "outer", { finish: false });
-      const appended = (await stat(outer)).size - before;
+      const appended = (await sizeOf()) - before;
       let scanned = launchScanStats.bytes;
       const launched = await poll();
       expect(launchScanStats.bytes - scanned).toBe(appended);
@@ -1089,7 +1091,7 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
       await writeFile(outer, text.replace('"content":"Do outer"', '"content":"Do outer now"'));
       scanned = launchScanStats.bytes;
       const rewritten = await poll();
-      expect(launchScanStats.bytes - scanned).toBe((await stat(outer)).size);
+      expect(launchScanStats.bytes - scanned).toBe(await sizeOf());
       expect(statesOf(rewritten.frames)).toEqual(statesOf(launched.frames));
 
       // A rewrite of the same size that turns a Bash call into a launch keeps every line end.
