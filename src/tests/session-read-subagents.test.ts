@@ -1022,6 +1022,47 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
     }
   });
 
+  it("rebuilds only the status after an append to a child that launched children, while its launches stay", async () => {
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      const cursorId = first.response.cursorId!;
+      const owner = session.agentIdOf("outer")!;
+      const sizeOf = (frames: SessionReadFrame[]) =>
+        statusOf(frames).find((entry) => entry.sessionId === idOf("outer"))!.size as number;
+      const poll = () => r.read({ sessionId, replayFrom: { type: "cursor", cursorId }, ...status });
+      // Work of the parent that holds no launch, no launch result and no task notification.
+      await session.bash(owner);
+      vi.mocked(getSessionMessages).mockClear();
+      const next = await poll();
+      expect(getSessionMessages).not.toHaveBeenCalled();
+      expect(next.response).toEqual({ cursorId });
+      expect(sizeOf(next.frames)).toBeGreaterThan(sizeOf(first.frames));
+      const fresh = await r.read({ sessionId, replayFrom: start, ...status });
+      expect(statusOf(next.frames)).toEqual(statusOf(fresh.frames));
+      expect(fresh.response).toEqual({ cursorId });
+      // A nested child ends in its parent's transcript: the root render shows the launch result.
+      await session.answer(session.agentIdOf("nestedrun")!);
+      await session.result(owner, session.launchOf("nestedrun"), "Report");
+      vi.mocked(getSessionMessages).mockClear();
+      const answer = (read: Read) =>
+        read({ sessionId, replayFrom: { type: "cursor", cursorId }, ...status }).catch(
+          (error: { data?: { reason?: string } }) => error.data?.reason,
+        );
+      const ended = await answer(r.read);
+      expect(getSessionMessages).toHaveBeenCalled();
+      // The answer of a reader without a checkpoint.
+      const other = await reader(form);
+      try {
+        expect(ended).toEqual(await answer(other.read));
+      } finally {
+        await other.dispose();
+      }
+    } finally {
+      await r.dispose();
+    }
+  });
+
   it("renders again after an append to a child that launched children, and finds its new launch", async () => {
     const r = await reader(form);
     try {
