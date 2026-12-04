@@ -23,6 +23,7 @@ It describes only this adapter.
 - [Predicted follow-up prompt](#predicted-follow-up-prompt)
 - [Recommended config values](#recommended-config-values)
 - [Model reasoning efforts](#model-reasoning-efforts)
+- [Known models](#known-models)
 - [Async tasks](#async-tasks)
 - [Agent file-change report](#agent-file-change-report)
 - [Session failure](#session-failure)
@@ -131,7 +132,8 @@ The `initialize` response of an AIR client carries the agent side of the extensi
           "diffPatch",
           "planFile",
           "backgroundSubagents",
-          "sessionWriterGuard"
+          "sessionWriterGuard",
+          "knownModels"
         ],
         "goal": {
           "version": 1,
@@ -158,7 +160,7 @@ On ACP v1, an ordinary `session/prompt` queues behind the current turn.
 The separate `_session/steering` request steers that turn.
 
 The v2 core (`src/v2/`) serves an AIR client only the extensions that ACP v2 does not cover.
-Its `initialize` response lists `agentFileChangeReport` and `recommendedValue`.
+Its `initialize` response lists `agentFileChangeReport`, `recommendedValue` and `knownModels`.
 It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
 ACP v2 covers subagents, background work, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
@@ -176,6 +178,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `nativeSubagentSessions` | yes                 | Reports an Agent or Task subagent as a native ACP child session.                                                | [Native subagent sessions](#native-subagent-sessions)   |
 | `planFile`               | yes                 | Sends the path of the plan file in place of the plan text of an ExitPlanMode.                                   | [Plan file](#plan-file)                                 |
 | `backgroundSubagents`    | yes                 | Ends a prompt turn at its result while background subagents still run.                                          | [Background subagents](#background-subagents)           |
+| `knownModels`            | yes                 | Nothing on its own: the agent lists it to tell that it serves `_providers/models` without a session.            | [Known models](#known-models)                           |
 | `sessionIndex`           | on request          | Pages, orders and annotates `session/list`; adds rename, archive and a list subscription.                       | [Session index](#session-index)                         |
 | `sessionBatchGet`        | with `sessionIndex` | Supports `_session/batch_get` for metadata of known session IDs.                                                | [Batch get](#batch-get)                                 |
 | `sessionArchive`         | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/archive` and `_session/unarchive`.    | [Archive](#archive)                                     |
@@ -1049,6 +1052,67 @@ A model without effort support, or with no levels, gets no `reasoningEfforts`.
 The entries carry the metadata in each answer that carries config options, on ACP v1 and v2.
 These are `session/new`, `session/load` on v1, `session/resume`, `session/fork`, `session/set_config_option`, and `config_option_update`.
 The `model` option of a subagent's session has no `reasoningEfforts`.
+
+## Known models
+
+`_providers/models` tells AIR which models Claude Code knows, and which of AIR's own model IDs are the same model.
+The adapter has no list of its own: each answer comes from Claude Code.
+The agent lists `knownModels` in its `initialize` response to an AIR client, on ACP v1 and v2.
+The client does not declare it.
+
+### Request
+
+`params` is an object with an optional `candidateModels`, an array of strings, for example
+`{ "candidateModels": ["anthropic/claude-opus-5.5", "anthropic/claude-opus-4.8", "gpt-6"] }`.
+Any other shape gives `invalid_params`. Other fields are ignored.
+The request needs no session and no sign-in, and changes no provider or session.
+
+### Answer
+
+```json
+{
+  "knownModels": [
+    { "id": "claude-opus-5-5", "name": "Opus 5.5" },
+    { "id": "claude-sonnet-5-5", "name": "Sonnet 5.5" },
+    { "id": "anthropic/claude-opus-4.8", "name": "Opus 4.8" }
+  ],
+  "knownCandidates": [
+    { "id": "anthropic/claude-opus-5.5", "knownId": "claude-opus-5-5" },
+    { "id": "anthropic/claude-opus-4.8", "knownId": "anthropic/claude-opus-4.8" }
+  ]
+}
+```
+
+- `knownModels` lists each model once: first the models Claude Code offers by default, under its own IDs,
+  then each other model that a candidate names, under the first candidate that names it.
+  It is not Claude Code's whole catalog: a model that no candidate names is missing.
+- `name` is Claude Code's name of the model. A model that Claude Code offers by default takes the versioned name
+  that the session `model` option gives its rows, such as "Opus 5.5" for `opus`.
+- `knownCandidates` lists each known candidate once, in the request order. `knownId` is always an `id` of `knownModels`.
+- Two IDs are the same model when Claude Code gives them the same name. `anthropic/claude-opus-5.5`,
+  `us.anthropic.claude-opus-5-5-v1:0` and `claude-opus-5-5` are all "Opus 5.5", so all three have the `knownId` `claude-opus-5-5`.
+  An alias that Claude Code offers to the account, such as `opus`, has the `knownId` of the model it runs.
+- A candidate is missing from `knownCandidates` when Claude Code does not know it (`gpt-6`, `claude-opus-99`),
+  has retired it (`claude-3-5-haiku`), or does not take it as a model name (`default`, `sonnet[1m]`).
+- Claude Code never rewrites an ID. So the `id` of a model that Claude Code does not offer by default depends
+  on the order of the candidates: send them in a stable order to get stable IDs.
+
+### What the answer depends on
+
+The answer is that of Claude Code started with no settings files, under the agent's environment and signed-in account.
+The provider set through `providers/set` and the user's settings, including `availableModels`, do not change it:
+under OpenRouter, `knownModels` still lists `claude-opus-5-5`.
+
+The first request starts Claude Code at most twice. A later one starts it only for candidates that no earlier request sent,
+and a candidate that names a model Claude Code offers by default, such as `opus`, needs no start.
+Each start waits up to 30 s. A login, a logout, or a change of identity in `auth/status` clears what the adapter
+has learned, so the answer can change after it. A failed start of Claude Code keeps nothing, so the next request starts it again.
+
+### Errors
+
+A Claude Code that does not start gives the same error as a session start: its own message with `startupFailureReason`
+in the error data, or, for a `CLAUDE_CODE_EXECUTABLE` older than 2.1.328, `internal_error` with the version to
+update to and the failure text in `data.details`. Any other failure gives `internal_error`.
 
 ## Async tasks
 

@@ -442,6 +442,14 @@ import {
   withListedModels,
 } from "../providers.js";
 import {
+  AIR_KNOWN_MODELS_CAPABILITY,
+  parseProviderModelsRequest,
+  PROVIDER_MODELS_METHOD,
+  providerModels,
+  type ProviderModelsRequest,
+  type ProviderModelsResponse,
+} from "../known-models.js";
+import {
   EFFORT_CONFIG_ID,
   effortFlagSettings,
   effortForModelSwitch,
@@ -2077,6 +2085,7 @@ export class ClaudeAcpAgent {
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
                 AIR_SESSION_WRITER_GUARD_CAPABILITY,
+                AIR_KNOWN_MODELS_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
                   request.clientCapabilities,
@@ -2644,6 +2653,14 @@ export class ClaudeAcpAgent {
         this.markSessionForSignOutRespawn(sessionId, session, { endQuery: false });
       }
     }
+  }
+
+  /**
+   * `_providers/models`: the models that Claude Code knows (see
+   * `known-models.ts`). It needs no session, and it changes no provider.
+   */
+  providerModels(params: ProviderModelsRequest): Promise<ProviderModelsResponse> {
+    return providerModels(params, this.logger);
   }
 
   async unstable_listProviders(_params: ListProvidersRequest): Promise<ListProvidersResponse> {
@@ -12405,6 +12422,11 @@ export function v1AgentApp(
     .onRequest(methods.agent.providers.list, (ctx) => agent.unstable_listProviders(ctx.params))
     .onRequest(methods.agent.providers.set, (ctx) => agent.unstable_setProvider(ctx.params))
     .onRequest(methods.agent.providers.disable, (ctx) => agent.unstable_disableProvider(ctx.params))
+    .onRequest<ProviderModelsRequest, ProviderModelsResponse>(
+      PROVIDER_MODELS_METHOD,
+      { parse: parseProviderModelsRequest },
+      (ctx) => agent.providerModels(ctx.params),
+    )
     .onRequest(methods.agent.logout, (ctx) => agent.logout(ctx.params))
     .onRequest(methods.agent.auth.status, () => agent.authStatusResponse())
     .onRequest<SessionRewindRequest, SessionRewindResponse>(

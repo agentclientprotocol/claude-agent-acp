@@ -15646,6 +15646,7 @@ describe("logout", () => {
         "planFile",
         "backgroundSubagents",
         "sessionWriterGuard",
+        "knownModels",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
@@ -15671,6 +15672,7 @@ describe("logout", () => {
         "planFile",
         "backgroundSubagents",
         "sessionWriterGuard",
+        "knownModels",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
