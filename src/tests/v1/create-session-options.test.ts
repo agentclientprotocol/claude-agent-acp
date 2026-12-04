@@ -2048,6 +2048,24 @@ describe("createSession options merging", () => {
       });
     });
 
+    it("reports an unsupported Windows CLI before opening settings watchers", async () => {
+      vi.stubGlobal("process", { ...process, platform: "win32" });
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "custom.bat");
+      const { SettingsManager } = await import("../../settings.js");
+      const initialized = vi.spyOn(SettingsManager.prototype, "initialize");
+      onTestFinished(() => {
+        initialized.mockRestore();
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      });
+
+      await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toMatchObject({
+        code: RequestError.internalError().code,
+        message: expect.stringContaining("custom.bat"),
+      });
+      expect(initialized).not.toHaveBeenCalled();
+    });
+
     it("disposes the settings of a session whose options the SDK refuses", async () => {
       // What SDK 0.3.328 throws from `query()` for a hook matcher without `hooks`.
       optionsRefusal = new Error(
