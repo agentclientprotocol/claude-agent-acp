@@ -24,6 +24,7 @@ import type { SubagentState } from "./acp-subagents.js";
 import { HANDBACK_TOOL, type WorkState } from "./native-subagents.js";
 import {
   isMissing,
+  subagentLaunchIds,
   subagentTranscript,
   withPath,
   type SubagentHistory,
@@ -424,14 +425,17 @@ function handbackResults(content: { type?: unknown }[]): Set<string> | undefined
 }
 
 /**
- * The lines of one transcript that name launches, from earlier status reads.
- * Only their places are kept, so a later read scans only the appended bytes.
+ * The lines of one transcript that name Agent or Task launches, from earlier
+ * status reads. Only their places are kept, so a later read scans only the
+ * appended bytes, also when they hold a new launch.
  */
 type LaunchScan = {
   /** The device and inode of the file. */
   identity: string;
-  /** The launches that the scan looks for. */
-  launches: string;
+  /** The ids of the launch calls found. */
+  launchIds: Set<string>;
+  /** Launches named by metadata that a scan from the start of this file did not find. */
+  missing: Set<string>;
   /** The bytes scanned: up to the end of the last whole line. */
   scanned: number;
   /** The start and the end (the newline) of each line that names a launch, in file order. */
@@ -448,9 +452,13 @@ export const launchScanStats = { bytes: 0 };
 /**
  * The launch calls `launchIds`, their results and their task notifications
  * in the transcript `file` (see {@link NestedLaunches}). The file is searched
- * as bytes; only the lines that name a launch are parsed. A scan of an
- * earlier read is continued from where it ended, while the file has the same
- * identity and did not shrink.
+ * as bytes for the lines that name any Agent or Task launch (see
+ * `scanLaunches`); only those lines are parsed. A scan of an earlier read is
+ * continued from where it ended, also when the appended bytes hold a new
+ * launch, while the file has the same identity, did not shrink, and still has
+ * line ends where the scan found them. Otherwise it is scanned from the start.
+ * It is also scanned from the start, once, when the metadata names a launch
+ * that the scan did not find.
  */
 async function readLaunches(
   file: string,
@@ -516,19 +524,34 @@ async function readLaunches(
   };
 }
 
-/** The lines of the open transcript `file` that name the launches `launchIds`, in file order. */
+/**
+ * The lines of the open transcript `file` that name an Agent or Task launch,
+ * in file order: the launch calls, the results of those calls, and the task
+ * notifications. The search for results relies on each result coming after
+ * its call in the file, as Claude Code writes them.
+ */
 async function scanLaunches(
   handle: FileHandle,
   file: string,
-  launchIds: string[],
+  /** The launches that the metadata names. */
+  named: string[],
 ): Promise<string[]> {
   const stats = await handle.stat({ bigint: true });
   const identity = `${stats.dev}:${stats.ino}`;
   const size = Number(stats.size);
-  const launches = [...launchIds].sort().join(",");
   let scan = launchScans.get(file);
-  if (!scan || scan.identity !== identity || scan.launches !== launches || scan.scanned > size) {
-    scan = { identity, launches, scanned: 0, lines: [] };
+  if (!scan || scan.identity !== identity || scan.scanned > size) {
+    scan = { identity, launchIds: new Set(), missing: new Set(), scanned: 0, lines: [] };
+  }
+  const rescan = () => {
+    launchScans.delete(file);
+    return scanLaunches(handle, file, named);
+  };
+  // The scanned bytes still end a line, else the file was rewritten.
+  if (scan.scanned > 0) {
+    const last = Buffer.alloc(1);
+    const { bytesRead } = await handle.read(last, 0, 1, scan.scanned - 1);
+    if (bytesRead !== 1 || last[0] !== 10) return rescan();
   }
   // The lines found before, each still a whole line, else the file was rewritten.
   const known: string[] = [];
@@ -541,8 +564,7 @@ async function scanLaunches(
       buffer[bytesRead - 1] !== 10 ||
       (start > 0 && buffer[0] !== 10)
     ) {
-      launchScans.delete(file);
-      return scanLaunches(handle, file, launchIds);
+      return rescan();
     }
     known.push(buffer.toString("utf8", start - from, bytesRead - 1));
   }
@@ -561,15 +583,30 @@ async function scanLaunches(
       at = buffer.indexOf(needle, end);
     }
   };
-  for (const id of launchIds) {
-    collect(`"id":"${id}"`);
-    collect(`"tool_use_id":"${id}"`);
+  // The launch calls first, so that the results of the new launches are found too.
+  const launchIds = new Set(scan.launchIds);
+  for (const name of ["Agent", "Task"]) collect(`"name":"${name}"`);
+  for (const [start, end] of lines) {
+    const record = parse(buffer.toString("utf8", start, end)) as {
+      type?: unknown;
+      message?: { content?: unknown };
+    } | null;
+    if (record?.type !== "assistant") continue;
+    for (const id of subagentLaunchIds(record.message?.content)) launchIds.add(id);
   }
+  for (const id of launchIds) collect(`"tool_use_id":"${id}"`);
   collect(`<task-notification>`);
+  // A launch of the metadata that no scan found. Its call may not be written
+  // yet, or a rewrite in place that kept every line end may have added it:
+  // scan from the start, once for each such launch.
+  const missing = named.filter((id) => !launchIds.has(id) && !scan.missing.has(id));
+  if (missing.length > 0 && scan.scanned > 0) return rescan();
   const added = [...lines].sort(([a], [b]) => a - b);
   launchScans.delete(file);
   launchScans.set(file, {
-    ...scan,
+    identity,
+    launchIds,
+    missing: new Set([...scan.missing, ...missing]),
     scanned: scan.scanned + buffer.length,
     lines: [
       ...scan.lines,
