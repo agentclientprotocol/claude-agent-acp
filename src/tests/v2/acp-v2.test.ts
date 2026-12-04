@@ -44,6 +44,7 @@ import { encodeProjectPath } from "../../session-index/project-dirs.js";
 import { writeCustomTitleSidecar } from "../../session-index/service.js";
 import { customTitleSidecarPath } from "../../session-index/transcript-scan.js";
 import {
+  catalogRows,
   claudeCodeMcpRequest,
   cliSettingsReport,
   parallelToolCallRecords,
@@ -485,9 +486,46 @@ describe("ACP protocol routing", () => {
     // The core lists only the AIR extensions that v2 does not cover (see
     // "ACP v2" in docs/air-extensions.md).
     const air = (response._meta as any)?.jetbrains?.air;
-    expect(air.capabilities).toEqual(["agentFileChangeReport", "recommendedValue"]);
+    expect(air.capabilities).toEqual(["agentFileChangeReport", "recommendedValue", "knownModels"]);
     expect(air.capabilities).not.toContain("asyncTasks");
     expect(air).not.toHaveProperty("goal");
+  });
+
+  it("answers _providers/models without a session from a probe of Claude Code", async () => {
+    sdk.initializationResult = async () => ({ models: catalogRows(sdk.queryOptions.at(-1)!) });
+    const { app, authUpdate } = v2Client();
+    const { answer, invalid } = await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent, {
+        _meta: { jetbrains: { air: { version: 1, capabilities: [] } } },
+      });
+      await authUpdate(1);
+      const answer = await agent.request("_providers/models", {
+        candidateModels: ["anthropic/claude-opus-5.5", "anthropic/claude-opus-4.8", "gpt-6"],
+        apiType: "anthropic",
+      });
+      const invalid = await agent.request("_providers/models", { candidateModels: "gpt-6" }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      return { answer, invalid };
+    });
+
+    expect(answer).toEqual({
+      knownModels: [
+        { id: "claude-opus-5-5", name: "Opus 5.5" },
+        { id: "claude-fable-5-2", name: "Fable 5.2" },
+        { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
+        { id: "claude-haiku-5-5", name: "Haiku 5.5" },
+        // No built-in model has the name of Opus 4.8, so the candidate is a known model itself.
+        { id: "anthropic/claude-opus-4.8", name: "Opus 4.8" },
+      ],
+      knownCandidates: [
+        { id: "anthropic/claude-opus-5.5", knownId: "claude-opus-5-5" },
+        { id: "anthropic/claude-opus-4.8", knownId: "anthropic/claude-opus-4.8" },
+      ],
+    });
+    expect(invalid).toMatchObject({ code: -32602 });
+    expect(sdk.queryOptions.at(-1)).toMatchObject({ settingSources: [], persistSession: false });
   });
 
   it("negotiates a v2 client down to v1 when limited to v1", async () => {
