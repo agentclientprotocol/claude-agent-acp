@@ -1177,6 +1177,37 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
     }
   });
 
+  it("renders again when the history changes between the renders of a read", async () => {
+    // ExitPlanMode keeps no storage, so the read checks its render with a second one.
+    await session.assistant(undefined, [
+      { type: "tool_use", id: "toolu_plan", name: "ExitPlanMode", input: { plan: "Plan" } },
+    ]);
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      await session.bash(undefined);
+      const entries = duringRootRead(() => session.answer(undefined, "Written during the read"));
+      const params = {
+        sessionId,
+        replayFrom: { type: "cursor", cursorId: first.response.cursorId },
+        ...status,
+      };
+      const during = await r.read(params);
+      // The first render, the second one that differs, and the third one that checks it.
+      expect(entries).toHaveBeenCalledTimes(3);
+      entries.mockRestore();
+      expect(JSON.stringify(during.frames)).toContain("Written during the read");
+      const fresh = await reader(form);
+      try {
+        expect(during).toEqual(await fresh.read(params));
+      } finally {
+        await fresh.dispose();
+      }
+    } finally {
+      await r.dispose();
+    }
+  });
+
   it("does not take a root that changed in place and grew during the read as an append", async () => {
     await session.answer(undefined, "Original answer");
     const r = await reader(form);
@@ -1190,13 +1221,14 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
         await writeFile(file, text.replace("Original answer", "Changed answer"));
         await session.answer(undefined, "Written during the read");
       });
+      // The second render differs, and the retry with it finds the change of the delivered history.
       await expect(
         r.read({
           sessionId,
           replayFrom: { type: "cursor", cursorId: first.response.cursorId },
           ...status,
         }),
-      ).rejects.toMatchObject({ code: -32603, data: { retryable: true } });
+      ).rejects.toMatchObject(invalidCursor);
       expect(entries).toHaveBeenCalledTimes(2);
     } finally {
       await r.dispose();

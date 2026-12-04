@@ -771,6 +771,14 @@ type Checkpoint = {
   stream?: string;
 };
 
+/**
+ * The checks of a new cursor in one read. A check that renders again and
+ * differs starts the next check with that render. So a read renders at most
+ * once more than this, and a writer that changes the history in each render
+ * fails it.
+ */
+const READ_ATTEMPTS = 3;
+
 /** A read owns only a replay on this connection. Closing it invalidates the pending delivery. */
 export class SessionReads {
   /** Reads by root session, or by root, child and mode for the other scopes. */
@@ -995,87 +1003,94 @@ export class SessionReads {
       }
       check();
       if (useCursor) this.checkpoints.delete(key);
-      const view = await replay();
-      const { frames, cwd: effectiveCwd, historyEnd, title, storage, stream } = view;
-      let current = view.status;
-      const streamId = stream ?? sessionId;
-      check();
-      if (!useCursor) return await deliver(frames, undefined, title, current);
-      const scope = scopeFor(effectiveCwd, stream);
-      const { outgoing, cursorId, anchor } = snapshot(
-        frames,
-        streamId,
-        options.protocol,
-        scope,
-        tag,
-        cursor,
-        historyEnd,
-        stream !== undefined,
-      );
-      let verifiedStorage = storage;
-      const isStreamBoundary = (frame: SessionReadFrame) =>
-        frame.sessionId === streamId && frame.update.sessionUpdate === "replay_complete";
-      if (cursorId && cursorId !== cursor) {
-        // A terminal can append or rewind between the reads of the root and a child.
-        // Inputs that did not change after the render read them give the same render again.
-        const changes = storage ? await storageChanges(sessionId, storage, true) : undefined;
+      let view = await replay();
+      for (let attempt = 1; ; attempt++) {
+        const { frames, cwd: effectiveCwd, historyEnd, title, storage, stream } = view;
+        let current = view.status;
+        const streamId = stream ?? sessionId;
         check();
-        if (changes?.files.length === 0 && changes.grew) {
-          // The render holds the bytes of the root that it read. The next read renders the rest.
-          verifiedStorage = undefined;
-        } else if (changes?.files.length !== 0) {
-          const again = await replay();
-          check();
-          if (
-            again.cwd !== effectiveCwd ||
-            again.historyEnd !== historyEnd ||
-            frames.length !== again.frames.length ||
-            frames.some((frame, i) => json(frame) !== json(again.frames[i]))
-          ) {
-            throw RequestError.internalError(
-              { sessionId, retryable: true },
-              "History changed during the read. Retry with the last successful cursor.",
-            );
-          }
-          // The later status, which a child's append can change without changing the frames.
-          current = again.status;
-          if (json(again.storage ?? null) !== json(storage ?? null)) {
-            verifiedStorage = undefined;
-          }
-        }
-        const end = outgoing.findIndex(isStreamBoundary);
-        outgoing.splice(end < 0 ? outgoing.length : end, 0, {
-          sessionId: streamId,
-          update: {
-            sessionUpdate: "cursor_update",
-            cursorId,
-            anchor,
-            capabilities: { read: {} },
-          },
-        });
-      }
-      // Pair the cursor only with the inputs read by its render, never a later append.
-      const result = await deliver(outgoing, cursorId, title, current);
-      check();
-      if (cursorId && verifiedStorage && processCwd && processCwd === currentDirectory()) {
-        this.checkpoints.set(key, {
-          root: sessionId,
-          ...(stream !== undefined ? { stream } : {}),
-          cursorId,
+        if (!useCursor) return await deliver(frames, undefined, title, current);
+        const scope = scopeFor(effectiveCwd, stream);
+        const { outgoing, cursorId, anchor } = snapshot(
+          frames,
+          streamId,
+          options.protocol,
           scope,
-          requestedCwd: cwd,
-          cwd: effectiveCwd,
-          processCwd,
-          storage: verifiedStorage,
-          boundaries: frames.filter(isStreamBoundary),
-          title,
-          ...(current ? { status: current } : {}),
-        });
-        if (this.checkpoints.size > 32) {
-          this.checkpoints.delete(this.checkpoints.keys().next().value!);
+          tag,
+          cursor,
+          historyEnd,
+          stream !== undefined,
+        );
+        let verifiedStorage = storage;
+        const isStreamBoundary = (frame: SessionReadFrame) =>
+          frame.sessionId === streamId && frame.update.sessionUpdate === "replay_complete";
+        if (cursorId && cursorId !== cursor) {
+          // A terminal can append or rewind between the reads of the root and a child.
+          // Inputs that did not change after the render read them give the same render again.
+          const changes = storage ? await storageChanges(sessionId, storage, true) : undefined;
+          check();
+          if (changes?.files.length === 0 && changes.grew) {
+            // The render holds the bytes of the root that it read. The next read renders the rest.
+            verifiedStorage = undefined;
+          } else if (changes?.files.length !== 0) {
+            const again = await replay();
+            check();
+            if (
+              again.cwd !== effectiveCwd ||
+              again.historyEnd !== historyEnd ||
+              frames.length !== again.frames.length ||
+              frames.some((frame, i) => json(frame) !== json(again.frames[i]))
+            ) {
+              // The later render is the first one of the next attempt.
+              if (attempt < READ_ATTEMPTS) {
+                view = again;
+                continue;
+              }
+              throw RequestError.internalError(
+                { sessionId, retryable: true },
+                "History changed during the read. Retry with the last successful cursor.",
+              );
+            }
+            // The later status, which a child's append can change without changing the frames.
+            current = again.status;
+            if (json(again.storage ?? null) !== json(storage ?? null)) {
+              verifiedStorage = undefined;
+            }
+          }
+          const end = outgoing.findIndex(isStreamBoundary);
+          outgoing.splice(end < 0 ? outgoing.length : end, 0, {
+            sessionId: streamId,
+            update: {
+              sessionUpdate: "cursor_update",
+              cursorId,
+              anchor,
+              capabilities: { read: {} },
+            },
+          });
         }
+        // Pair the cursor only with the inputs read by its render, never a later append.
+        const result = await deliver(outgoing, cursorId, title, current);
+        check();
+        if (cursorId && verifiedStorage && processCwd && processCwd === currentDirectory()) {
+          this.checkpoints.set(key, {
+            root: sessionId,
+            ...(stream !== undefined ? { stream } : {}),
+            cursorId,
+            scope,
+            requestedCwd: cwd,
+            cwd: effectiveCwd,
+            processCwd,
+            storage: verifiedStorage,
+            boundaries: frames.filter(isStreamBoundary),
+            title,
+            ...(current ? { status: current } : {}),
+          });
+          if (this.checkpoints.size > 32) {
+            this.checkpoints.delete(this.checkpoints.keys().next().value!);
+          }
+        }
+        return result;
       }
-      return result;
     } finally {
       this.active.delete(key);
     }

@@ -100,8 +100,19 @@ describe("session read cursors", () => {
     const reads = new SessionReads();
     const { cursorId } = await reads.read(start, options);
     options.send.mockClear();
-    options.replay.mockResolvedValueOnce({ cwd: "/project", frames: [message("1"), message("2")] });
+    // Each render differs from the one before, so each check of a render fails.
+    const renders = (count: number) =>
+      Array.from({ length: count }, (_, i) => message(String(i + 1)));
+    for (const count of [2, 3, 4, 5]) {
+      options.replay.mockResolvedValueOnce({ cwd: "/project", frames: renders(count) });
+    }
+    options.replay.mockClear();
     await expect(reads.read(poll(cursorId), options)).rejects.toMatchObject({ code: -32603 });
+    expect(options.replay).toHaveBeenCalledTimes(4);
+    // A check that differs is retried with the later render.
+    options.replay.mockResolvedValueOnce({ cwd: "/project", frames: renders(2) });
+    expect(await reads.read(poll(cursorId), options)).toEqual({ cursorId });
+    expect(options.send).not.toHaveBeenCalled();
     options.replay.mockRejectedValueOnce(
       Object.assign(new Error("unreadable child"), { path: "/child" }),
     );
