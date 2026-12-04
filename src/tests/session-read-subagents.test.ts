@@ -1060,6 +1060,74 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
     }
   });
 
+  it("scans only the appended bytes of a parent for a new nested launch, and a rewritten parent again", async () => {
+    const r = await reader(form);
+    try {
+      let { cursorId } = (await r.read({ sessionId, replayFrom: start, ...status })).response;
+      const poll = async () => {
+        const next = await r.read({
+          sessionId,
+          replayFrom: { type: "cursor", cursorId },
+          ...status,
+        });
+        cursorId = next.response.cursorId ?? cursorId;
+        return next;
+      };
+      const outer = path.join(session.directory, `agent-${session.agentIdOf("outer")}.jsonl`);
+      // Sizes come from the read bytes, not `stat`, so the file is never checked and then used.
+      const sizeOf = async () => (await readFile(outer)).length;
+      const before = await sizeOf();
+      await session.agent("nestedlate", "outer", { finish: false });
+      const appended = (await sizeOf()) - before;
+      let scanned = launchScanStats.bytes;
+      const launched = await poll();
+      expect(launchScanStats.bytes - scanned).toBe(appended);
+      expect(statusOf(launched.frames).find((e) => e.sessionId === idOf("nestedlate"))).toEqual(
+        expect.objectContaining({ parentSessionId: idOf("outer"), state: stateOf("running") }),
+      );
+
+      // A rewrite in place keeps the file identity but moves the lines: the scan starts again.
+      const text = await readFile(outer, "utf8");
+      await writeFile(outer, text.replace('"content":"Do outer"', '"content":"Do outer now"'));
+      scanned = launchScanStats.bytes;
+      const rewritten = await poll();
+      expect(launchScanStats.bytes - scanned).toBe(await sizeOf());
+      expect(statesOf(rewritten.frames)).toEqual(statesOf(launched.frames));
+
+      // A rewrite of the same size that turns a Bash call into a launch keeps every line end.
+      // The metadata names a launch that the scan did not find, so the scan starts again.
+      const before2 = await readFile(outer, "utf8");
+      const call = /"id":"(toolu_bash\d+)","name":"Bash","input":\{"command":"date"\}/.exec(
+        before2,
+      )!;
+      const launchId = call[1]!;
+      const after = before2.replace(
+        call[0],
+        `"id":"${launchId}","name":"Agent","input":{"prompt":"date"}`,
+      );
+      expect(after.length).toBe(before2.length);
+      await writeFile(outer, after);
+      const agentId = "ainplace000000000";
+      session.agents.set("inplace", { agentId, launch: launchId });
+      await writeFile(
+        path.join(session.directory, `agent-${agentId}.meta.json`),
+        JSON.stringify({
+          agentType: "Explore",
+          toolUseId: launchId,
+          parentAgentId: session.agentIdOf("outer"),
+        }),
+      );
+      // The new launch is before others on the stream of `outer`, so the cursor cannot continue.
+      await expect(poll()).rejects.toMatchObject(invalidCursor);
+      const inPlace = await r.read({ sessionId, replayFrom: start, ...status });
+      expect(statusOf(inPlace.frames).find((e) => e.sessionId === idOf("inplace"))).toEqual(
+        expect.objectContaining({ parentSessionId: idOf("outer") }),
+      );
+    } finally {
+      await r.dispose();
+    }
+  });
+
   it("reports a child that handed back its report as the full read does, past long records", async () => {
     // A hand-back whose call is longer than the 64 KB window, and a child whose last record is.
     await session.agent("handback", undefined, { background: true, finish: false });
