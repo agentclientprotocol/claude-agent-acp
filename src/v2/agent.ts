@@ -73,7 +73,11 @@ import {
 import { mergeEffortSettings } from "../session-effort.js";
 import { configuredSettings, resolveThinkingConfig } from "../session-env.js";
 import { resolveInitialPermissionMode, startModeUnderPolicy } from "../session-mode.js";
-import { SESSION_READ_CAPABILITY, SESSION_READ_METHOD, SessionReads } from "../session-read.js";
+import {
+  SESSION_READ_METHOD,
+  SESSION_READ_SUBAGENTS_CAPABILITY,
+  SessionReads,
+} from "../session-read.js";
 import { cutAtRewindPoint, prepareRewoundResume } from "../session-rewind.js";
 import { sanitizeTitle } from "../session-titles.js";
 import { renameSession } from "../session-index/rename.js";
@@ -405,7 +409,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
     const airMeta = airInitializeMeta(this.air);
     return {
-      _meta: { ...airMeta, sessionRead: SESSION_READ_CAPABILITY },
+      _meta: { ...airMeta, sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY },
       protocolVersion: v2.PROTOCOL_VERSION,
       info: { name: packageJson.name, title: "Claude Agent", version: packageJson.version },
       capabilities: {
@@ -432,8 +436,9 @@ class V2Agent implements AgentHandle, SessionConnection {
       signal,
       isOpen: (sessionId) =>
         this.sessions.has(sessionId) || this.stopped.has(sessionId) || this.starting.has(sessionId),
-      replay: (sessionId, cwd, observeStorage) =>
-        renderSessionRead(sessionId, cwd, this.logger, capabilities, observeStorage),
+      subagents: true,
+      replay: (sessionId, cwd, observeStorage, scope) =>
+        renderSessionRead(sessionId, cwd, this.logger, capabilities, observeStorage, scope),
       send: (frame) =>
         this.ctx.notify(v2.methods.client.session.update, frame as v2.UpdateSessionNotification),
     });
