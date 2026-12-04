@@ -23,7 +23,7 @@ import { sanitizeTitle } from "./session-titles.js";
 import { activeSessionMessages, readRewindPoint } from "./session-rewind.js";
 import { withReplyBranches } from "./transcript-branches.js";
 import { isNativeSubagentControlTool } from "./native-subagents.js";
-import { resolveSkillPath } from "./tool-calls/reporters/interaction.js";
+import { resolveSkillPath, type SkillScanCache } from "./tool-calls/reporters/interaction.js";
 import {
   isMissing,
   subagentHistory,
@@ -347,7 +347,9 @@ function skillNames(messages: readonly { message?: unknown }[]): string[] {
  * resolves it again.
  */
 function skillPaths(names: string[], cwd: string): [string, string | null][] {
-  return names.map((name) => [name, resolveSkillPath(name, cwd) ?? null]);
+  // One listing of each skill folder for all names of this pass.
+  const scans: SkillScanCache = new Map();
+  return names.map((name) => [name, resolveSkillPath(name, cwd, scans) ?? null]);
 }
 
 function contentOf(message: { message?: unknown }): unknown {
