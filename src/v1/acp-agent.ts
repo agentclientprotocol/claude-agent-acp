@@ -1727,8 +1727,8 @@ type SessionCreation = {
   optionsOnly?: boolean;
 };
 
-/** How long a writer check after a sign-out waits for the closed process of this agent to end. */
-const SIGN_OUT_HANDOVER_MS = 10_000;
+/** How long a writer check after a close of a query waits for the closed process of this agent to end. */
+const CLOSING_HANDOVER_MS = 10_000;
 
 export class ClaudeAcpAgent {
   sessions: {
@@ -1812,12 +1812,13 @@ export class ClaudeAcpAgent {
    */
   private readonly queryReplacements = new Map<string, Set<Promise<unknown>>>();
   /**
-   * The sessions whose query a sign-out closed in the last
-   * {@link SIGN_OUT_HANDOVER_MS}, with the processes that end. A writer check
-   * waits for these processes to end, and a record of any other process is
-   * another writer at once.
+   * The sessions whose query this agent closed in the last
+   * {@link CLOSING_HANDOVER_MS}, with the processes that end: a sign-out, a
+   * replacement of the query, or a teardown. A writer check waits for these
+   * processes to end, and a record of any other process is another writer
+   * at once.
    */
-  private readonly signOutHandovers = new Map<
+  private readonly closingHandovers = new Map<
     string,
     { timer: ReturnType<typeof setTimeout>; closing: ClosingProcesses }
   >();
@@ -2436,7 +2437,7 @@ export class ClaudeAcpAgent {
     await this.sessionWriters.assertWritable(
       sessionId,
       this.runsQueryOf(sessionId),
-      this.signOutHandovers.get(sessionId)?.closing,
+      this.closingHandovers.get(sessionId)?.closing,
     );
   }
 
@@ -2494,7 +2495,7 @@ export class ClaudeAcpAgent {
       await this.sessionWriters.assertWritable(
         sessionId,
         this.runsQueryOf(sessionId),
-        this.signOutHandovers.get(sessionId)?.closing,
+        this.closingHandovers.get(sessionId)?.closing,
       );
     } catch (error) {
       await this.teardownSession(sessionId);
@@ -3208,24 +3209,36 @@ export class ClaudeAcpAgent {
       `Session ${sessionId}: the identity behind the cached account changed (sign-out, or a probe that found a different login); the query is recreated on the next turn`,
     );
     if (options?.endQuery !== false) {
-      // The closed process of this agent can keep its registry record for a
-      // moment. A writer check waits only for that process to end, not for
-      // the whole time. The respawn records a replacement of its own.
-      clearTimeout(this.signOutHandovers.get(sessionId)?.timer);
-      const timer = setTimeout(() => {
-        if (this.signOutHandovers.get(sessionId)?.timer === timer) {
-          this.signOutHandovers.delete(sessionId);
-        }
-      }, SIGN_OUT_HANDOVER_MS);
-      timer.unref?.();
-      // Before the close: the live records now are of the process that ends.
-      const pids = this.sessionWriters.livePids(sessionId);
-      this.signOutHandovers.set(sessionId, {
-        timer,
-        closing: { pids, until: Date.now() + SIGN_OUT_HANDOVER_MS },
-      });
+      // The close hands over the closed process (see `handOverClosingProcess`).
+      // The respawn records a replacement of its own.
+      if (this.sessions[sessionId] !== session) this.handOverClosingProcess(sessionId);
       this.closeQueryStream(session);
     }
+  }
+
+  /**
+   * Records that the Claude Code process of this agent for `sessionId` ends
+   * now. Call it before the close. The process can keep its registry record
+   * for a moment, so for {@link CLOSING_HANDOVER_MS} a writer check does not
+   * count that process as another writer. It waits only until that process
+   * ends.
+   */
+  private handOverClosingProcess(sessionId: string): void {
+    if (!this.guardsWriters()) return;
+    clearTimeout(this.closingHandovers.get(sessionId)?.timer);
+    const timer = setTimeout(() => {
+      if (this.closingHandovers.get(sessionId)?.timer === timer) {
+        this.closingHandovers.delete(sessionId);
+      }
+    }, CLOSING_HANDOVER_MS);
+    timer.unref?.();
+    this.closingHandovers.set(sessionId, {
+      timer,
+      closing: {
+        pids: this.sessionWriters.closingPids(sessionId),
+        until: Date.now() + CLOSING_HANDOVER_MS,
+      },
+    });
   }
 
   /** Recreate the query of a signed-out session, keeping the ACP session id and
@@ -8422,6 +8435,7 @@ export class ClaudeAcpAgent {
     session.queryClosed = true;
     for (const [sessionId, candidate] of Object.entries(this.sessions)) {
       if (candidate !== session) continue;
+      this.handOverClosingProcess(sessionId);
       // Its list row now shows what the registry and the transcript tell.
       this.sessionIndex.onOwnSessionChanged(sessionId);
     }

@@ -26,6 +26,13 @@ export const SESSION_HELD_REASON = "thread_active_writer";
  * "this agent runs the session" comes from the agent, not from the record.
  */
 export class SessionWriters {
+  /**
+   * The pid of the Claude Code process of this agent for each session that
+   * it runs: the only live record that a writer check saw while the session
+   * ran here. It names the other writer in a refusal.
+   */
+  private readonly own = new Map<string, number>();
+
   constructor(private readonly registry: Pick<LiveSessionRegistry, "recordsOf">) {}
 
   /** The live records of `sessionId`. A registry that cannot be read has none. */
@@ -58,17 +65,45 @@ export class SessionWriters {
     const allowed = runsHere ? 1 : 0;
     for (;;) {
       const records = await this.records(sessionId);
-      if (records.length <= allowed) return;
       // A process of this agent that ends now can keep its record for a moment.
       const pids = closing && Date.now() < closing.until ? await closing.pids : undefined;
+      if (runsHere && records.length === 1 && !pids?.has(records[0]!.pid)) {
+        this.own.set(sessionId, records[0]!.pid);
+      }
+      if (records.length <= allowed) return;
       const others = pids ? records.filter((record) => !pids.has(record.pid)) : records;
-      if (!pids || others.length > allowed) throw sessionHeldError(sessionId, heldBy(records)!);
+      if (!pids || others.length > allowed) {
+        throw sessionHeldError(sessionId, this.otherWriter(sessionId, records, pids));
+      }
       await new Promise((resolve) => setTimeout(resolve, CLOSING_POLL_MS));
     }
   }
 
-  /** The pids of the live records of `sessionId` now. */
-  async livePids(sessionId: string): Promise<Set<number>> {
+  /**
+   * The newest of `records` that is not a process of this agent: not its
+   * known process of the session and not one of `closing`. When none is
+   * left, the newest of all `records`.
+   */
+  private otherWriter(
+    sessionId: string,
+    records: LiveRecord[],
+    closing: Set<number> | undefined,
+  ): HeldSession {
+    const own = this.own.get(sessionId);
+    const others = records.filter((record) => record.pid !== own && !closing?.has(record.pid));
+    return heldBy(others.length > 0 ? others : records)!;
+  }
+
+  /**
+   * The pids of the Claude Code process of this agent that ends now, as the
+   * agent closes the query of `sessionId`. They are the known process of
+   * the session, or else the live records of the session now. The agent
+   * then has no known process of the session until a writer check sees it.
+   */
+  async closingPids(sessionId: string): Promise<Set<number>> {
+    const own = this.own.get(sessionId);
+    this.own.delete(sessionId);
+    if (own !== undefined) return new Set([own]);
     return new Set((await this.records(sessionId)).map((record) => record.pid));
   }
 }
