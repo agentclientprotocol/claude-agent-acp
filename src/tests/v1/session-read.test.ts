@@ -216,18 +216,30 @@ describe("_session/read on v1", () => {
     }
   });
 
-  it("finds an append that arrives after the confirmation transcript was read", async () => {
+  it("renders a new cursor once when its inputs do not change after the render", async () => {
+    await store(history);
+    const { agent } = captureUpdates();
+    try {
+      await initializeClient(agent, { session: { cursors: {} } });
+      vi.mocked(getSessionMessages).mockClear();
+      const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+      expect(cursorId).toBeDefined();
+      expect(vi.mocked(getSessionMessages)).toHaveBeenCalledTimes(1);
+    } finally {
+      await agent.dispose();
+    }
+  });
+
+  it("finds an append that arrives after the transcript was read", async () => {
     await store(history);
     const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
       "@anthropic-ai/claude-agent-sdk",
     );
-    vi.mocked(getSessionMessages)
-      .mockImplementationOnce(actual.getSessionMessages)
-      .mockImplementationOnce(async (...args) => {
-        const messages = await actual.getSessionMessages(...args);
-        await store([...history, transcriptUser("u2", "Second question")]);
-        return messages;
-      });
+    vi.mocked(getSessionMessages).mockImplementationOnce(async (...args) => {
+      const messages = await actual.getSessionMessages(...args);
+      await store([...history, transcriptUser("u2", "Second question")]);
+      return messages;
+    });
 
     const { agent, updates } = captureUpdates();
     try {
