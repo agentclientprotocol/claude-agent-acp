@@ -110,8 +110,10 @@ export async function readHistoryAcrossCompactions(
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
-    const entries = (snapshot ?? (await loadFullSessionHistory(sessionId, dir))).map(
-      linkCompactBoundary,
+    const records = snapshot ?? (await loadFullSessionHistory(sessionId, dir));
+    const positions = recordPositions(records);
+    const entries = records.map((entry) =>
+      linkCompactBoundary(entry, positions, sessionId, logger),
     );
     const read = (records: SessionStoreEntry[]) =>
       getSessionMessages(sessionId, {
@@ -161,8 +163,59 @@ export async function loadFullSessionHistory(
   return entries;
 }
 
-/** The record unchanged, or a compaction boundary linked to the message before it. */
-function linkCompactBoundary(entry: SessionStoreEntry): SessionStoreEntry {
+/** The position of each record of a transcript, by its uuid. */
+export function recordPositions(entries: readonly SessionStoreEntry[]): Map<unknown, number> {
+  return new Map(
+    entries.flatMap((entry, index) =>
+      typeof entry.uuid === "string" ? [[entry.uuid, index]] : [],
+    ),
+  );
+}
+
+/**
+ * The uuid of the record that `entry` follows, given the `positions` of the
+ * records of its transcript: its `parentUuid`, or for a compaction boundary,
+ * the message before the compaction.
+ *
+ * Claude Code can write a boundary whose `logicalParentUuid` is not in the
+ * transcript: it lists the message in `compactMetadata.preservedMessages`, but
+ * does not write it. Such a boundary follows
+ * `compactMetadata.preservedSegment.tailUuid`, the `logicalParentUuid` of the
+ * other boundaries, when that message comes before the boundary in the file.
+ * In a fork, the boundary is the first record and the preserved messages come
+ * after it: the boundary then keeps its `logicalParentUuid`.
+ */
+export function recordParentUuid(
+  entry: SessionStoreEntry,
+  positions: ReadonlyMap<unknown, number>,
+): string | undefined {
+  if (typeof entry.parentUuid === "string" && entry.parentUuid) return entry.parentUuid;
+  const logical = entry.logicalParentUuid;
+  if (typeof logical !== "string") return undefined;
+  if (positions.has(logical) || entry.type !== "system" || entry.subtype !== "compact_boundary") {
+    return logical;
+  }
+  const tail = preservedTail(entry);
+  const tailAt = tail === undefined ? undefined : positions.get(tail);
+  const at = positions.get(entry.uuid);
+  return tailAt !== undefined && at !== undefined && tailAt < at ? tail : logical;
+}
+
+function preservedTail(entry: SessionStoreEntry): string | undefined {
+  const segment = (entry.compactMetadata as { preservedSegment?: unknown } | undefined)
+    ?.preservedSegment;
+  const tail = (segment as { tailUuid?: unknown } | null | undefined)?.tailUuid;
+  return typeof tail === "string" ? tail : undefined;
+}
+
+/** The record unchanged, or a compaction boundary linked to the message
+ *  before it (see {@link recordParentUuid}). */
+function linkCompactBoundary(
+  entry: SessionStoreEntry,
+  positions: ReadonlyMap<unknown, number>,
+  sessionId: string,
+  logger?: ResumeLogger,
+): SessionStoreEntry {
   if (
     entry.type !== "system" ||
     entry.subtype !== "compact_boundary" ||
@@ -170,13 +223,24 @@ function linkCompactBoundary(entry: SessionStoreEntry): SessionStoreEntry {
   ) {
     return entry;
   }
+  const logical = entry.logicalParentUuid;
+  const parentUuid = recordParentUuid({ ...entry, parentUuid: null }, positions) ?? logical;
+  if (parentUuid !== logical) {
+    logger?.log(
+      `The compaction ${entry.uuid} of session ${sessionId} follows message ${logical}, which is not in the transcript: linking it to the last preserved message ${parentUuid}`,
+    );
+  } else if (!positions.has(logical) && !positions.has(preservedTail(entry))) {
+    logger?.error(
+      `The compaction ${entry.uuid} of session ${sessionId} follows message ${logical}, which is not in the transcript: leaving out the history before it`,
+    );
+  }
   const compactMetadata: Record<string, unknown> =
     typeof entry.compactMetadata === "object" && entry.compactMetadata !== null
       ? { ...entry.compactMetadata }
       : {};
   delete compactMetadata.preservedSegment;
   delete compactMetadata.preservedMessages;
-  return { ...entry, parentUuid: entry.logicalParentUuid, compactMetadata };
+  return { ...entry, parentUuid, compactMetadata };
 }
 
 /** What a resume restores from the end of the local transcript. */

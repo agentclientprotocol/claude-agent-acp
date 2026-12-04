@@ -10,6 +10,8 @@ import { writeRewindPoint } from "../session-rewind.js";
 import {
   parallelToolCallRecords,
   transcriptAssistant,
+  transcriptCompactBoundary,
+  transcriptCompactSummary,
   transcriptUser,
   writeTranscript,
 } from "./helpers.js";
@@ -174,6 +176,34 @@ describe("session read cursors", () => {
       }
     },
   );
+
+  it("reads the messages before a compaction whose parent is not in the transcript", async () => {
+    const sessionId = randomUUID();
+    const dir = await mkdtemp(path.join(tmpdir(), "claude-acp-read-missing-parent-"));
+    const project = path.join(dir, "projects", "-project");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+    try {
+      // Claude Code lists "missing" in `allUuids`, but does not write it.
+      await writeTranscript(project, sessionId, [
+        { cwd: dir, ...transcriptUser("u1", "hi") },
+        { cwd: dir, ...transcriptAssistant("a1", "Hello") },
+        {
+          cwd: dir,
+          ...transcriptCompactBoundary("b1", "missing", {
+            preservedSegment: { headUuid: "a1", anchorUuid: "s1", tailUuid: "a1" },
+            preservedMessages: { anchorUuid: "s1", uuids: ["a1"], allUuids: ["a1", "missing"] },
+          }),
+        },
+        { cwd: dir, ...transcriptCompactSummary("s1") },
+        { cwd: dir, ...transcriptUser("u2", "identify yourself") },
+      ]);
+      const { messages } = await readSessionTranscript(sessionId);
+      expect(messages.map((message) => message.uuid)).toEqual(["u1", "a1", "s1", "u2"]);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 
   it.each(["results", "third call", "streamed call", "skill text"] as const)(
     "reads each record of parallel tool calls of the root in file order: %s",
