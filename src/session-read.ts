@@ -507,14 +507,16 @@ function digest(value: string) {
 
 // A cursor carries the number of delivered updates per session. Its digest binds
 // those counts to the rendering options, exact history prefixes and post-replay metadata.
+// Its read tag names the read that returned it (see `readTag`).
 const lengths = z.record(z.string(), z.int().nonnegative());
+const CURSOR = /^read:v1:[\w-]{43}\.([\w-]{16})\.([\w-]+)$/;
 function decodeLengths(id: string): Map<string, number> {
-  const match = /^read:v1:[\w-]{43}\.([\w-]+)$/.exec(id);
+  const match = CURSOR.exec(id);
   if (match) {
     try {
       return new Map(
         Object.entries(
-          lengths.parse(JSON.parse(Buffer.from(match[1]!, "base64url").toString("utf8"))),
+          lengths.parse(JSON.parse(Buffer.from(match[2]!, "base64url").toString("utf8"))),
         ),
       );
     } catch {
@@ -524,11 +526,29 @@ function decodeLengths(id: string): Map<string, number> {
   throw invalidCursor();
 }
 
+/**
+ * The tag of the cursors of a read: the part of its scope that is known
+ * before the render. Its session, the config folder, the protocol, the
+ * client capabilities, the adapter version, its filters and whether it reads
+ * a child. A cursor with another tag cannot continue the read, so it is
+ * refused without a render. The rest of the scope (the working directory and
+ * a child's stream) is checked after the render.
+ */
+function readTag(scope: unknown[]): string {
+  return digest(json(scope)).slice(0, 16);
+}
+
+/** The read tag of `cursorId`, undefined when it is no cursor of this adapter. */
+function tagOf(cursorId: string): string | undefined {
+  return CURSOR.exec(cursorId)?.[1];
+}
+
 function snapshot(
   frames: SessionReadFrame[],
   root: string,
   protocol: 1 | 2,
   scope: string,
+  tag: string,
   previous?: string,
   historyEnd = frames.length,
   /** `root` is a child's stream, whose entities name their launch. */
@@ -586,7 +606,8 @@ function snapshot(
       hashes.set(id, prefix ? stream.prefix : stream.history.copy().digest("base64url"));
     }
     const encoded = Buffer.from(json(Object.fromEntries(counts))).toString("base64url");
-    return "read:v1:" + digest(json([scope, encoded, Object.fromEntries(hashes)])) + "." + encoded;
+    const hash = digest(json([scope, encoded, Object.fromEntries(hashes)]));
+    return `read:v1:${hash}.${tag}.${encoded}`;
   }
 
   if (previous && cursor(true) !== previous) throw invalidCursor();
@@ -722,6 +743,15 @@ export class SessionReads {
         ...(status ? [{ filters: { subagents: "status" } }] : []),
         ...(stream === undefined ? [] : [stream]),
       ]);
+    // Root, status and child reads, and reads with other filters, refuse each other's cursors.
+    const tag = readTag([
+      sessionId,
+      claudeConfigDir(),
+      options.protocol,
+      options.capabilities,
+      packageJson.version,
+      status ? "status" : subagent !== undefined ? "subagent" : "full",
+    ]);
     const replay = async () => {
       try {
         const view = await options.replay(sessionId, cwd, useCursor, readScope);
@@ -789,6 +819,8 @@ export class SessionReads {
       return cursorId ? { cursorId } : {};
     };
     try {
+      // Before the render, which can take seconds on a large session.
+      if (cursor !== undefined && tagOf(cursor) !== tag) throw invalidCursor();
       const cached = cursor ? this.checkpoints.get(key) : undefined;
       if (
         cached &&
@@ -815,6 +847,7 @@ export class SessionReads {
         streamId,
         options.protocol,
         scope,
+        tag,
         cursor,
         historyEnd,
         stream !== undefined,
