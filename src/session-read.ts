@@ -23,6 +23,7 @@ import { sanitizeTitle } from "./session-titles.js";
 import { activeSessionMessages, readRewindPoint } from "./session-rewind.js";
 import { withReplyBranches } from "./transcript-branches.js";
 import { isNativeSubagentControlTool } from "./native-subagents.js";
+import { resolveSkillPath } from "./tool-calls/reporters/interaction.js";
 import {
   isMissing,
   subagentHistory,
@@ -111,6 +112,8 @@ export type SessionReadStorage = {
   subagents?: string;
   /** Undefined when replay skipped the sidecar, null when it had no title. */
   sidecarTitle?: string | null;
+  /** The SKILL.md of each skill of the root's Skill calls (see {@link skillPaths}). */
+  skills?: { cwd: string; paths: [name: string, path: string | null][] };
 };
 
 function fileVersion(stats: BigIntStats): string {
@@ -184,6 +187,16 @@ async function storageUnchanged(sessionId: string, storage: SessionReadStorage):
       if ((title ?? null) !== storage.sidecarTitle) return false;
     }
     if (await readRewindPoint(sessionId, undefined, { transcript })) return false;
+    if (
+      storage.skills &&
+      json(
+        skillPaths(
+          storage.skills.paths.map(([name]) => name),
+          storage.skills.cwd,
+        ),
+      ) !== json(storage.skills.paths)
+    )
+      return false;
     return await matchesTranscript();
   } catch {
     // An uncertain probe leaves validation and errors to the ordinary replay.
@@ -191,31 +204,72 @@ async function storageUnchanged(sessionId: string, storage: SessionReadStorage):
   }
 }
 
-/** These tools render their stored input and result, with no child or workspace reads. */
-const ROOT_ONLY_TOOLS = new Set(["Bash", "PowerShell", "Read", "Write", "Edit", "Glob", "Grep"]);
-
-/** A child's hand-back renders from its own input and result too. */
-const CHILD_ONLY_TOOLS = new Set([...ROOT_ONLY_TOOLS, "SubagentHandback"]);
+/**
+ * The tools whose render reads files besides the transcript and the inputs
+ * that a checkpoint compares. Every other tool, MCP and unknown tools
+ * included, renders from its stored input and result. A renderer that starts
+ * to read a file for a tool must add the tool here.
+ *
+ * - Agent and Task: the subagent metadata and transcripts. A status read
+ *   compares them, so there they are no such tools.
+ * - ExitPlanMode: whether the plan file exists, for AIR clients with `planFile`.
+ *
+ * Skill is not here: AIR's link to its SKILL.md depends on files in the
+ * working directory and the home folder, and a root checkpoint of an AIR
+ * client compares that link (see {@link skillPaths}). Other clients get no link.
+ */
+const ROOT_FILE_TOOLS = new Set(["Agent", "Task", "ExitPlanMode"]);
 
 /**
- * Whether `content` has a tool call that renders from files that a
- * checkpoint does not observe. A status read observes the subagent files, so
- * an Agent or Task call is no such call there.
+ * A child checkpoint compares only the child's own transcript. A SendMessage
+ * makes the read render every transcript (see {@link findChild}), and the
+ * child's SKILL.md links are not compared.
  */
-function hasIndependentHistory(
-  content: unknown,
-  tools = ROOT_ONLY_TOOLS,
-  launches = false,
-): boolean {
+const CHILD_FILE_TOOLS = new Set([...ROOT_FILE_TOOLS, "SendMessage", "Skill"]);
+
+const TOOL_USES = ["tool_use", "server_tool_use", "mcp_tool_use"];
+
+/**
+ * Whether `content` has a tool call of `tools`, which renders from files that
+ * a checkpoint does not compare. With `launches`, the subagent files are
+ * compared, so an Agent or Task call is no such call.
+ */
+function readsOtherFiles(content: unknown, tools: Set<string>, launches = false): boolean {
   return (
     Array.isArray(content) &&
     content.some(
       (block) =>
-        ["tool_use", "server_tool_use", "mcp_tool_use"].includes(block?.type) &&
-        !tools.has(block.name) &&
+        TOOL_USES.includes(block?.type) &&
+        tools.has(block.name) &&
         !(launches && isNativeSubagentControlTool(block.name)),
     )
   );
+}
+
+/** The skill names of the Skill calls in `messages`, sorted, each once. */
+function skillNames(messages: readonly { message?: unknown }[]): string[] {
+  const names = new Set<string>();
+  for (const message of messages) {
+    const content = contentOf(message);
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (TOOL_USES.includes(block?.type) && block.name === "Skill") {
+        const skill = (block.input as { skill?: unknown } | null)?.skill;
+        if (typeof skill === "string") names.add(skill);
+      }
+    }
+  }
+  return [...names].sort();
+}
+
+/**
+ * The SKILL.md that AIR's `_meta` of a Skill call links for each skill in
+ * `names`, null for none, as the renderer resolves it in `cwd`. It depends
+ * on the skill folders of `cwd` and of the home folder, so a checkpoint
+ * resolves it again.
+ */
+function skillPaths(names: string[], cwd: string): [string, string | null][] {
+  return names.map((name) => [name, resolveSkillPath(name, cwd) ?? null]);
 }
 
 function contentOf(message: { message?: unknown }): unknown {
@@ -268,9 +322,7 @@ export class SessionReadChild {
   /** The storage of a checkpoint, when the child's stream renders from its own files alone. */
   storage(transcript: string, rewound: boolean): SessionReadStorage | undefined {
     if (!this.files || rewound || !this.messages) return undefined;
-    if (
-      this.messages.some((message) => hasIndependentHistory(contentOf(message), CHILD_ONLY_TOOLS))
-    )
+    if (this.messages.some((message) => readsOtherFiles(contentOf(message), CHILD_FILE_TOOLS)))
       return undefined;
     return { transcript, files: this.files, subagents: subagentRecords(this.history) };
   }
@@ -351,6 +403,8 @@ export async function readSessionTranscript(
   cwd?: string,
   observeStorage = false,
   scope: SessionReadScope = {},
+  /** Whether the render links each Skill call to its SKILL.md, as for AIR clients (see `toolUseMeta`). */
+  skillLinks = false,
 ) {
   if (!isSessionId(sessionId)) {
     throw RequestError.invalidParams({ sessionId }, "Read the root Claude session by its UUID.");
@@ -421,11 +475,11 @@ export async function readSessionTranscript(
   const quiet =
     version &&
     !rewind &&
-    !messages.some((message) =>
-      hasIndependentHistory(contentOf(message), ROOT_ONLY_TOOLS, statusRead),
-    );
+    !messages.some((message) => readsOtherFiles(contentOf(message), ROOT_FILE_TOOLS, statusRead));
   // Before the transcript ends, so that a checkpoint never pairs them with a later append.
   const files = quiet && history ? await fileVersions(subagentFiles(history)) : undefined;
+  // Before the render, so that a checkpoint never pairs the links with a later change.
+  const skills = quiet && skillLinks ? skillNames(messages) : [];
   return {
     messages,
     cwd: effectiveCwd,
@@ -444,6 +498,9 @@ export async function readSessionTranscript(
             version,
             sidecarTitle,
             ...(files && history ? { files, subagents: subagentRecords(history) } : {}),
+            ...(skills.length > 0
+              ? { skills: { cwd: effectiveCwd, paths: skillPaths(skills, effectiveCwd) } }
+              : {}),
           }
         : undefined,
   };

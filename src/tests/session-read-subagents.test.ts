@@ -315,6 +315,43 @@ describe.each(["rfd", "air", "v2"] as const)("child _session/read (%s)", (form) 
     }
   });
 
+  it.each([
+    ["TodoWrite", { todos: [{ content: "Step", status: "pending", activeForm: "Step" }] }, false],
+    ["mcp__docs__search", { query: "cursor" }, false],
+    ["Skill", { skill: "example" }, true],
+    ["SendMessage", { to: "b2222222222222222", message: "Continue" }, true],
+  ] as const)(
+    "renders a quiet child poll with a %s call only when it reads other files",
+    async (name, input, renders) => {
+      await writeTranscript(
+        directory,
+        `agent-${childA}`,
+        [
+          ...childRecords("a", 1),
+          {
+            ...transcriptAssistant("tool", ""),
+            message: {
+              role: "assistant",
+              id: "msg_tool",
+              content: [{ type: "tool_use", id: "toolu_tool", name, input }],
+            },
+          },
+        ].map((record) => ({ sessionId, cwd, agentId: childA, isSidechain: true, ...record })),
+      );
+      const r = await reader(form);
+      try {
+        const params = { sessionId, subagentSessionId: streamOf(childA, "toolu_a") };
+        const { cursorId } = (await r.read({ ...params, replayFrom: start })).response;
+        vi.mocked(getSessionMessages).mockClear();
+        const quiet = await r.read({ ...params, replayFrom: { type: "cursor", cursorId } });
+        expect(quiet.response).toEqual({ cursorId });
+        expect(vi.mocked(getSessionMessages).mock.calls.length > 0).toBe(renders);
+      } finally {
+        await r.dispose();
+      }
+    },
+  );
+
   it("reads a nested child through its ancestors only, with the frames of a full read", async () => {
     const nested = "c3333333333333333";
     // A launches the nested child; its metadata names A as its parent.
@@ -889,6 +926,38 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
           title,
         });
       }
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("skips the render of a quiet poll with TodoWrite, MCP and Skill calls in the root", async () => {
+    const calls = [
+      ["TodoWrite", { todos: [{ content: "Step", status: "pending", activeForm: "Step" }] }],
+      ["mcp__docs__search", { query: "cursor" }],
+      ["Skill", { skill: "example" }],
+    ] as const;
+    for (const [name, input] of calls) {
+      const id = `toolu_${name}`;
+      await session.assistant(undefined, [{ type: "tool_use", id, name, input }], "tool_use");
+      await session.user(undefined, [{ type: "tool_result", tool_use_id: id, content: "ok" }]);
+    }
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      const cursorId = first.response.cursorId!;
+      const poll = () => r.read({ sessionId, replayFrom: { type: "cursor", cursorId }, ...status });
+      vi.mocked(getSessionMessages).mockClear();
+      expect((await poll()).response).toEqual({ cursorId });
+      expect(getSessionMessages).not.toHaveBeenCalled();
+
+      // A child's append changes a file that the checkpoint compares: the poll renders.
+      const sizeOf = (frames: SessionReadFrame[]) =>
+        statusOf(frames).find((entry) => entry.sessionId === idOf("bgrun"))!.size as number;
+      await session.bash(session.agentIdOf("bgrun"));
+      const grown = await poll();
+      expect(getSessionMessages).toHaveBeenCalled();
+      expect(sizeOf(grown.frames)).toBeGreaterThan(sizeOf(first.frames));
     } finally {
       await r.dispose();
     }
