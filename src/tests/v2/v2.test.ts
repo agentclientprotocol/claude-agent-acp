@@ -1347,6 +1347,19 @@ describe("ACP v2 core", () => {
     expect(claude.options.env?.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS).toBe("1");
   });
 
+  it("passes --chrome when claudeInChromeDefaultEnabled is on", async () => {
+    const configDir = path.join(tempDir, "claude");
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      path.join(configDir, "settings.json"),
+      JSON.stringify({ claudeInChromeDefaultEnabled: true }),
+    );
+    const client = v2Client();
+    const { claude } = await client.connect((agent) => openSession(agent));
+
+    expect(claude.options.extraArgs).toMatchObject({ chrome: null, "replay-user-messages": "" });
+  });
+
   it.each([
     { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
     { name: "lets the client choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },
