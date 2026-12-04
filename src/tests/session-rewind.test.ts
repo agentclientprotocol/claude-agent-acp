@@ -576,6 +576,56 @@ describe("prepareRewoundResume", () => {
   });
 });
 
+describe("a rewind into the messages that a compaction kept", () => {
+  it("keeps the point when the boundary follows a message that is not in the transcript", async () => {
+    // Claude Code lists "missing" in `allUuids`, but does not write it.
+    await writeTranscript(projectDir(), SESSION_ID, [
+      transcriptUser("u0", "first"),
+      transcriptAssistant("a0", "zero"),
+      transcriptUser("p1", "kept prompt"),
+      transcriptAssistant("p2", "kept answer"),
+      transcriptUser("p3", "second kept prompt"),
+      transcriptAssistant("p4", "second kept answer"),
+      transcriptCompactBoundary("b1", "missing", {
+        preservedSegment: { headUuid: "p1", anchorUuid: "s1", tailUuid: "p4" },
+        preservedMessages: {
+          anchorUuid: "s1",
+          uuids: ["p1", "p2", "p3", "p4"],
+          allUuids: ["p1", "p2", "p3", "p4", "missing"],
+        },
+      }),
+      transcriptCompactSummary("s1"),
+      transcriptUser("u2", "after"),
+      transcriptAssistant("a2", "two"),
+    ]);
+    const uuids = (entries: readonly { uuid?: unknown }[]) =>
+      entries.flatMap((entry) => (typeof entry.uuid === "string" ? [entry.uuid] : []));
+    expect(uuids((await loadRewindableHistory(SESSION_ID)).visible)).toEqual([
+      "u0",
+      "a0",
+      "p1",
+      "p2",
+      "p3",
+      "p4",
+      "s1",
+      "u2",
+      "a2",
+    ]);
+
+    await writeRewindPoint(SESSION_ID, { resumeSessionAt: "p2", droppedPromptUuid: "p3" });
+    expect(await prepareRewoundResume(SESSION_ID)).toBe("p2");
+    expect(await readRewindPoint(SESSION_ID)).toBeDefined();
+    const full = await loadFullSessionHistory(SESSION_ID);
+    expect(uuids(await withoutRewoundBranch(SESSION_ID, full))).toEqual(["u0", "a0", "p1", "p2"]);
+    expect(uuids((await loadRewindableHistory(SESSION_ID)).visible)).toEqual([
+      "u0",
+      "a0",
+      "p1",
+      "p2",
+    ]);
+  });
+});
+
 describe("prepareRewoundResume with trailing metadata and failures", () => {
   const transcript = () => path.join(projectDir(), `${SESSION_ID}.jsonl`);
 
