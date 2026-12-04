@@ -94,8 +94,8 @@ type ReadOptions = {
     historyEnd?: number;
     title?: string;
     storage?: SessionReadStorage;
-    /** For a status read: the status update, which goes out outside the cursor. */
-    status?: SessionReadFrame;
+    /** For a status read: the status, whose update goes out outside the cursor. */
+    status?: SubagentStatus;
     /** For a child read: the session id of the child's stream in `frames`. */
     stream?: string;
   }>;
@@ -158,35 +158,45 @@ function subagentRecords(history: SubagentHistory): string {
   return json([...history.agents].sort(([a], [b]) => a.localeCompare(b)));
 }
 
-/** Checks the transcript's metadata and the sidecar inputs read by the replay. */
-async function storageUnchanged(sessionId: string, storage: SessionReadStorage): Promise<boolean> {
+/**
+ * Checks the transcript's metadata and the sidecar inputs read by the
+ * replay. Returns the subagent transcripts in `storage.files` that changed,
+ * with their current versions: empty when nothing changed, undefined when
+ * another input changed or a file is not a regular file.
+ */
+async function storageChanges(
+  sessionId: string,
+  storage: SessionReadStorage,
+): Promise<[path: string, version: string | null][] | undefined> {
   try {
     // A move or a different matching project must go through the ordinary lookup.
     const transcript = await findTranscript(sessionId, { strict: true });
-    if (transcript !== storage.transcript) return false;
-    const matchesTranscript = async () => {
+    if (transcript !== storage.transcript) return undefined;
+    const transcriptChanges = async () => {
       if (storage.version !== undefined) {
         const root = await lstat(transcript, { bigint: true });
-        if (!root.isFile() || fileVersion(root) !== storage.version) return false;
+        if (!root.isFile() || fileVersion(root) !== storage.version) return undefined;
       }
+      const changed: [string, string | null][] = [];
       for (const [file, version] of storage.files ?? []) {
         const current = await fileVersionAt(file);
-        if (current === undefined || current !== version) return false;
+        if (current === undefined) return undefined;
+        if (current !== version) changed.push([file, current]);
       }
-      return true;
+      return changed;
     };
-    if (!(await matchesTranscript())) return false;
+    if (!(await transcriptChanges())) return undefined;
     if (
       storage.subagents !== undefined &&
       subagentRecords(await subagentHistory(sessionId, { strict: true, transcript })) !==
         storage.subagents
     )
-      return false;
+      return undefined;
     if (storage.sidecarTitle !== undefined) {
       const title = await readSidecarTitle(transcript, { strict: true });
-      if ((title ?? null) !== storage.sidecarTitle) return false;
+      if ((title ?? null) !== storage.sidecarTitle) return undefined;
     }
-    if (await readRewindPoint(sessionId, undefined, { transcript })) return false;
+    if (await readRewindPoint(sessionId, undefined, { transcript })) return undefined;
     if (
       storage.skills &&
       json(
@@ -196,11 +206,12 @@ async function storageUnchanged(sessionId: string, storage: SessionReadStorage):
         ),
       ) !== json(storage.skills.paths)
     )
-      return false;
-    return await matchesTranscript();
+      return undefined;
+    // The versions of this second check: the caller reads the changed files after them.
+    return await transcriptChanges();
   } catch {
     // An uncertain probe leaves validation and errors to the ordinary replay.
-    return false;
+    return undefined;
   }
 }
 
@@ -682,7 +693,7 @@ type Checkpoint = {
   storage: SessionReadStorage;
   boundaries: SessionReadFrame[];
   title?: string;
-  status?: SessionReadFrame;
+  status?: SubagentStatus;
   /** The root session, for a child read too. */
   root: string;
   /** The child's stream, for a child read. */
@@ -849,7 +860,7 @@ export class SessionReads {
       outgoing: SessionReadFrame[],
       cursorId: string | undefined,
       title: string | undefined,
-      current: SessionReadFrame | undefined,
+      current: SubagentStatus | undefined,
     ) => {
       for (const frame of outgoing) {
         check();
@@ -858,7 +869,7 @@ export class SessionReads {
       // The subagent status is current, outside the replay cursor.
       if (current) {
         check();
-        await options.send(current);
+        await options.send(current.frame(sessionId, options.protocol));
       }
       // On v2, and in a v1 status read, the title is current session info, outside the replay cursor.
       if (
@@ -879,16 +890,37 @@ export class SessionReads {
       // Before the render, which can take seconds on a large session.
       if (cursor !== undefined && tagOf(cursor) !== tag) throw invalidCursor();
       const cached = cursor ? this.checkpoints.get(key) : undefined;
-      if (
+      const changes =
         cached &&
         cached.cursorId === cursor &&
         (cached.requestedCwd === cwd || cached.cwd === cwd) &&
         cached.processCwd === processCwd &&
-        cached.scope === scopeFor(cached.cwd, cached.stream) &&
-        (await storageUnchanged(sessionId, cached.storage)) &&
-        cached.processCwd === currentDirectory()
-      ) {
-        return await deliver(cached.boundaries, cached.cursorId, cached.title, cached.status);
+        cached.scope === scopeFor(cached.cwd, cached.stream)
+          ? await storageChanges(sessionId, cached.storage)
+          : undefined;
+      if (cached && changes && cached.processCwd === currentDirectory()) {
+        if (changes.length === 0) {
+          return await deliver(cached.boundaries, cached.cursorId, cached.title, cached.status);
+        }
+        // Only child transcripts changed. When the render does not depend on
+        // them, only the status changes, and it is outside the cursor.
+        const status = await cached.status?.afterAppend(changes.map(([file]) => file));
+        if (status) {
+          const result = await deliver(cached.boundaries, cached.cursorId, cached.title, status);
+          const versions = new Map(changes);
+          this.checkpoints.set(key, {
+            ...cached,
+            storage: {
+              ...cached.storage,
+              files: cached.storage.files!.map(([file, version]) => [
+                file,
+                versions.has(file) ? versions.get(file)! : version,
+              ]),
+            },
+            status,
+          });
+          return result;
+        }
       }
       check();
       if (useCursor) this.checkpoints.delete(key);
