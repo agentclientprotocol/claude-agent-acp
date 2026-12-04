@@ -689,11 +689,12 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
   let configDir: string;
   let session: StatusSession;
   let sessionId: string;
+  let cwd: string;
   const status = { filters: { subagents: "status" } };
 
   beforeEach(async () => {
     const folder = await configFolder();
-    ({ configDir, sessionId } = folder);
+    ({ configDir, sessionId, cwd } = folder);
     session = new StatusSession(sessionId, folder.project, folder.directory, folder.cwd);
     await session.create();
   });
@@ -951,13 +952,109 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
       expect((await poll()).response).toEqual({ cursorId });
       expect(getSessionMessages).not.toHaveBeenCalled();
 
-      // A child's append changes a file that the checkpoint compares: the poll renders.
+      // A child's append is in the status of the next poll.
       const sizeOf = (frames: SessionReadFrame[]) =>
         statusOf(frames).find((entry) => entry.sessionId === idOf("bgrun"))!.size as number;
       await session.bash(session.agentIdOf("bgrun"));
-      const grown = await poll();
+      expect(sizeOf((await poll()).frames)).toBeGreaterThan(sizeOf(first.frames));
+
+      // On AIR, the link of the Skill call names its SKILL.md: a new one renders
+      // the history again, also together with a child's append.
+      const skill = path.join(cwd, ".claude", "skills", "example", "SKILL.md");
+      await mkdir(path.dirname(skill), { recursive: true });
+      await writeFile(skill, "---\nname: example\n---\nExample skill\n");
+      await session.bash(session.agentIdOf("bgrun"));
+      vi.mocked(getSessionMessages).mockClear();
+      if (form === "air") {
+        await expect(poll()).rejects.toMatchObject(invalidCursor);
+        expect(getSessionMessages).toHaveBeenCalled();
+      } else {
+        expect((await poll()).response).toEqual({ cursorId });
+        expect(getSessionMessages).not.toHaveBeenCalled();
+      }
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("rebuilds only the status after an append to a child that launched no children", async () => {
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      const cursorId = first.response.cursorId!;
+      const sizeOf = (frames: SessionReadFrame[]) =>
+        statusOf(frames).find((entry) => entry.sessionId === idOf("bgrun"))!.size as number;
+      await session.bash(session.agentIdOf("bgrun"));
+      await session.answer(session.agentIdOf("bgrun")!);
+      vi.mocked(getSessionMessages).mockClear();
+      const reads = vi.spyOn(resumedSession, "readTranscriptEntries");
+      const next = await r.read({
+        sessionId,
+        replayFrom: { type: "cursor", cursorId },
+        ...status,
+      });
+      // No render: the root part is the same, the status is new.
+      expect(getSessionMessages).not.toHaveBeenCalled();
+      expect(reads).not.toHaveBeenCalled();
+      expect(next.response).toEqual({ cursorId });
+      expect(statesOf(next.frames)[idOf("bgrun")]).toEqual(stateOf("idle"));
+      expect(sizeOf(next.frames)).toBeGreaterThan(sizeOf(first.frames));
+      // The status of a full render, and the cursor of the read from the start.
+      const fresh = await r.read({ sessionId, replayFrom: start, ...status });
+      expect(statusOf(next.frames)).toEqual(statusOf(fresh.frames));
+      expect(fresh.response).toEqual({ cursorId });
+      // The checkpoint has the new versions: the next poll is quiet.
+      vi.mocked(getSessionMessages).mockClear();
+      const quiet = await r.read({
+        sessionId,
+        replayFrom: { type: "cursor", cursorId },
+        ...status,
+      });
+      expect(getSessionMessages).not.toHaveBeenCalled();
+      expect(statusOf(quiet.frames)).toEqual(statusOf(fresh.frames));
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("renders again after an append to a child that launched children, and finds its new launch", async () => {
+    const r = await reader(form);
+    try {
+      let { cursorId } = (await r.read({ sessionId, replayFrom: start, ...status })).response;
+      const poll = async () => {
+        const next = await r.read({
+          sessionId,
+          replayFrom: { type: "cursor", cursorId },
+          ...status,
+        });
+        cursorId = next.response.cursorId ?? cursorId;
+        return next;
+      };
+      // The metadata of a child of `bgrun` comes before its launch call in `bgrun`'s transcript.
+      const owner = session.agentIdOf("bgrun")!;
+      const agentId = "adeep000000000000";
+      session.agents.set("deep", { agentId, launch: "toolu_deep" });
+      await writeFile(
+        path.join(session.directory, `agent-${agentId}.meta.json`),
+        JSON.stringify({ agentType: "Explore", toolUseId: "toolu_deep", parentAgentId: owner }),
+      );
+      expect(statesOf((await poll()).frames)).not.toHaveProperty(idOf("deep"));
+      const before = cursorId;
+      await session.assistant(owner, [
+        {
+          type: "tool_use",
+          id: "toolu_deep",
+          name: "Agent",
+          input: { description: "Task deep", prompt: "Do deep", subagent_type: "Explore" },
+        },
+      ]);
+      vi.mocked(getSessionMessages).mockClear();
+      const launched = await poll();
       expect(getSessionMessages).toHaveBeenCalled();
-      expect(sizeOf(grown.frames)).toBeGreaterThan(sizeOf(first.frames));
+      expect(cursorId).not.toBe(before);
+      expect(statusOf(launched.frames).find((entry) => entry.sessionId === idOf("deep"))).toEqual(
+        expect.objectContaining({ parentSessionId: idOf("bgrun"), state: stateOf("running") }),
+      );
     } finally {
       await r.dispose();
     }

@@ -14,7 +14,9 @@
  * bytes appended since (see `readLaunches`).
  *
  * The read reports each announced child once more, in one update outside the
- * cursor (see {@link SubagentStatus.frame}).
+ * cursor (see {@link SubagentStatus.frame}). An append to a child that
+ * launched no children changes only that update (see
+ * {@link SubagentStatus.afterAppend}).
  */
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { open, type FileHandle } from "node:fs/promises";
@@ -74,13 +76,29 @@ export type NestedLaunches = {
 
 const NO_LAUNCHES: NestedLaunches = { messages: [], notifications: [] };
 
+/** What a {@link SubagentStatusEntry} comes from, to build it again with new transcript ends. */
+type EntrySource = {
+  sessionId: string;
+  parentSessionId: string | undefined;
+  record: SubagentRecord | undefined;
+  /** The state, from the child's transcript end when it has no end of its own (see `activity`). */
+  state(status: SubagentStatus): SubagentStatusEntry["state"];
+};
+
 export class SubagentStatus {
   private readonly tails = new Map<string, ChildTail>();
   /** The launches of each child that launched children, by its agent id. */
   private readonly nested = new Map<string, NestedLaunches>();
   private reported: SubagentStatusEntry[] = [];
+  private readonly sources = new WeakMap<SubagentStatusEntry, EntrySource>();
+  /** The agent ids that a metadata file names as `parentAgentId`. */
+  private readonly launchers: Set<string>;
 
-  private constructor(readonly history: SubagentHistory) {}
+  private constructor(readonly history: SubagentHistory) {
+    this.launchers = new Set(
+      [...history.agents.values()].flatMap((record) => record.parentAgentId ?? []),
+    );
+  }
 
   /** Reads the transcript ends of the children of `history`, and the launches of nested children. */
   static async read(history: SubagentHistory): Promise<SubagentStatus> {
@@ -145,7 +163,7 @@ export class SubagentStatus {
       child.sessionId,
       parentSessionId,
       record,
-      end ?? (record ? this.activity(record) : "disconnected"),
+      (status) => end ?? (record ? status.activity(record) : "disconnected"),
     );
   }
 
@@ -160,11 +178,12 @@ export class SubagentStatus {
       .map((child) => {
         const ended =
           child.notified ?? (child.record.stoppedByUser ? "cancelled" : child.launchEnd);
+        const end = ended ? replayEndState(child) : undefined;
         return this.entry(
           child.sessionId,
           child.parentSessionId === rootSessionId ? undefined : child.parentSessionId,
           child.record,
-          ended ? replayEndState(child) : { state: this.activity(child.record) },
+          (status) => end ?? { state: status.activity(child.record) },
         );
       });
   }
@@ -172,6 +191,50 @@ export class SubagentStatus {
   /** Takes the entries of the replay's announced children. */
   report(entries: SubagentStatusEntry[]): void {
     this.reported = entries;
+  }
+
+  /**
+   * The status after appends to the child transcripts `files`, which it
+   * reads the ends of again, with the entries of the same replay. Undefined
+   * when one of them is not the transcript of a child of `history`, or is
+   * the transcript of a child that launched children: the replay renders
+   * the launches in it, so it must render again.
+   *
+   * The replay depends on the other inputs only: the root transcript, the
+   * metadata files and the transcripts of the children that launched
+   * children. The caller checks that they are unchanged. The entries then
+   * equal those of a new replay.
+   */
+  async afterAppend(files: string[]): Promise<SubagentStatus | undefined> {
+    const agents = new Map(
+      [...this.history.agents.values()].flatMap(({ agentId }) => {
+        const file = this.file(agentId);
+        return file ? [[file, agentId] as const] : [];
+      }),
+    );
+    const changed = files.map((file) => agents.get(file));
+    const sources = this.reported.map((entry) => this.sources.get(entry));
+    if (
+      changed.some((agentId) => agentId === undefined || this.launchers.has(agentId)) ||
+      sources.some((source) => source === undefined)
+    )
+      return undefined;
+    const status = new SubagentStatus(this.history);
+    for (const [agentId, tail] of this.tails) status.tails.set(agentId, tail);
+    for (const [agentId, launches] of this.nested) status.nested.set(agentId, launches);
+    await Promise.all(
+      (changed as string[]).map(async (agentId) => {
+        const tail = await readTail(this.file(agentId)!);
+        if (tail) status.tails.set(agentId, tail);
+        else status.tails.delete(agentId);
+      }),
+    );
+    status.report(
+      (sources as EntrySource[]).map((source) =>
+        status.entry(source.sessionId, source.parentSessionId, source.record, source.state),
+      ),
+    );
+    return status;
   }
 
   /**
@@ -202,13 +265,13 @@ export class SubagentStatus {
     sessionId: string,
     parentSessionId: string | undefined,
     record: SubagentRecord | undefined,
-    state: SubagentStatusEntry["state"],
+    state: EntrySource["state"],
   ): SubagentStatusEntry {
     const tail = record && this.tails.get(record.agentId);
-    return {
+    const entry: SubagentStatusEntry = {
       sessionId,
       ...(parentSessionId ? { parentSessionId } : {}),
-      state,
+      state: state(this),
       ...(record?.background ? { background: true } : {}),
       ...(record?.agentType ? { agentType: record.agentType } : {}),
       ...(record?.cwd ? { cwd: record.cwd } : {}),
@@ -216,6 +279,8 @@ export class SubagentStatus {
       ...(tail?.updatedAt ? { updatedAt: tail.updatedAt } : {}),
       ...(tail ? { size: tail.size } : {}),
     };
+    this.sources.set(entry, { sessionId, parentSessionId, record, state });
+    return entry;
   }
 
   private file(agentId: string): string | undefined {
