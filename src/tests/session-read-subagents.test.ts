@@ -559,8 +559,13 @@ class StatusSession {
     });
   }
 
-  answer(agentId: string, text = "Report") {
+  answer(agentId: string | undefined, text = "Report") {
     return this.assistant(agentId, [{ type: "text", text }], "end_turn");
+  }
+
+  /** The transcript of the child `agentId`, or of the root when undefined. */
+  transcript(agentId?: string): string {
+    return this.fileOf(agentId);
   }
 
   /** Launches the child `name` from `owner` (the root when undefined): metadata, prompt, work. */
@@ -1017,6 +1022,47 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
     }
   });
 
+  it("rebuilds only the status after an append to a child that launched children, while its launches stay", async () => {
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      const cursorId = first.response.cursorId!;
+      const owner = session.agentIdOf("outer")!;
+      const sizeOf = (frames: SessionReadFrame[]) =>
+        statusOf(frames).find((entry) => entry.sessionId === idOf("outer"))!.size as number;
+      const poll = () => r.read({ sessionId, replayFrom: { type: "cursor", cursorId }, ...status });
+      // Work of the parent that holds no launch, no launch result and no task notification.
+      await session.bash(owner);
+      vi.mocked(getSessionMessages).mockClear();
+      const next = await poll();
+      expect(getSessionMessages).not.toHaveBeenCalled();
+      expect(next.response).toEqual({ cursorId });
+      expect(sizeOf(next.frames)).toBeGreaterThan(sizeOf(first.frames));
+      const fresh = await r.read({ sessionId, replayFrom: start, ...status });
+      expect(statusOf(next.frames)).toEqual(statusOf(fresh.frames));
+      expect(fresh.response).toEqual({ cursorId });
+      // A nested child ends in its parent's transcript: the root render shows the launch result.
+      await session.answer(session.agentIdOf("nestedrun")!);
+      await session.result(owner, session.launchOf("nestedrun"), "Report");
+      vi.mocked(getSessionMessages).mockClear();
+      const answer = (read: Read) =>
+        read({ sessionId, replayFrom: { type: "cursor", cursorId }, ...status }).catch(
+          (error: { data?: { reason?: string } }) => error.data?.reason,
+        );
+      const ended = await answer(r.read);
+      expect(getSessionMessages).toHaveBeenCalled();
+      // The answer of a reader without a checkpoint.
+      const other = await reader(form);
+      try {
+        expect(ended).toEqual(await answer(other.read));
+      } finally {
+        await other.dispose();
+      }
+    } finally {
+      await r.dispose();
+    }
+  });
+
   it("renders again after an append to a child that launched children, and finds its new launch", async () => {
     const r = await reader(form);
     try {
@@ -1123,6 +1169,108 @@ describe.each(["air", "rfd", "v2"] as const)("status _session/read (%s)", (form)
       expect(statusOf(inPlace.frames).find((e) => e.sessionId === idOf("inplace"))).toEqual(
         expect.objectContaining({ parentSessionId: idOf("outer") }),
       );
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  /** Runs `during` once, in the next read of the root transcript, after the read. */
+  function duringRootRead(during: () => Promise<void>) {
+    const read = resumedSession.readTranscriptEntriesOf;
+    return vi
+      .spyOn(resumedSession, "readTranscriptEntriesOf")
+      .mockImplementationOnce(async (...args) => {
+        const records = await read(...args);
+        await during();
+        return records;
+      });
+  }
+
+  it("sends the history that it read when the root grows during the read", async () => {
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      await session.bash(undefined);
+      // The terminal appends while the reader reads the root.
+      const entries = duringRootRead(() => session.answer(undefined, "Written during the read"));
+      const during = await r.read({
+        sessionId,
+        replayFrom: { type: "cursor", cursorId: first.response.cursorId },
+        ...status,
+      });
+      // One render: the root only grew after it.
+      expect(entries).toHaveBeenCalledTimes(1);
+      entries.mockRestore();
+      const texts = (frames: SessionReadFrame[]) => JSON.stringify(frames);
+      expect(during.response.cursorId).not.toBe(first.response.cursorId);
+      expect(texts(during.frames)).toContain("toolu_bash");
+      expect(texts(during.frames)).not.toContain("Written during the read");
+      // The next poll sends the rest.
+      const next = await r.read({
+        sessionId,
+        replayFrom: { type: "cursor", cursorId: during.response.cursorId },
+        ...status,
+      });
+      expect(texts(next.frames)).toContain("Written during the read");
+      expect(texts(next.frames)).not.toContain("toolu_bash");
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("renders again when the history changes between the renders of a read", async () => {
+    // ExitPlanMode keeps no storage, so the read checks its render with a second one.
+    await session.assistant(undefined, [
+      { type: "tool_use", id: "toolu_plan", name: "ExitPlanMode", input: { plan: "Plan" } },
+    ]);
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      await session.bash(undefined);
+      const entries = duringRootRead(() => session.answer(undefined, "Written during the read"));
+      const params = {
+        sessionId,
+        replayFrom: { type: "cursor", cursorId: first.response.cursorId },
+        ...status,
+      };
+      const during = await r.read(params);
+      // The first render, the second one that differs, and the third one that checks it.
+      expect(entries).toHaveBeenCalledTimes(3);
+      entries.mockRestore();
+      expect(JSON.stringify(during.frames)).toContain("Written during the read");
+      const fresh = await reader(form);
+      try {
+        expect(during).toEqual(await fresh.read(params));
+      } finally {
+        await fresh.dispose();
+      }
+    } finally {
+      await r.dispose();
+    }
+  });
+
+  it("does not take a root that changed in place and grew during the read as an append", async () => {
+    await session.answer(undefined, "Original answer");
+    const r = await reader(form);
+    try {
+      const first = await r.read({ sessionId, replayFrom: start, ...status });
+      await session.bash(undefined);
+      // A rewrite in place keeps the file and grows it, but changes the delivered history.
+      const file = session.transcript();
+      const entries = duringRootRead(async () => {
+        const text = await readFile(file, "utf8");
+        await writeFile(file, text.replace("Original answer", "Changed answer"));
+        await session.answer(undefined, "Written during the read");
+      });
+      // The second render differs, and the retry with it finds the change of the delivered history.
+      await expect(
+        r.read({
+          sessionId,
+          replayFrom: { type: "cursor", cursorId: first.response.cursorId },
+          ...status,
+        }),
+      ).rejects.toMatchObject(invalidCursor);
+      expect(entries).toHaveBeenCalledTimes(2);
     } finally {
       await r.dispose();
     }
