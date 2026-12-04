@@ -51,6 +51,7 @@ import {
   runMcpToolHooks,
   setModelRefusal,
   startupFailure,
+  transcriptWithRepeatedCompactionTail,
   writeTranscript,
 } from "../helpers.js";
 import packageJson from "../../../package.json" with { type: "json" };
@@ -4454,6 +4455,36 @@ describe("ACP v2 prompts", () => {
         { sessionUpdate: "state_update", state: "idle", background: [] },
       ]);
       await client.authUpdate(1);
+    });
+  });
+
+  it("replays pre-compaction messages when the preserved tail is repeated", async () => {
+    const sessionId = randomUUID();
+    const dir = path.join(tempDir, "claude", "projects", encodeProjectPath(cwd));
+    await writeTranscript(dir, sessionId, transcriptWithRepeatedCompactionTail());
+    const sdk = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+      "@anthropic-ai/claude-agent-sdk",
+    );
+    vi.mocked(getSessionMessages)
+      .mockImplementationOnce(sdk.getSessionMessages)
+      .mockImplementationOnce(sdk.getSessionMessages);
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await agent.request(v2.methods.agent.session.resume, {
+        sessionId,
+        cwd,
+        replayFrom: { type: "start" },
+      });
+      expect(
+        client.sessionUpdates.flatMap(({ update }) => {
+          if (update.sessionUpdate === "compaction_update") return [update.compactionId];
+          if (update.sessionUpdate === "user_message" || update.sessionUpdate === "agent_message") {
+            return [update.messageId];
+          }
+          return [];
+        }),
+      ).toEqual(["u1", "msg_a1", "s1", "u2", "msg_a2"]);
     });
   });
 

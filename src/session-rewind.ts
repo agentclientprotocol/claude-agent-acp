@@ -35,7 +35,7 @@ import {
   loadFullSessionHistory,
   readHistoryAcrossCompactions,
   recordParentUuid,
-  recordPositions,
+  transcriptLinks,
 } from "./resumed-session.js";
 import { cursorMessageId, forkPointOf } from "./session-cursors.js";
 
@@ -330,10 +330,10 @@ export async function withoutRewoundBranch(
   const point = await readRewindPoint(sessionId, logger);
   if (!point) return entries;
   const dropped = new Set<string>([point.droppedPromptUuid]);
-  const positions = recordPositions(entries);
+  const links = transcriptLinks(entries);
   return entries.filter((entry) => {
     if (typeof entry.uuid !== "string") return true;
-    const parent = recordParentUuid(entry, positions);
+    const parent = recordParentUuid(entry, links);
     const inDropped =
       entry.uuid === point.droppedPromptUuid || (typeof parent === "string" && dropped.has(parent));
     if (inDropped) dropped.add(entry.uuid);
@@ -461,13 +461,13 @@ export async function prepareRewoundResume(
   if (!point) return undefined;
   try {
     const history = await loadFullSessionHistory(sessionId);
-    const byUuid = entriesByUuid(history);
+    const links = transcriptLinks(history);
     const newest = newestMainChainUuid(history);
     if (!newest) return undefined;
-    const active = chainUuids(newest, history, byUuid);
+    const active = chainUuids(newest, links);
     const pending = isPending(point, history, active);
     const leaf = pending ? point.resumeSessionAt : newest;
-    await markResumedLeaf(sessionId, history, byUuid, leaf, pending);
+    await markResumedLeaf(sessionId, history, links, leaf, pending);
     if (!pending) await clearRewindPoint(sessionId);
     return pending ? point.resumeSessionAt : undefined;
   } catch (error) {
@@ -503,7 +503,7 @@ function isPending(
 async function markResumedLeaf(
   sessionId: string,
   history: SessionStoreEntry[],
-  byUuid: Map<string, SessionStoreEntry>,
+  links: ReturnType<typeof transcriptLinks>,
   leaf: string,
   explicit: boolean,
 ): Promise<void> {
@@ -522,7 +522,7 @@ async function markResumedLeaf(
       continue;
     }
   }
-  const branch = chainUuids(leaf, history, byUuid);
+  const branch = chainUuids(leaf, links);
   const lastPrompt = history
     .filter((entry) => branch.has(entry.uuid as string) && entry.type === "user")
     .map(promptText)
@@ -588,23 +588,15 @@ function newestMainChainUuid(entries: SessionStoreEntry[]): string | undefined {
  *  carries the chain on (see `recordParentUuid`). */
 function chainUuids(
   leaf: string | undefined,
-  history: SessionStoreEntry[],
-  byUuid: ReadonlyMap<string, SessionStoreEntry>,
+  links: ReturnType<typeof transcriptLinks>,
 ): Set<string> {
-  const positions = recordPositions(history);
   const chain = new Set<string>();
   let cursor = leaf;
   while (cursor && !chain.has(cursor)) {
-    const entry = byUuid.get(cursor);
+    const entry = links.records.get(cursor)?.entry;
     if (!entry) break;
     chain.add(cursor);
-    cursor = recordParentUuid(entry, positions);
+    cursor = recordParentUuid(entry, links);
   }
   return chain;
-}
-
-function entriesByUuid(entries: SessionStoreEntry[]): Map<string, SessionStoreEntry> {
-  return new Map(
-    entries.flatMap((entry) => (typeof entry.uuid === "string" ? [[entry.uuid, entry]] : [])),
-  );
 }

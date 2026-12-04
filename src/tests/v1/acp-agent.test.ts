@@ -65,6 +65,7 @@ import {
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
+  transcriptWithRepeatedCompactionTail,
   writeTranscript,
 } from "../helpers.js";
 import { acpProtocolRouter } from "../../serve.js";
@@ -3667,6 +3668,7 @@ describe("usage-limit failure replay", () => {
 describe("compacted session replay", () => {
   it.each([
     ["", transcriptCompactBoundary("b1", "a1")],
+    [" (a repeated preserved tail)", undefined],
     [
       " (a parent that is not in the transcript)",
       // Claude Code lists "missing" in `allUuids`, but does not write it.
@@ -3683,14 +3685,20 @@ describe("compacted session replay", () => {
       const sessionId = "44444444-4444-4444-8444-444444444444";
       // The records of `/compact` between two prompts, as Claude Code writes
       // them: the boundary has no parent and links "Hello" logically.
-      await writeTranscript(path.join(configDir, "projects", "-tmp-proj"), sessionId, [
-        transcriptUser("u1", "hi"),
-        transcriptAssistant("a1", "Hello"),
-        boundary,
-        transcriptCompactSummary("s1"),
-        transcriptUser("u2", "identify yourself"),
-        transcriptAssistant("a2", "Claude"),
-      ]);
+      await writeTranscript(
+        path.join(configDir, "projects", "-tmp-proj"),
+        sessionId,
+        boundary
+          ? [
+              transcriptUser("u1", "hi"),
+              transcriptAssistant("a1", "Hello"),
+              boundary,
+              transcriptCompactSummary("s1"),
+              transcriptUser("u2", "identify yourself"),
+              transcriptAssistant("a2", "Claude"),
+            ]
+          : transcriptWithRepeatedCompactionTail(),
+      );
       const updates: SessionNotification[] = [];
       const client = {
         sessionUpdate: async (update: SessionNotification) => {
@@ -3700,9 +3708,8 @@ describe("compacted session replay", () => {
       const agent = new ClaudeAcpAgent(client, { log: () => {}, error: () => {} });
       await initializeClient(agent, { session: { compaction: {} } } as ClientCapabilities);
 
-      await (
-        agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
-      ).replaySessionHistory(sessionId);
+      vi.spyOn(agent as any, "createSession").mockResolvedValue({ sessionId, configOptions: [] });
+      await agent.loadSession({ sessionId, cwd: configDir, mcpServers: [] });
 
       expect(
         updates.flatMap(({ update }) => {

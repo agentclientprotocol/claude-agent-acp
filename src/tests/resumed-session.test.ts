@@ -6,6 +6,7 @@ import {
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
+  transcriptWithRepeatedCompactionTail,
   writeTranscript,
 } from "./helpers.js";
 import os from "node:os";
@@ -371,6 +372,26 @@ describe("readHistoryAcrossCompactions", () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining("linking it to the last preserved"));
     expect(error).not.toHaveBeenCalled();
   });
+
+  it.each(["unchanged", "new parent", "new text", "rewritten ancestor"] as const)(
+    "reads a repeated preserved tail with %s",
+    async (repeat) => {
+      const records = transcriptWithRepeatedCompactionTail();
+      if (repeat === "new parent") records[4] = { ...assistant("a1", "Hello"), parentUuid: "s1" };
+      if (repeat === "new text") records[4] = { ...assistant("a1", "Edited"), parentUuid: "u1" };
+      if (repeat === "rewritten ancestor") {
+        records.splice(5, 0, user("u1", "hi", { parentUuid: "s1" }));
+      }
+      await transcript(records);
+      const chain = await getSessionMessages(sessionId);
+      expect(chain.map(({ uuid }) => uuid)).toEqual(["s1", "a1", "u2", "a2"]);
+
+      const history = await readHistoryAcrossCompactions(sessionId, chain);
+      expect(history.map(({ uuid }) => uuid)).toEqual(
+        repeat === "unchanged" ? ["u1", "a1", "s1", "u2", "a2"] : ["s1", "u2", "a2"],
+      );
+    },
+  );
 
   it("keeps the link and logs when neither the parent nor the last preserved message is in the transcript", async () => {
     await transcript([
