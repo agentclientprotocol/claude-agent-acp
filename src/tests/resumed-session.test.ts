@@ -344,6 +344,51 @@ describe("readHistoryAcrossCompactions", () => {
     ]);
   });
 
+  it("links a boundary whose parent is not in the transcript to the last preserved message", async () => {
+    // Claude Code lists "missing" in `allUuids`, but does not write it.
+    await transcript([
+      user("u1", "hi"),
+      assistant("a1", "Hello"),
+      boundary("b1", "missing", {
+        preservedSegment: { headUuid: "a1", anchorUuid: "s1", tailUuid: "a1" },
+        preservedMessages: { anchorUuid: "s1", uuids: ["a1"], allUuids: ["a1", "missing"] },
+      }),
+      summary("s1"),
+      user("u2", "identify yourself"),
+      assistant("a2", "Claude"),
+    ]);
+    const chain = await getSessionMessages(sessionId);
+    const log = vi.fn();
+    const error = vi.fn();
+
+    expect(texts(await readHistoryAcrossCompactions(sessionId, chain, { log, error }))).toEqual([
+      "hi",
+      "Hello",
+      "Summary s1",
+      "identify yourself",
+      "Claude",
+    ]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("linking it to the last preserved"));
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("keeps the link and logs when neither the parent nor the last preserved message is in the transcript", async () => {
+    await transcript([
+      user("u1", "hi"),
+      assistant("a1", "Hello"),
+      boundary("b1", "missing"),
+      summary("s1"),
+      user("u2", "identify yourself"),
+    ]);
+    const chain = await getSessionMessages(sessionId);
+    const error = vi.fn();
+
+    expect(
+      texts(await readHistoryAcrossCompactions(sessionId, chain, { log: () => {}, error })),
+    ).toEqual(["Summary s1", "identify yourself"]);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("leaving out the history"));
+  });
+
   it("returns the chain of a session without a compaction as it is", async () => {
     await transcript([user("u1", "hi"), assistant("a1", "Hello")]);
 

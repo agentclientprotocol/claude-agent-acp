@@ -110,9 +110,9 @@ export async function readHistoryAcrossCompactions(
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
-    const entries = (snapshot ?? (await loadFullSessionHistory(sessionId, dir))).map(
-      linkCompactBoundary,
-    );
+    const records = snapshot ?? (await loadFullSessionHistory(sessionId, dir));
+    const uuids = new Set(records.map((entry) => entry.uuid));
+    const entries = records.map((entry) => linkCompactBoundary(entry, uuids, sessionId, logger));
     const read = (records: SessionStoreEntry[]) =>
       getSessionMessages(sessionId, {
         dir,
@@ -161,8 +161,22 @@ export async function loadFullSessionHistory(
   return entries;
 }
 
-/** The record unchanged, or a compaction boundary linked to the message before it. */
-function linkCompactBoundary(entry: SessionStoreEntry): SessionStoreEntry {
+/**
+ * The record unchanged, or a compaction boundary linked to the message before it.
+ *
+ * Claude Code can write a boundary whose `logicalParentUuid` is not in the
+ * transcript: it lists the message in `compactMetadata.preservedMessages`, but
+ * does not write it. A link to it would start the history at this boundary, so
+ * the boundary links to `compactMetadata.preservedSegment.tailUuid` instead,
+ * the `logicalParentUuid` of the other boundaries. When that message is not in
+ * the transcript either, the link stays and the history starts here.
+ */
+function linkCompactBoundary(
+  entry: SessionStoreEntry,
+  uuids: ReadonlySet<unknown>,
+  sessionId: string,
+  logger?: ResumeLogger,
+): SessionStoreEntry {
   if (
     entry.type !== "system" ||
     entry.subtype !== "compact_boundary" ||
@@ -174,9 +188,24 @@ function linkCompactBoundary(entry: SessionStoreEntry): SessionStoreEntry {
     typeof entry.compactMetadata === "object" && entry.compactMetadata !== null
       ? { ...entry.compactMetadata }
       : {};
+  let parentUuid = entry.logicalParentUuid;
+  if (!uuids.has(parentUuid)) {
+    const tailUuid = (compactMetadata.preservedSegment as { tailUuid?: unknown } | undefined)
+      ?.tailUuid;
+    if (typeof tailUuid === "string" && uuids.has(tailUuid)) {
+      logger?.log(
+        `The compaction ${entry.uuid} of session ${sessionId} follows message ${parentUuid}, which is not in the transcript: linking it to the last preserved message ${tailUuid}`,
+      );
+      parentUuid = tailUuid;
+    } else {
+      logger?.error(
+        `The compaction ${entry.uuid} of session ${sessionId} follows message ${parentUuid}, which is not in the transcript: leaving out the history before it`,
+      );
+    }
+  }
   delete compactMetadata.preservedSegment;
   delete compactMetadata.preservedMessages;
-  return { ...entry, parentUuid: entry.logicalParentUuid, compactMetadata };
+  return { ...entry, parentUuid, compactMetadata };
 }
 
 /** What a resume restores from the end of the local transcript. */
