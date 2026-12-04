@@ -15774,6 +15774,18 @@ describe("session/fork", () => {
     );
   });
 
+  it("starts the fork of a session that is not live in the transcript's mode", async () => {
+    const { agent, createSession } = forkingAgent();
+    vi.mocked(forkSession).mockResolvedValueOnce({ sessionId: "fork-id" });
+
+    await agent.unstable_forkSession({ sessionId: "source-id", cwd: "/workspace", mcpServers: [] });
+
+    expect(createSession).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ resume: "fork-id", permissionMode: undefined }),
+    );
+  });
+
   it("forks at an AIR message id through the current SDK", async () => {
     const { agent } = forkingAgent();
     vi.mocked(getSessionMessages).mockResolvedValueOnce([

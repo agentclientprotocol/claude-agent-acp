@@ -1066,6 +1066,37 @@ describe("ACP v2 core", () => {
       );
     });
 
+    it("starts a fork sent during the restart in the session's live mode", async () => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        const sessionId = response.sessionId;
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId,
+          configId: "mode",
+          type: "id",
+          value: "plan",
+        });
+        const started = Promise.withResolvers<void>();
+        sdk.startGate = started.promise;
+        const set = setProvider(agent);
+        await vi.waitFor(() => expect(sdk.processes).toHaveLength(2));
+        // A turn on the old query holds back the restore of the mode on the new one.
+        claude.send(cycleStart());
+        await vi.waitFor(() => expect(client.states()).toEqual(["running"]));
+        started.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const fork = agent.request(v2.methods.agent.session.fork, { sessionId, cwd });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        claude.send(result());
+        await set;
+        const forked = await fork;
+        expect(sdk.processes.at(-1)!.options.permissionMode).toBe("plan");
+        expect(forked.configOptions?.find((o) => o.configId === "mode")?.currentValue).toBe("plan");
+      });
+    });
+
     it("restarts a session whose start read the route before the change, once its setup answered", async () => {
       const client = v2Client();
       await client.connect(async (agent) => {
@@ -3238,6 +3269,102 @@ describe("ACP v2 core", () => {
       expect(client.notifications).toEqual([]);
     });
 
+    it("starts the fork of a live session in the session's mode", async () => {
+      const client = v2Client();
+      const { fork, updates } = await client.connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: STORED,
+          configId: "mode",
+          type: "id",
+          value: "plan",
+        });
+        const updates = client.sessionUpdates.length;
+        const fork = await agent.request(v2.methods.agent.session.fork, {
+          sessionId: STORED,
+          cwd,
+        });
+        return { fork, updates };
+      });
+
+      const [, forked] = sdk.processes;
+      expect(forked.options).toMatchObject({ resume: fork.sessionId, permissionMode: "plan" });
+      expect(values(fork.configOptions).mode).toBe("plan");
+      // The response carries the mode: the fork sends no update of it.
+      expect(client.sessionUpdates.slice(updates)).not.toContainEqual(
+        expect.objectContaining({ sessionUpdate: "config_option_update" }),
+      );
+    });
+
+    it("starts the fork of a session that is not live in the transcript's mode", async () => {
+      const forkId = randomUUID();
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      await writeTranscript(path.join(tempDir, "claude", "projects", project), forkId, [
+        transcriptUser("u1", "hi", { permissionMode: "acceptEdits" }),
+      ]);
+      vi.mocked(forkSession).mockResolvedValueOnce({ sessionId: forkId });
+      const fork = await v2Client().connect(async (agent) => {
+        await initialize(agent);
+        return agent.request(v2.methods.agent.session.fork, { sessionId: STORED, cwd });
+      });
+
+      expect(sdk.processes[0].options.permissionMode).toBe("acceptEdits");
+      expect(values(fork.configOptions).mode).toBe("acceptEdits");
+    });
+
+    it("starts the fork of a live session in default when the fork cannot run its mode", async () => {
+      // The fork's workspace turns Auto off; the source's does not.
+      const forkCwd = path.join(tempDir, "no-auto");
+      await mkdir(path.join(forkCwd, ".claude"), { recursive: true });
+      await writeFile(
+        path.join(forkCwd, ".claude", "settings.json"),
+        JSON.stringify({ disableAutoMode: "disable" }),
+      );
+      // The copy records a mode that the fork can run.
+      const forkId = randomUUID();
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      await writeTranscript(path.join(tempDir, "claude", "projects", project), forkId, [
+        transcriptUser("u1", "hi", { permissionMode: "acceptEdits" }),
+      ]);
+      vi.mocked(forkSession).mockResolvedValueOnce({ sessionId: forkId });
+      const client = v2Client();
+      const fork = await client.connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: STORED,
+          configId: "mode",
+          type: "id",
+          value: "auto",
+        });
+        return agent.request(v2.methods.agent.session.fork, { sessionId: STORED, cwd: forkCwd });
+      });
+
+      expect(values(fork.configOptions).mode).toBe("default");
+    });
+
+    it("sets the configOptions of a session/fork over the mode of the live session", async () => {
+      const client = v2Client();
+      const fork = await client.connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: STORED,
+          configId: "mode",
+          type: "id",
+          value: "plan",
+        });
+        return agent.request(v2.methods.agent.session.fork, {
+          sessionId: STORED,
+          cwd,
+          configOptions: [{ configId: "mode", type: "id", value: "acceptEdits" }],
+        });
+      });
+
+      expect(values(fork.configOptions).mode).toBe("acceptEdits");
+    });
+
     it("sets the configOptions of a session/resume on the session, an active one too", async () => {
       const client = v2Client();
       const { started, active } = await client.connect(async (agent) => {
@@ -4404,6 +4531,30 @@ describe("ACP v2 core", () => {
         } as v2.SetSessionConfigOptionRequest);
       }
       await askPermission(claude, "ExitPlanMode", { plan: "Fix it" });
+    });
+
+    expect(
+      client.permissionRequests[0].options
+        .map((option) => option.optionId)
+        .filter((id) => id === "exit-plan-bypass" || id === "exit-plan-auto"),
+    ).toEqual(["exit-plan-bypass", "exit-plan-auto"]);
+  });
+
+  it("lists bypass before auto in a fork's ExitPlanMode options after its source left bypass", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { response } = await openSession(agent);
+      const sessionId = response.sessionId;
+      for (const value of ["bypassPermissions", "plan"]) {
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId,
+          configId: "mode",
+          type: "id",
+          value,
+        } as v2.SetSessionConfigOptionRequest);
+      }
+      await agent.request(v2.methods.agent.session.fork, { sessionId, cwd });
+      await askPermission(sdk.processes.at(-1)!, "ExitPlanMode", { plan: "Fix it" });
     });
 
     expect(

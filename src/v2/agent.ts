@@ -26,6 +26,7 @@ import {
   listSessions,
   query,
   type Options,
+  type PermissionMode,
   type Query,
   type SDKUserMessage,
   type SessionMessage,
@@ -128,6 +129,15 @@ const SESSION_LIST_PAGE_SIZE = 1000;
 /** What the owner of the process holds of the agent: its shutdown. */
 export interface AgentHandle {
   dispose(): Promise<void>;
+}
+
+/** How a session's query starts, beyond its setup request. */
+interface StartOptions {
+  /**
+   * A fork's: the mode of its live source session. It wins over the mode
+   * that the transcript records, as an explicit mode does on v1.
+   */
+  permissionMode?: PermissionMode;
 }
 
 /** The ACP v2 surface, for one connection. */
@@ -485,20 +495,32 @@ class V2Agent implements AgentHandle, SessionConnection {
 
   /**
    * Copies the session's transcript into a new session (`forkSession`), and
-   * starts it from the copy, so the client can prompt it at once. The
-   * request's `configOptions` are set on the fork, over what the copy starts
-   * with.
+   * starts it from the copy, so the client can prompt it at once. It starts
+   * in the permission mode of the source session when that session is live
+   * here (a mode the fork cannot run falls back as at any start), else in the
+   * mode the transcript records. The request's `configOptions` are set on the
+   * fork, over what the copy starts with.
    */
   async forkSession(params: v2.ForkSessionRequest): Promise<v2.ForkSessionResponse> {
     if (this.children.has(params.sessionId)) throw restrictedChild(params.sessionId, "fork");
     // Rejects bad `configOptions`, a bad `cwd` or MCP server before the transcript is copied.
     const initial = initialConfigRequests(params.sessionId, params.configOptions);
     await validatedSetup(params);
+    // A restart sets the live mode on its new query only after that query starts.
+    await this.restarts.settled(params.sessionId);
+    // `session/set_mode` and the `mode` option reach the transcript only with
+    // the next prompt, so the copy can record a mode that the user has left.
+    const source = this.sessions.get(params.sessionId)?.config;
+    const permissionMode = source?.currentMode() as PermissionMode | undefined;
+    const prePlanMode = source?.prePlanMode();
     const { sessionId } = await forkSession(v1ForkSessionRequest(params), {
       logger: this.logger,
       messageIdForGrouping,
     });
-    const session = await this.startSession(sessionId, params, sessionId);
+    const session = await this.startSession(sessionId, params, sessionId, undefined, {
+      permissionMode,
+    });
+    if (source) session.config.keepPrePlanMode(prePlanMode);
     // The entries are the fork's: only the copy gave it its id.
     await session.setInitialConfigOptions(initial.map((entry) => ({ ...entry, sessionId })));
     const response = { sessionId, ...(await this.setupFields(session)) };
@@ -1068,8 +1090,9 @@ class V2Agent implements AgentHandle, SessionConnection {
     params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
     resume: string | undefined,
     history?: Promise<SessionMessage[]>,
+    options?: StartOptions,
   ): Promise<V2Session> {
-    const start = this.launchSession(sessionId, params, resume, history);
+    const start = this.launchSession(sessionId, params, resume, history, options);
     this.starting.set(sessionId, start);
     const settled = () => {
       if (this.starting.get(sessionId) === start) this.starting.delete(sessionId);
@@ -1085,6 +1108,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     resume: string | undefined,
     /** The resumed transcript, when the caller reads it anyway (a replay). */
     history?: Promise<SessionMessage[]>,
+    options?: StartOptions,
   ): Promise<V2Session> {
     const {
       session,
@@ -1092,7 +1116,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       config,
       models,
       ...opened
-    } = await this.openQuery(sessionId, params, resume, history);
+    } = await this.openQuery(sessionId, params, resume, history, options);
     session.reports.configure({
       settings: opened.settings,
       configuredSettings: opened.configured,
@@ -1184,11 +1208,13 @@ class V2Agent implements AgentHandle, SessionConnection {
     resume: string | undefined,
     /** The resumed transcript, when the caller reads it anyway (a replay). */
     history?: Promise<SessionMessage[]>,
-    { persist = true } = {},
+    { persist = true, permissionMode }: { persist?: boolean } & StartOptions = {},
   ) {
     const names = mcpServerNames(params.mcpServers, clientOptions(params._meta)?.mcpServers);
     return startAroundRefusedMcpServers(names.length > 0, (withoutMcpServers) =>
-      this.startQuery(sessionId, params, resume, history, persist, withoutMcpServers),
+      this.startQuery(sessionId, params, resume, history, persist, withoutMcpServers, {
+        permissionMode,
+      }),
     );
   }
 
@@ -1203,6 +1229,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     history: Promise<SessionMessage[]> | undefined,
     persist: boolean,
     mcpServersRefused: boolean,
+    { permissionMode }: StartOptions = {},
   ) {
     const request = await validatedSetup(params);
     const client = clientOptions(params._meta);
@@ -1239,6 +1266,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const spawnSettings = settings.getSettings();
     const { mode, builtInDefault } = resolveInitialPermissionMode(
       {
+        explicit: permissionMode,
         resumed: resumed?.permissionMode,
         defaultMode: spawnSettings.permissions?.defaultMode,
       },
@@ -1431,7 +1459,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const cliSettings = await followQueryPolicy(q, settings, this.logger);
     const startMode = startModeUnderPolicy(
       { allowBypass, allowAuto, mode, builtInDefault },
-      { resumed: resumed?.permissionMode },
+      { explicit: permissionMode, resumed: resumed?.permissionMode },
       { atStart: spawnSettings, withPolicy: settings.getSettings() },
       this.logger,
     );

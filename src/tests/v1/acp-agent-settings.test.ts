@@ -602,6 +602,32 @@ describe("ClaudeAcpAgent settings", () => {
       expect(response.modes?.currentModeId).toBe("default");
     });
 
+    it.each([
+      { live: "default", prePlanMode: undefined },
+      { live: "plan", prePlanMode: "acceptEdits" },
+    ])("starts a fork of a live session in its mode $live", async ({ live, prePlanMode }) => {
+      const { agent, projectDir, getCapturedOptions } = await setup([user("acceptEdits")]);
+      // The SDK copies only a transcript whose id is a UUID.
+      const sourceId = crypto.randomUUID();
+      const transcriptDir = path.join(tempDir, "projects", "-project");
+      await fs.promises.copyFile(
+        path.join(transcriptDir, `${sessionId}.jsonl`),
+        path.join(transcriptDir, `${sourceId}.jsonl`),
+      );
+      const params = { sessionId: sourceId, cwd: projectDir, mcpServers: [] };
+      await agent.resumeSession({ ...params, _meta: { disableBuiltInTools: true } });
+      await agent.setSessionMode({ sessionId: sourceId, modeId: live });
+
+      const response = await agent.unstable_forkSession({
+        ...params,
+        _meta: { disableBuiltInTools: true },
+      });
+
+      expect(getCapturedOptions().permissionMode).toBe(live);
+      expect(response.modes?.currentModeId).toBe(live);
+      expect((agent as any).sessions[response.sessionId].prePlanMode).toBe(prePlanMode);
+    });
+
     it("keeps the live mode when a sign-out respawn starts a fresh conversation", async () => {
       const { agent, projectDir, getCapturedOptions } = await setup([user("acceptEdits")]);
       await agent.resumeSession({
