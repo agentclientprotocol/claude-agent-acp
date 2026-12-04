@@ -261,35 +261,45 @@ describe("_session/read on v1", () => {
     }
   });
 
-  it.each([
-    ["Read", false],
-    ["Skill", true],
-  ])("checks whether %s replay needs a full scan", async (name, needsReplay) => {
-    const toolId = "toolu_saved";
-    await store([
+  /** A root history with one call of `name` and its result. */
+  function storeToolCall(name: string, input: Record<string, unknown>) {
+    return store([
       history[0]!,
       {
         ...transcriptAssistant("use", ""),
         message: {
           role: "assistant",
           id: "msg_use",
-          content: [
-            {
-              type: "tool_use",
-              id: toolId,
-              name,
-              input:
-                name === "Read" ? { file_path: path.join(cwd, "saved.txt") } : { skill: "example" },
-            },
-          ],
+          content: [{ type: "tool_use", id: "toolu_saved", name, input }],
+        },
+      },
+      {
+        type: "user",
+        uuid: "result",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_saved", content: "Done" }],
         },
       },
     ]);
+  }
+
+  it.each([
+    ["Read", { file_path: "saved.txt" }, false],
+    ["TodoWrite", { todos: [{ content: "Step", status: "pending", activeForm: "Step" }] }, false],
+    ["mcp__docs__search", { query: "cursor" }, false],
+    ["Skill", { skill: "example" }, false],
+    ["ToolSearch", { query: "select:WebFetch" }, false],
+    ["SendMessage", { to: "a1111111111111111", message: "Continue" }, false],
+    ["ExitPlanMode", { plan: "Plan", planFilePath: "/plans/plan.md" }, true],
+    ["Agent", { prompt: "Check", description: "Check" }, true],
+  ])("checks whether %s replay needs a full scan", async (name, input, needsReplay) => {
+    await storeToolCall(name, input);
     const { agent, updates } = captureUpdates();
     try {
       await initializeClient(agent, { session: { cursors: {} } });
       const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
-      expect(updates.some(({ update }) => update.sessionUpdate === "tool_call")).toBe(true);
+      expect(cursorId).toBeTruthy();
 
       updates.length = 0;
       vi.mocked(getSessionMessages).mockClear();
@@ -308,6 +318,93 @@ describe("_session/read on v1", () => {
         ).rejects.toMatchObject(invalidCursor);
         expect(updates).toEqual([]);
       }
+    } finally {
+      await agent.dispose();
+    }
+  });
+
+  it.each([true, false])(
+    "follows the SKILL.md that a Skill call links only for an AIR client (AIR: %s)",
+    async (air) => {
+      await storeToolCall("Skill", { skill: "example" });
+      const { agent, updates } = captureUpdates();
+      const skillOf = () =>
+        updates
+          .map(({ update }) => update._meta as { jetbrains?: { air?: Record<string, unknown> } })
+          .find((meta) => meta?.jetbrains?.air?.skill)?.jetbrains?.air?.skill;
+      try {
+        await initializeClient(agent, {
+          session: { cursors: {} },
+          ...(air ? { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } } : {}),
+        } as never);
+        const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+        expect(skillOf()).toEqual(air ? { name: "example" } : undefined);
+        updates.length = 0;
+        vi.mocked(getSessionMessages).mockClear();
+        expect(
+          await agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } }),
+        ).toEqual({ cursorId });
+        expect(getSessionMessages).not.toHaveBeenCalled();
+
+        const skill = path.join(cwd, ".claude", "skills", "example", "SKILL.md");
+        await mkdir(path.dirname(skill), { recursive: true });
+        await writeFile(skill, "---\nname: example\n---\nExample skill\n");
+        updates.length = 0;
+        if (!air) {
+          // No link depends on the file, so the poll stays quiet.
+          expect(
+            await agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } }),
+          ).toEqual({ cursorId });
+          expect(getSessionMessages).not.toHaveBeenCalled();
+          return;
+        }
+        // The link of an already sent call changed: the client reads from the start.
+        await expect(
+          agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } }),
+        ).rejects.toMatchObject(invalidCursor);
+        expect(getSessionMessages).toHaveBeenCalledTimes(1);
+        await agent.readSession({ sessionId, replayFrom: start });
+        expect(skillOf()).toEqual({ name: "example", path: skill });
+      } finally {
+        await agent.dispose();
+      }
+    },
+  );
+
+  it("renders a quiet poll of a full read again after its child appends", async () => {
+    const agentId = "a1111111111111111";
+    await storeToolCall("Agent", { prompt: "Check", description: "Check" });
+    const subagents = path.join(project, sessionId, "subagents");
+    await mkdir(subagents, { recursive: true });
+    await writeFile(
+      path.join(subagents, `agent-${agentId}.meta.json`),
+      JSON.stringify({ toolUseId: "toolu_saved", description: "Check" }),
+    );
+    const child = (records: Record<string, unknown>[]) =>
+      writeTranscript(
+        subagents,
+        `agent-${agentId}`,
+        records.map((record) => ({ cwd, sessionId, agentId, isSidechain: true, ...record })),
+      );
+    await child([transcriptUser("c1", "Check"), transcriptAssistant("c2", "First report")]);
+    const { agent, updates } = captureUpdates();
+    try {
+      await initializeClient(agent, { session: { cursors: {} }, subagents: {} } as never);
+      const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+      await child([
+        transcriptUser("c1", "Check"),
+        transcriptAssistant("c2", "First report"),
+        transcriptAssistant("c3", "Second report"),
+      ]);
+      updates.length = 0;
+      const next = await agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } });
+      expect(next.cursorId).not.toBe(cursorId);
+      expect(updates).toContainEqual(
+        expect.objectContaining({
+          sessionId: agentId,
+          update: expect.objectContaining({ content: { type: "text", text: "Second report" } }),
+        }),
+      );
     } finally {
       await agent.dispose();
     }

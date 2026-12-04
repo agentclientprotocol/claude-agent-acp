@@ -62,7 +62,13 @@ export class V1SessionReads {
       assertRoot: options.assertRoot,
       signal,
       replay: async (sessionId, cwd, observeStorage, scope) => {
-        const transcript = await readSessionTranscript(sessionId, cwd, observeStorage, scope);
+        const transcript = await readSessionTranscript(
+          sessionId,
+          cwd,
+          observeStorage,
+          scope,
+          options.airClient,
+        );
         const { child, subagentStatus } = transcript;
         const form = options.subagentForm;
         // `SessionReads` refuses a child read without native subagent sessions.
@@ -100,7 +106,7 @@ export class V1SessionReads {
             ? child.storage(transcript.transcript, transcript.rewound)
             : transcript.storage,
           ...(child && form ? { stream: child.streamId(form) } : {}),
-          ...(subagentStatus ? { status: subagentStatus.frame(sessionId, 1) } : {}),
+          ...(subagentStatus ? { status: subagentStatus } : {}),
           historyEnd,
           title: transcript.title === undefined ? undefined : options.clientTitle(transcript.title),
         };

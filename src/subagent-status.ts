@@ -14,7 +14,9 @@
  * bytes appended since (see `readLaunches`).
  *
  * The read reports each announced child once more, in one update outside the
- * cursor (see {@link SubagentStatus.frame}).
+ * cursor (see {@link SubagentStatus.frame}). An append to a child that
+ * launched no children changes only that update (see
+ * {@link SubagentStatus.afterAppend}).
  */
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { open, type FileHandle } from "node:fs/promises";
@@ -22,6 +24,7 @@ import type { SubagentState } from "./acp-subagents.js";
 import { HANDBACK_TOOL, type WorkState } from "./native-subagents.js";
 import {
   isMissing,
+  subagentLaunchIds,
   subagentTranscript,
   withPath,
   type SubagentHistory,
@@ -74,13 +77,29 @@ export type NestedLaunches = {
 
 const NO_LAUNCHES: NestedLaunches = { messages: [], notifications: [] };
 
+/** What a {@link SubagentStatusEntry} comes from, to build it again with new transcript ends. */
+type EntrySource = {
+  sessionId: string;
+  parentSessionId: string | undefined;
+  record: SubagentRecord | undefined;
+  /** The state, from the child's transcript end when it has no end of its own (see `activity`). */
+  state(status: SubagentStatus): SubagentStatusEntry["state"];
+};
+
 export class SubagentStatus {
   private readonly tails = new Map<string, ChildTail>();
   /** The launches of each child that launched children, by its agent id. */
   private readonly nested = new Map<string, NestedLaunches>();
   private reported: SubagentStatusEntry[] = [];
+  private readonly sources = new WeakMap<SubagentStatusEntry, EntrySource>();
+  /** The agent ids that a metadata file names as `parentAgentId`. */
+  private readonly launchers: Set<string>;
 
-  private constructor(readonly history: SubagentHistory) {}
+  private constructor(readonly history: SubagentHistory) {
+    this.launchers = new Set(
+      [...history.agents.values()].flatMap((record) => record.parentAgentId ?? []),
+    );
+  }
 
   /** Reads the transcript ends of the children of `history`, and the launches of nested children. */
   static async read(history: SubagentHistory): Promise<SubagentStatus> {
@@ -145,7 +164,7 @@ export class SubagentStatus {
       child.sessionId,
       parentSessionId,
       record,
-      end ?? (record ? this.activity(record) : "disconnected"),
+      (status) => end ?? (record ? status.activity(record) : "disconnected"),
     );
   }
 
@@ -160,11 +179,12 @@ export class SubagentStatus {
       .map((child) => {
         const ended =
           child.notified ?? (child.record.stoppedByUser ? "cancelled" : child.launchEnd);
+        const end = ended ? replayEndState(child) : undefined;
         return this.entry(
           child.sessionId,
           child.parentSessionId === rootSessionId ? undefined : child.parentSessionId,
           child.record,
-          ended ? replayEndState(child) : { state: this.activity(child.record) },
+          (status) => end ?? { state: status.activity(child.record) },
         );
       });
   }
@@ -172,6 +192,50 @@ export class SubagentStatus {
   /** Takes the entries of the replay's announced children. */
   report(entries: SubagentStatusEntry[]): void {
     this.reported = entries;
+  }
+
+  /**
+   * The status after appends to the child transcripts `files`, which it
+   * reads the ends of again, with the entries of the same replay. Undefined
+   * when one of them is not the transcript of a child of `history`, or is
+   * the transcript of a child that launched children: the replay renders
+   * the launches in it, so it must render again.
+   *
+   * The replay depends on the other inputs only: the root transcript, the
+   * metadata files and the transcripts of the children that launched
+   * children. The caller checks that they are unchanged. The entries then
+   * equal those of a new replay.
+   */
+  async afterAppend(files: string[]): Promise<SubagentStatus | undefined> {
+    const agents = new Map(
+      [...this.history.agents.values()].flatMap(({ agentId }) => {
+        const file = this.file(agentId);
+        return file ? [[file, agentId] as const] : [];
+      }),
+    );
+    const changed = files.map((file) => agents.get(file));
+    const sources = this.reported.map((entry) => this.sources.get(entry));
+    if (
+      changed.some((agentId) => agentId === undefined || this.launchers.has(agentId)) ||
+      sources.some((source) => source === undefined)
+    )
+      return undefined;
+    const status = new SubagentStatus(this.history);
+    for (const [agentId, tail] of this.tails) status.tails.set(agentId, tail);
+    for (const [agentId, launches] of this.nested) status.nested.set(agentId, launches);
+    await Promise.all(
+      (changed as string[]).map(async (agentId) => {
+        const tail = await readTail(this.file(agentId)!);
+        if (tail) status.tails.set(agentId, tail);
+        else status.tails.delete(agentId);
+      }),
+    );
+    status.report(
+      (sources as EntrySource[]).map((source) =>
+        status.entry(source.sessionId, source.parentSessionId, source.record, source.state),
+      ),
+    );
+    return status;
   }
 
   /**
@@ -202,13 +266,13 @@ export class SubagentStatus {
     sessionId: string,
     parentSessionId: string | undefined,
     record: SubagentRecord | undefined,
-    state: SubagentStatusEntry["state"],
+    state: EntrySource["state"],
   ): SubagentStatusEntry {
     const tail = record && this.tails.get(record.agentId);
-    return {
+    const entry: SubagentStatusEntry = {
       sessionId,
       ...(parentSessionId ? { parentSessionId } : {}),
-      state,
+      state: state(this),
       ...(record?.background ? { background: true } : {}),
       ...(record?.agentType ? { agentType: record.agentType } : {}),
       ...(record?.cwd ? { cwd: record.cwd } : {}),
@@ -216,6 +280,8 @@ export class SubagentStatus {
       ...(tail?.updatedAt ? { updatedAt: tail.updatedAt } : {}),
       ...(tail ? { size: tail.size } : {}),
     };
+    this.sources.set(entry, { sessionId, parentSessionId, record, state });
+    return entry;
   }
 
   private file(agentId: string): string | undefined {
@@ -359,14 +425,17 @@ function handbackResults(content: { type?: unknown }[]): Set<string> | undefined
 }
 
 /**
- * The lines of one transcript that name launches, from earlier status reads.
- * Only their places are kept, so a later read scans only the appended bytes.
+ * The lines of one transcript that name Agent or Task launches, from earlier
+ * status reads. Only their places are kept, so a later read scans only the
+ * appended bytes, also when they hold a new launch.
  */
 type LaunchScan = {
   /** The device and inode of the file. */
   identity: string;
-  /** The launches that the scan looks for. */
-  launches: string;
+  /** The ids of the launch calls found. */
+  launchIds: Set<string>;
+  /** Launches named by metadata that a scan from the start of this file did not find. */
+  missing: Set<string>;
   /** The bytes scanned: up to the end of the last whole line. */
   scanned: number;
   /** The start and the end (the newline) of each line that names a launch, in file order. */
@@ -383,9 +452,13 @@ export const launchScanStats = { bytes: 0 };
 /**
  * The launch calls `launchIds`, their results and their task notifications
  * in the transcript `file` (see {@link NestedLaunches}). The file is searched
- * as bytes; only the lines that name a launch are parsed. A scan of an
- * earlier read is continued from where it ended, while the file has the same
- * identity and did not shrink.
+ * as bytes for the lines that name any Agent or Task launch (see
+ * `scanLaunches`); only those lines are parsed. A scan of an earlier read is
+ * continued from where it ended, also when the appended bytes hold a new
+ * launch, while the file has the same identity, did not shrink, and still has
+ * line ends where the scan found them. Otherwise it is scanned from the start.
+ * It is also scanned from the start, once, when the metadata names a launch
+ * that the scan did not find.
  */
 async function readLaunches(
   file: string,
@@ -451,19 +524,34 @@ async function readLaunches(
   };
 }
 
-/** The lines of the open transcript `file` that name the launches `launchIds`, in file order. */
+/**
+ * The lines of the open transcript `file` that name an Agent or Task launch,
+ * in file order: the launch calls, the results of those calls, and the task
+ * notifications. The search for results relies on each result coming after
+ * its call in the file, as Claude Code writes them.
+ */
 async function scanLaunches(
   handle: FileHandle,
   file: string,
-  launchIds: string[],
+  /** The launches that the metadata names. */
+  named: string[],
 ): Promise<string[]> {
   const stats = await handle.stat({ bigint: true });
   const identity = `${stats.dev}:${stats.ino}`;
   const size = Number(stats.size);
-  const launches = [...launchIds].sort().join(",");
   let scan = launchScans.get(file);
-  if (!scan || scan.identity !== identity || scan.launches !== launches || scan.scanned > size) {
-    scan = { identity, launches, scanned: 0, lines: [] };
+  if (!scan || scan.identity !== identity || scan.scanned > size) {
+    scan = { identity, launchIds: new Set(), missing: new Set(), scanned: 0, lines: [] };
+  }
+  const rescan = () => {
+    launchScans.delete(file);
+    return scanLaunches(handle, file, named);
+  };
+  // The scanned bytes still end a line, else the file was rewritten.
+  if (scan.scanned > 0) {
+    const last = Buffer.alloc(1);
+    const { bytesRead } = await handle.read(last, 0, 1, scan.scanned - 1);
+    if (bytesRead !== 1 || last[0] !== 10) return rescan();
   }
   // The lines found before, each still a whole line, else the file was rewritten.
   const known: string[] = [];
@@ -476,8 +564,7 @@ async function scanLaunches(
       buffer[bytesRead - 1] !== 10 ||
       (start > 0 && buffer[0] !== 10)
     ) {
-      launchScans.delete(file);
-      return scanLaunches(handle, file, launchIds);
+      return rescan();
     }
     known.push(buffer.toString("utf8", start - from, bytesRead - 1));
   }
@@ -496,15 +583,30 @@ async function scanLaunches(
       at = buffer.indexOf(needle, end);
     }
   };
-  for (const id of launchIds) {
-    collect(`"id":"${id}"`);
-    collect(`"tool_use_id":"${id}"`);
+  // The launch calls first, so that the results of the new launches are found too.
+  const launchIds = new Set(scan.launchIds);
+  for (const name of ["Agent", "Task"]) collect(`"name":"${name}"`);
+  for (const [start, end] of lines) {
+    const record = parse(buffer.toString("utf8", start, end)) as {
+      type?: unknown;
+      message?: { content?: unknown };
+    } | null;
+    if (record?.type !== "assistant") continue;
+    for (const id of subagentLaunchIds(record.message?.content)) launchIds.add(id);
   }
+  for (const id of launchIds) collect(`"tool_use_id":"${id}"`);
   collect(`<task-notification>`);
+  // A launch of the metadata that no scan found. Its call may not be written
+  // yet, or a rewrite in place that kept every line end may have added it:
+  // scan from the start, once for each such launch.
+  const missing = named.filter((id) => !launchIds.has(id) && !scan.missing.has(id));
+  if (missing.length > 0 && scan.scanned > 0) return rescan();
   const added = [...lines].sort(([a], [b]) => a - b);
   launchScans.delete(file);
   launchScans.set(file, {
-    ...scan,
+    identity,
+    launchIds,
+    missing: new Set([...scan.missing, ...missing]),
     scanned: scan.scanned + buffer.length,
     lines: [
       ...scan.lines,

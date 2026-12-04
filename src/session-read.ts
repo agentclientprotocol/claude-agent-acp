@@ -23,6 +23,7 @@ import { sanitizeTitle } from "./session-titles.js";
 import { activeSessionMessages, readRewindPoint } from "./session-rewind.js";
 import { withReplyBranches } from "./transcript-branches.js";
 import { isNativeSubagentControlTool } from "./native-subagents.js";
+import { resolveSkillPath } from "./tool-calls/reporters/interaction.js";
 import {
   isMissing,
   subagentHistory,
@@ -93,8 +94,8 @@ type ReadOptions = {
     historyEnd?: number;
     title?: string;
     storage?: SessionReadStorage;
-    /** For a status read: the status update, which goes out outside the cursor. */
-    status?: SessionReadFrame;
+    /** For a status read: the status, whose update goes out outside the cursor. */
+    status?: SubagentStatus;
     /** For a child read: the session id of the child's stream in `frames`. */
     stream?: string;
   }>;
@@ -111,6 +112,8 @@ export type SessionReadStorage = {
   subagents?: string;
   /** Undefined when replay skipped the sidecar, null when it had no title. */
   sidecarTitle?: string | null;
+  /** The SKILL.md of each skill of the root's Skill calls (see {@link skillPaths}). */
+  skills?: { cwd: string; paths: [name: string, path: string | null][] };
 };
 
 function fileVersion(stats: BigIntStats): string {
@@ -155,67 +158,129 @@ function subagentRecords(history: SubagentHistory): string {
   return json([...history.agents].sort(([a], [b]) => a.localeCompare(b)));
 }
 
-/** Checks the transcript's metadata and the sidecar inputs read by the replay. */
-async function storageUnchanged(sessionId: string, storage: SessionReadStorage): Promise<boolean> {
+/**
+ * Checks the transcript's metadata and the sidecar inputs read by the
+ * replay. Returns the subagent transcripts in `storage.files` that changed,
+ * with their current versions: empty when nothing changed, undefined when
+ * another input changed or a file is not a regular file.
+ */
+async function storageChanges(
+  sessionId: string,
+  storage: SessionReadStorage,
+): Promise<[path: string, version: string | null][] | undefined> {
   try {
     // A move or a different matching project must go through the ordinary lookup.
     const transcript = await findTranscript(sessionId, { strict: true });
-    if (transcript !== storage.transcript) return false;
-    const matchesTranscript = async () => {
+    if (transcript !== storage.transcript) return undefined;
+    const transcriptChanges = async () => {
       if (storage.version !== undefined) {
         const root = await lstat(transcript, { bigint: true });
-        if (!root.isFile() || fileVersion(root) !== storage.version) return false;
+        if (!root.isFile() || fileVersion(root) !== storage.version) return undefined;
       }
+      const changed: [string, string | null][] = [];
       for (const [file, version] of storage.files ?? []) {
         const current = await fileVersionAt(file);
-        if (current === undefined || current !== version) return false;
+        if (current === undefined) return undefined;
+        if (current !== version) changed.push([file, current]);
       }
-      return true;
+      return changed;
     };
-    if (!(await matchesTranscript())) return false;
+    if (!(await transcriptChanges())) return undefined;
     if (
       storage.subagents !== undefined &&
       subagentRecords(await subagentHistory(sessionId, { strict: true, transcript })) !==
         storage.subagents
     )
-      return false;
+      return undefined;
     if (storage.sidecarTitle !== undefined) {
       const title = await readSidecarTitle(transcript, { strict: true });
-      if ((title ?? null) !== storage.sidecarTitle) return false;
+      if ((title ?? null) !== storage.sidecarTitle) return undefined;
     }
-    if (await readRewindPoint(sessionId, undefined, { transcript })) return false;
-    return await matchesTranscript();
+    if (await readRewindPoint(sessionId, undefined, { transcript })) return undefined;
+    if (
+      storage.skills &&
+      json(
+        skillPaths(
+          storage.skills.paths.map(([name]) => name),
+          storage.skills.cwd,
+        ),
+      ) !== json(storage.skills.paths)
+    )
+      return undefined;
+    // The versions of this second check: the caller reads the changed files after them.
+    return await transcriptChanges();
   } catch {
     // An uncertain probe leaves validation and errors to the ordinary replay.
-    return false;
+    return undefined;
   }
 }
 
-/** These tools render their stored input and result, with no child or workspace reads. */
-const ROOT_ONLY_TOOLS = new Set(["Bash", "PowerShell", "Read", "Write", "Edit", "Glob", "Grep"]);
-
-/** A child's hand-back renders from its own input and result too. */
-const CHILD_ONLY_TOOLS = new Set([...ROOT_ONLY_TOOLS, "SubagentHandback"]);
+/**
+ * The tools whose render reads files besides the transcript and the inputs
+ * that a checkpoint compares. Every other tool, MCP and unknown tools
+ * included, renders from its stored input and result. A renderer that starts
+ * to read a file for a tool must add the tool here.
+ *
+ * - Agent and Task: the subagent metadata and transcripts. A status read
+ *   compares them, so there they are no such tools.
+ * - ExitPlanMode: whether the plan file exists, for AIR clients with `planFile`.
+ *
+ * Skill is not here: AIR's link to its SKILL.md depends on files in the
+ * working directory and the home folder, and a root checkpoint of an AIR
+ * client compares that link (see {@link skillPaths}). Other clients get no link.
+ */
+const ROOT_FILE_TOOLS = new Set(["Agent", "Task", "ExitPlanMode"]);
 
 /**
- * Whether `content` has a tool call that renders from files that a
- * checkpoint does not observe. A status read observes the subagent files, so
- * an Agent or Task call is no such call there.
+ * A child checkpoint compares only the child's own transcript. A SendMessage
+ * makes the read render every transcript (see {@link findChild}), and the
+ * child's SKILL.md links are not compared.
  */
-function hasIndependentHistory(
-  content: unknown,
-  tools = ROOT_ONLY_TOOLS,
-  launches = false,
-): boolean {
+const CHILD_FILE_TOOLS = new Set([...ROOT_FILE_TOOLS, "SendMessage", "Skill"]);
+
+const TOOL_USES = ["tool_use", "server_tool_use", "mcp_tool_use"];
+
+/**
+ * Whether `content` has a tool call of `tools`, which renders from files that
+ * a checkpoint does not compare. With `launches`, the subagent files are
+ * compared, so an Agent or Task call is no such call.
+ */
+function readsOtherFiles(content: unknown, tools: Set<string>, launches = false): boolean {
   return (
     Array.isArray(content) &&
     content.some(
       (block) =>
-        ["tool_use", "server_tool_use", "mcp_tool_use"].includes(block?.type) &&
-        !tools.has(block.name) &&
+        TOOL_USES.includes(block?.type) &&
+        tools.has(block.name) &&
         !(launches && isNativeSubagentControlTool(block.name)),
     )
   );
+}
+
+/** The skill names of the Skill calls in `messages`, sorted, each once. */
+function skillNames(messages: readonly { message?: unknown }[]): string[] {
+  const names = new Set<string>();
+  for (const message of messages) {
+    const content = contentOf(message);
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (TOOL_USES.includes(block?.type) && block.name === "Skill") {
+        const skill = (block.input as { skill?: unknown } | null)?.skill;
+        if (typeof skill === "string") names.add(skill);
+      }
+    }
+  }
+  return [...names].sort();
+}
+
+/**
+ * The SKILL.md that AIR's `_meta` of a Skill call links for each skill in
+ * `names`, null for none, as the renderer resolves it in `cwd`. It depends
+ * on the skill folders of `cwd` and of the home folder, so a checkpoint
+ * resolves it again.
+ */
+function skillPaths(names: string[], cwd: string): [string, string | null][] {
+  return names.map((name) => [name, resolveSkillPath(name, cwd) ?? null]);
 }
 
 function contentOf(message: { message?: unknown }): unknown {
@@ -268,9 +333,7 @@ export class SessionReadChild {
   /** The storage of a checkpoint, when the child's stream renders from its own files alone. */
   storage(transcript: string, rewound: boolean): SessionReadStorage | undefined {
     if (!this.files || rewound || !this.messages) return undefined;
-    if (
-      this.messages.some((message) => hasIndependentHistory(contentOf(message), CHILD_ONLY_TOOLS))
-    )
+    if (this.messages.some((message) => readsOtherFiles(contentOf(message), CHILD_FILE_TOOLS)))
       return undefined;
     return { transcript, files: this.files, subagents: subagentRecords(this.history) };
   }
@@ -351,6 +414,8 @@ export async function readSessionTranscript(
   cwd?: string,
   observeStorage = false,
   scope: SessionReadScope = {},
+  /** Whether the render links each Skill call to its SKILL.md, as for AIR clients (see `toolUseMeta`). */
+  skillLinks = false,
 ) {
   if (!isSessionId(sessionId)) {
     throw RequestError.invalidParams({ sessionId }, "Read the root Claude session by its UUID.");
@@ -421,11 +486,11 @@ export async function readSessionTranscript(
   const quiet =
     version &&
     !rewind &&
-    !messages.some((message) =>
-      hasIndependentHistory(contentOf(message), ROOT_ONLY_TOOLS, statusRead),
-    );
+    !messages.some((message) => readsOtherFiles(contentOf(message), ROOT_FILE_TOOLS, statusRead));
   // Before the transcript ends, so that a checkpoint never pairs them with a later append.
   const files = quiet && history ? await fileVersions(subagentFiles(history)) : undefined;
+  // Before the render, so that a checkpoint never pairs the links with a later change.
+  const skills = quiet && skillLinks ? skillNames(messages) : [];
   return {
     messages,
     cwd: effectiveCwd,
@@ -444,6 +509,9 @@ export async function readSessionTranscript(
             version,
             sidecarTitle,
             ...(files && history ? { files, subagents: subagentRecords(history) } : {}),
+            ...(skills.length > 0
+              ? { skills: { cwd: effectiveCwd, paths: skillPaths(skills, effectiveCwd) } }
+              : {}),
           }
         : undefined,
   };
@@ -507,14 +575,16 @@ function digest(value: string) {
 
 // A cursor carries the number of delivered updates per session. Its digest binds
 // those counts to the rendering options, exact history prefixes and post-replay metadata.
+// Its read tag names the read that returned it (see `readTag`).
 const lengths = z.record(z.string(), z.int().nonnegative());
+const CURSOR = /^read:v1:[\w-]{43}\.([\w-]{16})\.([\w-]+)$/;
 function decodeLengths(id: string): Map<string, number> {
-  const match = /^read:v1:[\w-]{43}\.([\w-]+)$/.exec(id);
+  const match = CURSOR.exec(id);
   if (match) {
     try {
       return new Map(
         Object.entries(
-          lengths.parse(JSON.parse(Buffer.from(match[1]!, "base64url").toString("utf8"))),
+          lengths.parse(JSON.parse(Buffer.from(match[2]!, "base64url").toString("utf8"))),
         ),
       );
     } catch {
@@ -524,11 +594,29 @@ function decodeLengths(id: string): Map<string, number> {
   throw invalidCursor();
 }
 
+/**
+ * The tag of the cursors of a read: the part of its scope that is known
+ * before the render. Its session, the config folder, the protocol, the
+ * client capabilities, the adapter version, its filters and whether it reads
+ * a child. A cursor with another tag cannot continue the read, so it is
+ * refused without a render. The rest of the scope (the working directory and
+ * a child's stream) is checked after the render.
+ */
+function readTag(scope: unknown[]): string {
+  return digest(json(scope)).slice(0, 16);
+}
+
+/** The read tag of `cursorId`, undefined when it is no cursor of this adapter. */
+function tagOf(cursorId: string): string | undefined {
+  return CURSOR.exec(cursorId)?.[1];
+}
+
 function snapshot(
   frames: SessionReadFrame[],
   root: string,
   protocol: 1 | 2,
   scope: string,
+  tag: string,
   previous?: string,
   historyEnd = frames.length,
   /** `root` is a child's stream, whose entities name their launch. */
@@ -586,7 +674,8 @@ function snapshot(
       hashes.set(id, prefix ? stream.prefix : stream.history.copy().digest("base64url"));
     }
     const encoded = Buffer.from(json(Object.fromEntries(counts))).toString("base64url");
-    return "read:v1:" + digest(json([scope, encoded, Object.fromEntries(hashes)])) + "." + encoded;
+    const hash = digest(json([scope, encoded, Object.fromEntries(hashes)]));
+    return `read:v1:${hash}.${tag}.${encoded}`;
   }
 
   if (previous && cursor(true) !== previous) throw invalidCursor();
@@ -604,7 +693,7 @@ type Checkpoint = {
   storage: SessionReadStorage;
   boundaries: SessionReadFrame[];
   title?: string;
-  status?: SessionReadFrame;
+  status?: SubagentStatus;
   /** The root session, for a child read too. */
   root: string;
   /** The child's stream, for a child read. */
@@ -722,6 +811,15 @@ export class SessionReads {
         ...(status ? [{ filters: { subagents: "status" } }] : []),
         ...(stream === undefined ? [] : [stream]),
       ]);
+    // Root, status and child reads, and reads with other filters, refuse each other's cursors.
+    const tag = readTag([
+      sessionId,
+      claudeConfigDir(),
+      options.protocol,
+      options.capabilities,
+      packageJson.version,
+      status ? "status" : subagent !== undefined ? "subagent" : "full",
+    ]);
     const replay = async () => {
       try {
         const view = await options.replay(sessionId, cwd, useCursor, readScope);
@@ -762,7 +860,7 @@ export class SessionReads {
       outgoing: SessionReadFrame[],
       cursorId: string | undefined,
       title: string | undefined,
-      current: SessionReadFrame | undefined,
+      current: SubagentStatus | undefined,
     ) => {
       for (const frame of outgoing) {
         check();
@@ -771,7 +869,7 @@ export class SessionReads {
       // The subagent status is current, outside the replay cursor.
       if (current) {
         check();
-        await options.send(current);
+        await options.send(current.frame(sessionId, options.protocol));
       }
       // On v2, and in a v1 status read, the title is current session info, outside the replay cursor.
       if (
@@ -789,17 +887,40 @@ export class SessionReads {
       return cursorId ? { cursorId } : {};
     };
     try {
+      // Before the render, which can take seconds on a large session.
+      if (cursor !== undefined && tagOf(cursor) !== tag) throw invalidCursor();
       const cached = cursor ? this.checkpoints.get(key) : undefined;
-      if (
+      const changes =
         cached &&
         cached.cursorId === cursor &&
         (cached.requestedCwd === cwd || cached.cwd === cwd) &&
         cached.processCwd === processCwd &&
-        cached.scope === scopeFor(cached.cwd, cached.stream) &&
-        (await storageUnchanged(sessionId, cached.storage)) &&
-        cached.processCwd === currentDirectory()
-      ) {
-        return await deliver(cached.boundaries, cached.cursorId, cached.title, cached.status);
+        cached.scope === scopeFor(cached.cwd, cached.stream)
+          ? await storageChanges(sessionId, cached.storage)
+          : undefined;
+      if (cached && changes && cached.processCwd === currentDirectory()) {
+        if (changes.length === 0) {
+          return await deliver(cached.boundaries, cached.cursorId, cached.title, cached.status);
+        }
+        // Only child transcripts changed. When the render does not depend on
+        // them, only the status changes, and it is outside the cursor.
+        const status = await cached.status?.afterAppend(changes.map(([file]) => file));
+        if (status) {
+          const result = await deliver(cached.boundaries, cached.cursorId, cached.title, status);
+          const versions = new Map(changes);
+          this.checkpoints.set(key, {
+            ...cached,
+            storage: {
+              ...cached.storage,
+              files: cached.storage.files!.map(([file, version]) => [
+                file,
+                versions.has(file) ? versions.get(file)! : version,
+              ]),
+            },
+            status,
+          });
+          return result;
+        }
       }
       check();
       if (useCursor) this.checkpoints.delete(key);
@@ -815,6 +936,7 @@ export class SessionReads {
         streamId,
         options.protocol,
         scope,
+        tag,
         cursor,
         historyEnd,
         stream !== undefined,
