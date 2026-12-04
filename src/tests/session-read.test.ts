@@ -65,6 +65,34 @@ describe("session read cursors", () => {
     expect(options.send).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a status read in a full read", { filters: { subagents: "status" } }, {}],
+    ["a full read in a status read", {}, { filters: { subagents: "status" } }],
+    ["a full read in a child read", {}, { subagentSessionId: "child" }],
+    ["a child read in a full read", { subagentSessionId: "child" }, {}],
+    ["another session", {}, { sessionId: "other" }],
+  ] as const)("refuses a cursor from %s before it renders", async (_name, first, other) => {
+    const options = {
+      ...reader([message("1")]),
+      subagents: true,
+      replay: vi.fn(async (_id: string, cwd = "/project", _observe: boolean, scope: object) => ({
+        frames: [message("1")],
+        cwd,
+        ...("subagentSessionId" in scope ? { stream: "root" } : {}),
+      })),
+    };
+    const reads = new SessionReads();
+    const { cursorId } = await reads.read({ ...start, ...first }, options);
+    expect(cursorId).toBeTruthy();
+    options.replay.mockClear();
+    options.send.mockClear();
+    await expect(reads.read({ ...poll(cursorId), ...other }, options)).rejects.toMatchObject(
+      invalid,
+    );
+    expect(options.replay).not.toHaveBeenCalled();
+    expect(options.send).not.toHaveBeenCalled();
+  });
+
   it("keeps the previous cursor usable when the confirmation replay changes or a file cannot be read", async () => {
     const options = reader([message("1")]);
     const reads = new SessionReads();
