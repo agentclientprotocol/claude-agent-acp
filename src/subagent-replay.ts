@@ -58,7 +58,12 @@ import {
   type WorkState,
 } from "./native-subagents.js";
 import { noticeUpdate } from "./session-notices.js";
-import type { SubagentHistory, SubagentRecord } from "./subagent-history.js";
+import {
+  subagentLaunchIds,
+  type SubagentHistory,
+  type SubagentRecord,
+} from "./subagent-history.js";
+import type { NestedLaunches, SubagentStatus, SubagentStatusEntry } from "./subagent-status.js";
 
 type Publish = (notification: AcpSessionNotification) => Promise<void>;
 
@@ -185,6 +190,24 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
         }
       }
     }
+  }
+
+  /**
+   * A status read: registers the launches that the child session `owner`
+   * made (see `SubagentStatus.launches`), with the states of their task
+   * notifications. Returns the children that they launched, in launch order.
+   */
+  scanLaunches(launches: NestedLaunches, owner: string): Child[] {
+    this.scan(launches.messages, owner);
+    for (const notification of launches.notifications) {
+      const child = this.byAgentId.get(notification.task_id);
+      if (child) child.notified = nativeSubagentState(notification.status) ?? child.notified;
+    }
+    return launches.messages
+      .flatMap((message) =>
+        subagentLaunchIds((message.message as { content?: unknown } | undefined)?.content),
+      )
+      .flatMap((launchId) => this.children.get(launchId) ?? []);
   }
 
   /**
@@ -317,6 +340,26 @@ export class RfdSubagentReplay {
     return this.rootCwd;
   }
 
+  /**
+   * A status read: announces `child` with the prompt of its launch, then the
+   * children that it launched, from `status` without its transcript.
+   */
+  async announceStatus(child: ReplayChild, status: SubagentStatus): Promise<void> {
+    await this.announce(child);
+    if (!child.promptSent && typeof child.input.prompt === "string") {
+      await this.sendPrompt(child, child.input.prompt);
+    }
+    const launches = status.launches(child.record.agentId, child.launchId);
+    for (const nested of this.transcript.scanLaunches(launches, child.sessionId)) {
+      if (!nested.announced) await this.announceStatus(nested, status);
+    }
+  }
+
+  /** The status of each announced child (see `SubagentStatus.transcriptEntries`). */
+  statusEntries(status: SubagentStatus, rootSessionId: string): SubagentStatusEntry[] {
+    return status.transcriptEntries(this.transcript.children.values(), rootSessionId);
+  }
+
   /** Takes the model of a replayed response of the child `owner` (see {@link trackResponseModel}). */
   responseModel(owner: ReplayChild, model: string | undefined): void {
     trackResponseModel(owner, model);
@@ -348,6 +391,22 @@ export class RfdSubagentReplay {
       (block) => !(typeof block === "object" && block !== null && block.type === "text"),
     );
     return rest.length > 0 ? rest : null;
+  }
+
+  /**
+   * Starts the replay of `child`'s history. When its transcript does not
+   * start with the prompt (see {@link startsWithPrompt}), the prompt of the
+   * launch goes first, so that new records come after it on the child's
+   * stream and a cursor of that stream can continue.
+   */
+  async childReplaying(child: ReplayChild, messages: readonly SessionMessage[]): Promise<void> {
+    if (
+      !child.promptSent &&
+      typeof child.input.prompt === "string" &&
+      !startsWithPrompt(messages)
+    ) {
+      await this.sendPrompt(child, child.input.prompt);
+    }
   }
 
   /**
@@ -439,11 +498,11 @@ export class RfdSubagentReplay {
   }
 
   /**
-   * Sends the end of every announced child (see `replayEndState`), and a notice when
-   * subagent history is missing.
+   * Sends the end of every announced child (see `replayEndState`) unless
+   * `endStates` is false, and a notice when subagent history is missing.
    */
-  async finish(supportsNotices: boolean, rootSessionId: string): Promise<void> {
-    for (const child of [...this.transcript.children.values()].reverse()) {
+  async finish(supportsNotices: boolean, rootSessionId: string, endStates = true): Promise<void> {
+    for (const child of endStates ? [...this.transcript.children.values()].reverse() : []) {
       if (!child.announced) continue;
       await this.publish({
         sessionId: child.parentSessionId,
@@ -705,6 +764,21 @@ export function isDirectory(dir: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a child's transcript `messages` starts with a user message with
+ * text, which the replay sends as the prompt. A transcript can start without
+ * it: the SDK can start a child's history after the prompt, such as after a
+ * `system` record that the next record names as its parent.
+ */
+export function startsWithPrompt(messages: readonly SessionMessage[]): boolean {
+  const [first] = messages;
+  return (
+    first?.type === "user" &&
+    !isDelivery(first) &&
+    textOf((first.message as { content?: unknown } | null)?.content).trim() !== ""
+  );
 }
 
 /** A message that a SendMessage call delivered to the child. */

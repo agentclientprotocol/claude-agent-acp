@@ -94,10 +94,12 @@ export class LastReportedEntity {
       update: { sessionUpdate: string; _meta?: unknown } & Record<string, unknown>;
     },
     protocol: 1 | 2 = 1,
+    /** The session is a child's own stream, whose entities name their launch. */
+    child = false,
   ): void {
     const { sessionId, update } = notification;
     const meta = update._meta as { claudeCode?: { parentToolUseId?: unknown } } | null | undefined;
-    if (meta?.claudeCode?.parentToolUseId) return;
+    if (!child && meta?.claudeCode?.parentToolUseId) return;
     const messageId = typeof update.messageId === "string" ? update.messageId : undefined;
     switch (update.sessionUpdate) {
       case "user_message":

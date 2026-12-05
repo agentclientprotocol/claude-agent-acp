@@ -3794,7 +3794,17 @@ describe("usage-limit failure replay", () => {
 });
 
 describe("compacted session replay", () => {
-  it("replays the messages before the compaction, then the compaction", async () => {
+  it.each([
+    ["", transcriptCompactBoundary("b1", "a1")],
+    [
+      " (a parent that is not in the transcript)",
+      // Claude Code lists "missing" in `allUuids`, but does not write it.
+      transcriptCompactBoundary("b1", "missing", {
+        preservedSegment: { headUuid: "a1", anchorUuid: "s1", tailUuid: "a1" },
+        preservedMessages: { anchorUuid: "s1", uuids: ["a1"], allUuids: ["a1", "missing"] },
+      }),
+    ],
+  ])("replays the messages before the compaction, then the compaction%s", async (_, boundary) => {
     const configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-compacted-replay-"));
     const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = configDir;
@@ -3805,7 +3815,7 @@ describe("compacted session replay", () => {
       await writeTranscript(path.join(configDir, "projects", "-tmp-proj"), sessionId, [
         transcriptUser("u1", "hi"),
         transcriptAssistant("a1", "Hello"),
-        transcriptCompactBoundary("b1", "a1"),
+        boundary,
         transcriptCompactSummary("s1"),
         transcriptUser("u2", "identify yourself"),
         transcriptAssistant("a2", "Claude"),

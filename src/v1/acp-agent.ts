@@ -254,7 +254,11 @@ import {
   promptGetsCursor,
   withRewindCapability,
 } from "../session-cursors.js";
-import { SESSION_READ_CAPABILITY, SESSION_READ_METHOD } from "../session-read.js";
+import {
+  SESSION_READ_CAPABILITY,
+  SESSION_READ_METHOD,
+  SESSION_READ_SUBAGENTS_CAPABILITY,
+} from "../session-read.js";
 import {
   cutAtRewindPoint,
   loadRewindableHistory,
@@ -2083,7 +2087,10 @@ export class ClaudeAcpAgent {
       // Only AIR gets the AIR capabilities and the goal capability, under
       // `jetbrains.air`.
       _meta: {
-        sessionRead: SESSION_READ_CAPABILITY,
+        // The status and child reads need native subagent sessions.
+        sessionRead: subagentForm(this.clientCapabilities)
+          ? SESSION_READ_SUBAGENTS_CAPABILITY
+          : SESSION_READ_CAPABILITY,
         ...(this.toolCallCapabilities.air.client
           ? withAirMeta(
               airSessionFailureCapabilityMeta(
@@ -2440,6 +2447,7 @@ export class ClaudeAcpAgent {
     return this.sessionReads.read(params, {
       capabilities: this.clientCapabilities,
       airClient: this.toolCallCapabilities.air.client,
+      subagentForm: subagentForm(this.clientCapabilities),
       signal,
       isOpen: (sessionId) => Object.hasOwn(this.sessions, sessionId),
       assertRoot: (sessionId) => this.assertNoChildSession(sessionId, "read"),
@@ -9074,9 +9082,11 @@ export class ClaudeAcpAgent {
     // the history that it cannot read, and its load replay end has no cursor.
     const failsOnRead = sink?.detached === true || detached !== undefined;
     // A load leaves out only the subagent whose metadata file it cannot read.
-    const readSubagentHistory = (): Promise<SubagentHistory> =>
+    const readSubagentHistory = async (): Promise<SubagentHistory> =>
       detached
-        ? subagentHistory(sessionId, { strict: true, transcript: detached.transcript })
+        ? (detached.child?.history ??
+          detached.subagentStatus?.history ??
+          subagentHistory(sessionId, { strict: true, transcript: detached.transcript }))
         : failsOnRead
           ? subagentHistory(sessionId, { strict: true })
           : subagentHistory(sessionId, {
@@ -9090,10 +9100,13 @@ export class ClaudeAcpAgent {
       history: SubagentHistory,
       launchId: string,
     ): Promise<SessionMessage[]> => {
+      if (detached?.child && !detached.child.expand(agentId)) return [];
       try {
-        return detached
+        const messages = detached
           ? await readSubagentMessagesOrFail(sessionId, agentId, history, launchId)
           : await readSubagentMessagesOrFail(sessionId, agentId, history);
+        detached?.child?.read(agentId, messages);
+        return messages;
       } catch (error) {
         this.logger.error(`Failed to read the history of subagent ${agentId}:`, error);
         if (failsOnRead) throw error;
@@ -9189,7 +9202,12 @@ export class ClaudeAcpAgent {
         // The end goes at the position of the notification, as the live frame
         // sends it. A follow of a big history then ends each child in order,
         // and a tail after the cursor gives the end of a background child.
-        if (child.announced && child.reconstructable && child.sentState !== state) {
+        if (
+          !detached?.subagentStatus &&
+          child.announced &&
+          child.reconstructable &&
+          child.sentState !== state
+        ) {
           child.sentState = state;
           await emit(
             asSdkSessionNotification({
@@ -9446,6 +9464,19 @@ export class ClaudeAcpAgent {
           if (splice?.reuse(toolUseId, agentId)) continue;
           replayedSubagents.add(agentId);
           const frame = splice?.open(toolUseId, agentId);
+          if (detached?.subagentStatus) {
+            // A status read: the child's launches only (see `SubagentStatus.launches`).
+            const launches = detached.subagentStatus.launches(agentId, toolUseId);
+            registerLaunches(launches.messages);
+            for (const notification of launches.notifications) {
+              await restoreTaskNotification(notification);
+            }
+            // The launch calls announce the nested children, as in a child's history.
+            for (const launch of launches.messages) {
+              if (launch.type === "assistant") await replayMessage(launch);
+            }
+            continue;
+          }
           const childMessages = storedSubagents
             ? await storedSubagents.messages(agentId)
             : await readChildMessages(agentId, subagents, toolUseId);
@@ -9461,9 +9492,14 @@ export class ClaudeAcpAgent {
         for (const toolUseId of subagentLaunchIds(content)) {
           const launched = rfdReplay.childOfLaunch(toolUseId);
           if (!launched || launched.announced) continue;
+          if (detached?.subagentStatus) {
+            await rfdReplay.announceStatus(launched, detached.subagentStatus);
+            continue;
+          }
           const childMessages = await readChildMessages(launched.sessionId, rfdHistory, toolUseId);
           await rfdReplay.announce(launched);
           rfdReplay.scan(childMessages, launched.sessionId);
+          await rfdReplay.childReplaying(launched, childMessages);
           for (const childMessage of childMessages) await replayMessage(childMessage, launched);
           await rfdReplay.childReplayed(launched, childMessages);
         }
@@ -9496,7 +9532,13 @@ export class ClaudeAcpAgent {
     sink?.bodyEnded();
     detached?.endHistory();
     if (rfdReplay && !pending?.stopped) {
-      await rfdReplay.finish(clientSupportsNotices(this.clientCapabilities), sessionId);
+      detached?.subagentStatus?.report(rfdReplay.statusEntries(detached.subagentStatus, sessionId));
+      // A status read reports the ends in its status update, outside the cursor.
+      await rfdReplay.finish(
+        clientSupportsNotices(this.clientCapabilities),
+        sessionId,
+        !detached?.subagentStatus,
+      );
       // A detached replay leaves the state of the last load as it is.
       if (!sink?.detached && !detached) this.replayedSubagents.set(sessionId, rfdReplay);
     }
@@ -9508,9 +9550,19 @@ export class ClaudeAcpAgent {
           childModels.set(child.sessionId, { model: child.responseModel, sent: child.model });
         }
       }
-      if (childModels.size > 0 && !sink?.detached && !detached) {
-        this.replayedChildModels.set(sessionId, childModels);
-      }
+      if (!detached && childModels.size > 0) this.replayedChildModels.set(sessionId, childModels);
+      const status = detached?.subagentStatus;
+      status?.report(
+        [...replayChildren]
+          .filter(([, child]) => child.announced)
+          .map(([launchId, child]) =>
+            status.airEntry(
+              launchId,
+              child,
+              child.parentToolUseId && replayChildren.get(child.parentToolUseId)?.sessionId,
+            ),
+          ),
+      );
       // Claude history persists sidechain messages and Agent/Task tool uses,
       // but not task_started/task_updated lifecycle frames. Recover terminal
       // state from the launch tool_result. Missing results and malformed or
@@ -9518,7 +9570,8 @@ export class ClaudeAcpAgent {
       // A background child ends only on its task notification. A detached
       // replay (a history tail) reads a session that another process can
       // still run, so such a child without a notification gets no state.
-      for (const child of [...replayChildren.values()].reverse()) {
+      // A status read reports the states in its status update, outside the cursor.
+      for (const child of status ? [] : [...replayChildren.values()].reverse()) {
         if (!child.announced || child.sessionId === shownChildSessionId) continue;
         const state = child.reconstructable
           ? (child.notifiedState ??

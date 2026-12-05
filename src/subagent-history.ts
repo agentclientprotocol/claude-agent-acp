@@ -138,8 +138,7 @@ export async function subagentHistory(
       try {
         const cwd =
           placement && (cwdOf === undefined || cwdOf === meta.toolUseId)
-            ? ((await recordedCwd(path.join(directory, `agent-${match[1]!}.jsonl`), strict)) ??
-              placement)
+            ? ((await recordedCwd(subagentTranscript(directory, match[1]!), strict)) ?? placement)
             : placement;
         agents.set(meta.toolUseId, {
           agentId: match[1]!,
@@ -195,7 +194,7 @@ export async function findTranscriptOrFail(sessionId: string): Promise<string | 
 }
 
 /** Whether `error` tells that the file does not exist. */
-function isMissing(error: unknown): boolean {
+export function isMissing(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "ENOENT";
 }
 
@@ -248,6 +247,11 @@ function subagentsDirectory(transcript: string, sessionId: string): string {
   return path.join(path.dirname(transcript), sessionId, "subagents");
 }
 
+/** The transcript of the child `agentId` in the subagent folder `directory`. */
+export function subagentTranscript(directory: string, agentId: string): string {
+  return path.join(directory, `agent-${agentId}.jsonl`);
+}
+
 /**
  * The agent that the Agent or Task call `launchId` launched, from the subagent
  * history of the session `sessionId`.
@@ -295,7 +299,7 @@ export async function subagentLineage(
       let launches = agentLaunches.get(candidate);
       if (!launches) {
         launches = await readLaunchIdsFromTranscript(
-          path.join(subagentsDirectory(transcript, sessionId), `agent-${candidate}.jsonl`),
+          subagentTranscript(subagentsDirectory(transcript, sessionId), candidate),
           candidate,
           logger,
         );
@@ -455,7 +459,7 @@ async function withSubagentBranches(
   if (messages.length === 0 || !history.directory) return messages;
   let entries: SessionStoreEntry[];
   try {
-    entries = await readTranscriptEntries(path.join(history.directory, `agent-${agentId}.jsonl`));
+    entries = await readTranscriptEntries(subagentTranscript(history.directory, agentId));
   } catch {
     return messages;
   }
@@ -474,7 +478,7 @@ async function withSubagentBranches(
 }
 
 /** Retain the failed file for the caller's retryable error. */
-function withPath(error: unknown, file: string): Error & { path: string } {
+export function withPath(error: unknown, file: string): Error & { path: string } {
   if (error instanceof Error && typeof (error as { path?: unknown }).path === "string") {
     return error as Error & { path: string };
   }
@@ -487,9 +491,9 @@ export async function readSubagentMessagesOrFail(
   history: SubagentHistory,
   launchId?: string,
 ): Promise<SessionMessage[]> {
+  if (!history.directory) throw new Error("Subagent directory was not resolved");
+  const file = subagentTranscript(history.directory, agentId);
   if (launchId !== undefined) {
-    if (!history.directory) throw new Error("Subagent directory was not resolved");
-    const file = path.join(history.directory, `agent-${agentId}.jsonl`);
     try {
       const entries = await readTranscriptEntries(file);
       const messages = await readSubagentChainEntries(sessionId, agentId, entries);
@@ -506,9 +510,6 @@ export async function readSubagentMessagesOrFail(
       throw withPath(error, file);
     }
   }
-  const file = history.directory
-    ? path.join(history.directory, `agent-${agentId}.jsonl`)
-    : `agent-${agentId}.jsonl`;
   try {
     const chain = await withSubagentBranches(
       sessionId,
