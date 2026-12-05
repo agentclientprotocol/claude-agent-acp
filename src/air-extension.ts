@@ -63,6 +63,28 @@ export const AIR_SESSION_REWIND_CAPABILITY = "sessionRewind";
  * advertise it.
  */
 export const AIR_LOAD_REPLAY_END_CAPABILITY = "loadReplayEnd";
+/**
+ * The agent answers `_session/history_tail`: the history of a stored session
+ * after a record cursor, read from the transcript files with no Claude Code
+ * process. The agent advertises it. A client that declares it gets the
+ * cursor of a load in the load replay end (see {@link AIR_HISTORY_CURSOR_KEY}).
+ */
+export const AIR_HISTORY_TAIL_CAPABILITY = "historyTail";
+/**
+ * `_session/history_tail` with no `child` reads no subagent transcript: the
+ * client asks for the history of one subagent with `child`. The agent
+ * advertises it and answers `child` for every AIR client. A client that does
+ * not declare it gets the history of each subagent in the root answer.
+ */
+export const AIR_LAZY_SUBAGENT_HISTORY_CAPABILITY = "lazySubagentHistory";
+/**
+ * The agent refuses a second writer of a session: `session/load`,
+ * `session/resume` and `session/prompt` fail with `data.reason`
+ * `thread_active_writer` when another live Claude Code process holds the
+ * session. The agent advertises it; only a client that declares it gets the
+ * refusals.
+ */
+export const AIR_SESSION_WRITER_GUARD_CAPABILITY = "sessionWriterGuard";
 
 /** The `_meta.jetbrains.air` keys that the ACP tool call contract defines. */
 export const AIR_COMMAND_TITLE_KEY = "commandTitle";
@@ -86,6 +108,8 @@ export const AIR_REASONING_EFFORTS_KEY = "reasoningEfforts";
 export const AIR_CUSTOM_ANSWER_FIELDS_KEY = "customAnswerFields";
 /** The `_meta.jetbrains.air` key of the update that ends a whole history replay. */
 export const AIR_LOAD_REPLAY_END_KEY = "loadReplayEnd";
+/** The `_meta.jetbrains.air` key of the load replay end that holds the cursor of the replayed history. */
+export const AIR_HISTORY_CURSOR_KEY = "historyCursor";
 /**
  * The root `_meta` spelling of {@link AIR_CUSTOM_ANSWER_KEY} that released
  * AIR versions read. Remove it when the ACP registry no longer serves AIR

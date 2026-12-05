@@ -94,27 +94,32 @@ export async function readResumedSession(
  *
  * `dir` is the project directory of the first read: both reads then resolve
  * the same transcript file. Without it, all project directories are searched.
+ * With `entries`, the second read uses these records of the transcript (see
+ * {@link loadFullSessionHistory}) and reads no file.
  *
  * The preserved-message metadata of each boundary is dropped. With it,
  * `getSessionMessages` moves the messages that a compaction kept to after the
  * summary, and the relinked boundary then leads from them back to the summary:
  * the chain loops and ends there. Without it, the kept messages stay where
  * they were said, before the boundary.
+ *
+ * With `strict`, a failed read throws instead. `incomplete` runs when the
+ * result leaves out the history before the last compaction: a failed read,
+ * or a result that does not reach the last message.
  */
 export async function readHistoryAcrossCompactions(
   sessionId: string,
   messages: SessionMessage[],
   logger?: ResumeLogger,
   dir?: string,
-  snapshot?: SessionStoreEntry[],
+  entries?: SessionStoreEntry[],
+  { strict = false, incomplete }: { strict?: boolean; incomplete?: () => void } = {},
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
-    const records = snapshot ?? (await loadFullSessionHistory(sessionId, dir));
+    const records = entries ?? (await loadFullSessionHistory(sessionId, dir));
     const positions = recordPositions(records);
-    const entries = records.map((entry) =>
-      linkCompactBoundary(entry, positions, sessionId, logger),
-    );
+    const linked = records.map((entry) => linkCompactBoundary(entry, positions, sessionId, logger));
     const read = (records: SessionStoreEntry[]) =>
       getSessionMessages(sessionId, {
         dir,
@@ -122,25 +127,28 @@ export async function readHistoryAcrossCompactions(
       });
     // `_session/read` gives `messages` with the branches of each model reply,
     // and passes its records: the history before it gets them too.
-    const history = snapshot
-      ? await withReplyBranches(entries, await read(entries), read)
-      : await read(entries);
+    const history = entries
+      ? await withReplyBranches(linked, await read(linked), read)
+      : await read(linked);
     const leaf = messages.at(-1)?.uuid;
     const end = history.findIndex((message) => message.uuid === leaf);
     if (end < 0) {
-      if (snapshot) throw new Error("Compacted history does not reach the active branch");
+      if (entries) throw new Error("Compacted history does not reach the active branch");
       logger?.error(
         `The history before the last compaction of session ${sessionId} does not reach message ${leaf}: replaying the messages after it`,
       );
+      incomplete?.();
       return messages;
     }
     return history.slice(0, end + 1);
   } catch (error) {
-    if (snapshot) throw error;
+    if (entries) throw error;
     logger?.error(
       `Failed to read the history before the last compaction of session ${sessionId}:`,
       error,
     );
+    if (strict) throw error;
+    incomplete?.();
     return messages;
   }
 }
@@ -285,17 +293,22 @@ export async function readResumedTail(
   return withModel ? { model: (await readResumedSession(sessionId, logger)).model } : {};
 }
 
-/** The local transcript of a session in any project directory, as the SDK looks it up. */
+/**
+ * The local transcript of a session in any project directory, as the SDK
+ * looks it up. With `strict`, a lookup that finds no transcript throws the
+ * first I/O error other than a missing file or folder, so a failed lookup
+ * does not look like a missing transcript.
+ */
 export async function findTranscript(
   sessionId: string,
-  options?: { strict: boolean },
+  { strict = false }: { strict?: boolean } = {},
 ): Promise<string | undefined> {
   const projects = projectsRoot();
   let directories: string[];
   try {
     directories = await readdir(projects);
   } catch (error) {
-    if (options?.strict && errorCode(error) !== "ENOENT") throw error;
+    if (strict && errorCode(error) !== "ENOENT") throw error;
     return undefined;
   }
   let lookupError: unknown;
@@ -305,7 +318,7 @@ export async function findTranscript(
       await access(candidate);
       return candidate;
     } catch (error) {
-      if (options?.strict && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR")
+      if (strict && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR")
         lookupError ??= error;
       // Not in this project directory.
     }

@@ -33,6 +33,8 @@ It describes only this adapter.
 - [Context compaction](#context-compaction)
 - [Question custom answers](#question-custom-answers)
 - [Load replay end](#load-replay-end)
+- [History tail](#history-tail)
+- [Session writers](#session-writers)
 - [Session fork point](#session-fork-point)
 - [Session rewind](#session-rewind)
 - [Presentation hints](#presentation-hints)
@@ -131,6 +133,9 @@ The `initialize` response of an AIR client carries the agent side of the extensi
           "diffPatch",
           "planFile",
           "backgroundSubagents",
+          "historyTail",
+          "lazySubagentHistory",
+          "sessionWriterGuard",
           "knownModels"
         ],
         "goal": {
@@ -166,26 +171,29 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 
 ### Capabilities
 
-| Capability               | Advertised          | What the adapter does when the client declares it                                                               | Section                                                 |
-| ------------------------ | ------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| `diffPatch`              | yes                 | Sends an exact Git patch in the diff block of an Edit or a Write.                                               | [Diff patch](#diff-patch)                               |
-| `sessionFailure`         | yes                 | Sends warnings and errors as typed transcript records.                                                          | [Session failure](#session-failure)                     |
-| `recommendedValue`       | yes                 | Replaces the `default` model and effort rows with concrete values and a recommendation.                         | [Recommended config values](#recommended-config-values) |
-| `asyncTasks`             | yes                 | Publishes background work that is not a subagent as async tasks.                                                | [Async tasks](#async-tasks)                             |
-| `agentFileChangeReport`  | yes                 | Accepts a report request on `session/prompt` and sends the changed file list.                                   | [Agent file-change report](#agent-file-change-report)   |
-| `nativeSubagentSessions` | yes                 | Reports an Agent or Task subagent as a native ACP child session.                                                | [Native subagent sessions](#native-subagent-sessions)   |
-| `planFile`               | yes                 | Sends the path of the plan file in place of the plan text of an ExitPlanMode.                                   | [Plan file](#plan-file)                                 |
-| `backgroundSubagents`    | yes                 | Ends a prompt turn at its result while background subagents still run.                                          | [Background subagents](#background-subagents)           |
-| `knownModels`            | yes                 | Nothing on its own: the agent lists it to tell that it serves `_providers/models` without a session.            | [Known models](#known-models)                           |
-| `sessionIndex`           | on request          | Pages, orders and annotates `session/list`; adds rename, archive and a list subscription.                       | [Session index](#session-index)                         |
-| `sessionBatchGet`        | with `sessionIndex` | Supports `_session/batch_get` for metadata of known session IDs.                                                | [Batch get](#batch-get)                                 |
-| `sessionArchive`         | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/archive` and `_session/unarchive`.    | [Archive](#archive)                                     |
-| `sessionRename`          | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/rename`.                              | [Rename](#rename)                                       |
-| `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                      | [List subscription](#list-subscription)                 |
-| `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made. | [List response](#list-response)                         |
-| `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                      | [Session rewind](#session-rewind)                       |
-| `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                             | [Load replay end](#load-replay-end)                     |
-| `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                            | [Tool call contract](#tool-call-contract)               |
+| Capability               | Advertised          | What the adapter does when the client declares it                                                                             | Section                                                     |
+| ------------------------ | ------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `diffPatch`              | yes                 | Sends an exact Git patch in the diff block of an Edit or a Write.                                                             | [Diff patch](#diff-patch)                                   |
+| `sessionFailure`         | yes                 | Sends warnings and errors as typed transcript records.                                                                        | [Session failure](#session-failure)                         |
+| `recommendedValue`       | yes                 | Replaces the `default` model and effort rows with concrete values and a recommendation.                                       | [Recommended config values](#recommended-config-values)     |
+| `asyncTasks`             | yes                 | Publishes background work that is not a subagent as async tasks.                                                              | [Async tasks](#async-tasks)                                 |
+| `agentFileChangeReport`  | yes                 | Accepts a report request on `session/prompt` and sends the changed file list.                                                 | [Agent file-change report](#agent-file-change-report)       |
+| `nativeSubagentSessions` | yes                 | Reports an Agent or Task subagent as a native ACP child session.                                                              | [Native subagent sessions](#native-subagent-sessions)       |
+| `planFile`               | yes                 | Sends the path of the plan file in place of the plan text of an ExitPlanMode.                                                 | [Plan file](#plan-file)                                     |
+| `backgroundSubagents`    | yes                 | Ends a prompt turn at its result while background subagents still run.                                                        | [Background subagents](#background-subagents)               |
+| `knownModels`            | yes                 | Nothing on its own: the agent lists it to tell that it serves `_providers/models` without a session.                          | [Known models](#known-models)                               |
+| `sessionIndex`           | on request          | Pages, orders and annotates `session/list`; adds rename, archive and a list subscription.                                     | [Session index](#session-index)                             |
+| `sessionBatchGet`        | with `sessionIndex` | Supports `_session/batch_get` for metadata of known session IDs.                                                              | [Batch get](#batch-get)                                     |
+| `sessionArchive`         | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/archive` and `_session/unarchive`.                  | [Archive](#archive)                                         |
+| `sessionRename`          | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/rename`.                                            | [Rename](#rename)                                           |
+| `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                                    | [List subscription](#list-subscription)                     |
+| `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made.               | [List response](#list-response)                             |
+| `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                                    | [Session rewind](#session-rewind)                           |
+| `historyTail`            | yes                 | Adds the cursor of the replayed history to the load replay end. The agent serves `_session/history_tail` to every AIR client. | [History tail](#history-tail)                               |
+| `lazySubagentHistory`    | yes                 | A `_session/history_tail` read reads no subagent transcript. The client asks for each subagent with `child`.                  | [Subagent history on request](#subagent-history-on-request) |
+| `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.                   | [Session writers](#session-writers)                         |
+| `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                                           | [Load replay end](#load-replay-end)                         |
+| `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                                          | [Tool call contract](#tool-call-contract)                   |
 
 The adapter ignores `planContentDelta`.
 Claude does not stream a plan, so the adapter never sends `contentDelta` (see [Plan file](#plan-file)).
@@ -223,6 +231,7 @@ The adapter sends these keys only to an AIR client. "AIR" in the Gate column mea
 | `kind`                         | available command `_meta.jetbrains.air` of a skill                                    | `skill`                                                                | AIR, when the skill's `SKILL.md` is found; not for a built-in command or an MCP prompt |
 | `skillPath`                    | available command `_meta.jetbrains.air` of a skill                                    | absolute path of the skill's `SKILL.md`                                | AIR, together with `kind: "skill"`                                                     |
 | `loadReplayEnd`                | `session_info_update._meta.jetbrains.air`                                             | `true`                                                                 | `loadReplayEnd`                                                                        |
+| `historyCursor`                | `session_info_update._meta.jetbrains.air` of the load replay end                      | history cursor                                                         | `historyTail` and `loadReplayEnd`                                                      |
 | `fork`                         | `session/fork` request `_meta.jetbrains.air` (client to agent)                        | `{version: 1, messageId, messageFingerprint?, messageOccurrence?}`     | none                                                                                   |
 
 ## JetBrains shared keys
@@ -1921,6 +1930,147 @@ After the history replay of the loaded session, the agent then sends one more up
 - It does not come when the replay stops or fails. The replay stops when the CLI start fails during the replay.
 - It does not come for a live update, and it does not come to a client without the capability.
 - The `session/load` can still fail after it, for example when the CLI start fails after the replay. The event means that the recorded history arrived whole. The client decides what to do with the failed load.
+- For a client that also declares `historyTail`, it carries `historyCursor`, the cursor of the replayed history (see [History tail](#history-tail)). A load that left out a history that it could not read sends the event without `historyCursor`. Such a history is that of a subagent, or the history before the last compaction.
+
+## History tail
+
+AIR shows sessions that another client writes, such as Claude Code in a terminal.
+A `session/load` of such a session starts a second Claude Code process and replays the whole history again.
+`_session/history_tail` gives the history of a stored session from its transcript files, after a cursor. It starts no Claude Code process and no session.
+
+The agent advertises `historyTail` to every AIR client and serves the method on ACP v1.
+
+Request:
+
+```json
+{ "sessionId": "…", "cwd": "/Users/me/repo", "cursor": { "v": 2, "…": "…" }, "limit": 2000 }
+```
+
+- `sessionId` is required. A session with no transcript in any project is `-32002`. A lookup that finds no transcript after an I/O error, such as a project folder that cannot be read, fails with the read error below.
+- `cwd` is required and must be an absolute path. The tool calls of the history render against it, as in a load.
+- `cursor` is optional. No cursor reads the whole history. The client sends back a cursor of an earlier answer or of a load replay end as it is.
+- `limit` is optional and must be a positive integer. An answer holds about `limit` updates: it ends at the end of a transcript record. Without `limit`, the agent uses 2000.
+- `child` is optional: a child session of a subagent, as `subagent_spawned` names it (`<sessionId>:replay-subagent:<launch tool use id>`). The answer then holds the history of that subagent only (see [Subagent history on request](#subagent-history-on-request)). Another value is `-32602`. A client without native subagent sessions gets `-32602` too.
+- `_meta` is read as in `session/load`, for `claudeCode.options.forwardSubagentText`.
+
+Answer:
+
+```json
+{
+  "status": "ok",
+  "updates": [{ "sessionId": "…", "update": { "…": "…" } }],
+  "cursor": { "…": "…" },
+  "turnOpen": false
+}
+```
+
+- `ok`: `updates` holds the `session/update` notifications that the replay of a `session/load` sends after the cursor, with the same converter and the same `_meta` filter, in the order of the load. So the history of a child session comes at its launch, the last frames of a child come before the state that ends it, and the spawn of a child comes before its frames. The subagent states of the end of the replay come last.
+- The last answer sends a subagent state only when it changed since the cursor. The cursor holds a hash of 8 characters for each state in `t`. A cursor without `t` gets each state. An answer that gives a new update of a child sends the state of that child again, and the state of each child above it, each in the session of its parent: the client opens a child again at a new frame.
+- With `more: true`, more updates follow: the client asks again with the new `cursor`. Only the last answer has the subagent states, `turnOpen` and `held`.
+- `held` tells that another live process holds the session (see [Session writers](#session-writers)): `{ "entrypoint": "cli", "status": "busy" }`. Both fields come from the live registry of Claude Code and can be absent. No `held` field means that no other process holds the session. A session that this agent process runs is never `held`.
+- `turnOpen` tells whether the last turn of the root session is still open. The rules are those of the session index: an assistant record with `end_turn`, an API error, a user interrupt, and a `turn_duration` or `stop_hook_summary` record end a turn. Another user or assistant record of the main thread opens it. A Stop hook can continue a turn. A blocking hook, such as a goal check that is not met, writes a meta user record that starts with `Stop hook feedback:`. A hook with additional context writes a `hook_additional_context` attachment with `hookEvent` `Stop`. When such a record comes between the last assistant record and the `stop_hook_summary`, the turn stays open. Otherwise the summary ends the turn. The agent reads the transcript back from its end until such a record, so a big tool result or many progress records after it do not hide it.
+- `unchanged`: no transcript file of the session changed since the read of the whole history that gave the cursor, or the files changed but the answer has no update and leaves each position, the turn state and the sent states as they were. The answer has a `cursor`, no updates, and `held` as in `ok`. The agent reads the live registry for each `unchanged` answer, because the cursor does not cover the registry.
+- `rewritten`: the cursor names a record that the history no longer holds in its session, or it is not a cursor of this version. This happens after a rewind or an edit of a record. It also happens after a compaction of a subagent, because the SDK gives the history of a subagent after its last compaction only. A child whose transcript went away gives it too. The answer has no updates and no cursor. The client reads again with no cursor and replaces the transcript.
+- A failed read of a file that the replay needs fails the whole tail with `-32603` and `data` `{"reason": "history_read_failed", "retryable": true, "sessionId": "…", "paths": ["…"]}`.
+  Such a file is the root transcript, a subagent transcript, a subagent metadata file or the `subagents` folder. The history before the last compaction of the root transcript counts too, also when it does not reach the last message.
+  The SDK gives an empty history for a transcript that it cannot read, so the agent also counts as failed an empty history of a transcript that has a user or assistant record with a `uuid`.
+  A file that does not exist, such as the transcript of a subagent that wrote nothing yet, is no failure. A symbolic link is no failure either: the SDK reads none, also in a load.
+  The root transcript is different. A session with no root transcript is `-32002`, and a root transcript that goes away during the read is a failure.
+  The agent checks that it can read each changed subagent transcript before the replay. So an unreadable transcript fails the tail without a replay.
+  The error has no updates and no cursor. The client keeps its cursor and asks again later. The agent keeps no replay of a failed read, and drops the replay that it kept from an earlier read of the session.
+  A load does not fail: it leaves out the history of such a subagent and logs the failure. A metadata file that it cannot read leaves out only its subagent.
+- The tail sends no `session/update` and no load replay end.
+
+The cursor names, for each session of the replay, the transcript record of the last update that the client has.
+A record keeps its place when the transcript grows, so the cursor of a load that read a growing transcript stays valid.
+The results of parallel tool calls are kept: the transcript reader of the Claude Agent SDK chooses the records, not a walk of `parentUuid` links.
+
+The agent keeps the replay of each read, so a page does not replay the whole history again.
+The pages of one read come from the same replay, also when the transcript changes between two pages.
+The last page then has the signature of the old files, so the next tail with its cursor reads the change.
+A read whose files have the signature of the kept replay uses that replay too, such as a second read with no cursor.
+A read whose files changed but whose records did not uses that replay too: the key of a replay holds the `uuid` of each root record, the parse generation of the root transcript (a transcript that is written again whole gets a new one), the size, the time and the identity of each subagent transcript, and the subagent metadata.
+A busy session changes the time of its files on each tail, for example with the progress records of a running subagent, and then needs no new replay.
+The agent keeps one replay for each session, four at most, and drops a replay that no read uses for 5 minutes.
+A page cursor of a dropped read still works: the agent replays the history again and continues at the records of the cursor.
+Without `lazySubagentHistory`, the first page waits for the replay of the whole history, the subagents included.
+
+The agent keeps the parsed records of the root transcript, so the replay of a grown transcript parses only the lines after the last full line that it read.
+A last line with no line feed is in the replay only when it parses. The next read reads it again.
+The agent parses the whole file again when the file is another file (another inode), is shorter, or has other bytes in the first or the last 4 KB of the part that it read.
+It keeps four transcripts and 128 MB of transcript lines at most.
+The agent keeps the parsed records of each subagent transcript too, and parses one again only when its size, time or identity changed. It keeps 128 MB of these records at most, all sessions together, measured as their JSON length, and drops those of a session that no read uses for 5 minutes. A parse that does not fit drops the records of the sessions that no read used for 1 minute, never those of a session that a client follows. When it still does not fit, its records stay unkept. Two reads at one time share each parse.
+The agent drops the kept replays and the kept transcript of a session at `session/close` of that session, and all of them when the connection closes.
+Each replay still converts the whole history again: the converter of a load has state across the records, such as the open tool calls.
+An `unchanged` answer reads the size and the time of the files only.
+
+### Subagent history on request
+
+The agent advertises `lazySubagentHistory` to every AIR client.
+For a client that declares it and has native subagent sessions, a read with no `child` reads no subagent transcript:
+
+- The answer holds the root updates. Each subagent still has its `subagent_spawned` row, in the session that launched it, and its `subagent_state_update` at the end. Both equal those of a read with the history of each subagent.
+- The updates of a child session come from a `child` read. The `config_option_update` with the model of a subagent is one of them.
+- The cursor names the root session only. A session of the cursor that the read does not have, such as a subagent of the cursor of a load replay end, is left out of the next cursor.
+- The signature of the cursor covers the root transcript and its `rewind.json` only. A growth of a subagent transcript leaves the root `unchanged`.
+
+A read with `child` replays the transcript of that one subagent, with the converter and the `_meta` filter of a load:
+
+- The updates of the child session equal those that a read with the history of each subagent gives it.
+- A subagent that the child launched gets its `subagent_spawned` row and its state in the child session. Its own history comes from its own `child` read.
+- The cursor, `unchanged`, `rewritten`, `more` and `held` work as for the root. The signature covers the transcript of that subagent only, so the client can follow a running subagent with its own cursor.
+- `turnOpen` is always `false`. The state of the subagent in the root answer tells whether it runs.
+- A subagent that has no metadata or no transcript yet answers `ok` with no updates.
+
+A client that does not declare `lazySubagentHistory` gets the history of each subagent in the root answer, as before.
+A `session/load` replays the history of each subagent for every client.
+
+The agent reads a subagent transcript in the folder of the session transcript.
+When the name of that folder is not the folder name of the recorded `cwd` (a moved or linked project), the SDK would search every project and run `git worktree list` for each subagent.
+The agent then gives the SDK a directory with the folder name, and the SDK reads the file there.
+
+## Session writers
+
+Each Claude Code process writes a record in its live registry, `<config>/sessions/<pid>.json`, with the id of its session.
+Two processes that write one transcript damage it. So the agent tells and guards the writers of a session by this registry.
+
+A record is live when all of these are true:
+
+- The file name is `<pid>.json`, and the record has this `pid` and a `sessionId`.
+- The record has no `pidDomain`, or the pid domain of this machine.
+- The process is alive: `kill(pid, 0)` succeeds or fails with `EPERM`.
+- The recorded `procStart` equals the start time of the process from `ps`. A reused pid then does not count.
+- A record older than 24 hours counts only when its `procStart` matches.
+
+The registry has no parent pid. So the agent tells its own Claude Code process by the session: a session that this agent process runs has the record of its own process.
+A session runs here while its query is open. A session whose query closed keeps its record in the agent, but its process ended. While the agent starts or replaces the query of a session, the session still runs here. This covers a load, a resume, a rewind with its recovery, a provider switch, a plan restart, and the respawn after a sign-out. Then a tail has no `held`, and the writer check of a load, a resume or a prompt waits until the start or the replacement ends. A tail also has no `held` in the first 10 seconds after a sign-out closed the query. In that time, the writer check takes the live records of the session at the close as the process of this agent that ends: it waits until that process ends, at most for the rest of the 10 seconds. A record of any other process refuses at once.
+
+- **Held**: a live record has the session, and this agent process does not run it. `_session/history_tail` then has `held`.
+- The agent advertises `sessionWriterGuard`. A client that declares it gets these refusals:
+  - `session/load` and `session/resume` of a session that this agent process does not run, when one live record has the session;
+  - `session/load`, `session/resume` and `session/prompt` of a session that this agent process runs, when more than one live record has the session. A refused prompt also closes the Claude Code process of the agent: the other process is the newer act of the user.
+- A client that does not declare `sessionWriterGuard` loads and prompts a held session as before.
+
+The refusal has the form that the Codex adapter uses for the same case:
+
+```json
+{
+  "code": -32600,
+  "message": "This Claude session is in use by another Claude Code process. Close it there, or continue the session there.",
+  "data": {
+    "reason": "thread_active_writer",
+    "sessionId": "…",
+    "held": { "entrypoint": "cli", "status": "busy" },
+    "details": "session … already has an active writer"
+  }
+}
+```
+
+Known gaps:
+
+- A Claude Code version that writes no registry record is never held.
+- A turn that runs when the other process starts goes on to its end. The next prompt gets the refusal.
+- After an IDE crash, the Claude Code process of that IDE can live on. Its session is held until the process ends.
 
 ## Session fork point
 
@@ -1974,7 +2124,7 @@ The client keeps its own history then.
 - The adapter resumes the stored conversation of the session at the entry before the cursor's message (`resumeSessionAt`). The agent replaces its query with that resume and restores the model, mode, effort, agent and Fast mode as the user left them. Claude Code deletes nothing: the dropped entries stay in the transcript as an orphan branch, and the agent records the cut in `rewind.json` beside the session's `subagents/` directory before it replaces the query, and puts the file back as it was when the cut does not happen (`busy`, `backgroundWork` or `providerRefused` after the file was written). When putting it back fails, the request fails with an internal error instead of `rewound: false`: the rewind did not happen and its point could not be removed, so the next load of the session applies the cut. A failed cut then still resumes the conversation first, so the session can be prompted. A crash between the two leaves the point on disk: the next resume of the session applies the cut, and the client's next load replays the cut history.
 - A live prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity the client holds. After a rewind it is the entity the client held before the removed message; if the agent holds no such record, the next prompt gets no cursor. When a turn reports no entity (it was cancelled or failed before any output, or it was a slash command), the next prompt's cursor has the same `after <entity>` anchor as the previous prompt's cursor, with a different `cursorId`: the client uses the latest.
 - The cut also removes the cursors at and after it: the session no longer announces them, and a request that names one fails as an unknown cursor.
-- The cut holds until the next prompt stores a branch from it. Until then, the agent applies `rewind.json` wherever it reads or resumes the session: a `session/load` (v1) or `session/resume` with a replay (v2) replays the history before the cut, with its cursors only; a restart of the query, a later load or resume, and a v2 resume continue at the cut; `session/fork` copies the history before it, also without a `cursorId`, and rejects a `cursorId` or `jetbrains.air.fork` message from the removed part with `-32602`. The first resume after that prompt removes the file. `session/options` neither reads nor writes it. When the cut cannot be prepared (the stored history or `rewind.json` cannot be read, or `rewind.json` is not a valid record), the load, resume, replay or fork fails with an internal error instead of using the whole conversation, and the client can retry; the point stays on disk.
+- The cut holds until the next prompt stores a branch from it. Until then, the agent applies `rewind.json` wherever it reads or resumes the session: a `session/load` (v1) or `session/resume` with a replay (v2) replays the history before the cut, with its cursors only; `_session/history_tail` gives the history before the cut, and a new or changed `rewind.json` makes the next tail read the history again; a restart of the query, a later load or resume, and a v2 resume continue at the cut; `session/fork` copies the history before it, also without a `cursorId`, and rejects a `cursorId` or `jetbrains.air.fork` message from the removed part with `-32602`. The first resume after that prompt removes the file. `session/options` neither reads nor writes it. When the cut cannot be prepared (the stored history or `rewind.json` cannot be read, or `rewind.json` is not a valid record), the load, resume, replay or fork fails with an internal error instead of using the whole conversation, and the client can retry; the point stays on disk.
 - A rewind keeps the task list and the published session failures of the session. Its token totals start again, as they do after any restart of the query.
 - No file change is reverted. The files stay as the removed turns left them.
 - A prompt sent while the rewind runs waits for it, and runs on the rewound conversation.

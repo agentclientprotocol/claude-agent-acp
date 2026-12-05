@@ -3259,6 +3259,135 @@ describe("task notification replay", () => {
     });
   });
 
+  describe("the end of a background Agent", () => {
+    const agentCapabilities = {
+      subagents: {},
+      _meta: { jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } } },
+    } as ClientCapabilities;
+    const backgroundLaunch = (inputFlag: boolean) => [
+      record({
+        type: "assistant",
+        uuid: "a1",
+        message: {
+          id: "m1",
+          role: "assistant",
+          model: "claude-opus-5",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_agent",
+              name: "Agent",
+              input: {
+                description: "Explore",
+                prompt: "Look around",
+                ...(inputFlag ? { run_in_background: true } : {}),
+              },
+            },
+          ],
+        },
+      }),
+      record({
+        type: "user",
+        uuid: "u2",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_agent",
+              content: [{ type: "text", text: "Async agent launched successfully.\nagentId: a1" }],
+            },
+          ],
+        },
+      }),
+    ];
+    const agentNotification = (status: string, uuid = `u-${status}`) =>
+      record({
+        type: "user",
+        uuid,
+        message: { role: "user", content: notificationText(status, "toolu_agent") },
+        origin: { kind: "task-notification" },
+      });
+    const later = record({
+      type: "user",
+      uuid: "u9",
+      message: { role: "user", content: "What did it find?" },
+    });
+    const trace = (updates: AcpSessionNotification[]) =>
+      updates.flatMap(({ sessionId: target, update }) =>
+        update.sessionUpdate === "subagent_spawned" ||
+        update.sessionUpdate === "subagent_state_update" ||
+        update.sessionUpdate === "user_message_chunk"
+          ? [
+              [
+                target,
+                update.sessionUpdate,
+                (update as { state?: string }).state ??
+                  (update as { content?: { text?: string } }).content?.text,
+              ],
+            ]
+          : [],
+      );
+
+    it.each([
+      { status: "completed", state: "completed" },
+      { status: "failed", state: "failed" },
+      { status: "stopped", state: "cancelled" },
+    ])("sends the $status end at the position of its notification", async ({ status, state }) => {
+      const updates = await replay(
+        [...backgroundLaunch(false), agentNotification(status), later],
+        agentCapabilities,
+      );
+
+      expect(trace(updates)).toEqual([
+        ["s1", "subagent_spawned", undefined],
+        ["s1", "subagent_state_update", state],
+        ["s1", "user_message_chunk", "What did it find?"],
+        // The end state of each child after the history.
+        ["s1", "subagent_state_update", state],
+      ]);
+      expect(
+        updates.find(({ update }) => update.sessionUpdate === "subagent_state_update")?.update,
+      ).toEqual({
+        sessionUpdate: "subagent_state_update",
+        subagentSessionId: "s1:replay-subagent:toolu_agent",
+        state,
+      });
+    });
+
+    it("sends a repeated notification of the same end once at its position", async () => {
+      const updates = await replay(
+        [
+          ...backgroundLaunch(true),
+          agentNotification("completed"),
+          agentNotification("completed", "u-again"),
+          later,
+        ],
+        agentCapabilities,
+      );
+
+      expect(trace(updates)).toEqual([
+        ["s1", "subagent_spawned", undefined],
+        ["s1", "subagent_state_update", "completed"],
+        ["s1", "user_message_chunk", "What did it find?"],
+        ["s1", "subagent_state_update", "completed"],
+      ]);
+    });
+
+    it.each([false, true])(
+      "does not take the launch result for the end of a child without a notification (input flag %s)",
+      async (inputFlag) => {
+        const updates = await replay(backgroundLaunch(inputFlag), agentCapabilities);
+
+        // The process that ran the child is gone, so the load ends it as disconnected.
+        expect(trace(updates)).toEqual([
+          ["s1", "subagent_spawned", undefined],
+          ["s1", "subagent_state_update", "disconnected"],
+        ]);
+      },
+    );
+  });
+
   it("keeps a task-notification delivery with a subkind as a prompt", async () => {
     const updates = await replay([
       record({
@@ -15526,6 +15655,9 @@ describe("logout", () => {
         "diffPatch",
         "planFile",
         "backgroundSubagents",
+        "historyTail",
+        "lazySubagentHistory",
+        "sessionWriterGuard",
         "knownModels",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
@@ -15551,6 +15683,9 @@ describe("logout", () => {
         "diffPatch",
         "planFile",
         "backgroundSubagents",
+        "historyTail",
+        "lazySubagentHistory",
+        "sessionWriterGuard",
         "knownModels",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
