@@ -753,15 +753,17 @@ export async function getAvailableModels(
   let currentModel = models[0];
   let resolvedFromInput: string | undefined;
   // Model priority (highest to lowest):
-  // 1. ANTHROPIC_MODEL environment variable
+  // 1. ANTHROPIC_MODEL environment variable (settings `env` block wins over launch env)
   // 2. settings.model (user configuration)
   // 3. the resumed session's live model (resumed sessions only)
   // 4. models[0] (default first model)
-  if (process.env.ANTHROPIC_MODEL) {
-    const match = resolveModelPreference(models, process.env.ANTHROPIC_MODEL);
+  const rawEnvModel = settings.env?.ANTHROPIC_MODEL ?? process.env.ANTHROPIC_MODEL;
+  const envModel = typeof rawEnvModel === "string" && rawEnvModel.trim() ? rawEnvModel : undefined;
+  if (envModel) {
+    const match = resolveModelPreference(models, envModel);
     if (match) {
       currentModel = match;
-      resolvedFromInput = process.env.ANTHROPIC_MODEL;
+      resolvedFromInput = envModel;
     }
   } else if (typeof settings.model === "string") {
     const match = resolveSettingsModel(models, settings.model, logger);
