@@ -607,7 +607,7 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
             goal: expect.objectContaining({ version: 1 }),
           },
         },
-        sessionRead: { supported: true },
+        sessionRead: { supported: true, subagents: {}, filters: { subagents: {} } },
         steering: { supported: true },
       });
       const session = air("session-setup").find((record) => record.kind === "newSession")!

@@ -9,7 +9,12 @@ import {
   type ClientCapabilities,
   type InitializeRequest,
 } from "@agentclientprotocol/sdk/unstable";
-import type { HookCallbackMatcher, Settings } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  HookCallbackMatcher,
+  ModelInfo,
+  Options,
+  Settings,
+} from "@anthropic-ai/claude-agent-sdk";
 import { mkdir, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import path from "node:path";
@@ -19,6 +24,97 @@ import path from "node:path";
  *  DEFAULT_CONTEXT_WINDOW, so a test can tell a window that was read from the
  *  default. */
 export const DEFAULT_CONTEXT_USAGE = { totalTokens: 0, rawMaxTokens: 200000 };
+
+/** The catalog names of the models that the fake Claude Code of {@link catalogRows} knows. */
+const CATALOG: Record<string, string> = {
+  "anthropic/claude-opus-5.5": "Opus 5.5",
+  "us.anthropic.claude-opus-5-5-v1:0": "Opus 5.5",
+  "claude-sonnet-5-5-20260101": "Sonnet 5.5",
+  "anthropic/claude-opus-4.8": "Opus 4.8",
+  "claude-opus-4-8": "Opus 4.8",
+  "anthropic/claude-sonnet-4.6": "Sonnet 4.6",
+};
+
+/**
+ * The models that the fake Claude Code of {@link catalogRows} gives no row: a
+ * retired model, and the 1M aliases, which an account without 1M rows does
+ * not have.
+ */
+const NO_ROW = new Set(["claude-3-5-haiku", "opus[1m]", "sonnet[1m]"]);
+
+/**
+ * The built-in rows of the real Claude Code for an account without 1M rows:
+ * an alias name, and the catalog name at the start of the description.
+ */
+const BUILT_IN_ROWS: ModelInfo[] = [
+  {
+    value: "default",
+    resolvedModel: "claude-opus-5-5",
+    displayName: "Default (recommended)",
+    description: "Use the default model (currently Opus 5.5) · $4/$20 per Mtok",
+  },
+  {
+    value: "opus",
+    resolvedModel: "claude-opus-5-5",
+    displayName: "Opus",
+    description: "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok",
+  },
+  {
+    value: "fable",
+    resolvedModel: "claude-fable-5-2",
+    displayName: "Fable",
+    description:
+      "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok",
+  },
+  {
+    value: "sonnet",
+    resolvedModel: "claude-sonnet-5-5",
+    displayName: "Sonnet",
+    description: "Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok",
+  },
+  {
+    value: "haiku",
+    resolvedModel: "claude-haiku-5-5",
+    displayName: "Haiku",
+    description:
+      "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)",
+  },
+];
+
+/** The models of the `modelPicker` settings of a start of Claude Code. */
+export function pickerModels(options: Options): string[] {
+  const settings = options.settings as { modelPicker?: { options: { model: string }[] } };
+  return settings?.modelPicker?.options.map((option) => option.model) ?? [];
+}
+
+/**
+ * The model rows of a fake Claude Code started with `options`, in the shape
+ * of the real CLI: the built-in rows, then a row for each picker row of the
+ * settings. A picker row of a name that a built-in row other than `default`
+ * already has (its `value` or `resolvedModel`) gets no row, and neither do
+ * the models of `NO_ROW`. A known model gets its catalog name, an unknown
+ * model (`default` too) its own ID. A picker row resolves to its own ID,
+ * and `default` to the default model.
+ */
+export function catalogRows(options: Options): ModelInfo[] {
+  const builtInNames = new Set(
+    BUILT_IN_ROWS.filter((row) => row.value !== "default").flatMap((row) => [
+      row.value,
+      row.resolvedModel ?? row.value,
+    ]),
+  );
+  return [
+    ...BUILT_IN_ROWS,
+    ...pickerModels(options)
+      .filter((model) => !NO_ROW.has(model) && !builtInNames.has(model))
+      .map((model) => ({
+        value: model,
+        resolvedModel: model === "default" ? BUILT_IN_ROWS[0].resolvedModel : model,
+        displayName: CATALOG[model] ?? model,
+        description: `Custom model (${model})`,
+      })),
+  ];
+}
 
 /**
  * Base stub for the SDK `query()` return object, covering the surface
@@ -201,6 +297,94 @@ export function transcriptCompactSummary(
     "Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary.",
 ) {
   return transcriptUser(uuid, content, { isCompactSummary: true });
+}
+
+/**
+ * A prompt and one model reply with parallel Read calls, in the record order
+ * of Claude Code 2.1.332. Each tool_use block is a record of its own whose
+ * parent is the record before it, and each result has the record of its call
+ * as parent:
+ *
+ * - `results`: two calls, then the result of each call;
+ * - `third call`: a third call of the same reply, whose parent is the second result;
+ * - `streamed call`: the first result comes while the reply streams a third
+ *   call, which then has that result as parent.
+ *
+ * Each record has its `parentUuid`, for {@link writeTranscript}.
+ */
+export function parallelToolCallRecords(
+  variant: "results" | "third call" | "streamed call" | "skill text",
+): Record<string, unknown>[] {
+  let clock = 0;
+  const at = () => new Date(Date.UTC(2026, 9, 11, 0, 0, clock++)).toISOString();
+  const call = (uuid: string, parentUuid: string, id: string) => ({
+    type: "assistant",
+    uuid,
+    parentUuid,
+    timestamp: at(),
+    message: {
+      id: "msg_parallel",
+      role: "assistant",
+      model: "claude-opus-5",
+      content: [{ type: "tool_use", id, name: "Read", input: { file_path: `/work/${id}.txt` } }],
+    },
+  });
+  const result = (uuid: string, parentUuid: string, id: string) => ({
+    type: "user",
+    uuid,
+    parentUuid,
+    sourceToolAssistantUUID: parentUuid,
+    timestamp: at(),
+    message: {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: id, content: `Text of ${id}` }],
+    },
+  });
+  const prompt = { ...transcriptUser("p132", "Read the files"), parentUuid: null, timestamp: at() };
+  if (variant === "skill text") {
+    // Three calls; the third result has a Skill text; a fourth call streams in.
+    return [
+      prompt,
+      call("p133", "p132", "toolu_1"),
+      call("p134", "p133", "toolu_2"),
+      call("p135", "p134", "toolu_3"),
+      result("p136", "p135", "toolu_3"),
+      {
+        type: "user",
+        uuid: "p137",
+        parentUuid: "p136",
+        isMeta: true,
+        timestamp: at(),
+        message: { role: "user", content: [{ type: "text", text: "Text of the Skill" }] },
+      },
+      result("p138", "p134", "toolu_2"),
+      call("p139", "p138", "toolu_4"),
+      result("p140", "p133", "toolu_1"),
+      result("p141", "p139", "toolu_4"),
+    ];
+  }
+  const records: Record<string, unknown>[] = [
+    prompt,
+    call("p133", "p132", "toolu_1"),
+    call("p134", "p133", "toolu_2"),
+    result("p135", "p133", "toolu_1"),
+  ];
+  if (variant === "results") records.push(result("p136", "p134", "toolu_2"));
+  if (variant === "third call") {
+    records.push(
+      result("p136", "p134", "toolu_2"),
+      call("p137", "p136", "toolu_3"),
+      result("p138", "p137", "toolu_3"),
+    );
+  }
+  if (variant === "streamed call") {
+    records.push(
+      call("p136", "p135", "toolu_3"),
+      result("p137", "p134", "toolu_2"),
+      result("p138", "p136", "toolu_3"),
+    );
+  }
+  return records;
 }
 
 /** Writes `<directory>/<sessionId>.jsonl` as Claude Code does: each record

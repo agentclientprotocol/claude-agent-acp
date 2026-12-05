@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.115.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.114.0...v0.115.0) (2026-12-04)
+
+
+### Features
+
+* answer _providers/models with the models and the candidates that Claude Code knows ([#1746](https://github.com/agentclientprotocol/claude-agent-acp/issues/1746)) ([871487e](https://github.com/agentclientprotocol/claude-agent-acp/commit/871487e83e05e80a2a32e120d9c18bb33a07d3ae))
+* read subagents lazily with `_session/read` ([#1754](https://github.com/agentclientprotocol/claude-agent-acp/issues/1754)) ([f597600](https://github.com/agentclientprotocol/claude-agent-acp/commit/f597600e914d8c974f79522514722f5068cbd9b5))
+
+
+### Bug Fixes
+
+* keep each record of parallel tool calls in `_session/read` and the subagent load replay ([#1747](https://github.com/agentclientprotocol/claude-agent-acp/issues/1747)) ([75376d1](https://github.com/agentclientprotocol/claude-agent-acp/commit/75376d11d67c08c1b711868cad5dfb0596517ce4))
+* keep the history before a compaction whose parent is not in the transcript ([#1760](https://github.com/agentclientprotocol/claude-agent-acp/issues/1760)) ([a6cce14](https://github.com/agentclientprotocol/claude-agent-acp/commit/a6cce148d7f2acc157fa043252015e5660562d27))
+
+
+### Performance Improvements
+
+* keep the quiet read path for tools that render from the transcript ([#1762](https://github.com/agentclientprotocol/claude-agent-acp/issues/1762)) ([a522885](https://github.com/agentclientprotocol/claude-agent-acp/commit/a522885da9bcba623b14a136d6ec47f3787b4f11))
+* rebuild only the status after a child append in a status read ([#1763](https://github.com/agentclientprotocol/claude-agent-acp/issues/1763)) ([e41665c](https://github.com/agentclientprotocol/claude-agent-acp/commit/e41665c206b9816ec70fb97c5daca0cf90b7caf0))
+* refuse a cursor of another read before the render ([#1761](https://github.com/agentclientprotocol/claude-agent-acp/issues/1761)) ([173debc](https://github.com/agentclientprotocol/claude-agent-acp/commit/173debc43db31b3a3214dbf684f7b366e4caca02))
+* scan a parent transcript incrementally for new nested launches ([#1764](https://github.com/agentclientprotocol/claude-agent-acp/issues/1764)) ([2286950](https://github.com/agentclientprotocol/claude-agent-acp/commit/2286950ed15d09a64e3e01c108398c9263f39efc))
+* skip history replay for unchanged session reads ([#1736](https://github.com/agentclientprotocol/claude-agent-acp/issues/1736)) ([5fb2db3](https://github.com/agentclientprotocol/claude-agent-acp/commit/5fb2db36eb637bace51a5d4d301b5bd0d3176477))
+
 ## [0.114.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.113.0...v0.114.0) (2026-12-01)
 
 

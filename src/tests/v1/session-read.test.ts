@@ -18,6 +18,7 @@ import { writeRewindPoint } from "../../session-rewind.js";
 import { ClaudeAcpAgent, v1AgentApp } from "../../v1/acp-agent.js";
 import {
   initializeClient,
+  parallelToolCallRecords,
   transcriptAssistant,
   transcriptUser,
   writeTranscript,
@@ -260,35 +261,45 @@ describe("_session/read on v1", () => {
     }
   });
 
-  it.each([
-    ["Read", false],
-    ["Skill", true],
-  ])("checks whether %s replay needs a full scan", async (name, needsReplay) => {
-    const toolId = "toolu_saved";
-    await store([
+  /** A root history with one call of `name` and its result. */
+  function storeToolCall(name: string, input: Record<string, unknown>) {
+    return store([
       history[0]!,
       {
         ...transcriptAssistant("use", ""),
         message: {
           role: "assistant",
           id: "msg_use",
-          content: [
-            {
-              type: "tool_use",
-              id: toolId,
-              name,
-              input:
-                name === "Read" ? { file_path: path.join(cwd, "saved.txt") } : { skill: "example" },
-            },
-          ],
+          content: [{ type: "tool_use", id: "toolu_saved", name, input }],
+        },
+      },
+      {
+        type: "user",
+        uuid: "result",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_saved", content: "Done" }],
         },
       },
     ]);
+  }
+
+  it.each([
+    ["Read", { file_path: "saved.txt" }, false],
+    ["TodoWrite", { todos: [{ content: "Step", status: "pending", activeForm: "Step" }] }, false],
+    ["mcp__docs__search", { query: "cursor" }, false],
+    ["Skill", { skill: "example" }, false],
+    ["ToolSearch", { query: "select:WebFetch" }, false],
+    ["SendMessage", { to: "a1111111111111111", message: "Continue" }, false],
+    ["ExitPlanMode", { plan: "Plan", planFilePath: "/plans/plan.md" }, true],
+    ["Agent", { prompt: "Check", description: "Check" }, true],
+  ])("checks whether %s replay needs a full scan", async (name, input, needsReplay) => {
+    await storeToolCall(name, input);
     const { agent, updates } = captureUpdates();
     try {
       await initializeClient(agent, { session: { cursors: {} } });
       const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
-      expect(updates.some(({ update }) => update.sessionUpdate === "tool_call")).toBe(true);
+      expect(cursorId).toBeTruthy();
 
       updates.length = 0;
       vi.mocked(getSessionMessages).mockClear();
@@ -307,6 +318,93 @@ describe("_session/read on v1", () => {
         ).rejects.toMatchObject(invalidCursor);
         expect(updates).toEqual([]);
       }
+    } finally {
+      await agent.dispose();
+    }
+  });
+
+  it.each([true, false])(
+    "follows the SKILL.md that a Skill call links only for an AIR client (AIR: %s)",
+    async (air) => {
+      await storeToolCall("Skill", { skill: "example" });
+      const { agent, updates } = captureUpdates();
+      const skillOf = () =>
+        updates
+          .map(({ update }) => update._meta as { jetbrains?: { air?: Record<string, unknown> } })
+          .find((meta) => meta?.jetbrains?.air?.skill)?.jetbrains?.air?.skill;
+      try {
+        await initializeClient(agent, {
+          session: { cursors: {} },
+          ...(air ? { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } } : {}),
+        } as never);
+        const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+        expect(skillOf()).toEqual(air ? { name: "example" } : undefined);
+        updates.length = 0;
+        vi.mocked(getSessionMessages).mockClear();
+        expect(
+          await agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } }),
+        ).toEqual({ cursorId });
+        expect(getSessionMessages).not.toHaveBeenCalled();
+
+        const skill = path.join(cwd, ".claude", "skills", "example", "SKILL.md");
+        await mkdir(path.dirname(skill), { recursive: true });
+        await writeFile(skill, "---\nname: example\n---\nExample skill\n");
+        updates.length = 0;
+        if (!air) {
+          // No link depends on the file, so the poll stays quiet.
+          expect(
+            await agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } }),
+          ).toEqual({ cursorId });
+          expect(getSessionMessages).not.toHaveBeenCalled();
+          return;
+        }
+        // The link of an already sent call changed: the client reads from the start.
+        await expect(
+          agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } }),
+        ).rejects.toMatchObject(invalidCursor);
+        expect(getSessionMessages).toHaveBeenCalledTimes(1);
+        await agent.readSession({ sessionId, replayFrom: start });
+        expect(skillOf()).toEqual({ name: "example", path: skill });
+      } finally {
+        await agent.dispose();
+      }
+    },
+  );
+
+  it("renders a quiet poll of a full read again after its child appends", async () => {
+    const agentId = "a1111111111111111";
+    await storeToolCall("Agent", { prompt: "Check", description: "Check" });
+    const subagents = path.join(project, sessionId, "subagents");
+    await mkdir(subagents, { recursive: true });
+    await writeFile(
+      path.join(subagents, `agent-${agentId}.meta.json`),
+      JSON.stringify({ toolUseId: "toolu_saved", description: "Check" }),
+    );
+    const child = (records: Record<string, unknown>[]) =>
+      writeTranscript(
+        subagents,
+        `agent-${agentId}`,
+        records.map((record) => ({ cwd, sessionId, agentId, isSidechain: true, ...record })),
+      );
+    await child([transcriptUser("c1", "Check"), transcriptAssistant("c2", "First report")]);
+    const { agent, updates } = captureUpdates();
+    try {
+      await initializeClient(agent, { session: { cursors: {} }, subagents: {} } as never);
+      const { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+      await child([
+        transcriptUser("c1", "Check"),
+        transcriptAssistant("c2", "First report"),
+        transcriptAssistant("c3", "Second report"),
+      ]);
+      updates.length = 0;
+      const next = await agent.readSession({ sessionId, replayFrom: { type: "cursor", cursorId } });
+      expect(next.cursorId).not.toBe(cursorId);
+      expect(updates).toContainEqual(
+        expect.objectContaining({
+          sessionId: agentId,
+          update: expect.objectContaining({ content: { type: "text", text: "Second report" } }),
+        }),
+      );
     } finally {
       await agent.dispose();
     }
@@ -516,6 +614,75 @@ describe("_session/read on v1", () => {
           { sessionId, update: { sessionUpdate: "cursor_update", capabilities: { fork: {} } } },
           { sessionId, update: { sessionUpdate: "cursor_update", capabilities: { read: {} } } },
         ]);
+      } finally {
+        await agent.dispose();
+      }
+    },
+  );
+
+  it.each(["results", "third call", "streamed call"] as const)(
+    "keeps a cursor valid while the results of parallel tool calls of a child arrive: %s",
+    async (variant) => {
+      const childId = "a1122334455667788";
+      const launchId = "toolu_review";
+      const launched = {
+        ...transcriptAssistant("launch", ""),
+        message: {
+          role: "assistant",
+          model: "claude-opus-5",
+          id: "msg_launch",
+          content: [
+            {
+              type: "tool_use",
+              id: launchId,
+              name: "Agent",
+              input: { prompt: "Read the files", description: "Read files" },
+            },
+          ],
+        },
+      };
+      await store([...history, launched]);
+      const directory = path.join(project, sessionId, "subagents");
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        path.join(directory, `agent-${childId}.meta.json`),
+        JSON.stringify({ toolUseId: launchId, description: "Read files" }),
+      );
+      const records = parallelToolCallRecords(variant).map((record) => ({
+        sessionId,
+        cwd,
+        agentId: childId,
+        isSidechain: true,
+        ...record,
+      }));
+      const writeChild = (count: number) =>
+        writeTranscript(directory, `agent-${childId}`, records.slice(0, count));
+      // The prompt and the two tool_use records: the cursor comes after `p134`.
+      await writeChild(3);
+      const { agent, updates } = captureUpdates();
+      try {
+        await initializeClient(agent, {
+          session: { cursors: {} },
+          _meta: {
+            jetbrains: {
+              air: { version: 1, capabilities: [AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY] },
+            },
+          },
+        });
+        let { cursorId } = await agent.readSession({ sessionId, replayFrom: start });
+        for (let count = 4; count <= records.length; count++) {
+          await writeChild(count);
+          ({ cursorId } = await agent.readSession({
+            sessionId,
+            replayFrom: { type: "cursor", cursorId },
+          }));
+        }
+        const completed = updates.flatMap(({ update }) =>
+          update.sessionUpdate === "tool_call_update" && update.status === "completed"
+            ? [update.toolCallId]
+            : [],
+        );
+        expect(completed).toEqual(expect.arrayContaining(["toolu_1", "toolu_2"]));
       } finally {
         await agent.dispose();
       }
