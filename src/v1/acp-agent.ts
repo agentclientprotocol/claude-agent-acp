@@ -489,6 +489,7 @@ import {
   immediateContextWindow,
   providerCacheKeyFor,
   readContextWindow,
+  type AutoCompactInfo,
 } from "../context-window.js";
 import { isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
 import {
@@ -1194,6 +1195,14 @@ export type Session = {
    *  populated — by each result's modelUsage. No awaited IPC is on these
    *  paths (see the seeding call sites and `contextWindowCache`). */
   contextWindowSize: number;
+  /** The auto-compact point of the session's current model, from the same
+   *  background `getContextUsage` that refines `contextWindowSize` (see
+   *  `refreshContextWindowInBackground`): the token count at which Claude
+   *  Code compacts, and whether auto-compact is on. Undefined until that
+   *  read lands, or when Claude Code reports no threshold; a model switch
+   *  clears it until the read runs for the new model. Every `usage_update`
+   *  carries it in `_meta.claudeCode.autoCompact` while set (issue #1402). */
+  autoCompact?: AutoCompactInfo;
   contextUsedTokens?: number;
   /** Whether `contextWindowSize` came from an authoritative source (the
    *  cross-session cache, a `result.modelUsage`, or the background
@@ -3892,7 +3901,9 @@ export class ClaudeAcpAgent {
 
     // ACP's usage_update has no model field, so the model the usage belongs
     // to rides in `_meta` alongside the other `_claude/*` keys, as does a
-    // pending rate limit.
+    // pending rate limit. The auto-compact point rides there too, under
+    // `_meta.claudeCode.autoCompact`, so a client can tell when compaction
+    // will happen (issue #1402).
     const attachUsageModel = <
       T extends {
         sessionUpdate: "usage_update";
@@ -3910,12 +3921,21 @@ export class ClaudeAcpAgent {
         };
         pendingRateLimit = null;
       }
-      if (!lastAssistantModel) return update;
+      const autoCompact = session.autoCompact;
+      if (!lastAssistantModel && !autoCompact) return update;
       return {
         ...update,
         _meta: {
           ...(update._meta ?? {}),
-          "_claude/model": lastAssistantModel,
+          ...(lastAssistantModel ? { "_claude/model": lastAssistantModel } : {}),
+          ...(autoCompact
+            ? {
+                claudeCode: {
+                  ...((update._meta?.claudeCode as Record<string, unknown> | undefined) ?? {}),
+                  autoCompact,
+                },
+              }
+            : {}),
         },
       };
     };
@@ -10210,6 +10230,8 @@ export class ClaudeAcpAgent {
    * with a 200K window (`claude-sonnet-4-5`, or any model under
    * `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`) would show the 1M default until the
    * first result's modelUsage arrives. A later result still overwrites this.
+   * The same call also learns the auto-compact point, which `usage_update`
+   * then carries in `_meta.claudeCode.autoCompact` (issue #1402).
    */
   private refreshContextWindowInBackground(sessionId: string, session: Session): void {
     if (session.contextWindowAuthoritative) return;
@@ -10223,11 +10245,13 @@ export class ClaudeAcpAgent {
     Promise.resolve()
       .then(() => readContextWindow(query))
       .then(
-        (window) => {
+        (reading) => {
           if (!stillCurrent() || session.contextWindowAuthoritative) return;
-          if (window === undefined) return;
-          session.contextWindowSize = window;
-          session.contextWindowAuthoritative = true;
+          if (reading.window !== undefined) {
+            session.contextWindowSize = reading.window;
+            session.contextWindowAuthoritative = true;
+          }
+          session.autoCompact = reading.autoCompact;
         },
         (error) => {
           if (stillCurrent()) this.logger.error("Failed to read the context window:", error);
@@ -10262,6 +10286,9 @@ export class ClaudeAcpAgent {
         const seeded = immediateContextWindow(session.providerCacheKey, value, newModelInfo);
         session.contextWindowSize = seeded.size;
         session.contextWindowAuthoritative = seeded.authoritative;
+        // The threshold belongs to the model just left; the background read
+        // refreshes it for the new one (`refreshContextWindowInBackground`).
+        session.autoCompact = undefined;
       }
       session.models = { ...session.models, currentModelId: value };
 
