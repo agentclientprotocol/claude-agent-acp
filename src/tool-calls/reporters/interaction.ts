@@ -376,7 +376,9 @@ function cachedDeclaredName(skillMdPath: string, stats: Stats): string | null | 
  * The container scans of one resolution, so that a list of commands lists each container once.
  *
  * A list of slash commands is resolved in one synchronous pass, and nothing on disk changes within it. The cache
- * therefore lives exactly as long as that pass: every later pass sees the directories as they are.
+ * therefore lives exactly as long as that pass: every later pass sees the directories as they are. The
+ * marketplaces listing rides the same cache, keyed by the marketplaces directory: a marketplaces directory is
+ * never a container, so no container scan ever reads that entry.
  */
 export type SkillScanCache = Map<string, Map<string, string>>;
 
@@ -418,6 +420,30 @@ function skillsByDeclaredName(containerDir: string, scans?: SkillScanCache): Map
 /** Whether [segment] would take a join outside the directory it is joined to. */
 function escapesContainer(segment: string): boolean {
   return path.isAbsolute(segment) || segment.split(/[/\\]/).includes("..");
+}
+
+/**
+ * The marketplaces installed under [base], listed once per pass.
+ *
+ * The listing is loop-invariant for one command list, so it rides the same
+ * per-pass cache as the container scans instead of being listed once per
+ * scoped command. A missing marketplaces directory caches as empty, like a
+ * container scan that finds nothing.
+ */
+function installedMarketplaces(base: string, scans?: SkillScanCache): string[] {
+  const marketplaces = path.join(base, ".claude/plugins/marketplaces");
+  const cached = scans?.get(marketplaces);
+  if (cached) {
+    return [...cached.keys()];
+  }
+  let installed: string[];
+  try {
+    installed = readdirSync(marketplaces).sort();
+  } catch {
+    installed = [];
+  }
+  scans?.set(marketplaces, new Map(installed.map((name) => [name, path.join(marketplaces, name)])));
+  return installed;
 }
 
 /**
@@ -472,13 +498,7 @@ export function resolveSkillPath(
     containers.push(path.join(base, ".claude/plugins", scope, "skills"));
     // An installed plugin lives under the marketplace it came from, which its `<prefix>` does not name.
     const marketplaces = path.join(base, ".claude/plugins/marketplaces");
-    let installed: string[];
-    try {
-      installed = readdirSync(marketplaces).sort();
-    } catch {
-      return;
-    }
-    for (const marketplace of installed) {
+    for (const marketplace of installedMarketplaces(base, scans)) {
       containers.push(path.join(marketplaces, marketplace, "plugins", scope, "skills"));
     }
   };
