@@ -10891,10 +10891,13 @@ export class ClaudeAcpAgent {
     creationOpts: SessionCreation = {},
   ): Promise<NewSessionResponse> {
     // The process of a session with a known id starts here: until the session
-    // is in the map, its registry record is of this agent.
-    const knownId =
-      creationOpts.optionsOnly || creationOpts.forkSession
-        ? undefined
+    // is in the map, its registry record is of this agent. A `session/options`
+    // probe records the session that it resumes, so a writer check waits
+    // until the probe ends. By then the pid of its process is known.
+    const knownId = creationOpts.forkSession
+      ? undefined
+      : creationOpts.optionsOnly
+        ? creationOpts.resume
         : (creationOpts.publicSessionId ?? creationOpts.resume ?? creationOpts.reuseSessionId);
     const start = this.startSessionAroundRefusedMcpServers(params, creationOpts);
     return knownId ? this.replacingQuery(knownId, start) : start;

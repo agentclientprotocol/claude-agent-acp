@@ -1704,6 +1704,44 @@ describe("createSession options merging", () => {
       });
     });
 
+    it("lets a writer check wait while a session/options probe of the session starts", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await agent.initialize({
+        protocolVersion: 1,
+        clientCapabilities: {
+          _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionWriterGuard"] } } },
+        },
+      });
+      const child = spawn("sleep", ["30"]);
+      await new Promise((resolve) => child.once("spawn", resolve));
+      onTestFinished(() => void child.kill());
+      initPid = child.pid!;
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      // The probe process has its record before it answers `initialize`.
+      const records = [{ pid: child.pid!, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      (agent as any).sessionWriters = new SessionWriters({ recordsOf: async () => records });
+      let release!: () => void;
+      initGate = new Promise<void>((resolve) => (release = resolve));
+
+      const probing = agent.sessionOptions({ cwd, sessionId });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      let state = "pending";
+      const check = ((agent as any).assertSoleWriter(sessionId) as Promise<void>).then(
+        () => (state = "resolved"),
+        (error: unknown) => {
+          state = "rejected";
+          throw error;
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(state).toBe("pending");
+
+      release();
+      await probing;
+      await check;
+      expect(state).toBe("resolved");
+    });
+
     it("fails session/options of an unknown session with -32002", async () => {
       const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
       missingConversation = sessionId;
