@@ -136,8 +136,30 @@ export function clearContextWindowCache(): void {
 }
 
 /**
+ * The auto-compact point `getContextUsage` reports for the session's model:
+ * the token count at which Claude Code compacts, and whether auto-compact is
+ * on. `usage_update` carries it in `_meta.claudeCode.autoCompact`, so a client
+ * can tell when compaction will happen (issue #1402).
+ */
+export type AutoCompactInfo = {
+  enabled: boolean;
+  threshold: number;
+};
+
+/** What {@link readContextWindow} learned from one `getContextUsage` call. */
+export type ContextWindowReading = {
+  /** `rawMaxTokens`, undefined when Claude Code reports none. */
+  window: number | undefined;
+  /** The auto-compact point, when Claude Code reports a threshold. */
+  autoCompact?: AutoCompactInfo;
+};
+
+/**
  * Reads the window of the query's current model with
- * `getContextUsage().rawMaxTokens`. Undefined when Claude Code reports none.
+ * `getContextUsage().rawMaxTokens`, and the auto-compact point from the same
+ * call (`autoCompactThreshold` / `isAutoCompactEnabled`). Undefined window
+ * when Claude Code reports none; no `autoCompact` when it reports no
+ * threshold, so callers leave it off `usage_update` then.
  *
  * Requests the `summary` detail instead of the default `full` breakdown,
  * which issues one `messages/count_tokens` call per category (~18 for a bare
@@ -153,7 +175,17 @@ export function clearContextWindowCache(): void {
  */
 export async function readContextWindow(
   query: Pick<Query, "getContextUsage">,
-): Promise<number | undefined> {
+): Promise<ContextWindowReading> {
   const usage = await query.getContextUsage({ detail: "summary" });
-  return usage.rawMaxTokens > 0 ? usage.rawMaxTokens : undefined;
+  return {
+    window: usage.rawMaxTokens > 0 ? usage.rawMaxTokens : undefined,
+    ...(typeof usage.autoCompactThreshold === "number" && usage.autoCompactThreshold > 0
+      ? {
+          autoCompact: {
+            enabled: usage.isAutoCompactEnabled,
+            threshold: usage.autoCompactThreshold,
+          },
+        }
+      : {}),
+  };
 }
