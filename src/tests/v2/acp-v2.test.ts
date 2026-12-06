@@ -5903,6 +5903,39 @@ describe("ACP v2 prompts", () => {
       expect(await firstTurnSizes()).toEqual([967_000]);
     });
 
+    it("carries the auto-compact threshold on usage_update", async () => {
+      // Issue #1402: the same background `getContextUsage` that reads the
+      // window also reports the compaction point; the turn's usage_update
+      // carries it in `_meta.claudeCode.autoCompact`.
+      sdk.contextUsage = (async () => ({
+        totalTokens: 0,
+        rawMaxTokens: 500_000,
+        autoCompactThreshold: 467_000,
+        isAutoCompactEnabled: true,
+      })) as typeof sdk.contextUsage;
+      scriptTurns(async function* (options) {
+        yield assistantText(options, "Done.");
+        yield result(options, {});
+        yield idleState(options);
+      });
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+        await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
+        await client.authUpdate(1);
+      });
+      const usage = client.updates("usage_update");
+      expect(usage.length).toBeGreaterThan(0);
+      for (const update of usage) {
+        expect((update._meta as any)?.claudeCode?.autoCompact).toEqual({
+          enabled: true,
+          threshold: 467_000,
+        });
+      }
+    });
+
     it("reports a window that another session's result reported for the model", async () => {
       // The first session learns the window from its result.
       expect(
