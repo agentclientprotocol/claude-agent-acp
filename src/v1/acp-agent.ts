@@ -10883,7 +10883,7 @@ export class ClaudeAcpAgent {
     const knownId =
       creationOpts.optionsOnly || creationOpts.forkSession
         ? undefined
-        : (creationOpts.publicSessionId ?? creationOpts.resume);
+        : (creationOpts.publicSessionId ?? creationOpts.resume ?? creationOpts.reuseSessionId);
     const start = this.startSessionAroundRefusedMcpServers(params, creationOpts);
     return knownId ? this.replacingQuery(knownId, start) : start;
   }

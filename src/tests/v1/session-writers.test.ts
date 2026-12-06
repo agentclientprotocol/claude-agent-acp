@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientCapabilities, SessionNotification } from "@agentclientprotocol/sdk/unstable";
+import {
+  RequestError,
+  type ClientCapabilities,
+  type SessionNotification,
+} from "@agentclientprotocol/sdk/unstable";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -441,6 +445,51 @@ describe("the writer guard", () => {
     } finally {
       await old.stop();
       await fresh?.stop();
+      delete sessions[sessionId];
+    }
+  });
+
+  it("waits for a fresh query that keeps the id of an unprompted session before a writer check", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    // Its params differ from the params of the load, so the load replaces its query.
+    sessions[sessionId] = openSession();
+    vi.spyOn(agent as any, "validateCwd").mockResolvedValue(undefined);
+    let fresh: Awaited<ReturnType<typeof liveProcess>> | undefined;
+    let freshStarted!: () => void;
+    const started = new Promise<void>((resolve) => (freshStarted = resolve));
+    let end!: () => void;
+    const ended = new Promise<void>((resolve) => (end = resolve));
+    vi.spyOn(agent as any, "startSessionAroundRefusedMcpServers").mockImplementation(
+      async (_params: unknown, creation: any) => {
+        // The session was never prompted, so it has no transcript to resume.
+        if (creation.resume) throw RequestError.sessionNotFound(sessionId);
+        expect(creation.reuseSessionId).toBe(sessionId);
+        fresh = await liveProcess({ entrypoint: "sdk-ts" });
+        freshStarted();
+        await ended;
+        sessions[sessionId] = openSession();
+        return { sessionId };
+      },
+    );
+    try {
+      const recreating = (agent as any).getOrCreateSession({
+        sessionId,
+        cwd,
+        mcpServers: [],
+      }) as Promise<unknown>;
+      await started;
+      // The fresh process has a record, and the session is not in the map yet.
+      const check = (agent as any).assertSoleWriter(sessionId) as Promise<void>;
+      expect(await stateAfter(check, 300)).toBe("pending");
+
+      end();
+      await recreating;
+      await expect(check).resolves.toBeUndefined();
+    } finally {
+      end();
+      await fresh?.stop();
+      clearTimeout((agent as any).closingHandovers.get(sessionId)?.timer);
       delete sessions[sessionId];
     }
   });
