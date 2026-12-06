@@ -784,12 +784,12 @@ describe("SessionWriters with the processes that the agent started", () => {
     writers.startedProcess(pid);
     await expect(writers.assertWritable(sessionId, false)).resolves.toBeUndefined();
 
-    // The process ends. A live record with its pid is of a new process.
+    // The process ends. A record with its pid is then of another process.
     const exited = new Promise((resolve) => child.once("exit", resolve));
     child.kill();
     await exited;
-    const writersAfter = writers as unknown as { forgetEndedProcesses(): void };
-    writersAfter.forgetEndedProcesses();
-    expect((writers as unknown as { started: Set<number> }).started.has(pid)).toBe(false);
+    await expect(writers.assertWritable(sessionId, false)).rejects.toMatchObject({
+      data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
+    });
   });
 });
