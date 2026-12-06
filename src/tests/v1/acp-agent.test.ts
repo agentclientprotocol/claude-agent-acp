@@ -16980,6 +16980,159 @@ describe("usage_update computation", () => {
     }
   });
 
+  it("background context read carries the auto-compact threshold onto usage_update", async () => {
+    // Issue #1402: `getContextUsage` already reports the compaction point;
+    // the background read keeps it, and every usage_update after that
+    // carries it in `_meta.claudeCode.autoCompact`.
+    const { agent, updates } = createMockAgentWithCapture();
+    injectSession(agent, [
+      createStreamEvent("message_start", {
+        model: "claude-opus-4-20250514",
+        usage: {
+          input_tokens: 1000,
+          output_tokens: 500,
+          cache_read_input_tokens: 200,
+          cache_creation_input_tokens: 100,
+        },
+      }),
+      createResultMessageWithModel({
+        modelUsage: {
+          "claude-opus-4-20250514": {
+            inputTokens: 1000,
+            outputTokens: 500,
+            cacheReadInputTokens: 200,
+            cacheCreationInputTokens: 100,
+            webSearchRequests: 0,
+            costUSD: 0.01,
+            contextWindow: 1000000,
+            maxOutputTokens: 16384,
+          },
+        },
+      }),
+      { type: "system", subtype: "session_state_changed", state: "idle" },
+    ]);
+    const session = agent.sessions["test-session"];
+    (session.query as any).getContextUsage = vi.fn(async () => ({
+      totalTokens: 0,
+      rawMaxTokens: 500000,
+      autoCompactThreshold: 467000,
+      isAutoCompactEnabled: true,
+    }));
+    (agent as any).refreshContextWindowInBackground("test-session", session);
+    await vi.waitFor(() =>
+      expect(session.autoCompact).toEqual({ enabled: true, threshold: 467000 }),
+    );
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+
+    const usageUpdates = updates.filter((u: any) => u.update?.sessionUpdate === "usage_update");
+    expect(usageUpdates).toHaveLength(2);
+    // The mid-stream update reports the compact window the background read
+    // learned, not the 1M default.
+    expect(usageUpdates[0].update.size).toBe(500000);
+    for (const { update } of usageUpdates) {
+      expect(update._meta?.claudeCode?.autoCompact).toEqual({
+        enabled: true,
+        threshold: 467000,
+      });
+    }
+  });
+
+  it("usage_update omits autoCompact when getContextUsage reports no threshold", async () => {
+    const { agent, updates } = createMockAgentWithCapture();
+    injectSession(agent, [
+      createStreamEvent("message_start", {
+        model: "claude-opus-4-20250514",
+        usage: {
+          input_tokens: 1000,
+          output_tokens: 500,
+          cache_read_input_tokens: 200,
+          cache_creation_input_tokens: 100,
+        },
+      }),
+      createResultMessageWithModel({
+        modelUsage: {
+          "claude-opus-4-20250514": {
+            inputTokens: 1000,
+            outputTokens: 500,
+            cacheReadInputTokens: 200,
+            cacheCreationInputTokens: 100,
+            webSearchRequests: 0,
+            costUSD: 0.01,
+            contextWindow: 1000000,
+            maxOutputTokens: 16384,
+          },
+        },
+      }),
+      { type: "system", subtype: "session_state_changed", state: "idle" },
+    ]);
+    const session = agent.sessions["test-session"];
+    (session.query as any).getContextUsage = vi.fn(async () => ({
+      totalTokens: 0,
+      rawMaxTokens: 200000,
+    }));
+    (agent as any).refreshContextWindowInBackground("test-session", session);
+    await vi.waitFor(() => expect(session.contextWindowAuthoritative).toBe(true));
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+
+    const usageUpdates = updates.filter((u: any) => u.update?.sessionUpdate === "usage_update");
+    expect(usageUpdates.length).toBeGreaterThan(0);
+    for (const { update } of usageUpdates) {
+      expect(update._meta?.claudeCode).toBeUndefined();
+    }
+  });
+
+  it("switching the session's model clears the auto-compact point", async () => {
+    // The threshold belongs to the model just left; until the background
+    // read runs for the new model, usage_update carries none.
+    const { agent, updates } = createMockAgentWithCapture();
+    injectSession(agent, [
+      createStreamEvent("message_start", {
+        model: "claude-opus-5-6",
+        usage: {
+          input_tokens: 1000,
+          output_tokens: 500,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      }),
+      createResultMessageWithModel({
+        modelUsage: {
+          "claude-opus-5-6": {
+            inputTokens: 1000,
+            outputTokens: 500,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0.01,
+            contextWindow: 800000,
+            maxOutputTokens: 16384,
+          },
+        },
+      }),
+      { type: "system", subtype: "session_state_changed", state: "idle" },
+    ]);
+    const session = agent.sessions["test-session"];
+    session.autoCompact = { enabled: true, threshold: 467000 };
+    session.models = { ...session.models, currentModelId: "claude-sonnet-4-6" };
+
+    await (agent as any).applyConfigOptionValue(
+      "test-session",
+      session,
+      "model",
+      "claude-opus-5-6",
+    );
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+
+    const usageUpdates = updates.filter((u: any) => u.update?.sessionUpdate === "usage_update");
+    expect(usageUpdates).toHaveLength(2);
+    for (const { update } of usageUpdates) {
+      expect(update._meta?.claudeCode).toBeUndefined();
+    }
+  });
+
   it("stream_event message_delta patches previous snapshot", async () => {
     const { agent, updates } = createMockAgentWithCapture();
     injectSession(agent, [
