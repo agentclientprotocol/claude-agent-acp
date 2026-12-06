@@ -5,6 +5,7 @@ import type {
   TaskUpdateInput,
   TodoWriteInput,
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools.js";
+import type { ToolCallContent } from "@agentclientprotocol/sdk/unstable";
 import {
   closeSync,
   existsSync,
@@ -178,17 +179,28 @@ export class ReportFindingsReporter implements ToolReporter {
           ? "Report findings: none found"
           : `Report ${findings.length} finding${findings.length === 1 ? "" : "s"}`,
       kind: "think",
-      ...(findings.length > 0
-        ? {
-            display: findings.map((finding) =>
-              textContent(
-                `**${finding.file}${finding.line ? `:${finding.line}` : ""}** — ${finding.summary}`,
-              ),
-            ),
-          }
-        : {}),
+      ...(findings.length > 0 ? { display: reportFindingsDisplay(findings) } : {}),
     };
   }
+
+  /**
+   * The result is only an acknowledgement ("N findings reported."), which
+   * would otherwise replace the findings list the tool use showed. The
+   * completed call keeps the same list as its content instead.
+   */
+  toolResult({ toolUse }: ToolResultContext): ToolResultFacts {
+    const findings = (toolUse.input as ReportFindingsInput | undefined)?.findings ?? [];
+    return findings.length > 0 ? { content: reportFindingsDisplay(findings) } : {};
+  }
+}
+
+/** The findings of a ReportFindings input, as the user reads them. */
+function reportFindingsDisplay(findings: ReportFindingsInput["findings"]): ToolCallContent[] {
+  return findings.map((finding) =>
+    textContent(
+      `**${finding.file}${finding.line ? `:${finding.line}` : ""}** — ${finding.summary}`,
+    ),
+  );
 }
 
 /** Every other tool, MCP tools too: the result text is the result to show. */
