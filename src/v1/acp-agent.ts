@@ -2447,8 +2447,20 @@ export class ClaudeAcpAgent {
       sessionId,
       this.runsQueryOf(sessionId),
       this.closingHandovers.get(sessionId)?.closing,
-      this.sessions[sessionId]?.claudeSessionId,
+      this.writtenClaudeSessionOf(sessionId),
     );
+  }
+
+  /**
+   * The Claude Code session that the query of `sessionId` writes, by its id
+   * in the live registry. An open query writes its `claudeSessionId`. A
+   * closed query, or a session that is not here, starts again with a resume
+   * of `sessionId` itself (`recreateLiveSession`): a sign-out respawn and a
+   * load do not keep a cleared context.
+   */
+  private writtenClaudeSessionOf(sessionId: string): string {
+    if (!this.runsQueryOf(sessionId)) return sessionId;
+    return this.sessions[sessionId]?.claudeSessionId ?? sessionId;
   }
 
   /**

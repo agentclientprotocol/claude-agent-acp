@@ -553,6 +553,63 @@ describe("the writer guard", () => {
     }
   });
 
+  it("checks the session that a sign-out respawn resumes after a clear-context restart", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    const claudeSessionId = "55555555-5555-4555-8555-555555555555";
+    const session = openSession();
+    session.claudeSessionId = claudeSessionId;
+    session.creationParams = { cwd, mcpServers: [] };
+    sessions[sessionId] = session;
+    const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
+    signOut(session);
+    // The respawn resumes the client's session id, and a terminal holds it.
+    const terminal = await liveProcess({ entrypoint: "cli" });
+    try {
+      await expect(
+        (agent as any).admitPromptWriter(sessionId) as Promise<void>,
+      ).rejects.toMatchObject(refusal);
+      expect(teardown).toHaveBeenCalledWith(sessionId);
+    } finally {
+      await terminal.stop();
+      clearTimeout((agent as any).closingHandovers.get(sessionId)?.timer);
+      delete sessions[sessionId];
+    }
+  });
+
+  it("hands over the process of the cleared-context query at a sign-out, not a terminal on the client's session id", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    const claudeSessionId = "55555555-5555-4555-8555-555555555555";
+    const session = openSession();
+    session.claudeSessionId = claudeSessionId;
+    session.creationParams = { cwd, mcpServers: [] };
+    sessions[sessionId] = session;
+    const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
+    // The process of the query of this agent, which a writer check sees.
+    const own = await liveProcess({ sessionId: claudeSessionId });
+    await expect(
+      (agent as any).assertSoleWriter(sessionId) as Promise<void>,
+    ).resolves.toBeUndefined();
+    // A terminal holds the client's session id, the transcript before the clear.
+    const terminal = await liveProcess({ entrypoint: "cli" });
+    try {
+      signOut(session);
+      // The terminal is not the process that ends: the refusal comes at once.
+      const startedAt = performance.now();
+      await expect(
+        (agent as any).admitPromptWriter(sessionId) as Promise<void>,
+      ).rejects.toMatchObject(refusal);
+      expect(performance.now() - startedAt).toBeLessThan(1000);
+      expect(teardown).toHaveBeenCalledWith(sessionId);
+    } finally {
+      await own.stop();
+      await terminal.stop();
+      clearTimeout((agent as any).closingHandovers.get(sessionId)?.timer);
+      delete sessions[sessionId];
+    }
+  });
+
   it("refuses an idle steer before it reports a new turn when a second process resumed the session", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
