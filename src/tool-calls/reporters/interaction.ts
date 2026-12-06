@@ -434,6 +434,9 @@ function escapesContainer(segment: string): boolean {
  * while the file in it declares that name or declares none; otherwise the same containers are scanned, in the
  * same order, for the `SKILL.md` that does declare it.
  *
+ * A scoped name is only ever looked up in scoped containers: an unscoped skill with the same trailing name
+ * is a different skill, so `plugin:foo` never resolves to the unscoped `foo`.
+ *
  * [scans] holds the container listings of one resolution pass. Pass the same cache for every command of one
  * list, and each container is listed once instead of once per command.
  */
@@ -484,9 +487,13 @@ export function resolveSkillPath(
   };
   addScopedContainers(cwd);
   addScopedContainers(os.homedir());
+  // A scoped name only ever lives in a scoped container, so the unscoped containers below are not searched
+  // for one: falling through would resolve `plugin:foo` to an unrelated unscoped `foo` skill.
+  const scopedContainers = containers.length;
   addContainers(cwd);
   addContainers(os.homedir());
-  for (const container of containers) {
+  const searchable = scope === undefined ? containers : containers.slice(0, scopedContainers);
+  for (const container of searchable) {
     const candidate = path.join(container, name, "SKILL.md");
     let stats: Stats;
     try {
@@ -512,7 +519,7 @@ export function resolveSkillPath(
   ) {
     return undefined;
   }
-  for (const container of containers) {
+  for (const container of searchable) {
     const declared = skillsByDeclaredName(container, scans).get(name);
     if (declared) {
       return declared;
