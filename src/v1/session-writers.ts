@@ -56,24 +56,29 @@ export class SessionWriters {
    * agent runs is refused when more than one live record has it: its own
    * Claude Code process has one. A Claude Code version that writes no record
    * is never refused.
+   *
+   * `claudeSessionId` is the Claude Code session that the processes record:
+   * after a clear-context restart it is not `sessionId`. The refusal names
+   * `sessionId`, the session of the client.
    */
   async assertWritable(
     sessionId: string,
     runsHere: boolean,
     closing?: ClosingProcesses,
+    claudeSessionId: string = sessionId,
   ): Promise<void> {
     const allowed = runsHere ? 1 : 0;
     for (;;) {
-      const records = await this.records(sessionId);
+      const records = await this.records(claudeSessionId);
       // A process of this agent that ends now can keep its record for a moment.
       const pids = closing && Date.now() < closing.until ? await closing.pids : undefined;
       if (runsHere && records.length === 1 && !pids?.has(records[0]!.pid)) {
-        this.own.set(sessionId, records[0]!.pid);
+        this.own.set(claudeSessionId, records[0]!.pid);
       }
       if (records.length <= allowed) return;
       const others = pids ? records.filter((record) => !pids.has(record.pid)) : records;
       if (!pids || others.length > allowed) {
-        throw sessionHeldError(sessionId, this.otherWriter(sessionId, records, pids));
+        throw sessionHeldError(sessionId, this.otherWriter(claudeSessionId, records, pids));
       }
       await new Promise((resolve) => setTimeout(resolve, CLOSING_POLL_MS));
     }
@@ -96,15 +101,16 @@ export class SessionWriters {
 
   /**
    * The pids of the Claude Code process of this agent that ends now, as the
-   * agent closes the query of `sessionId`. They are the known process of
-   * the session, or else the live records of the session now. The agent
-   * then has no known process of the session until a writer check sees it.
+   * agent closes the query of the Claude Code session `claudeSessionId`.
+   * They are the known process of the session, or else the live records of
+   * the session now. The agent then has no known process of the session
+   * until a writer check sees it.
    */
-  async closingPids(sessionId: string): Promise<Set<number>> {
-    const own = this.own.get(sessionId);
-    this.own.delete(sessionId);
+  async closingPids(claudeSessionId: string): Promise<Set<number>> {
+    const own = this.own.get(claudeSessionId);
+    this.own.delete(claudeSessionId);
     if (own !== undefined) return new Set([own]);
-    return new Set((await this.records(sessionId)).map((record) => record.pid));
+    return new Set((await this.records(claudeSessionId)).map((record) => record.pid));
   }
 }
 

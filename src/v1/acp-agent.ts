@@ -2447,6 +2447,7 @@ export class ClaudeAcpAgent {
       sessionId,
       this.runsQueryOf(sessionId),
       this.closingHandovers.get(sessionId)?.closing,
+      this.sessions[sessionId]?.claudeSessionId,
     );
   }
 
@@ -2500,12 +2501,7 @@ export class ClaudeAcpAgent {
   private async admitPromptWriter(sessionId: string): Promise<void> {
     if (!this.guardsWriters()) return;
     try {
-      await this.queryReplacementsEnded(sessionId);
-      await this.sessionWriters.assertWritable(
-        sessionId,
-        this.runsQueryOf(sessionId),
-        this.closingHandovers.get(sessionId)?.closing,
-      );
+      await this.assertSoleWriter(sessionId);
     } catch (error) {
       await this.teardownSession(sessionId);
       throw error;
@@ -3228,7 +3224,7 @@ export class ClaudeAcpAgent {
     if (options?.endQuery !== false) {
       // The close hands over the closed process (see `handOverClosingProcess`).
       // The respawn records a replacement of its own.
-      if (this.sessions[sessionId] !== session) this.handOverClosingProcess(sessionId);
+      if (this.sessions[sessionId] !== session) this.handOverClosingProcess(sessionId, session);
       this.closeQueryStream(session);
     }
   }
@@ -3238,9 +3234,9 @@ export class ClaudeAcpAgent {
    * now. Call it before the close. The process can keep its registry record
    * for a moment, so for {@link CLOSING_HANDOVER_MS} a writer check does not
    * count that process as another writer. It waits only until that process
-   * ends.
+   * ends. The process records the Claude Code session of `session`.
    */
-  private handOverClosingProcess(sessionId: string): void {
+  private handOverClosingProcess(sessionId: string, session: Session): void {
     if (!this.guardsWriters()) return;
     clearTimeout(this.closingHandovers.get(sessionId)?.timer);
     const timer = setTimeout(() => {
@@ -3252,7 +3248,7 @@ export class ClaudeAcpAgent {
     this.closingHandovers.set(sessionId, {
       timer,
       closing: {
-        pids: this.sessionWriters.closingPids(sessionId),
+        pids: this.sessionWriters.closingPids(session.claudeSessionId ?? sessionId),
         until: Date.now() + CLOSING_HANDOVER_MS,
       },
     });
@@ -8452,7 +8448,7 @@ export class ClaudeAcpAgent {
     session.queryClosed = true;
     for (const [sessionId, candidate] of Object.entries(this.sessions)) {
       if (candidate !== session) continue;
-      this.handOverClosingProcess(sessionId);
+      this.handOverClosingProcess(sessionId, session);
       // Its list row now shows what the registry and the transcript tell.
       this.sessionIndex.onOwnSessionChanged(sessionId);
     }

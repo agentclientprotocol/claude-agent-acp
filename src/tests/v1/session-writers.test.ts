@@ -476,6 +476,34 @@ describe("the writer guard", () => {
     }
   });
 
+  it("checks the Claude Code session of the query after a clear-context restart", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    const claudeSessionId = "55555555-5555-4555-8555-555555555555";
+    sessions[sessionId] = mockSessionState({ claudeSessionId }, agent, sessionId);
+    const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
+    // The record of its own Claude Code process, which runs the new Claude session.
+    await register(process.pid, { sessionId: claudeSessionId, entrypoint: "sdk-ts" });
+    await expect(
+      (agent as any).assertSoleWriter(sessionId) as Promise<void>,
+    ).resolves.toBeUndefined();
+    // A terminal resumed the transcript of the query, not the client's session id.
+    const terminal = await liveProcess({
+      sessionId: claudeSessionId,
+      entrypoint: "cli",
+      statusUpdatedAt: Date.now() + 1000,
+    });
+    try {
+      await expect(
+        (agent as any).admitPromptWriter(sessionId) as Promise<void>,
+      ).rejects.toMatchObject(refusal);
+      expect(teardown).toHaveBeenCalledWith(sessionId);
+    } finally {
+      await terminal.stop();
+      delete sessions[sessionId];
+    }
+  });
+
   it("refuses an idle steer before it reports a new turn when a second process resumed the session", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
