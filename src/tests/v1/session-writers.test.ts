@@ -529,6 +529,72 @@ describe("the writer guard", () => {
     }
   });
 
+  it("refuses an idle steer after a sign-out before the respawn starts a second writer", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    const session = openSession();
+    session.creationParams = { cwd, mcpServers: [] };
+    sessions[sessionId] = session;
+    const teardown = vi
+      .spyOn(agent as any, "teardownSession")
+      .mockImplementation(async (id: unknown) => {
+        delete sessions[id as string];
+      });
+    // The respawn would start a new Claude Code process of this agent.
+    const respawn = vi
+      .spyOn(agent as any, "recreateSignedOutQuery")
+      .mockImplementation(async () => {
+        sessions[sessionId] = openSession();
+      });
+    const prompt = vi.spyOn(agent, "prompt").mockResolvedValue({ stopReason: "end_turn" });
+    signOut(session);
+    // A terminal resumed the session after the sign-out.
+    const terminal = await liveProcess({ entrypoint: "cli" });
+    try {
+      await expect(
+        agent.steer({ sessionId, prompt: [{ type: "text", text: "Hi" }] }),
+      ).rejects.toMatchObject(refusal);
+      expect(respawn).not.toHaveBeenCalled();
+      expect(teardown).toHaveBeenCalledWith(sessionId);
+      expect(prompt).not.toHaveBeenCalled();
+    } finally {
+      await terminal.stop();
+      clearTimeout((agent as any).closingHandovers.get(sessionId)?.timer);
+      delete sessions[sessionId];
+    }
+  });
+
+  it("steers into a running turn of a session marked for a sign-out respawn without a writer check", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    const push = vi.fn();
+    const session = mockSessionState(
+      { input: { end: vi.fn(), push }, query: { close: vi.fn() } },
+      agent,
+      sessionId,
+    );
+    session.creationParams = { cwd, mcpServers: [] };
+    // A probe marked the session during the turn: the respawn waits for the turn to end.
+    session.needsSignOutRespawn = true;
+    session.turnQueue = [{ settled: false }];
+    sessions[sessionId] = session;
+    const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
+    const writerCheck = vi.spyOn(agent as any, "admitPromptWriter");
+    vi.spyOn(agent as any, "publishGoalFromPrompt").mockResolvedValue(undefined);
+    const terminal = await liveProcess({ entrypoint: "cli" });
+    try {
+      await expect(
+        agent.steer({ sessionId, prompt: [{ type: "text", text: "Hi" }] }),
+      ).resolves.toEqual({ outcome: "injected" });
+      expect(push).toHaveBeenCalledOnce();
+      expect(writerCheck).not.toHaveBeenCalled();
+      expect(teardown).not.toHaveBeenCalled();
+    } finally {
+      await terminal.stop();
+      delete sessions[sessionId];
+    }
+  });
+
   it("refuses a prompt and closes its own Claude Code process when a second process resumed the session", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;

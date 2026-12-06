@@ -3283,13 +3283,14 @@ export class ClaudeAcpAgent {
     sessionId: string,
     session: Session,
   ): Promise<Session> | undefined {
-    if (!session.needsSignOutRespawn) {
-      return undefined;
-    }
-    if (!session.queryClosed && (session.turnQueue ?? []).some((turn) => !turn.settled)) {
-      return undefined;
-    }
+    if (!this.signOutRespawnDue(session)) return undefined;
     return this.awaitSignOutRespawn(sessionId, session);
+  }
+
+  /** Whether {@link respawnSignedOutSession} recreates the query of `session` now. */
+  private signOutRespawnDue(session: Session): boolean {
+    if (!session.needsSignOutRespawn) return false;
+    return session.queryClosed || !(session.turnQueue ?? []).some((turn) => !turn.settled);
   }
 
   private async awaitSignOutRespawn(sessionId: string, session: Session): Promise<Session> {
@@ -3565,6 +3566,15 @@ export class ClaudeAcpAgent {
     let session = this.sessions[sessionId];
     if (!session) {
       throw RequestError.sessionNotFound(sessionId);
+    }
+    // As in `startTurn`: the writer check comes before the respawn starts a
+    // new Claude Code process. A steer into a running turn respawns nothing,
+    // so it does no check here.
+    if (this.guardsWriters() && this.signOutRespawnDue(session)) {
+      await this.admitPromptWriter(sessionId);
+      const current = this.sessions[sessionId];
+      if (!current) throw RequestError.sessionNotFound(sessionId);
+      session = current;
     }
     const signOutRespawn = this.respawnSignedOutSession(sessionId, session);
     if (signOutRespawn) session = await signOutRespawn;
