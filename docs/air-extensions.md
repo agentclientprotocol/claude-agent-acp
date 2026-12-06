@@ -1935,7 +1935,7 @@ A record is live when all of these are true:
 - The file name is `<pid>.json`, and the record has this `pid` and a `sessionId`.
 - The record has no `pidDomain`, or the pid domain of this machine.
 - The process is alive: `kill(pid, 0)` succeeds or fails with `EPERM`.
-- The recorded `procStart` equals the start time of the process from `ps`. A reused pid then does not count.
+- The recorded `procStart` equals the start time of the process: field 22 of `/proc/<pid>/stat` on Linux, and `ps -o lstart=` on macOS. A reused pid then does not count.
 - A record older than 24 hours counts only when its `procStart` matches.
 
 The registry has no parent pid. So the agent tells its own Claude Code process by the session: a session that this agent process runs has the record of its own process.

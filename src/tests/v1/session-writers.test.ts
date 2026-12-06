@@ -5,6 +5,7 @@ import {
   type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -45,13 +46,21 @@ describe("the writer guard", () => {
   let originalConfigDir: string | undefined;
   let agent: ClaudeAcpAgent;
 
-  /** The start time of `pid` as the CLI records it in the live registry. */
-  const processStart = (pid: number) =>
-    execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+  /**
+   * The start time of `pid` as the CLI records it in the live registry:
+   * field 22 of `/proc/<pid>/stat` on Linux, `ps -o lstart=` elsewhere.
+   */
+  const processStart = (pid: number) => {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]!;
+    }
+    return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
       env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
     })
       .toString()
       .trim();
+  };
   /** Writes the live registry record of `pid` for the session, as Claude Code writes it. */
   const register = (pid: number, extra: Record<string, unknown> = {}) =>
     writeFile(

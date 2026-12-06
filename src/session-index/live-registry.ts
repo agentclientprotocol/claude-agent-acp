@@ -54,7 +54,7 @@ export type LiveRegistryDeps = {
   now?: () => number;
   /** Whether the process is alive. Defaults to `kill(pid, 0)`. */
   isAlive?: (pid: number) => boolean;
-  /** The `ps -o lstart=` start time of each live pid. */
+  /** The start time of each live pid, in the format the CLI records. */
   processStarts?: (pids: number[]) => Promise<Map<number, string>>;
   /** This machine's pid domain, as the CLI computes it. */
   pidDomain?: () => Promise<string>;
@@ -75,9 +75,11 @@ export function processAlive(pid: number): boolean {
   }
 }
 
-/** The start times of `pids`, from one `ps` call, in the format the CLI
- *  records (`LC_ALL=C TZ=UTC ps -o lstart=`). */
+/** The start times of `pids`, in the format the CLI records: field 22 of
+ *  `/proc/<pid>/stat` on Linux, and one `LC_ALL=C TZ=UTC ps -o lstart=`
+ *  call elsewhere. */
 function defaultProcessStarts(pids: number[]): Promise<Map<number, string>> {
+  if (process.platform === "linux") return linuxProcessStarts(pids);
   const result = new Map<number, string>();
   if (pids.length === 0 || process.platform === "win32") return Promise.resolve(result);
   return new Promise((resolve) => {
@@ -96,6 +98,32 @@ function defaultProcessStarts(pids: number[]): Promise<Map<number, string>> {
       },
     );
   });
+}
+
+/**
+ * The start time of each live pid of `pids` as the CLI records it on Linux:
+ * field 22 of `/proc/<pid>/stat`, the start in clock ticks after the boot.
+ * `readStat` reads that file. A pid whose file cannot be read is not in the
+ * result.
+ */
+export async function linuxProcessStarts(
+  pids: number[],
+  readStat: (pid: number) => Promise<string> = (pid) => fs.readFile(`/proc/${pid}/stat`, "utf8"),
+): Promise<Map<number, string>> {
+  const result = new Map<number, string>();
+  await Promise.all(
+    pids.map(async (pid) => {
+      try {
+        // The command name in parentheses can hold spaces and parentheses.
+        const stat = await readStat(pid);
+        const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+        if (start) result.set(pid, start);
+      } catch {
+        // The process ended.
+      }
+    }),
+  );
+  return result;
 }
 
 function normalizeStart(value: string): string {
