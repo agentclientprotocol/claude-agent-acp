@@ -11968,11 +11968,15 @@ function recordDispatchedToolCall(session: Session, toolCallId: string): void {
   }
 }
 
-/** Records the tool_use blocks of a complete assistant message. */
+/** Records the tool_use blocks of a complete assistant message. Server tools
+ *  (e.g. `advisor`) run at Anthropic, never reach the tool runner, and must
+ *  stay out of the dispatched set: an unanswered one would otherwise be
+ *  misclassified as stuck at `end_turn` and fail the turn (#1486). */
 function recordDispatchedToolUses(session: Session, content: unknown): void {
   if (!Array.isArray(content)) return;
   for (const block of content) {
-    if (isToolUseBlock(block)) recordDispatchedToolCall(session, block.id);
+    if (isToolUseBlock(block) && block.type !== "server_tool_use")
+      recordDispatchedToolCall(session, block.id);
   }
 }
 
