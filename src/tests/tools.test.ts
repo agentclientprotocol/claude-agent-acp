@@ -2626,6 +2626,74 @@ describe("toolInfoFromToolUse - ReportFindings", () => {
   });
 });
 
+describe("toolUpdateFromToolResult - ReportFindings", () => {
+  it("keeps the findings list instead of the acknowledgement text", () => {
+    const toolUse = {
+      name: "ReportFindings",
+      id: "toolu_findings_result",
+      input: {
+        findings: [
+          {
+            file: "src/foo.ts",
+            line: 42,
+            summary: "Off-by-one in loop bound",
+            failure_scenario: "Empty array → index out of bounds crash",
+          },
+          {
+            file: "src/bar.ts",
+            summary: "Unhandled promise rejection",
+            failure_scenario: "Network failure → unhandled rejection",
+          },
+        ],
+      },
+    };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_result",
+      content: "2 findings reported.",
+    };
+
+    const update = toolUpdateFromToolResult(toolResult, toolUse, false);
+
+    expect(update.content).toEqual([
+      {
+        type: "content",
+        content: { type: "text", text: "**src/foo.ts:42** — Off-by-one in loop bound" },
+      },
+      {
+        type: "content",
+        content: { type: "text", text: "**src/bar.ts** — Unhandled promise rejection" },
+      },
+    ]);
+  });
+
+  it("carries no content when there are no findings to keep", () => {
+    const toolUse = {
+      name: "ReportFindings",
+      id: "toolu_findings_empty",
+      input: { findings: [] },
+    };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_empty",
+      content: "0 findings reported.",
+    };
+
+    expect(toolUpdateFromToolResult(toolResult, toolUse, false)).toEqual({});
+  });
+
+  it("does not throw when the input is undefined", () => {
+    const toolUse = { name: "ReportFindings", id: "toolu_findings_undef_result", input: undefined };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_undef_result",
+      content: "0 findings reported.",
+    };
+
+    expect(toolUpdateFromToolResult(toolResult, toolUse, false)).toEqual({});
+  });
+});
+
 describe("planEntries - undefined input regression", () => {
   it("should return empty array when input is undefined", () => {
     expect(planEntries(undefined)).toEqual([]);
