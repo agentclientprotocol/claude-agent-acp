@@ -16,6 +16,7 @@ import type { AcpSessionNotification } from "../../acp-subagents.js";
 import { ALLOW_BYPASS } from "../../permissions/modes.js";
 import { NativeSubagentRuntime } from "../../native-subagents.js";
 import { setModelRefusal, sideloadRefusal, startupFailure } from "../helpers.js";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -50,6 +51,8 @@ let mcpAuthenticateImpl: (serverName: string) => Promise<{
 }>;
 /** `remote_control_auto_enable` of the `initialize` result; left out when unset. */
 let remoteControlAutoEnable: boolean | undefined;
+/** `pid` of the `initialize` result; left out when unset. */
+let initPid: number | undefined;
 /** The query's `enableRemoteControl`; left off the query when unset. */
 let enableRemoteControlImpl:
   ((enabled: boolean, name?: string) => Promise<{ session_url?: string }>) | undefined;
@@ -116,6 +119,7 @@ function initializationResponse() {
     ...(remoteControlAutoEnable === undefined
       ? {}
       : { remote_control_auto_enable: remoteControlAutoEnable }),
+    ...(initPid === undefined ? {} : { pid: initPid }),
   };
 }
 
@@ -165,6 +169,7 @@ describe("createSession options merging", () => {
     });
     remoteControlAutoEnable = undefined;
     enableRemoteControlImpl = undefined;
+    initPid = undefined;
 
     vi.resetModules();
     const acpAgent = await import("../../v1/acp-agent.js");
@@ -1670,6 +1675,33 @@ describe("createSession options merging", () => {
       expect(capturedOptions!.sessionId).toBeUndefined();
       expect(closeSpy).toHaveBeenCalledTimes(1);
       expect(agent.sessions).toEqual({});
+    });
+
+    it("records the process of a session/options probe, so a writer check skips its record", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      const live = async () => {
+        const child = spawn("sleep", ["30"]);
+        await new Promise((resolve) => child.once("spawn", resolve));
+        onTestFinished(() => void child.kill());
+        return child.pid!;
+      };
+      // The probe resumes the session, and its process records it.
+      const probe = await live();
+      initPid = probe;
+      let records = [{ pid: probe, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      const writers = new SessionWriters({ recordsOf: async () => records });
+      (agent as any).sessionWriters = writers;
+
+      await agent.sessionOptions({ cwd, sessionId });
+      // The probe is closed and can still be alive, as right before a load.
+      await expect(writers.assertWritable(sessionId, false)).resolves.toBeUndefined();
+
+      const terminal = await live();
+      records = [...records, { pid: terminal, sessionId, entrypoint: "cli", status: "busy" }];
+      await expect(writers.assertWritable(sessionId, false)).rejects.toMatchObject({
+        data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
+      });
     });
 
     it("fails session/options of an unknown session with -32002", async () => {

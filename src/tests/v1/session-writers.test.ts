@@ -11,6 +11,7 @@ import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { AcpClient } from "../../acp-client.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
+import { SessionWriters } from "../../v1/session-writers.js";
 import { initializeClient } from "../helpers.js";
 import { mockSessionState } from "./session-doubles.js";
 
@@ -729,5 +730,57 @@ describe("the writer guard", () => {
     } finally {
       terminal.kill();
     }
+  });
+});
+
+describe("SessionWriters with the processes that the agent started", () => {
+  const children: ReturnType<typeof spawn>[] = [];
+  /** The pid of a new live process. */
+  const live = async () => {
+    const child = spawn("sleep", ["30"]);
+    children.push(child);
+    await new Promise((resolve) => child.once("spawn", resolve));
+    return child.pid!;
+  };
+  const recordOf = (pid: number, entrypoint: string) => ({
+    pid,
+    sessionId,
+    entrypoint,
+    status: "busy",
+  });
+
+  afterEach(() => {
+    for (const child of children.splice(0)) child.kill();
+  });
+
+  it("refuses a session that runs here when a record of another process is next to the record of its own process", async () => {
+    const own = await live();
+    const terminal = await live();
+    let records = [recordOf(own, "sdk-ts")];
+    const writers = new SessionWriters({ recordsOf: async () => records });
+    writers.startedProcess(own);
+
+    await expect(writers.assertWritable(sessionId, true)).resolves.toBeUndefined();
+    records = [recordOf(own, "sdk-ts"), recordOf(terminal, "cli")];
+    await expect(writers.assertWritable(sessionId, true)).rejects.toMatchObject({
+      data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
+    });
+  });
+
+  it("counts a record of a process that it started and that ended", async () => {
+    const child = spawn("sleep", ["30"]);
+    await new Promise((resolve) => child.once("spawn", resolve));
+    const pid = child.pid!;
+    const writers = new SessionWriters({ recordsOf: async () => [recordOf(pid, "cli")] });
+    writers.startedProcess(pid);
+    await expect(writers.assertWritable(sessionId, false)).resolves.toBeUndefined();
+
+    // The process ends. A live record with its pid is of a new process.
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    child.kill();
+    await exited;
+    const writersAfter = writers as unknown as { forgetEndedProcesses(): void };
+    writersAfter.forgetEndedProcesses();
+    expect((writers as unknown as { started: Set<number> }).started.has(pid)).toBe(false);
   });
 });

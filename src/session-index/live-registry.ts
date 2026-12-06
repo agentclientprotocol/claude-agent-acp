@@ -65,7 +65,8 @@ export function liveRegistryDir(): string {
   return path.join(claudeConfigDir(), "sessions");
 }
 
-function defaultIsAlive(pid: number): boolean {
+/** Whether `pid` is a live process: `kill(pid, 0)` succeeds or fails with `EPERM`. */
+export function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -166,7 +167,7 @@ export class LiveSessionRegistry {
   constructor(deps: LiveRegistryDeps = {}) {
     this.dir = deps.dir ?? liveRegistryDir;
     this.now = deps.now ?? Date.now;
-    this.isAlive = deps.isAlive ?? defaultIsAlive;
+    this.isAlive = deps.isAlive ?? processAlive;
     this.processStarts = deps.processStarts ?? defaultProcessStarts;
     this.pidDomain = deps.pidDomain ?? defaultPidDomain;
   }

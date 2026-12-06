@@ -1,5 +1,10 @@
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import { LiveSessionRegistry, bySession, type LiveRecord } from "../session-index/live-registry.js";
+import {
+  LiveSessionRegistry,
+  bySession,
+  processAlive,
+  type LiveRecord,
+} from "../session-index/live-registry.js";
 
 /**
  * Another live process holds the session: a Claude Code process in a terminal,
@@ -32,8 +37,30 @@ export class SessionWriters {
    * ran here. It names the other writer in a refusal.
    */
   private readonly own = new Map<string, number>();
+  /**
+   * The pids of the live Claude Code processes that this agent started: the
+   * query of a session, and also a `session/options` probe, which records
+   * the session that it resumes. A record of one is never another writer.
+   */
+  private readonly started = new Set<number>();
 
   constructor(private readonly registry: Pick<LiveSessionRegistry, "recordsOf">) {}
+
+  /**
+   * Records `pid`, the pid that a Claude Code process of this agent gave in
+   * its `initialize` response.
+   */
+  startedProcess(pid: number): void {
+    this.forgetEndedProcesses();
+    this.started.add(pid);
+  }
+
+  /** Removes the pids of the processes that ended, so a new process with the pid is not skipped. */
+  private forgetEndedProcesses(): void {
+    for (const pid of this.started) {
+      if (!processAlive(pid)) this.started.delete(pid);
+    }
+  }
 
   /** The live records of `sessionId`. A registry that cannot be read has none. */
   private records(sessionId: string): Promise<LiveRecord[]> {
@@ -55,7 +82,10 @@ export class SessionWriters {
    * not run is refused when one live record has it. A session that this
    * agent runs is refused when more than one live record has it: its own
    * Claude Code process has one. A Claude Code version that writes no record
-   * is never refused.
+   * is never refused. A record of a process that this agent started (see
+   * {@link startedProcess}) does not count. When the check finds one, it
+   * counts every other record: the process of this agent then needs no
+   * place among them.
    *
    * `claudeSessionId` is the Claude Code session that the processes record:
    * after a clear-context restart it is not `sessionId`. The refusal names
@@ -67,12 +97,14 @@ export class SessionWriters {
     closing?: ClosingProcesses,
     claudeSessionId: string = sessionId,
   ): Promise<void> {
-    const allowed = runsHere ? 1 : 0;
     for (;;) {
-      const records = await this.records(claudeSessionId);
+      this.forgetEndedProcesses();
+      const all = await this.records(claudeSessionId);
+      const records = all.filter((record) => !this.started.has(record.pid));
+      const allowed = runsHere && records.length === all.length ? 1 : 0;
       // A process of this agent that ends now can keep its record for a moment.
       const pids = closing && Date.now() < closing.until ? await closing.pids : undefined;
-      if (runsHere && records.length === 1 && !pids?.has(records[0]!.pid)) {
+      if (allowed === 1 && records.length === 1 && !pids?.has(records[0]!.pid)) {
         this.own.set(claudeSessionId, records[0]!.pid);
       }
       if (records.length <= allowed) return;

@@ -11447,6 +11447,10 @@ export class ClaudeAcpAgent {
         }
         throw startupFailureError(error) ?? error;
       }
+      // Each start, a `session/options` probe too: its process records the
+      // session that it resumes. `pid` is missing from the SDK typings.
+      const startedPid = (initializationResult as { pid?: unknown }).pid;
+      if (typeof startedPid === "number") this.sessionWriters.startedProcess(startedPid);
       // Before a request of the session reaches the provider.
       if (route) await applyProviderRoute(q, route);
       timing.phase("sdk-initialize");
