@@ -4856,6 +4856,17 @@ describe("Skill tool rendering", () => {
       expect(skillMeta("reviewer:audit", root).path).toBe(file);
     });
 
+    it("does not resolve a scoped name to an unscoped skill with the same trailing name", () => {
+      const file = writeSkill(".claude/skills/foo");
+      expect(skillMeta("plugin:foo", root).path).toBeUndefined();
+      expect(skillMeta("foo", root).path).toBe(file);
+    });
+
+    it("does not resolve a scoped name to an unscoped skill declaring the trailing name", () => {
+      writeSkill(".agents/skills/other", "foo");
+      expect(skillMeta("plugin:foo", root).path).toBeUndefined();
+    });
+
     it("omits the path when no known layout holds the skill", () => {
       const meta = skillMeta("nonexistent", root);
       expect(meta).toEqual({ name: "nonexistent" });
