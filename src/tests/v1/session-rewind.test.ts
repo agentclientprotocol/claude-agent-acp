@@ -1,5 +1,6 @@
+import { encodeProjectPath } from "../../session-index/project-dirs.js";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -143,7 +144,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
   }
 
   beforeEach(async () => {
-    dir = await mkdtemp(path.join(tmpdir(), "v1-session-rewind-"));
+    dir = await realpath(await mkdtemp(path.join(tmpdir(), "v1-session-rewind-")));
     vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
     updates = [];
     queries = [];
@@ -191,7 +192,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
     });
     const { sessionId } = await agent.newSession({ cwd: dir, mcpServers: [] });
     // The transcript that the rewind point is recorded beside.
-    await writeTranscript(path.join(dir, "projects", "project"), sessionId, [
+    await writeTranscript(path.join(dir, "projects", encodeProjectPath(dir)), sessionId, [
       transcriptUser("u1", "one"),
       transcriptAssistant("a1", "one"),
     ]);
@@ -241,7 +242,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
 
     it("is fork alone for a cursor before the newest compaction, in a replay", async () => {
       const sessionId = await start();
-      await writeTranscript(path.join(dir, "projects", "project"), sessionId, [
+      await writeTranscript(path.join(dir, "projects", encodeProjectPath(dir)), sessionId, [
         transcriptUser("u1", "one"),
         transcriptAssistant("a1", "one"),
         transcriptUser("ux", "earlier"),
@@ -879,7 +880,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
   describe("a pending rewind point", () => {
     /** The transcript that a rewind of `u3` leaves: `u3` stays as the dropped branch. */
     async function rewound(sessionId: string) {
-      const directory = path.join(dir, "projects", "project");
+      const directory = path.join(dir, "projects", encodeProjectPath(dir));
       await writeTranscript(directory, sessionId, [
         transcriptUser("u1", "one"),
         transcriptAssistant("a1", "one"),

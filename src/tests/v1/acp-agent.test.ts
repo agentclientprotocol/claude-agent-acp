@@ -3422,7 +3422,7 @@ describe("meta messages from other agents, sessions and channels", () => {
 
   it("isReplayHiddenMetaMessage matches only meta messages with an inter-agent origin", () => {
     expect(isReplayHiddenMetaMessage(peerMessage)).toBe(true);
-    for (const kind of ["channel", "observer", "observer-activity", "slack-ping"]) {
+    for (const kind of ["channel", "observer", "observer-activity", "slack-ping", "voice-call"]) {
       expect(isReplayHiddenMetaMessage({ ...peerMessage, origin: { kind } })).toBe(true);
     }
     // Not meta: an un-framed message persisted as a normal user turn.

@@ -233,7 +233,7 @@ describe("fork after a rewind", () => {
   const fork = (extra: Partial<Parameters<typeof forkSession>[0]>, deps = {}) =>
     forkSession(
       { sessionId, cwd: sourceCwd, mcpServers: [], ...extra },
-      { messageIdForGrouping, ...deps },
+      { messageIdForGrouping, sourceCwd, ...deps },
     );
   const messagePoint = (messageId: string) => ({
     _meta: { jetbrains: { air: { fork: { version: 1, messageId } } } },
@@ -244,10 +244,17 @@ describe("fork after a rewind", () => {
     // The user rewound the follow-up: it and its answers stay in the transcript.
     const [, firstAnswer, followup] = await getSessionMessages(sessionId, { dir: sourceCwd });
     droppedPrompt = followup!.uuid;
-    await writeRewindPoint(sessionId, {
-      resumeSessionAt: firstAnswer!.uuid,
-      droppedPromptUuid: droppedPrompt,
-    });
+    const other = path.join(root, "config", "projects", encodeProjectPath("/aaa-other-project"));
+    await fs.mkdir(other, { recursive: true });
+    await fs.writeFile(path.join(other, `${sessionId}.jsonl`), transcript);
+    await writeRewindPoint(
+      sessionId,
+      {
+        resumeSessionAt: firstAnswer!.uuid,
+        droppedPromptUuid: droppedPrompt,
+      },
+      sourceCwd,
+    );
   });
 
   it.each([

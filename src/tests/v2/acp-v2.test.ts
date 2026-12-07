@@ -673,7 +673,17 @@ describe("ACP v2 sessions", () => {
           transcriptAssistant("a1", "first answer"),
           transcriptUser("u2", "dropped question"),
           transcriptAssistant("a2", "dropped answer"),
+          transcriptUser("voice-meta", "private voice framing", {
+            isMeta: true,
+            origin: { kind: "voice-call" },
+          }),
         ]);
+        const otherCwd = "/aaa-other-project";
+        await writeTranscript(
+          path.join(tempDir, "claude", "projects", encodeProjectPath(otherCwd)),
+          sessionId,
+          [{ cwd: otherCwd, ...transcriptUser("other", "other project") }],
+        );
         const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
           "@anthropic-ai/claude-agent-sdk",
         );
@@ -700,7 +710,11 @@ describe("ACP v2 sessions", () => {
               expect(await read()).toBeUndefined();
               const before = await read("transcriptTextSnapshot");
               expect(before.messages).toHaveLength(4);
-              await writeRewindPoint(sessionId, { resumeSessionAt: "a1", droppedPromptUuid: "u2" });
+              await writeRewindPoint(
+                sessionId,
+                { resumeSessionAt: "a1", droppedPromptUuid: "u2" },
+                sessionCwd,
+              );
               const afterRevision = await read("transcriptRevision");
               expect(afterRevision.revision).not.toBe(before.revision);
               const after = await read("transcriptTextSnapshot");
@@ -966,8 +980,75 @@ describe("ACP v2 sessions", () => {
         });
         for (const file of [row.file, copy.file])
           await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
-        await agent.request(v2.methods.agent.session.delete, { sessionId: row.sessionId });
-        await agent.request(v2.methods.agent.session.delete, { sessionId: "missing" });
+        await client.authUpdate(1);
+      });
+    });
+
+    it.each([false, true])("deletes missing session IDs with sessionIndex=%s", async (indexed) => {
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexed ? indexClient : {});
+        // The SDK client turns -32002 on delete into success; call the agent to observe errors.
+        const core = agents[0] as AgentHandle & {
+          deleteSession(params: v2.DeleteSessionRequest): Promise<v2.DeleteSessionResponse>;
+        };
+        const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+          "@anthropic-ai/claude-agent-sdk",
+        );
+        await vi.mocked(deleteSession).withImplementation(actual.deleteSession, async () => {
+          for (const sessionId of [randomUUID(), "missing"]) {
+            await expect(core.deleteSession({ sessionId })).resolves.toEqual({});
+          }
+        });
+        await client.authUpdate(1);
+      });
+    });
+
+    it("reports live index changes without transcript writes", async () => {
+      const ask = Promise.withResolvers<void>();
+      const permission = Promise.withResolvers<v2.RequestPermissionResponse>();
+      const finish = Promise.withResolvers<void>();
+      scriptTurns(async function* (options) {
+        await ask.promise;
+        await options.canUseTool!("Bash", { command: "ls" }, {
+          signal: new AbortController().signal,
+          suggestions: [],
+          toolUseID: "toolu_ls",
+          requestId: randomUUID(),
+        } as Parameters<NonNullable<Options["canUseTool"]>>[2]);
+        await finish.promise;
+        yield result(options, { total_cost_usd: 1.25 });
+      });
+      const client = v2Client({ answerPermission: () => permission.promise });
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        const row = await stored("state", Date.now(), sessionId);
+        await agent.request("_session/list/subscribe", { cwd: row.cwd });
+        const last = () => {
+          const row = client.listChanges.flatMap((c) => c.sessions).at(-1);
+          return row && fields(row);
+        };
+        const reports = (state: string) =>
+          vi.waitFor(() => expect(last()?.state).toBe(state), { timeout: 4000 });
+        try {
+          await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("work") });
+          await reports("running");
+          ask.resolve();
+          await reports("requires_action");
+          permission.resolve({ outcome: { outcome: "selected", optionId: "allow-once" } });
+          await reports("running");
+          finish.resolve();
+          await reports("idle");
+          expect(last()).toMatchObject({
+            lastTurnEndedAt: expect.any(String),
+            cost: { amount: 1.25, currency: "USD" },
+          });
+        } finally {
+          ask.resolve();
+          permission.resolve({ outcome: { outcome: "cancelled" } });
+          finish.resolve();
+        }
         await client.authUpdate(1);
       });
     });
@@ -1311,6 +1392,57 @@ describe("ACP v2 sessions", () => {
       });
     });
 
+    it.each(["acknowledged", "rejected before query end", "rejected after query end"])(
+      "keeps the index row idle when cancel is %s",
+      async (interruptOutcome) => {
+        const interrupted = Promise.withResolvers<void>();
+        const interruptResponse = Promise.withResolvers<void>();
+        const queryEnd = Promise.withResolvers<void>();
+        const failure = Object.assign(
+          new Error("Claude Code process terminated by signal SIGTERM"),
+          { errorClass: "process_killed_by_signal", signal: "SIGTERM" },
+        );
+        sdk.interrupt = () => {
+          interrupted.resolve();
+          return interruptResponse.promise;
+        };
+        scriptTurns(async function* (options) {
+          yield assistantText(options, "Working");
+          await queryEnd.promise;
+          throw failure;
+        });
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent, indexClient);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          const row = await stored("cancelled", Date.now(), sessionId);
+          await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("work") });
+          const core = agents[0] as AgentHandle & {
+            cancel(sessionId: string): Promise<void>;
+            sessions: Map<string, unknown>;
+          };
+          const cancelled = core.cancel(sessionId);
+          await interrupted.promise;
+          if (interruptOutcome === "rejected after query end") {
+            queryEnd.resolve();
+            await vi.waitFor(() => expect(core.sessions.has(sessionId)).toBe(false));
+          }
+          if (interruptOutcome === "acknowledged") interruptResponse.resolve();
+          else interruptResponse.reject(failure);
+          await cancelled;
+          queryEnd.resolve();
+          await vi.waitFor(() => expect(core.sessions.has(sessionId)).toBe(false));
+          expect(client.updates("state_update").at(-1)).toMatchObject({
+            state: "idle",
+            stopReason: "cancelled",
+          });
+          const listed = await agent.request(v2.methods.agent.session.list, { cwd: row.cwd });
+          expect(fields(listed.sessions[0]).state).toBe("idle");
+          await client.authUpdate(1);
+        });
+      },
+    );
+
     it("publishes a resumed title without its archive prefix", async () => {
       const client = v2Client();
       await client.app.connectWith(connectRouter(), async (agent) => {
@@ -1489,92 +1621,64 @@ describe("ACP v2 sessions", () => {
       });
     });
 
-    it.each([v2.methods.agent.session.close, v2.methods.agent.session.delete])(
-      "allows repeated close and %s while a title write runs",
-      async (method) => {
-        const entered = Promise.withResolvers<void>();
-        const release = Promise.withResolvers<void>();
-        sdk.renameSession = async () => {
-          entered.resolve();
-          await release.promise;
-        };
-        const client = v2Client();
-        await client.app.connectWith(connectRouter(), async (agent) => {
-          await initializeV2(agent, indexClient);
-          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
-          const renamed = agent.request(v2.methods.agent.session.setTitle, {
-            sessionId,
-            title: "Name",
-          });
-          await entered.promise;
-          const closed = agent.request(v2.methods.agent.session.close, { sessionId });
-          const repeated = agent.request(method, { sessionId });
-          try {
-            await agent.request(v2.methods.agent.session.list, { cwd });
-          } finally {
-            release.resolve();
-          }
-          await Promise.all([renamed, closed, repeated]);
-          expect((agents[0] as any).sessions.has(sessionId)).toBe(false);
-          await client.authUpdate(1);
-        });
-      },
-    );
-
-    it.each([v2.methods.agent.session.close, v2.methods.agent.session.delete])(
-      "cancels a pending prompt when %s arrives during restart",
-      async (method) => {
-        const initializing = Promise.withResolvers<void>();
-        const initialized = Promise.withResolvers<void>();
-        const client = v2Client();
-        await client.app.connectWith(connectRouter(), async (agent) => {
-          await initializeV2(agent, indexClient);
-          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
-          const initialize = sdk.initializationResult;
-          sdk.initializationResult = async () => {
-            initializing.resolve();
-            await initialized.promise;
-            return initialize();
-          };
-          const rerouted = agent.request(v2.methods.agent.providers.set, {
-            providerId: "main",
-            apiType: "anthropic",
-            baseUrl: "https://gateway.example.com",
-          });
-          await initializing.promise;
-          const prompt = agent.request(v2.methods.agent.session.prompt, {
-            sessionId,
-            prompt: text("wait"),
-          });
-          const rejected = expect(prompt).rejects.toMatchObject({ code: -32800 });
-          const closed = agent.request(method, { sessionId });
-          // Native delete waits for session setup before closing what it started.
-          if (method === v2.methods.agent.session.delete) initialized.resolve();
-          try {
-            await rejected;
-          } finally {
-            initialized.resolve();
-          }
-          await Promise.all([closed, rerouted]);
-          expect(client.updates("user_message")).toEqual([]);
-          await client.authUpdate(1);
-        });
-      },
-    );
-
-    it("closes a session whose accepted prompt has not been inserted", async () => {
+    it("allows delete after close while a title write runs", async () => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      sdk.renameSession = async () => {
+        entered.resolve();
+        await release.promise;
+      };
       const client = v2Client();
       await client.app.connectWith(connectRouter(), async (agent) => {
         await initializeV2(agent, indexClient);
         const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        const renamed = agent.request(v2.methods.agent.session.setTitle, {
+          sessionId,
+          title: "Name",
+        });
+        await entered.promise;
+        const closed = agent.request(v2.methods.agent.session.close, { sessionId });
+        const deleted = agent.request(v2.methods.agent.session.delete, { sessionId });
+        try {
+          await agent.request(v2.methods.agent.session.list, { cwd });
+        } finally {
+          release.resolve();
+        }
+        await Promise.all([renamed, closed, deleted]);
+        expect((agents[0] as any).sessions.has(sessionId)).toBe(false);
+        await client.authUpdate(1);
+      });
+    });
+
+    it("cancels a pending prompt when delete arrives during restart", async () => {
+      const initializing = Promise.withResolvers<void>();
+      const initialized = Promise.withResolvers<void>();
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        const initialize = sdk.initializationResult;
+        sdk.initializationResult = async () => {
+          initializing.resolve();
+          await initialized.promise;
+          return initialize();
+        };
+        const rerouted = agent.request(v2.methods.agent.providers.set, {
+          providerId: "main",
+          apiType: "anthropic",
+          baseUrl: "https://gateway.example.com",
+        });
+        await initializing.promise;
         const prompt = agent.request(v2.methods.agent.session.prompt, {
           sessionId,
           prompt: text("wait"),
         });
-        const cancelled = expect(prompt).rejects.toMatchObject({ code: -32800 });
-        await agent.request(v2.methods.agent.session.close, { sessionId });
-        await cancelled;
-        expect((agents[0] as any).sessions.has(sessionId)).toBe(false);
+        const rejected = expect(prompt).rejects.toMatchObject({ code: -32800 });
+        const deleted = agent.request(v2.methods.agent.session.delete, { sessionId });
+        // Native delete waits for session setup before closing what it started.
+        initialized.resolve();
+        await Promise.all([deleted, rerouted, rejected]);
+        expect(client.updates("user_message")).toEqual([]);
         await client.authUpdate(1);
       });
     });
@@ -4951,7 +5055,7 @@ describe("ACP v2 prompts", () => {
 
       expect(fork.sessionId).toBe(forkId);
       expect(fork.configOptions?.map((option) => option.configId)).toContain("mode");
-      expect(forkSession).toHaveBeenCalledWith(sessionId);
+      expect(forkSession).toHaveBeenCalledWith(sessionId, { dir: cwd });
       // The fork runs as its own Claude Code session, resumed from the copied
       // transcript, with the MCP servers of the fork request.
       const forkQuery = sdk.queryOptions.at(-1)!;

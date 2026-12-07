@@ -5,6 +5,7 @@ import * as os from "node:os";
 import type { ClaudeAcpAgent as ClaudeAcpAgentType } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
 import { cliSettingsReport, makeMockQuery } from "../helpers.js";
+import { encodeProjectPath } from "../../session-index/project-dirs.js";
 
 const { querySpy } = vi.hoisted(() => ({
   querySpy: vi.fn(),
@@ -440,7 +441,11 @@ describe("ClaudeAcpAgent settings", () => {
       );
       const projectDir = path.join(tempDir, "project");
       await fs.promises.mkdir(projectDir, { recursive: true });
-      const transcriptDir = path.join(tempDir, "projects", "-project");
+      const transcriptDir = path.join(
+        tempDir,
+        "projects",
+        encodeProjectPath(await fs.promises.realpath(projectDir)),
+      );
       await fs.promises.mkdir(transcriptDir, { recursive: true });
       await fs.promises.writeFile(
         path.join(transcriptDir, `${sessionId}.jsonl`),

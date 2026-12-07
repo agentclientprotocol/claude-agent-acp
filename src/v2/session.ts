@@ -129,8 +129,8 @@ export interface SessionConnection {
     signal: AbortSignal,
   ): Promise<CreateElicitationResponse>;
   completeElicitation(params: CompleteElicitationNotification): Promise<void>;
-  /** The query of `session` ended on its own: the session cannot go on. */
-  ended(session: V2Session): void;
+  /** The query ended on its own; `cancelled` distinguishes a stopped turn from a failure. */
+  ended(session: V2Session, cancelled: boolean): void;
   /** A turn of the session failed for a missing login (`authRequired`). */
   signedOut(sessionId: string): void;
 }
@@ -835,9 +835,16 @@ export class V2Session implements RequestTarget {
     const done = interrupt.call(this.query, { cancelQueued: true }).then(
       () => undefined,
       (error: unknown) => {
-        // `session/cancel` is a notification: no one can be answered. Nothing
-        // stopped, so the work's idle reports how it really ends.
         this.connection.logger.error(`Session ${this.sessionId}: the interrupt failed`, error);
+        // The SDK can reject the interrupt on transport close before the reader
+        // sees the query end. Only a CLI refusal means the work was not cancelled.
+        if (
+          this.closed ||
+          !(error instanceof Error) ||
+          !("errorClass" in error) ||
+          error.errorClass !== "control_request_failed"
+        )
+          return;
         this.cancelledWork = false;
         this.output.cancelled = false;
         this.stopped.interruptFailed();
@@ -1646,7 +1653,7 @@ export class V2Session implements RequestTarget {
     }
     this.closed = true;
     this.checkBoundary();
-    this.connection.ended(this);
+    this.connection.ended(this, this.cancelledWork);
   }
 
   /** The session ends: its idle compaction is off, and its own `/compact` settles. */
@@ -1758,6 +1765,7 @@ export class V2Session implements RequestTarget {
     // if the work goes on after all, such as when the interrupt fails.
     if (withdrawnByCancel && state === "running") return;
     this.reportedState = state;
+    this.connection.sessionIndexChanged(this.sessionId);
     const update = this.stateUpdate(state);
     // Before the idle: the client holds the end cursor when the work has ended.
     if (state === "idle") this.announceEnd();

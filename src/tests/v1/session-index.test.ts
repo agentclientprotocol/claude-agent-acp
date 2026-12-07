@@ -412,6 +412,26 @@ describe("_session/batch_get", () => {
         "later",
         "late user marker<system-reminder>private instruction</system-reminder>",
       ),
+      transcriptUser("visible-meta", "replayed meta text", {
+        isVisibleInTranscriptOnly: true,
+      }),
+      transcriptUser("peer-meta", "private peer message", {
+        isMeta: true,
+        origin: { kind: "peer", from: "uds:/tmp/peer.sock", hostInjected: true },
+      }),
+      transcriptUser("voice-meta", "private voice framing", {
+        isMeta: true,
+        origin: { kind: "voice-call" },
+      }),
+      transcriptUser("local-command", "<command-name>/model</command-name>"),
+      {
+        ...transcriptAssistant("synthetic", "private login notice"),
+        message: {
+          role: "assistant",
+          model: "<synthetic>",
+          content: [{ type: "text", text: "private login notice" }],
+        },
+      },
     ];
     await writeLinkedTranscript(
       directory,
@@ -485,6 +505,7 @@ describe("_session/batch_get", () => {
           { role: "assistant", text: "joined answer" },
           { role: "compact_summary", text: "compact marker" },
           { role: "user", text: "late user marker" },
+          { role: "user", text: "replayed meta text" },
         ],
         truncated: false,
       });
@@ -496,7 +517,7 @@ describe("_session/batch_get", () => {
       expect(after.row?.title).toBe(before.row?.title);
       expect(after.row?.updatedAt).toBe(before.row?.updatedAt);
       expect(after.text.revision).not.toBe(before.text.revision);
-      expect(after.text.messages.at(-1)).toEqual({ role: "user", text: "next user marker" });
+      expect(after.text.messages).toContainEqual({ role: "user", text: "next user marker" });
     } finally {
       connection.close();
       await agent.dispose();
@@ -512,6 +533,12 @@ describe("_session/batch_get", () => {
       transcriptUser("u2", "dropped question"),
       transcriptAssistant("a2", "dropped answer"),
     ]);
+    const otherCwd = "/aaa-other-project";
+    await writeLinkedTranscript(
+      path.join(configDir, "projects", encodeProjectPath(otherCwd)),
+      sessionId,
+      [{ cwd: otherCwd, ...transcriptUser("other", "other project") }],
+    );
     const { agent, updates } = createAgent();
     try {
       await initializeClient(agent, air("sessionIndex", "sessionTranscriptText"));
@@ -524,8 +551,20 @@ describe("_session/batch_get", () => {
       };
       const before = await read("transcriptTextSnapshot");
       expect(before.messages).toHaveLength(4);
-      await writeRewindPoint(sessionId, { resumeSessionAt: "a1", droppedPromptUuid: "u2" });
-      await (agent as any).replaySessionHistory(sessionId);
+      await writeRewindPoint(
+        sessionId,
+        { resumeSessionAt: "a1", droppedPromptUuid: "u2" },
+        workspace,
+      );
+      await (agent as any).replaySessionHistory(sessionId, undefined, {
+        state: {
+          cwd: workspace,
+          messageIdToUuid: new Map(),
+          taskState: new Map(),
+          subagentChecklists: new Set(),
+        },
+        stopped: false,
+      });
       const replayed = updates.flatMap((notification: any) => {
         const update = notification.update;
         return update.sessionUpdate === "user_message_chunk" ||
@@ -545,6 +584,13 @@ describe("_session/batch_get", () => {
       });
       expect(after.revision).not.toBe(before.revision);
       expect(await read("transcriptRevision")).toEqual({ revision: after.revision });
+      const other = await agent.batchGetSessions({
+        sessionIds: [sessionId],
+        transcriptText: { mode: "transcriptTextSnapshot", cwd: otherCwd },
+      });
+      expect(
+        (other.sessions[0]?._meta as any).jetbrains.air.transcriptTextSnapshot.messages,
+      ).toEqual([{ role: "user", text: "other project" }]);
     } finally {
       await agent.dispose();
     }
@@ -642,6 +688,64 @@ describe("_session/batch_get", () => {
     }
   });
 
+  it.each(["transcript size", "text length", "JSON size"])(
+    "bounds a snapshot by %s",
+    async (limit) => {
+      const sessionId = randomUUID();
+      const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
+      await writeLinkedTranscript(directory, sessionId, [
+        { cwd: workspace, ...transcriptUser("first", "kept") },
+        transcriptAssistant(
+          "large",
+          limit === "transcript size"
+            ? "kept"
+            : limit === "JSON size"
+              ? "\u0000".repeat(800_000)
+              : "x".repeat(4 * 1024 * 1024),
+        ),
+        transcriptUser("last", "past the limit"),
+      ]);
+      if (limit === "transcript size") {
+        await fs.truncate(path.join(directory, `${sessionId}.jsonl`), 64 * 1024 * 1024 + 1);
+      }
+      const service = new SessionIndexService({ logError: () => {} });
+      try {
+        const result = await service.batchGet(
+          {
+            sessionIds: [sessionId],
+            transcriptText: { mode: "transcriptTextSnapshot", cwd: workspace },
+          },
+          () => undefined,
+        );
+        expect((result.sessions[0]?._meta as any)?.jetbrains.air.transcriptTextSnapshot).toEqual({
+          revision: expect.any(String),
+          messages: limit === "transcript size" ? [] : [{ role: "user", text: "kept" }],
+          truncated: true,
+        });
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+
+  it("omits a transcript snapshot outside the requested cwd", async () => {
+    const stored = await writeTranscript({});
+    const service = new SessionIndexService({ logError: () => {} });
+    try {
+      expect(
+        await service.batchGet(
+          {
+            sessionIds: [stored.id],
+            transcriptText: { mode: "transcriptTextSnapshot", cwd: path.join(workspace, "other") },
+          },
+          () => undefined,
+        ),
+      ).toEqual({ sessions: [] });
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("accepts only distinct, non-blank string ids and no other fields", () => {
     for (const params of [
       null,
@@ -654,6 +758,14 @@ describe("_session/batch_get", () => {
       { sessionIds: [1] },
       { sessionIds: ["id", "id"] },
       { sessionIds: [], cwd: null },
+      ...[undefined, "repo", ""].map((cwd) => ({
+        sessionIds: ["id"],
+        _meta: { jetbrains: { air: { include: "transcriptRevision", cwd } } },
+      })),
+      {
+        sessionIds: ["id", "other"],
+        _meta: { jetbrains: { air: { include: "transcriptRevision", cwd: workspace } } },
+      },
     ]) {
       expect(() => parseBatchGetSessionsRequest(params)).toThrow(
         expect.objectContaining({ code: -32602 }),
@@ -4583,14 +4695,30 @@ describe("session index cost", () => {
       },
       logError: () => {},
     });
-    await service.subscribeList(workspace);
-    await settle();
-    const read = service.index.transcriptsRead;
-    await fs.appendFile(sessions[3]!.file, promptRecord(sessions[3]!.id, "Next") + "\n");
-    expect(await waitFor(() => changes.length > 0)).toBe(true);
-    // At most the changed one.
-    expect(service.index.transcriptsRead - read).toBeLessThanOrEqual(1);
-    service.dispose();
+    try {
+      await service.subscribeList(workspace);
+      // Past the initial watcher rescan and delayed events from creating the fixtures.
+      await new Promise((resolve) => setTimeout(resolve, 1300));
+      const read = service.index.transcriptsRead;
+      const at = Date.now();
+      const changed = sessions[3]!;
+      await fs.appendFile(changed.file, promptRecord(changed.id, "Next", at) + "\n");
+      expect(
+        await waitFor(() =>
+          changes.some(({ sessions }) =>
+            sessions.some(
+              (row) =>
+                row.sessionId === changed.id &&
+                airRow(row).lastPromptAt === new Date(at).toISOString(),
+            ),
+          ),
+        ),
+      ).toBe(true);
+      // At most the changed one.
+      expect(service.index.transcriptsRead - read).toBeLessThanOrEqual(1);
+    } finally {
+      service.dispose();
+    }
   });
 });
 

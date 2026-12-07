@@ -19,8 +19,7 @@ import type { Session } from "./acp-agent.js";
 import type { AcpClient } from "../acp-client.js";
 import type { Logger } from "../logger.js";
 import { withAirMeta } from "../air-extension.js";
-import { SessionBatchGetConnection } from "../session-index/batch-get.js";
-import { SharedSessionIndexConnection } from "../session-index/connection.js";
+import { SessionIndexConnection } from "../session-index/connection.js";
 import { archiveSession } from "../session-index/archive.js";
 import { isArchivedTitle, visibleTitle } from "../session-index/archive-title.js";
 import { renameSession, retitleSession, type RetitledSession } from "../session-index/rename.js";
@@ -46,7 +45,6 @@ import {
   SESSION_RENAME_METHOD,
   SESSION_UNARCHIVE_METHOD,
   SessionIndexService,
-  transcriptWriter,
   type RenameSessionRequest,
   type SessionIdRequest,
   type BatchGetSessionsRequest,
@@ -98,13 +96,7 @@ export type SessionIndexHost = {
 
 type EmptyResponse = Record<string, never>;
 
-export class SessionIndexConnection extends SharedSessionIndexConnection {
-  private readonly batches = new SessionBatchGetConnection(
-    () => this.service,
-    (id) => this.ownSessionState(id),
-  );
-  private transcripts?: SessionIndexService;
-
+export class V1SessionIndex extends SessionIndexConnection {
   constructor(private readonly host: SessionIndexHost) {
     super({
       liveSessionState: (sessionId) => {
@@ -125,7 +117,6 @@ export class SessionIndexConnection extends SharedSessionIndexConnection {
   }
 
   negotiate(request: InitializeRequest): void {
-    this.batches.negotiate(request.clientCapabilities);
     this.initialize(request.clientCapabilities);
   }
 
@@ -134,20 +125,6 @@ export class SessionIndexConnection extends SharedSessionIndexConnection {
    *  every other client the title as stored. */
   clientTitle(title: string): string {
     return this.host.isAirClient() && isArchivedTitle(title) ? visibleTitle(title) : title;
-  }
-
-  /** The AIR capabilities the agent advertises for the index: the index
-   *  itself, batch get, archive, rename, the list subscription and the `agentWorktree`
-   *  row field, all only to a client that declared `sessionIndex`. */
-  capabilities(): string[] {
-    return super.capabilities(...this.batches.capabilities());
-  }
-
-  batchGet(
-    params: BatchGetSessionsRequest,
-    signal?: AbortSignal,
-  ): Promise<BatchGetSessionsResponse> {
-    return this.batches.batchGet(params, signal);
   }
 
   /** An AIR client archives with session/delete (see {@link deleteSession}):
@@ -167,10 +144,7 @@ export class SessionIndexConnection extends SharedSessionIndexConnection {
   /** `session/set_title`, for every client: the rename of `_session/rename`,
    *  without the session index of a client that did not ask for it. */
   async setTitle(request: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
-    const title = await this.renameWith(
-      this.service ?? this.writer(),
-      parseRenameSessionRequest(request),
-    );
+    const title = await this.renameWith(this.writer(), parseRenameSessionRequest(request));
     return { title };
   }
 
@@ -245,11 +219,6 @@ export class SessionIndexConnection extends SharedSessionIndexConnection {
       );
     }
     return {};
-  }
-
-  private writer(): SessionIndexService {
-    this.transcripts ??= transcriptWriter(this.host.agent.logger);
-    return this.transcripts;
   }
 
   /** A new session this connection runs that may have no transcript yet: it

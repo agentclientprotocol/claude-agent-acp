@@ -479,18 +479,6 @@ export type SessionIndexDeps = {
   logError: (message: string, error: unknown) => void;
 };
 
-/** The transcript reads and writes of the session index, without its list
- *  or watcher: what a client without `sessionIndex` uses for
- *  `session/set_title`, AIR's archive on delete, and delete's ordering
- *  after them (see {@link SessionIndexService.exclusive}). */
-export function transcriptWriter(logger: {
-  error: (message: string, error: unknown) => void;
-}): SessionIndexService {
-  return new SessionIndexService({
-    logError: (message, error) => logger.error(`[session-index] ${message}:`, error),
-  });
-}
-
 export class SessionIndexService {
   readonly index: SessionIndex;
   readonly registry: LiveSessionRegistry;

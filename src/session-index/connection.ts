@@ -10,11 +10,19 @@ import {
   AIR_SESSION_RENAME_CAPABILITY,
   AIR_SESSION_LIST_SUBSCRIBE_CAPABILITY,
   AIR_SESSION_WORKTREES_CAPABILITY,
+  AIR_SESSION_BATCH_GET_CAPABILITY,
+  AIR_SESSION_TRANSCRIPT_TEXT_CAPABILITY,
   clientSupportsAirCapability,
   isAirClient,
 } from "../air-extension.js";
 import type { OwnSessionState } from "./activity.js";
-import { SessionIndexService, type SessionIndexDeps } from "./service.js";
+import {
+  SESSION_BATCH_GET_METHOD,
+  SessionIndexService,
+  type SessionIndexDeps,
+  type BatchGetSessionsRequest,
+  type BatchGetSessionsResponse,
+} from "./service.js";
 import {
   LIST_SUBSCRIBE_METHOD,
   LIST_UNSUBSCRIBE_METHOD,
@@ -29,15 +37,24 @@ type IndexConnectionDeps = Pick<SessionIndexDeps, "logError" | "notifyListChange
 };
 type EmptyResponse = Record<string, never>;
 
-export class SharedSessionIndexConnection {
+export class SessionIndexConnection {
   service?: SessionIndexService;
+  private transcripts?: SessionIndexService;
+  private clientAdvertisedTranscriptText = false;
   private readonly failedQueries = new Map<string, number>();
 
   constructor(private readonly deps: IndexConnectionDeps) {}
 
   initialize(capabilities: unknown): void {
+    this.clientAdvertisedTranscriptText = clientSupportsAirCapability(
+      capabilities,
+      AIR_SESSION_TRANSCRIPT_TEXT_CAPABILITY,
+    );
+    this.failedQueries.clear();
     this.service?.dispose();
     this.service = undefined;
+    this.transcripts?.dispose();
+    this.transcripts = undefined;
     if (
       isAirClient(capabilities) &&
       clientSupportsAirCapability(capabilities, AIR_SESSION_INDEX_CAPABILITY)
@@ -50,11 +67,12 @@ export class SharedSessionIndexConnection {
     }
   }
 
-  capabilities(...extensions: string[]): string[] {
+  capabilities(): string[] {
     return this.service
       ? [
           AIR_SESSION_INDEX_CAPABILITY,
-          ...extensions,
+          AIR_SESSION_BATCH_GET_CAPABILITY,
+          ...(this.clientAdvertisedTranscriptText ? [AIR_SESSION_TRANSCRIPT_TEXT_CAPABILITY] : []),
           AIR_SESSION_ARCHIVE_CAPABILITY,
           AIR_SESSION_RENAME_CAPABILITY,
           AIR_SESSION_LIST_SUBSCRIBE_CAPABILITY,
@@ -65,6 +83,29 @@ export class SharedSessionIndexConnection {
 
   dispose(): void {
     this.service?.dispose();
+    this.transcripts?.dispose();
+  }
+
+  /** The index writer, also for clients that did not declare sessionIndex. */
+  writer(): SessionIndexService {
+    return (
+      this.service ??
+      (this.transcripts ??= new SessionIndexService({ logError: this.deps.logError }))
+    );
+  }
+
+  batchGet(
+    params: BatchGetSessionsRequest,
+    signal?: AbortSignal,
+  ): Promise<BatchGetSessionsResponse> {
+    const service = this.requireService(SESSION_BATCH_GET_METHOD);
+    if (params.transcriptText && !this.clientAdvertisedTranscriptText) {
+      throw RequestError.invalidParams(
+        undefined,
+        "Declare sessionTranscriptText in initialize first",
+      );
+    }
+    return service.batchGet(params, (id) => this.ownSessionState(id), signal);
   }
 
   /** The query of a session that ran here failed (not a cancel): its row

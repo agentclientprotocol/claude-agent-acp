@@ -1,17 +1,18 @@
 /** The ACP v2 lifecycle around the shared AIR session index. */
-import { SessionBatchGetConnection } from "../session-index/batch-get.js";
-import type { BatchGetSessionsRequest } from "../session-index/service.js";
+import { deleteSession } from "@anthropic-ai/claude-agent-sdk";
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { Logger } from "../logger.js";
 import { withAirMeta } from "../air-extension.js";
 import type { RetitledSession } from "../session-index/rename.js";
 import { archiveSession } from "../session-index/archive.js";
 import { retitleSession } from "../session-index/rename.js";
-import { SharedSessionIndexConnection } from "../session-index/connection.js";
+import { SessionIndexConnection } from "../session-index/connection.js";
+import { isSessionId } from "../paths.js";
 import { visibleTitle } from "../session-index/archive-title.js";
 import type { ListChanges } from "../session-index/list-subscriptions.js";
 import {
   archiveTo,
+  deleteSessionIfStored,
   SESSION_ARCHIVE_METHOD,
   SESSION_UNARCHIVE_METHOD,
   SESSION_RENAME_METHOD,
@@ -35,25 +36,7 @@ type IndexHost = {
   isUnwritten(sessionId: string): boolean;
 };
 
-export class V2SessionIndex extends SharedSessionIndexConnection {
-  private readonly batches = new SessionBatchGetConnection(
-    () => this.service,
-    (id) => this.ownSessionState(id),
-  );
-
-  initialize(capabilities: unknown): void {
-    super.initialize(capabilities);
-    this.batches.negotiate(capabilities);
-  }
-
-  capabilities(): string[] {
-    return super.capabilities(...this.batches.capabilities());
-  }
-
-  batchGet(params: BatchGetSessionsRequest, signal?: AbortSignal) {
-    return this.batches.batchGet(params, signal);
-  }
-
+export class V2SessionIndex extends SessionIndexConnection {
   constructor(private readonly host: IndexHost) {
     super({
       liveSessionState: (sessionId) => host.liveSessionState(sessionId),
@@ -64,6 +47,20 @@ export class V2SessionIndex extends SharedSessionIndexConnection {
 
   clientTitle(title: string): string {
     return this.service ? visibleTitle(title) : title;
+  }
+
+  /** Deletes stored history after the agent closed the session. Missing sessions succeed on v2. */
+  async delete(sessionId: string, cwd?: string): Promise<void> {
+    if (!isSessionId(sessionId)) return;
+    if (this.service) {
+      await this.service.delete(sessionId, true);
+      return;
+    }
+    await this.writer().exclusive(sessionId, () =>
+      deleteSessionIfStored(sessionId, (id) =>
+        deleteSession(id, cwd === undefined ? undefined : { dir: cwd }),
+      ),
+    );
   }
 
   async rename(params: RenameSessionRequest): Promise<Record<string, never>> {

@@ -4,7 +4,7 @@ import {
   ContextCompactionTrigger,
   createContextCompactionMeta,
 } from "./context-compaction-meta.js";
-import { assistantMessageText } from "./session-failure-extension.js";
+import { messageText } from "./session-failure-extension.js";
 import { compactionToolCall } from "./tool-calls/reporters/compaction.js";
 
 type CompactionStatus = "completed" | "failed";
@@ -161,7 +161,7 @@ export async function replayCompactSummary(
     ...options,
     presentation: "compaction_update",
   });
-  replayed.recordSummary(assistantMessageText(message.message));
+  replayed.recordSummary(messageText(message.message));
   await replayed.finish(message.uuid, "completed");
   return true;
 }

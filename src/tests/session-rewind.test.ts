@@ -6,6 +6,7 @@ import path from "node:path";
 import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   activeSessionMessages,
+  clearRewindPoint,
   cutAtRewindPoint,
   isRewindRefusal,
   loadRewindableHistory,
@@ -19,6 +20,7 @@ import {
   type RewindableHistory,
   type SessionRewindHost,
 } from "../session-rewind.js";
+import { encodeProjectPath } from "../session-index/project-dirs.js";
 import { loadFullSessionHistory } from "../resumed-session.js";
 import {
   transcriptAssistant,
@@ -536,6 +538,30 @@ describe("prepareRewoundResume", () => {
       transcriptUser("u2", "second"),
       transcriptAssistant("a2", "two"),
     ]);
+  });
+
+  it("prepares, cuts and clears only the selected project's copy", async () => {
+    const cwd = "/chosen-project";
+    const directory = path.join(configDir, "projects", encodeProjectPath(cwd));
+    await writeTranscript(directory, SESSION_ID, [
+      { cwd, ...transcriptUser("u1", "first") },
+      transcriptAssistant("a1", "one"),
+      transcriptUser("u2", "second"),
+      transcriptAssistant("a2", "two"),
+    ]);
+    const point = { resumeSessionAt: "a1", droppedPromptUuid: "u2" };
+    await writeRewindPoint(SESSION_ID, point, cwd);
+    expect(
+      await readRewindPoint(SESSION_ID, undefined, path.join(projectDir(), `${SESSION_ID}.jsonl`)),
+    ).toBeUndefined();
+    expect(await prepareRewoundResume(SESSION_ID, undefined, cwd)).toBe("a1");
+    expect(
+      (await loadRewindableHistory(SESSION_ID, undefined, cwd)).visible.map((m) => m.uuid),
+    ).toEqual(["u1", "a1"]);
+    expect(await pendingRewindEnd(SESSION_ID, undefined, cwd)).toBe("a1");
+    expect(await lastPrompts()).toEqual([]);
+    await clearRewindPoint(SESSION_ID, cwd);
+    expect(await pendingRewindEnd(SESSION_ID, undefined, cwd)).toBeUndefined();
   });
 
   it("does nothing for a session that was never rewound", async () => {

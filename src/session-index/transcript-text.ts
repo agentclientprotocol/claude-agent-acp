@@ -2,10 +2,10 @@ import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { getSessionMessages, type SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
 import { stat, open } from "node:fs/promises";
 import { compactionSummaryText, isCompactSummaryMessage } from "../context-compaction.js";
-import { stripLocalCommandMetadata } from "../message-filters.js";
+import { shownUserMessageContent } from "../session-cursors.js";
 import { readHistoryAcrossCompactions } from "../resumed-session.js";
 import { messageIdForGrouping } from "../sdk-to-acp.js";
-import { assistantMessageText } from "../session-failure-extension.js";
+import { messageText } from "../session-failure-extension.js";
 import { activeSessionMessages, readRewindPoint } from "../session-rewind.js";
 import { errorCode } from "./project-dirs.js";
 import type { IndexRow } from "./session-index.js";
@@ -140,14 +140,13 @@ function project(history: Awaited<ReturnType<typeof getSessionMessages>>) {
     if (message.parent_tool_use_id != null) continue;
     const payload = message.message as { model?: string; content?: unknown };
     const compact = isCompactSummaryMessage(message);
-    const meta = (message as { is_meta?: boolean }).is_meta === true;
-    if (!compact && (meta || payload.model === "<synthetic>")) continue;
+    if (!compact && payload.model === "<synthetic>") continue;
     const role = compact ? "compact_summary" : message.type;
     if (role !== "user" && role !== "assistant" && role !== "compact_summary") continue;
     const text = compact
-      ? compactionSummaryText(assistantMessageText(payload) ?? "")
-      : assistantMessageText({
-          content: role === "user" ? stripLocalCommandMetadata(payload.content) : payload.content,
+      ? compactionSummaryText(messageText(payload) ?? "")
+      : messageText({
+          content: role === "user" ? shownUserMessageContent(message) : payload.content,
         });
     if (!text) continue;
 

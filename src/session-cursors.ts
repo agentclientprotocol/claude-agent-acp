@@ -270,20 +270,25 @@ export function hasForkCursor(messages: readonly SessionMessage[], index: number
 }
 
 /** Whether a replay shows `message` as a user message of the session's own conversation. */
-function isShownUserMessage(message: SessionMessage): boolean {
-  if (message.type !== "user" || !message.uuid) return false;
-  if (message.parent_tool_use_id !== null) return false;
-  if (isReplayHiddenMetaMessage(message) || isCompactSummaryMessage(message)) return false;
+export function isShownUserMessage(message: SessionMessage): boolean {
+  return shownUserMessageContent(message) !== undefined;
+}
+
+/** The visible user content of a replayed message, without local command metadata. */
+export function shownUserMessageContent(message: SessionMessage): unknown {
+  if (message.type !== "user" || !message.uuid) return undefined;
+  if (message.parent_tool_use_id != null) return undefined;
+  if (isReplayHiddenMetaMessage(message) || isCompactSummaryMessage(message)) return undefined;
   // `null`: the message was command metadata alone, which a replay does not show.
   const content = stripLocalCommandMetadata(
     (message.message as { content?: unknown } | undefined)?.content,
   );
-  if (typeof content === "string") return content.length > 0;
+  if (typeof content === "string") return content.length > 0 ? content : undefined;
   // A message of tool results alone is no user message.
-  return (
-    Array.isArray(content) &&
+  return Array.isArray(content) &&
     content.some((block) => (block as { type?: unknown } | null)?.type !== "tool_result")
-  );
+    ? content
+    : undefined;
 }
 
 /**

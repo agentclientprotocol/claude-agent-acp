@@ -21,7 +21,6 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {
-  deleteSession,
   getSessionMessages,
   listSessions,
   query,
@@ -81,7 +80,6 @@ import {
 import { cutAtRewindPoint, prepareRewoundResume } from "../session-rewind.js";
 import { sanitizeTitle } from "../session-titles.js";
 import { renameSession } from "../session-index/rename.js";
-import { isSessionId } from "../paths.js";
 import { V2SessionIndex } from "./session-index.js";
 import {
   LIST_CHANGES_METHOD,
@@ -105,8 +103,6 @@ import {
   type SessionIdRequest,
   type RenameSessionRequest,
   parseRenameSessionRequest,
-  transcriptWriter,
-  type SessionIndexService,
 } from "../session-index/service.js";
 import { SettingsManager } from "../settings.js";
 import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "../startup-failure.js";
@@ -288,8 +284,6 @@ class V2Agent implements AgentHandle, SessionConnection {
   private readonly guard: SubscriptionGuard;
   /** The restarts of the sessions' queries, for a new route or account (see `restarts.ts`). */
   private readonly restarts: SessionRestarts;
-  /** The transcript writes of `session/set_title`, made at its first call (see `transcriptWriter`). */
-  private transcripts: SessionIndexService | undefined;
   readonly sessionIndex: V2SessionIndex;
   /** What the client declared in `initialize`. */
   private clientCapabilities: v2.ClientCapabilities | null | undefined;
@@ -354,6 +348,7 @@ class V2Agent implements AgentHandle, SessionConnection {
                   error.data,
                 )
               : "Claude Code could not start again. Resume the session to continue.",
+            true,
           );
         }
       },
@@ -365,10 +360,6 @@ class V2Agent implements AgentHandle, SessionConnection {
 
   /** Sends the update, after the `replay_complete` of a replay that holds it (see {@link heldBy}). */
   send(notification: v2.UpdateSessionNotification): void {
-    const kind = notification.update.sessionUpdate;
-    if (kind === "state_update" || kind === "session_info_update" || kind === "usage_update") {
-      this.sessionIndex.onOwnSessionChanged(notification.sessionId);
-    }
     // Before the client can name the child that a `subagent_update` announces.
     this.children.sending(notification);
     const send = () => {
@@ -463,16 +454,21 @@ class V2Agent implements AgentHandle, SessionConnection {
     return this.ctx.notify(v2.methods.client.elicitation.complete, params);
   }
 
-  ended(session: V2Session): void {
+  ended(session: V2Session, cancelled: boolean): void {
     // The old query of a restart that replaced it already.
     if (this.sessions.get(session.sessionId) !== session) return;
-    this.stop(session.sessionId, "Claude Code stopped. Resume the session to continue.");
+    this.stop(
+      session.sessionId,
+      "Claude Code stopped. Resume the session to continue.",
+      !cancelled,
+    );
   }
 
   /** The session's query ended: a later `session/resume` starts it again from its transcript. */
-  private stop(sessionId: string, reason: string | RequestError): void {
+  private stop(sessionId: string, reason: string | RequestError, queryFailed: boolean): void {
     this.sessions.delete(sessionId);
-    this.sessionIndex.onQueryFailed(sessionId);
+    if (queryFailed) this.sessionIndex.onQueryFailed(sessionId);
+    else this.sessionIndex.onTeardown(sessionId);
     this.stopped.set(sessionId, reason);
     this.translator.forget(sessionId);
     this.auth.sessionEnded(sessionId);
@@ -595,6 +591,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const initial = initialConfigRequests(params.sessionId, params.configOptions);
     await validatedSetup(params);
     const { sessionId } = await forkSession(v1ForkSessionRequest(params), {
+      sourceCwd: this.sessions.get(params.sessionId)?.cwd,
       logger: this.logger,
       messageIdForGrouping,
     });
@@ -672,7 +669,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       const messages = chain.then(async (read) =>
         readHistoryAcrossCompactions(
           sessionId,
-          await cutAtRewindPoint(sessionId, read, this.logger),
+          await cutAtRewindPoint(sessionId, read, this.logger, cwd),
           this.logger,
           cwd,
         ),
@@ -962,25 +959,12 @@ class V2Agent implements AgentHandle, SessionConnection {
   async deleteSession({ sessionId }: v2.DeleteSessionRequest): Promise<v2.DeleteSessionResponse> {
     if (this.children.has(sessionId)) throw restrictedChild(sessionId, "delete");
     return this.sessionReads.transition(sessionId, "close", async () => {
-      // A resume that runs, or its start, may make the session live.
-      await this.setupSettled(sessionId);
-      const live = this.sessions.get(sessionId);
-      if (live || this.stopped.has(sessionId)) await this.close(sessionId);
-      if (this.sessionIndex.service) {
-        if (!isSessionId(sessionId)) return {};
-        await this.sessionIndex.service.delete(sessionId, true);
-        return {};
-      }
-      try {
-        // After a `session/set_title` of the session in flight.
-        const remove = () => deleteSession(sessionId, live ? { dir: live.cwd } : undefined);
-        await (this.transcripts ? this.transcripts.exclusive(sessionId, remove) : remove());
-      } catch (error) {
-        // A session without a transcript, such as one never prompted, has nothing to delete.
-        if (error instanceof Error && /not found/i.test(error.message)) return {};
-        throw error;
-      }
-      return {};
+    // A resume that runs, or its start, may make the session live.
+    await this.setupSettled(sessionId);
+    const live = this.sessions.get(sessionId);
+    if (live || this.stopped.has(sessionId)) await this.close(sessionId);
+    await this.sessionIndex.delete(sessionId, live?.cwd);
+    return {};
     });
   }
 
@@ -996,8 +980,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     // Renamed through the query that runs once a restart or resume settled.
     await this.restarts.settled(sessionId);
     await this.setupSettled(sessionId);
-    const writer =
-      this.sessionIndex.service ?? (this.transcripts ??= transcriptWriter(this.logger));
+    const writer = this.sessionIndex.writer();
     for (;;) {
       const session = this.sessions.get(sessionId);
       const title = await renameSession(writer, request, session?.reports.retitled(), (title) =>
@@ -1082,7 +1065,6 @@ class V2Agent implements AgentHandle, SessionConnection {
 
   async dispose(): Promise<void> {
     this.sessionIndex.dispose();
-    this.transcripts?.dispose();
     await this.restarts.dispose();
     await Promise.all([...this.starting.keys()].map((sessionId) => this.startSettled(sessionId)));
     const sessions = [...this.sessions.values()];
@@ -1234,6 +1216,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       mcpServersRefused: opened.mcpServersRefused,
     });
     this.sessions.set(sessionId, session);
+    // The index can read live state only after this session is registered.
     this.sessionIndex.onOwnSessionChanged(sessionId);
     // The bridge hears of no server that the query started without.
     this.mcp.sessionStarted(sessionId, opened.mcpServersRefused ? [] : opened.request.mcpServers);
@@ -1326,7 +1309,9 @@ class V2Agent implements AgentHandle, SessionConnection {
     // The `session/options` probe (`persist: false`) leaves the transcript and
     // `rewind.json` alone.
     const resumeSessionAt =
-      resume !== undefined && persist ? await prepareRewoundResume(resume, this.logger) : undefined;
+      resume !== undefined && persist
+        ? await prepareRewoundResume(resume, this.logger, request.cwd)
+        : undefined;
     const served = await this.mcpServersOf(sessionId, request, client, mcpServersRefused);
     const mcpServers = served.configs;
     // After a provider change that is still listing its models.
@@ -1337,10 +1322,10 @@ class V2Agent implements AgentHandle, SessionConnection {
         ? undefined
         : history
           ? {
-              ...(await readResumedTail(resume, this.logger, false)),
+              ...(await readResumedTail(resume, this.logger, false, request.cwd)),
               model: await history.then(resumedModelFromTranscript, () => undefined),
             }
-          : await readResumedTail(resume, this.logger);
+          : await readResumedTail(resume, this.logger, true, request.cwd);
     // Read before the settings watchers open: only a failed query start disposes them.
     const configured = await configuredSettings(client?.settings, request.cwd);
     const pathToClaudeCodeExecutable = await claudeCliPath();
@@ -1671,7 +1656,12 @@ async function validatedSetup(
 async function storedPromptIds(sessionId: string, cwd: string, logger: Logger): Promise<string[]> {
   const messages = await readHistoryAcrossCompactions(
     sessionId,
-    await cutAtRewindPoint(sessionId, await getSessionMessages(sessionId, { dir: cwd }), logger),
+    await cutAtRewindPoint(
+      sessionId,
+      await getSessionMessages(sessionId, { dir: cwd }),
+      logger,
+      cwd,
+    ),
     logger,
     cwd,
   );
