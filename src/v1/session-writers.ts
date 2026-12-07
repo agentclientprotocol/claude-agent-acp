@@ -82,11 +82,14 @@ export class SessionWriters {
     const hooks = options as Options & SpawnHooks;
     const { onProcessSpawned, onProcessExit, spawnClaudeCodeProcess } = hooks;
     const pids = new Set<number>();
+    // An `initialize` pid that comes after the exit is of no live process of this agent.
+    let ended = false;
     const add = (pid: number) => {
       pids.add(pid);
       this.spawned(pid);
     };
     const exited = () => {
+      ended = true;
       for (const pid of pids) this.exited(pid);
       pids.clear();
     };
@@ -109,7 +112,7 @@ export class SessionWriters {
     }
     return {
       initialized: (pid) => {
-        if (typeof pid === "number" && !pids.has(pid)) add(pid);
+        if (!ended && typeof pid === "number" && !pids.has(pid)) add(pid);
       },
     };
   }

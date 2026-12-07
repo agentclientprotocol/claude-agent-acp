@@ -13,6 +13,7 @@ import { query, type Options } from "@anthropic-ai/claude-agent-sdk";
 import type { AcpClient } from "../../acp-client.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import { LiveSessionRegistry } from "../../session-index/live-registry.js";
+import { computeSessionFingerprint } from "../../v1/session-fingerprint.js";
 import { SessionWriters } from "../../v1/session-writers.js";
 import { initializeClient } from "../helpers.js";
 import { mockSessionState } from "./session-doubles.js";
@@ -553,6 +554,65 @@ describe("the writer guard", () => {
     }
   });
 
+  it.each([
+    ["loads", () => load()],
+    ["resumes", () => resume()],
+  ])(
+    "starts one Claude Code process for two %s of a session in the same tick",
+    async (_name, open) => {
+      await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+      const sessions = (agent as any).sessions;
+      vi.spyOn(agent as any, "validateCwd").mockResolvedValue(undefined);
+      vi.spyOn(agent as any, "withInitialConfigOptions").mockImplementation(
+        async (r: unknown) => r,
+      );
+      vi.spyOn(agent as any, "afterSetupResponse").mockImplementation(() => {});
+      const params = { sessionId, cwd, mcpServers: [] };
+      const start = vi
+        .spyOn(agent as any, "startSessionAroundRefusedMcpServers")
+        .mockImplementation(async () => {
+          // The process starts for a while.
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          const session = openSession();
+          session.sessionFingerprint = computeSessionFingerprint(params);
+          sessions[sessionId] = session;
+          return { sessionId };
+        });
+      try {
+        const results = await Promise.allSettled([open(), open()]);
+        expect(results.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
+        expect(start).toHaveBeenCalledOnce();
+      } finally {
+        delete sessions[sessionId];
+      }
+    },
+  );
+
+  it("lets a writer check during a failed start go on after the start fails", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    let fail!: () => void;
+    const failed = new Promise<void>((resolve) => (fail = resolve));
+    vi.spyOn(agent as any, "startSessionAroundRefusedMcpServers").mockImplementation(async () => {
+      await failed;
+      throw new Error("the start fails");
+    });
+    const starting = (agent as any).createSession(
+      { cwd, mcpServers: [] },
+      { reuseSessionId: sessionId },
+    ) as Promise<unknown>;
+    let checked = false;
+    const check = ((agent as any).assertSoleWriter(sessionId) as Promise<void>).then(
+      () => (checked = true),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(checked).toBe(false);
+
+    fail();
+    await expect(starting).rejects.toThrow("the start fails");
+    await check;
+    expect(checked).toBe(true);
+  });
+
   it("names the other process, not the newer record of its own process, in a refusal", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
@@ -903,9 +963,19 @@ describe("SessionWriters with the processes that the agent spawned", () => {
     await expect(writers.assertWritable(sessionId)).rejects.toMatchObject(held);
   });
 
+  it("counts a record of the pid of an initialize response that comes after the exit", async () => {
+    const pid = await live();
+    const writers = new SessionWriters({ recordsOf: async () => [recordOf(pid, "cli")] });
+    const options = trackedOptions(writers);
+    options.onProcessSpawned(await live(), { spawnSyncMs: 0 });
+    options.onProcessExit(0);
+    // The query answered before the exit, and the agent reads the answer after it.
+    options.initialized(pid);
+    await expect(writers.assertWritable(sessionId)).rejects.toMatchObject(held);
+  });
+
   it("skips the record of a process that exits while a writer check reads the registry", async () => {
     const pid = await live();
-    let options!: ReturnType<typeof trackedOptions>;
     const writers = new SessionWriters({
       recordsOf: async () => {
         // The exit hook runs, and the record is still on the disk.
@@ -913,7 +983,7 @@ describe("SessionWriters with the processes that the agent spawned", () => {
         return [recordOf(pid, "sdk-ts")];
       },
     });
-    options = trackedOptions(writers);
+    const options = trackedOptions(writers);
     options.onProcessSpawned(pid, { spawnSyncMs: 0 });
     await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
   });

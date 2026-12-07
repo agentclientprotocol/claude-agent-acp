@@ -1808,11 +1808,13 @@ export class ClaudeAcpAgent {
   /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
   private readonly sessionWriters = defaultSessionWriters();
   /**
-   * The last start of the query of each session that runs now. A writer
-   * check waits for it: a second load of the session then finds the session
-   * of the first and starts no second Claude Code process.
+   * The last start of the query of each session that runs now: a load, a
+   * resume, or a replacement of the query. A writer check waits for it, so
+   * a prompt during a replacement checks after the new query started.
    */
   private readonly sessionStarts = new Map<string, Promise<void>>();
+  /** The last load or resume of each session that runs now (see {@link openingInTurn}). */
+  private readonly sessionOpens = new Map<string, Promise<void>>();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -2350,21 +2352,48 @@ export class ClaudeAcpAgent {
   }
 
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-    return this.sessionReads.transition(params.sessionId, "open", async () => {
-      const initial = initialConfigOptions(params.configOptions);
-      while (this.providerUpdate) await this.providerUpdate;
-      await this.assertSoleWriter(params.sessionId);
-      const result = await this.withInitialConfigOptions(
-        await this.getOrCreateSession(params),
-        initial,
-      );
-      this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
-      return result;
+    return this.sessionReads.transition(params.sessionId, "open", () =>
+      this.openingInTurn(params.sessionId, () => this.resumeNow(params)),
+    );
+  }
+
+  private async resumeNow(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+    const initial = initialConfigOptions(params.configOptions);
+    while (this.providerUpdate) await this.providerUpdate;
+    await this.assertSoleWriter(params.sessionId);
+    const result = await this.withInitialConfigOptions(
+      await this.getOrCreateSession(params),
+      initial,
+    );
+    this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
+    return result;
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, runs `open`, a load or
+   * a resume of `sessionId`, after the last load or resume of the session
+   * ends. A second load then finds the session of the first, and starts no
+   * second Claude Code process. The mark is set before the first `await`.
+   */
+  private openingInTurn<T>(sessionId: string, open: () => Promise<T>): Promise<T> {
+    if (!this.guardsWriters()) return open();
+    const previous = this.sessionOpens.get(sessionId);
+    const run = previous ? previous.then(open) : open();
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionOpens.set(sessionId, settled);
+    void settled.then(() => {
+      if (this.sessionOpens.get(sessionId) === settled) this.sessionOpens.delete(sessionId);
     });
+    return run;
   }
 
   loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
-    return this.sessionReads.transition(params.sessionId, "open", () => this.loadAndReplay(params));
+    return this.sessionReads.transition(params.sessionId, "open", () =>
+      this.openingInTurn(params.sessionId, () => this.loadAndReplay(params)),
+    );
   }
 
   private async loadAndReplay(params: LoadSessionRequest): Promise<LoadSessionResponse> {
