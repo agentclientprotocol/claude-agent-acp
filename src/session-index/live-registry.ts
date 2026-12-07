@@ -44,6 +44,8 @@ export type LiveRecord = {
   entrypoint?: string;
   status?: string;
   statusUpdatedAt?: number;
+  /** The recorded start time of the process, in the format of {@link processStartOf}. */
+  procStart?: string;
 };
 
 export type LiveSnapshot = ReadonlyMap<string, LiveRecord>;
@@ -124,6 +126,11 @@ export async function linuxProcessStarts(
     }),
   );
   return result;
+}
+
+/** The start time of the live process `pid` in the format the CLI records, or undefined when it cannot be read. */
+export async function processStartOf(pid: number): Promise<string | undefined> {
+  return (await defaultProcessStarts([pid])).get(pid);
 }
 
 function normalizeStart(value: string): string {
@@ -312,6 +319,7 @@ export class LiveSessionRegistry {
         entrypoint: optionalString(raw.entrypoint),
         status: optionalString(raw.status),
         statusUpdatedAt: finiteNumber(raw.statusUpdatedAt),
+        procStart: recorded,
       });
     }
     return result;

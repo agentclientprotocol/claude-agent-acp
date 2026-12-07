@@ -51,8 +51,8 @@ let mcpAuthenticateImpl: (serverName: string) => Promise<{
 }>;
 /** `remote_control_auto_enable` of the `initialize` result; left out when unset. */
 let remoteControlAutoEnable: boolean | undefined;
-/** `pid` of the `initialize` result; left out when unset. */
-let initPid: number | undefined;
+/** The pid that `query()` gives to the `onProcessSpawned` hook of its options, as the SDK does at the spawn; no call when unset. */
+let spawnPid: number | undefined;
 /** The query's `enableRemoteControl`; left off the query when unset. */
 let enableRemoteControlImpl:
   ((enabled: boolean, name?: string) => Promise<{ session_url?: string }>) | undefined;
@@ -66,6 +66,10 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
     query: (args: { prompt: unknown; options: Options }) => {
       if (optionsRefusal) throw optionsRefusal;
       capturedOptions = args.options;
+      if (spawnPid !== undefined) {
+        const hooks = args.options as { onProcessSpawned?: (pid: number, info: object) => void };
+        hooks.onProcessSpawned?.(spawnPid, { spawnSyncMs: 0 });
+      }
       // Like Claude Code's, the stream stays open until the query is closed.
       let streamClosed = () => {};
       const closed = new Promise<void>((resolve) => (streamClosed = resolve));
@@ -119,7 +123,6 @@ function initializationResponse() {
     ...(remoteControlAutoEnable === undefined
       ? {}
       : { remote_control_auto_enable: remoteControlAutoEnable }),
-    ...(initPid === undefined ? {} : { pid: initPid }),
   };
 }
 
@@ -169,7 +172,7 @@ describe("createSession options merging", () => {
     });
     remoteControlAutoEnable = undefined;
     enableRemoteControlImpl = undefined;
-    initPid = undefined;
+    spawnPid = undefined;
 
     vi.resetModules();
     const acpAgent = await import("../../v1/acp-agent.js");
@@ -1677,17 +1680,28 @@ describe("createSession options merging", () => {
       expect(agent.sessions).toEqual({});
     });
 
-    it("records the process of a session/options probe, so a writer check skips its record", async () => {
+    /** Lets the agent guard the writers of a session, as AIR does. */
+    const guardWriters = () =>
+      agent.initialize({
+        protocolVersion: 1,
+        clientCapabilities: {
+          _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionWriterGuard"] } } },
+        },
+      });
+    /** The pid of a new live process. */
+    const live = async () => {
+      const child = spawn("sleep", ["30"]);
+      await new Promise((resolve) => child.once("spawn", resolve));
+      onTestFinished(() => void child.kill());
+      return child.pid!;
+    };
+
+    it("records the process of a session/options probe at its spawn, so a writer check skips its record", async () => {
       const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
-      const live = async () => {
-        const child = spawn("sleep", ["30"]);
-        await new Promise((resolve) => child.once("spawn", resolve));
-        onTestFinished(() => void child.kill());
-        return child.pid!;
-      };
+      await guardWriters();
       // The probe resumes the session, and its process records it.
       const probe = await live();
-      initPid = probe;
+      spawnPid = probe;
       let records = [{ pid: probe, sessionId, entrypoint: "sdk-ts", status: "idle" }];
       const { SessionWriters } = await import("../../v1/session-writers.js");
       const writers = new SessionWriters({ recordsOf: async () => records });
@@ -1695,51 +1709,37 @@ describe("createSession options merging", () => {
 
       await agent.sessionOptions({ cwd, sessionId });
       // The probe is closed and can still be alive, as right before a load.
-      await expect(writers.assertWritable(sessionId, false)).resolves.toBeUndefined();
+      await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
 
       const terminal = await live();
       records = [...records, { pid: terminal, sessionId, entrypoint: "cli", status: "busy" }];
-      await expect(writers.assertWritable(sessionId, false)).rejects.toMatchObject({
+      await expect(writers.assertWritable(sessionId)).rejects.toMatchObject({
         data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
       });
     });
 
-    it("lets a writer check wait while a session/options probe of the session starts", async () => {
+    it("skips the record of a session/options probe in a writer check before the probe answers initialize", async () => {
       const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
-      await agent.initialize({
-        protocolVersion: 1,
-        clientCapabilities: {
-          _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionWriterGuard"] } } },
-        },
-      });
-      const child = spawn("sleep", ["30"]);
-      await new Promise((resolve) => child.once("spawn", resolve));
-      onTestFinished(() => void child.kill());
-      initPid = child.pid!;
+      await guardWriters();
+      spawnPid = await live();
       const { SessionWriters } = await import("../../v1/session-writers.js");
-      // The probe process has its record before it answers `initialize`.
-      const records = [{ pid: child.pid!, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      // The probe process writes its record before it answers `initialize`.
+      const records = [{ pid: spawnPid, sessionId, entrypoint: "sdk-ts", status: "idle" }];
       (agent as any).sessionWriters = new SessionWriters({ recordsOf: async () => records });
       let release!: () => void;
       initGate = new Promise<void>((resolve) => (release = resolve));
 
       const probing = agent.sessionOptions({ cwd, sessionId });
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      let state = "pending";
-      const check = ((agent as any).assertSoleWriter(sessionId) as Promise<void>).then(
-        () => (state = "resolved"),
-        (error: unknown) => {
-          state = "rejected";
-          throw error;
-        },
-      );
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(state).toBe("pending");
-
-      release();
-      await probing;
-      await check;
-      expect(state).toBe("resolved");
+      try {
+        // The probe process is spawned and writes its record.
+        await vi.waitFor(() => expect(capturedOptions).toBeDefined());
+        await expect(
+          (agent as any).assertSoleWriter(sessionId) as Promise<void>,
+        ).resolves.toBeUndefined();
+      } finally {
+        release();
+        await probing;
+      }
     });
 
     it("fails session/options of an unknown session with -32002", async () => {

@@ -1,8 +1,9 @@
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
+import type { Options, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import {
   LiveSessionRegistry,
   bySession,
-  processAlive,
+  processStartOf,
   type LiveRecord,
 } from "../session-index/live-registry.js";
 
@@ -31,41 +32,78 @@ export type HeldSession = {
 export const SESSION_HELD_REASON = "thread_active_writer";
 
 /**
+ * The spawn hooks of the query options. The SDK reads them, but its typings
+ * do not have them.
+ */
+type SpawnHooks = {
+  onProcessSpawned?: (pid: number, info: { spawnSyncMs: number }) => void;
+  onProcessExit?: (code: number | null) => void;
+};
+
+/**
  * The writers of a stored session, by the live registry of Claude Code (see
  * {@link LiveSessionRegistry}). Each Claude Code process writes a record
- * there with the id of its session. The registry has no parent pid, so
- * "this agent runs the session" comes from the agent, not from the record.
+ * there with the id of its session. The registry has no parent pid, so the
+ * agent records the pid of each Claude Code process that it spawns (see
+ * {@link trackProcesses}).
  */
 export class SessionWriters {
   /**
-   * The pid of the Claude Code process of this agent for each session that
-   * it runs: the only live record that a writer check saw while the session
-   * ran here. It names the other writer in a refusal.
+   * The live Claude Code processes that this agent spawned, by pid, with
+   * the start time of each. A record of one is never another writer: the
+   * query of a session, a `session/options` probe, and a process that ends
+   * after the agent closed its query.
    */
-  private readonly own = new Map<string, number>();
-  /**
-   * The pids of the live Claude Code processes that this agent started: the
-   * query of a session, and also a `session/options` probe, which records
-   * the session that it resumes. A record of one is never another writer.
-   */
-  private readonly started = new Set<number>();
+  private readonly started = new Map<number, Promise<string | undefined>>();
 
-  constructor(private readonly registry: Pick<LiveSessionRegistry, "recordsOf">) {}
+  constructor(
+    private readonly registry: Pick<LiveSessionRegistry, "recordsOf">,
+    private readonly processStart: (pid: number) => Promise<string | undefined> = processStartOf,
+  ) {}
 
   /**
-   * Records `pid`, the pid that a Claude Code process of this agent gave in
-   * its `initialize` response.
+   * Sets the spawn hooks of the query `options`. Then each Claude Code
+   * process that the query spawns is a process of this agent until it
+   * exits. A hook of the options and a `spawnClaudeCodeProcess` still run.
+   * A process of a `spawnClaudeCodeProcess` counts only when it has a `pid`.
    */
-  startedProcess(pid: number): void {
-    this.forgetEndedProcesses();
-    this.started.add(pid);
+  trackProcesses(options: Options): void {
+    const hooks = options as Options & SpawnHooks;
+    const { onProcessSpawned, onProcessExit, spawnClaudeCodeProcess } = hooks;
+    let pid: number | undefined;
+    hooks.onProcessSpawned = (spawned, info) => {
+      pid = spawned;
+      this.spawned(spawned);
+      onProcessSpawned?.(spawned, info);
+    };
+    hooks.onProcessExit = (code) => {
+      if (pid !== undefined) this.exited(pid);
+      onProcessExit?.(code);
+    };
+    if (spawnClaudeCodeProcess) {
+      hooks.spawnClaudeCodeProcess = (spawnOptions) => {
+        const child: SpawnedProcess = spawnClaudeCodeProcess(spawnOptions);
+        const spawned = (child as { pid?: unknown }).pid;
+        if (typeof spawned === "number") {
+          this.spawned(spawned);
+          child.on("exit", () => this.exited(spawned));
+        }
+        return child;
+      };
+    }
   }
 
-  /** Removes the pids of the processes that ended, so a new process with the pid is not skipped. */
-  private forgetEndedProcesses(): void {
-    for (const pid of this.started) {
-      if (!processAlive(pid)) this.started.delete(pid);
-    }
+  /** Records `pid`, a Claude Code process that this agent spawned now, and reads its start time. */
+  spawned(pid: number): void {
+    this.started.set(
+      pid,
+      this.processStart(pid).catch(() => undefined),
+    );
+  }
+
+  /** Forgets `pid`: the process exited, so a new process with the pid is another writer. */
+  exited(pid: number): void {
+    this.started.delete(pid);
   }
 
   /** The live records of `sessionId`. A registry that cannot be read has none. */
@@ -74,87 +112,36 @@ export class SessionWriters {
   }
 
   /**
-   * Refuses a second writer of `sessionId`. A session that this agent does
-   * not run is refused when one live record has it. A session that this
-   * agent runs is refused when more than one live record has it: its own
-   * Claude Code process has one. A Claude Code version that writes no record
-   * is never refused. A record of a process that this agent started (see
-   * {@link startedProcess}) does not count. When the check finds one, it
-   * counts every other record: the process of this agent then needs no
-   * place among them.
+   * Whether `record` is of a process that this agent spawned. A recorded
+   * start time that differs from the start time at the spawn is of a new
+   * process with a reused pid.
+   */
+  private async isOwn(record: LiveRecord): Promise<boolean> {
+    const start = this.started.get(record.pid);
+    if (!start) return false;
+    const spawnedAt = await start;
+    return (
+      record.procStart === undefined || spawnedAt === undefined || record.procStart === spawnedAt
+    );
+  }
+
+  /**
+   * Refuses a second writer of `sessionId`: a live record of the session of
+   * a process that this agent did not spawn. A Claude Code version that
+   * writes no record is never refused.
    *
    * `claudeSessionId` is the Claude Code session that the processes record:
    * after a clear-context restart it is not `sessionId`. The refusal names
-   * `sessionId`, the session of the client.
+   * `sessionId`, the session of the client, and the newest other record.
    */
-  async assertWritable(
-    sessionId: string,
-    runsHere: boolean,
-    closing?: ClosingProcesses,
-    claudeSessionId: string = sessionId,
-  ): Promise<void> {
-    for (;;) {
-      this.forgetEndedProcesses();
-      const all = await this.records(claudeSessionId);
-      const records = all.filter((record) => !this.started.has(record.pid));
-      const allowed = runsHere && records.length === all.length ? 1 : 0;
-      // A process of this agent that ends now can keep its record for a moment.
-      const pids = closing && Date.now() < closing.until ? await closing.pids : undefined;
-      if (allowed === 1 && records.length === 1 && !pids?.has(records[0]!.pid)) {
-        this.own.set(claudeSessionId, records[0]!.pid);
-      }
-      if (records.length <= allowed) return;
-      const others = pids ? records.filter((record) => !pids.has(record.pid)) : records;
-      if (!pids || others.length > allowed) {
-        throw sessionHeldError(sessionId, this.otherWriter(claudeSessionId, records, pids));
-      }
-      await new Promise((resolve) => setTimeout(resolve, CLOSING_POLL_MS));
-    }
-  }
-
-  /**
-   * The newest of `records` that is not a process of this agent: not its
-   * known process of the session and not one of `closing`. When none is
-   * left, the newest of all `records`.
-   */
-  private otherWriter(
-    sessionId: string,
-    records: LiveRecord[],
-    closing: Set<number> | undefined,
-  ): HeldSession {
-    const own = this.own.get(sessionId);
-    const others = records.filter((record) => record.pid !== own && !closing?.has(record.pid));
-    return heldBy(others.length > 0 ? others : records)!;
-  }
-
-  /**
-   * The pids of the Claude Code process of this agent that ends now, as the
-   * agent closes the query of the Claude Code session `claudeSessionId`.
-   * They are the known process of the session, or else the live records of
-   * the session now. The agent then has no known process of the session
-   * until a writer check sees it.
-   */
-  async closingPids(claudeSessionId: string): Promise<Set<number>> {
-    const own = this.own.get(claudeSessionId);
-    this.own.delete(claudeSessionId);
-    if (own !== undefined) return new Set([own]);
-    return new Set((await this.records(claudeSessionId)).map((record) => record.pid));
+  async assertWritable(sessionId: string, claudeSessionId: string = sessionId): Promise<void> {
+    const records = await this.records(claudeSessionId);
+    const own = await Promise.all(records.map((record) => this.isOwn(record)));
+    const others = records.filter((_, index) => !own[index]);
+    const held = heldBy(others);
+    if (held) throw sessionHeldError(sessionId, held);
   }
 }
-
-/**
- * The Claude Code processes of this agent that end now: the live records of
- * the session when the agent closed its query. A writer check waits until
- * `until` for them to end, and does not count them as other writers.
- */
-export type ClosingProcesses = {
-  pids: Promise<Set<number>>;
-  /** The end of the wait, from `Date.now()`. */
-  until: number;
-};
-
-/** How often a writer check reads the registry again while a closing process ends. */
-const CLOSING_POLL_MS = 100;
 
 /** The newest of `records`, as a {@link HeldSession}, or undefined when there is none. */
 function heldBy(records: LiveRecord[]): HeldSession | undefined {

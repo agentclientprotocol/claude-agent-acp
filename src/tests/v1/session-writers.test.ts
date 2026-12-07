@@ -9,9 +9,10 @@ import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { query } from "@anthropic-ai/claude-agent-sdk";
+import { query, type Options } from "@anthropic-ai/claude-agent-sdk";
 import type { AcpClient } from "../../acp-client.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
+import { LiveSessionRegistry } from "../../session-index/live-registry.js";
 import { SessionWriters } from "../../v1/session-writers.js";
 import { initializeClient } from "../helpers.js";
 import { mockSessionState } from "./session-doubles.js";
@@ -41,26 +42,27 @@ const record = {
   message: { role: "user", content: "Hi" },
 };
 
+/**
+ * The start time of `pid` as the CLI records it in the live registry:
+ * field 22 of `/proc/<pid>/stat` on Linux, `ps -o lstart=` elsewhere.
+ */
+const processStart = (pid: number) => {
+  if (process.platform === "linux") {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]!;
+  }
+  return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+    env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+  })
+    .toString()
+    .trim();
+};
+
 describe("the writer guard", () => {
   let configDir: string;
   let originalConfigDir: string | undefined;
   let agent: ClaudeAcpAgent;
 
-  /**
-   * The start time of `pid` as the CLI records it in the live registry:
-   * field 22 of `/proc/<pid>/stat` on Linux, `ps -o lstart=` elsewhere.
-   */
-  const processStart = (pid: number) => {
-    if (process.platform === "linux") {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]!;
-    }
-    return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-    })
-      .toString()
-      .trim();
-  };
   /** Writes the live registry record of `pid` for the session, as Claude Code writes it. */
   const register = (pid: number, extra: Record<string, unknown> = {}) =>
     writeFile(
@@ -214,7 +216,20 @@ describe("the writer guard", () => {
     ) as Promise<void>;
     return { end, running };
   };
-  /** A live process with a registry record of the session, as a Claude Code process of this agent has. */
+  /**
+   * Gives `pid` to the spawn hook of query options, as the SDK does when it
+   * spawns a Claude Code process of this agent. `exit` calls the exit hook.
+   */
+  const spawnedHere = (pid: number) => {
+    const options = {} as Options & {
+      onProcessSpawned: (pid: number, info: object) => void;
+      onProcessExit: (code: number | null) => void;
+    };
+    (agent as any).sessionWriters.trackProcesses(options);
+    options.onProcessSpawned(pid, { spawnSyncMs: 0 });
+    return { exit: () => options.onProcessExit(0) };
+  };
+  /** A live process with a registry record of the session. */
   const liveProcess = async (extra: Record<string, unknown> = {}) => {
     const child = spawn("sleep", ["30"]);
     await new Promise((resolve) => child.once("spawn", resolve));
@@ -222,6 +237,7 @@ describe("the writer guard", () => {
     const exited = new Promise((resolve) => child.once("exit", resolve));
     let stopped: Promise<void> | undefined;
     return {
+      pid: child.pid!,
       stop: () =>
         (stopped ??= (async () => {
           child.kill();
@@ -229,59 +245,55 @@ describe("the writer guard", () => {
         })()),
     };
   };
-
-  it("admits a prompt during a replacement of the query after the replacement ends", async () => {
+  /** A live Claude Code process of this agent with a registry record of the session. */
+  const ownProcess = async (extra: Record<string, unknown> = {}) => {
+    const process = await liveProcess(extra);
+    const hooks = spawnedHere(process.pid);
+    return {
+      stop: async () => {
+        await process.stop();
+        hooks.exit();
+      },
+    };
+  };
+  it("admits a prompt during a replacement of the query: the old and the new process are of this agent", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
     sessions[sessionId] = openSession();
     const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
     // The old process of this agent still ends, and the new one has started.
-    const old = await liveProcess({ statusUpdatedAt: Date.now() - 1000 });
-    const fresh = await liveProcess();
+    const old = await ownProcess({ statusUpdatedAt: Date.now() - 1000 });
+    const fresh = await ownProcess();
     const { end, running } = startReplacement();
     try {
-      let admitted = false;
-      const admission = ((agent as any).admitPromptWriter(sessionId) as Promise<void>).then(
-        () => (admitted = true),
-      );
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(admitted).toBe(false);
-
-      await old.stop();
-      end();
-      await running;
-      await admission;
-      expect(admitted).toBe(true);
+      const admission = (agent as any).admitPromptWriter(sessionId) as Promise<void>;
+      await expect(admission).resolves.toBeUndefined();
       expect(teardown).not.toHaveBeenCalled();
     } finally {
       end();
+      await running;
       await old.stop();
       await fresh.stop();
       delete sessions[sessionId];
     }
   });
 
-  it("waits for a replacement of the query before the writer check of a resume", async () => {
+  it("refuses a resume during a replacement of the query when a terminal holds the session", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
     sessions[sessionId] = openSession();
-    const old = await liveProcess({ statusUpdatedAt: Date.now() - 1000 });
-    const fresh = await liveProcess();
+    const old = await ownProcess({ statusUpdatedAt: Date.now() - 1000 });
+    const terminal = await liveProcess({ entrypoint: "cli" });
     const { end, running } = startReplacement();
     const starts = stubStart();
     try {
-      const resuming = resume();
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      await old.stop();
-      end();
-      await running;
-      // The check sees the new query of this agent and one live record: the resume goes on.
-      await expect(resuming).rejects.toThrow("the session starts");
-      expect(starts[1]).toHaveBeenCalled();
+      await expect(resume()).rejects.toMatchObject(refusal);
+      expect(starts[1]).not.toHaveBeenCalled();
     } finally {
       end();
+      await running;
       await old.stop();
-      await fresh.stop();
+      await terminal.stop();
       delete sessions[sessionId];
     }
   });
@@ -303,7 +315,6 @@ describe("the writer guard", () => {
       expect(await Promise.race([admitted.then(() => "admitted"), late])).toBe("admitted");
     } finally {
       process.argv.splice(process.argv.indexOf("--hide-claude-auth"), 1);
-      clearTimeout((agent as any).closingHandovers?.get(sessionId)?.timer);
       delete sessions[sessionId];
     }
   });
@@ -318,7 +329,7 @@ describe("the writer guard", () => {
     }
   };
 
-  it("lets a prompt after a sign-out wait for the closed process of this agent to end", async () => {
+  it("admits a prompt after a sign-out at once while the closed process of this agent lives", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
     const session = openSession();
@@ -326,22 +337,14 @@ describe("the writer guard", () => {
     sessions[sessionId] = session;
     const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
     // The process of this agent that the sign-out closes.
-    const closed = await liveProcess();
+    const closed = await ownProcess();
     try {
       signOut(session);
-      let admitted = false;
-      const admission = ((agent as any).admitPromptWriter(sessionId) as Promise<void>).then(
-        () => (admitted = true),
-      );
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      expect(admitted).toBe(false);
-
-      await closed.stop();
-      await admission;
+      const admission = (agent as any).admitPromptWriter(sessionId) as Promise<void>;
+      await expect(admission).resolves.toBeUndefined();
       expect(teardown).not.toHaveBeenCalled();
     } finally {
       await closed.stop();
-      clearTimeout((agent as any).closingHandovers.get(sessionId)?.timer);
       delete sessions[sessionId];
     }
   });
@@ -353,52 +356,41 @@ describe("the writer guard", () => {
     session.creationParams = { cwd, mcpServers: [] };
     sessions[sessionId] = session;
     const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
+    // The closed process of this agent still lives.
+    const closed = await ownProcess();
     signOut(session);
     // A terminal resumed the session after the sign-out.
-    const terminal = await liveProcess({ entrypoint: "cli" });
+    const terminal = await liveProcess({ entrypoint: "cli", statusUpdatedAt: Date.now() + 1000 });
     try {
       const startedAt = performance.now();
       await expect(
         (agent as any).admitPromptWriter(sessionId) as Promise<void>,
-      ).rejects.toMatchObject({ data: { reason: "thread_active_writer" } });
-      expect(performance.now() - startedAt).toBeLessThan(1000);
+      ).rejects.toMatchObject(refusal);
+      // A wait for the process of this agent would take up to 10 s. A registry read can take a second under load.
+      expect(performance.now() - startedAt).toBeLessThan(3000);
       expect(teardown).toHaveBeenCalledWith(sessionId);
     } finally {
+      await closed.stop();
       await terminal.stop();
-      clearTimeout((agent as any).closingHandovers.get(sessionId)?.timer);
       delete sessions[sessionId];
     }
   });
 
-  /** Waits `ms`, then tells whether `promise` settled: "pending", "resolved" or "rejected". */
-  const stateAfter = async (promise: Promise<unknown>, ms: number) => {
-    let state = "pending";
-    promise.then(
-      () => (state = "resolved"),
-      () => (state = "rejected"),
-    );
-    await new Promise((resolve) => setTimeout(resolve, ms));
-    return state;
-  };
-
-  it("lets a prompt right after a replacement wait for the old process of this agent to end", async () => {
+  it("admits a prompt right after a replacement at once while the old process of this agent lives", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
     sessions[sessionId] = openSession();
     const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
     // The process of this agent that the replacement closes.
-    const old = await liveProcess({ statusUpdatedAt: Date.now() - 1000 });
+    const old = await ownProcess({ statusUpdatedAt: Date.now() - 1000 });
     const { end, running } = startReplacement();
-    const fresh = await liveProcess();
+    const fresh = await ownProcess();
     try {
       end();
       await running;
       // The new query is ready, and the old process has not ended yet.
       const admission = (agent as any).admitPromptWriter(sessionId) as Promise<void>;
-      expect(await stateAfter(admission, 300)).toBe("pending");
-
-      await old.stop();
-      await admission;
+      await expect(admission).resolves.toBeUndefined();
       expect(teardown).not.toHaveBeenCalled();
     } finally {
       end();
@@ -408,36 +400,60 @@ describe("the writer guard", () => {
     }
   });
 
-  it("lets a load right after a close wait for the closed process of this agent to end", async () => {
+  it("goes on with a load right after a close while the closed process of this agent lives", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
     sessions[sessionId] = openSession();
-    const own = await liveProcess();
+    const own = await ownProcess();
     stubStart();
     try {
       await agent.closeSession({ sessionId });
       expect(sessions[sessionId]).toBeUndefined();
 
-      const loading = load();
-      expect(await stateAfter(loading, 300)).toBe("pending");
-
-      await own.stop();
-      await expect(loading).rejects.toThrow("the session starts");
+      await expect(load()).rejects.toThrow("the session starts");
     } finally {
       await own.stop();
     }
   });
 
-  it("lets a prompt after a load with other params wait for the old process of this agent to end", async () => {
+  it("refuses a load right after a refused prompt at once and names the other process", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    sessions[sessionId] = openSession();
+    const own = await ownProcess({ statusUpdatedAt: Date.now() + 2000 });
+    // A terminal resumed the session. The own process reports a status after it.
+    const terminal = await liveProcess({ entrypoint: "cli", status: "idle" });
+    const starts = stubStart();
+    try {
+      await expect(
+        (agent as any).admitPromptWriter(sessionId) as Promise<void>,
+      ).rejects.toMatchObject({ data: { reason: "thread_active_writer" } });
+      expect(sessions[sessionId]).toBeUndefined();
+
+      // The closed process of this agent still lives.
+      const startedAt = performance.now();
+      await expect(load()).rejects.toMatchObject({
+        data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "idle" } },
+      });
+      // A wait for the process of this agent would take up to 10 s. A registry read can take a second under load.
+      expect(performance.now() - startedAt).toBeLessThan(3000);
+      for (const start of starts) expect(start).not.toHaveBeenCalled();
+    } finally {
+      await own.stop();
+      await terminal.stop();
+    }
+  });
+
+  it("admits a prompt after a load with other params at once while the old process of this agent lives", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
     // Its params differ from the params of the load, so the load replaces its query.
     const original = (sessions[sessionId] = openSession());
     vi.spyOn(agent as any, "validateCwd").mockResolvedValue(undefined);
-    const old = await liveProcess({ statusUpdatedAt: Date.now() - 1000 });
-    let fresh: Awaited<ReturnType<typeof liveProcess>> | undefined;
-    vi.spyOn(agent as any, "startSessionAroundRefusedMcpServers").mockImplementation(async () => {
-      fresh = await liveProcess();
+    const old = await ownProcess({ statusUpdatedAt: Date.now() - 1000 });
+    let fresh: Awaited<ReturnType<typeof ownProcess>> | undefined;
+    vi.spyOn(agent as any, "createSession").mockImplementation(async () => {
+      fresh = await ownProcess();
       sessions[sessionId] = openSession();
       return { sessionId };
     });
@@ -446,10 +462,7 @@ describe("the writer guard", () => {
       expect(fresh).toBeDefined();
 
       const admission = (agent as any).admitPromptWriter(sessionId) as Promise<void>;
-      expect(await stateAfter(admission, 300)).toBe("pending");
-
-      await old.stop();
-      await admission;
+      await expect(admission).resolves.toBeUndefined();
       expect(sessions[sessionId]).not.toBe(original);
       expect(sessions[sessionId]?.queryClosed).not.toBe(true);
     } finally {
@@ -459,23 +472,23 @@ describe("the writer guard", () => {
     }
   });
 
-  it("waits for a fresh query that keeps the id of an unprompted session before a writer check", async () => {
+  it("goes on with a writer check during a fresh query that keeps the id of an unprompted session", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
     // Its params differ from the params of the load, so the load replaces its query.
     sessions[sessionId] = openSession();
     vi.spyOn(agent as any, "validateCwd").mockResolvedValue(undefined);
-    let fresh: Awaited<ReturnType<typeof liveProcess>> | undefined;
+    let fresh: Awaited<ReturnType<typeof ownProcess>> | undefined;
     let freshStarted!: () => void;
     const started = new Promise<void>((resolve) => (freshStarted = resolve));
     let end!: () => void;
     const ended = new Promise<void>((resolve) => (end = resolve));
-    vi.spyOn(agent as any, "startSessionAroundRefusedMcpServers").mockImplementation(
+    vi.spyOn(agent as any, "createSession").mockImplementation(
       async (_params: unknown, creation: any) => {
         // The session was never prompted, so it has no transcript to resume.
         if (creation.resume) throw RequestError.sessionNotFound(sessionId);
         expect(creation.reuseSessionId).toBe(sessionId);
-        fresh = await liveProcess({ entrypoint: "sdk-ts" });
+        fresh = await ownProcess();
         freshStarted();
         await ended;
         sessions[sessionId] = openSession();
@@ -491,15 +504,13 @@ describe("the writer guard", () => {
       await started;
       // The fresh process has a record, and the session is not in the map yet.
       const check = (agent as any).assertSoleWriter(sessionId) as Promise<void>;
-      expect(await stateAfter(check, 300)).toBe("pending");
+      await expect(check).resolves.toBeUndefined();
 
       end();
       await recreating;
-      await expect(check).resolves.toBeUndefined();
     } finally {
       end();
       await fresh?.stop();
-      clearTimeout((agent as any).closingHandovers.get(sessionId)?.timer);
       delete sessions[sessionId];
     }
   });
@@ -510,6 +521,7 @@ describe("the writer guard", () => {
     sessions[sessionId] = mockSessionState({}, agent, sessionId);
     vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
     // The record of its own Claude Code process: the session is not held.
+    spawnedHere(process.pid);
     await register(process.pid, { entrypoint: "sdk-ts", status: "busy" });
     await expect(
       (agent as any).assertSoleWriter(sessionId) as Promise<void>,
@@ -542,6 +554,7 @@ describe("the writer guard", () => {
     sessions[sessionId] = mockSessionState({ claudeSessionId }, agent, sessionId);
     const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
     // The record of its own Claude Code process, which runs the new Claude session.
+    spawnedHere(process.pid);
     await register(process.pid, { sessionId: claudeSessionId, entrypoint: "sdk-ts" });
     await expect(
       (agent as any).assertSoleWriter(sessionId) as Promise<void>,
@@ -582,12 +595,11 @@ describe("the writer guard", () => {
       expect(teardown).toHaveBeenCalledWith(sessionId);
     } finally {
       await terminal.stop();
-      clearTimeout((agent as any).closingHandovers.get(sessionId)?.timer);
       delete sessions[sessionId];
     }
   });
 
-  it("hands over the process of the cleared-context query at a sign-out, not a terminal on the client's session id", async () => {
+  it("refuses a prompt after a sign-out at once when a terminal holds the client's session id of a cleared-context query", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     const sessions = (agent as any).sessions;
     const claudeSessionId = "55555555-5555-4555-8555-555555555555";
@@ -596,8 +608,8 @@ describe("the writer guard", () => {
     session.creationParams = { cwd, mcpServers: [] };
     sessions[sessionId] = session;
     const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
-    // The process of the query of this agent, which a writer check sees.
-    const own = await liveProcess({ sessionId: claudeSessionId });
+    // The process of the query of this agent.
+    const own = await ownProcess({ sessionId: claudeSessionId });
     await expect(
       (agent as any).assertSoleWriter(sessionId) as Promise<void>,
     ).resolves.toBeUndefined();
@@ -605,17 +617,16 @@ describe("the writer guard", () => {
     const terminal = await liveProcess({ entrypoint: "cli" });
     try {
       signOut(session);
-      // The terminal is not the process that ends: the refusal comes at once.
       const startedAt = performance.now();
       await expect(
         (agent as any).admitPromptWriter(sessionId) as Promise<void>,
       ).rejects.toMatchObject(refusal);
-      expect(performance.now() - startedAt).toBeLessThan(1000);
+      // A wait for the process of this agent would take up to 10 s. A registry read can take a second under load.
+      expect(performance.now() - startedAt).toBeLessThan(3000);
       expect(teardown).toHaveBeenCalledWith(sessionId);
     } finally {
       await own.stop();
       await terminal.stop();
-      clearTimeout((agent as any).closingHandovers.get(sessionId)?.timer);
       delete sessions[sessionId];
     }
   });
@@ -630,6 +641,7 @@ describe("the writer guard", () => {
         delete sessions[id as string];
       });
     const prompt = vi.spyOn(agent, "prompt");
+    spawnedHere(process.pid);
     await register(process.pid, { entrypoint: "sdk-ts", status: "idle" });
     const terminal = spawn("sleep", ["30"]);
     try {
@@ -675,7 +687,6 @@ describe("the writer guard", () => {
       expect(prompt).not.toHaveBeenCalled();
     } finally {
       await terminal.stop();
-      clearTimeout((agent as any).closingHandovers.get(sessionId)?.timer);
       delete sessions[sessionId];
     }
   });
@@ -721,6 +732,7 @@ describe("the writer guard", () => {
         delete sessions[id as string];
       });
     // The record of its own Claude Code process: the session is not held.
+    spawnedHere(process.pid);
     await register(process.pid, { entrypoint: "sdk-ts", status: "idle" });
     await expect(
       (agent as any).assertSoleWriter(sessionId) as Promise<void>,
@@ -742,7 +754,7 @@ describe("the writer guard", () => {
   });
 });
 
-describe("SessionWriters with the processes that the agent started", () => {
+describe("SessionWriters with the processes that the agent spawned", () => {
   const children: ReturnType<typeof spawn>[] = [];
   /** The pid of a new live process. */
   const live = async () => {
@@ -751,45 +763,111 @@ describe("SessionWriters with the processes that the agent started", () => {
     await new Promise((resolve) => child.once("spawn", resolve));
     return child.pid!;
   };
-  const recordOf = (pid: number, entrypoint: string) => ({
+  const recordOf = (pid: number, entrypoint: string, procStart?: string) => ({
     pid,
     sessionId,
     entrypoint,
     status: "busy",
+    ...(procStart !== undefined ? { procStart } : {}),
   });
+  /** Query options with the spawn hooks of `writers`, as the SDK reads them. */
+  const trackedOptions = (writers: SessionWriters, options: Record<string, unknown> = {}) => {
+    writers.trackProcesses(options as Options);
+    return options as {
+      onProcessSpawned: (pid: number, info: { spawnSyncMs: number }) => void;
+      onProcessExit: (code: number | null) => void;
+      spawnClaudeCodeProcess?: (options: unknown) => unknown;
+    };
+  };
+  const held = {
+    data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
+  };
 
   afterEach(() => {
     for (const child of children.splice(0)) child.kill();
   });
 
-  it("refuses a session that runs here when a record of another process is next to the record of its own process", async () => {
+  it("refuses a session when a record of another process is next to the record of its own process", async () => {
     const own = await live();
     const terminal = await live();
     let records = [recordOf(own, "sdk-ts")];
     const writers = new SessionWriters({ recordsOf: async () => records });
-    writers.startedProcess(own);
+    trackedOptions(writers).onProcessSpawned(own, { spawnSyncMs: 0 });
 
-    await expect(writers.assertWritable(sessionId, true)).resolves.toBeUndefined();
+    await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
     records = [recordOf(own, "sdk-ts"), recordOf(terminal, "cli")];
-    await expect(writers.assertWritable(sessionId, true)).rejects.toMatchObject({
-      data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
-    });
+    await expect(writers.assertWritable(sessionId)).rejects.toMatchObject(held);
   });
 
-  it("counts a record of a process that it started and that ended", async () => {
-    const child = spawn("sleep", ["30"]);
-    await new Promise((resolve) => child.once("spawn", resolve));
-    const pid = child.pid!;
+  it("counts a record of a process that it spawned after the process exits", async () => {
+    const pid = await live();
     const writers = new SessionWriters({ recordsOf: async () => [recordOf(pid, "cli")] });
-    writers.startedProcess(pid);
-    await expect(writers.assertWritable(sessionId, false)).resolves.toBeUndefined();
+    const options = trackedOptions(writers);
+    options.onProcessSpawned(pid, { spawnSyncMs: 0 });
+    await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
 
-    // The process ends. A record with its pid is then of another process.
-    const exited = new Promise((resolve) => child.once("exit", resolve));
-    child.kill();
-    await exited;
-    await expect(writers.assertWritable(sessionId, false)).rejects.toMatchObject({
-      data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
+    // The process exits. A record with its pid is then of another process.
+    options.onProcessExit(0);
+    await expect(writers.assertWritable(sessionId)).rejects.toMatchObject(held);
+  });
+
+  it("counts a record with the pid of a process that it spawned and another start time", async () => {
+    const pid = await live();
+    let records = [recordOf(pid, "cli", "Mon Dec  7 10:00:00 2026")];
+    const writers = new SessionWriters(
+      { recordsOf: async () => records },
+      async () => "Mon Dec  7 10:00:00 2026",
+    );
+    trackedOptions(writers).onProcessSpawned(pid, { spawnSyncMs: 0 });
+    await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
+
+    // A new process got the pid, as after an exit that the agent did not see.
+    records = [recordOf(pid, "cli", "Mon Dec  7 11:00:00 2026")];
+    await expect(writers.assertWritable(sessionId)).rejects.toMatchObject(held);
+  });
+
+  it("matches the start time at the spawn with the start time that Claude Code records", async () => {
+    const pid = await live();
+    const dir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-writers-start-"));
+    try {
+      await writeFile(
+        path.join(dir, `${pid}.json`),
+        JSON.stringify({ ...recordOf(pid, "sdk-ts", processStart(pid)), startedAt: Date.now() }),
+      );
+      const writers = new SessionWriters(new LiveSessionRegistry({ dir: () => dir }));
+      // The registry reads the record as live.
+      await expect(writers.assertWritable(sessionId)).rejects.toMatchObject({
+        data: { reason: "thread_active_writer" },
+      });
+      trackedOptions(writers).onProcessSpawned(pid, { spawnSyncMs: 0 });
+      await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the spawn hooks of the options and the pid of a spawnClaudeCodeProcess", async () => {
+    const pid = await live();
+    const spawned = vi.fn();
+    const exited = vi.fn();
+    const writers = new SessionWriters({ recordsOf: async () => [recordOf(pid, "cli")] });
+    const child = children.at(-1)!;
+    const options = trackedOptions(writers, {
+      onProcessSpawned: spawned,
+      onProcessExit: exited,
+      spawnClaudeCodeProcess: () => child,
     });
+    options.onProcessSpawned(1, { spawnSyncMs: 2 });
+    options.onProcessExit(0);
+    expect(spawned).toHaveBeenCalledWith(1, { spawnSyncMs: 2 });
+    expect(exited).toHaveBeenCalledWith(0);
+
+    // A custom spawn has no spawn hook: the agent reads the pid of its process.
+    expect(options.spawnClaudeCodeProcess!({})).toBe(child);
+    await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
+    const exit = new Promise((resolve) => child.once("exit", resolve));
+    child.kill();
+    await exit;
+    await expect(writers.assertWritable(sessionId)).rejects.toMatchObject(held);
   });
 });

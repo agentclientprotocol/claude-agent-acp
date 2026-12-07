@@ -1938,13 +1938,10 @@ A record is live when all of these are true:
 - The recorded `procStart` equals the start time of the process: field 22 of `/proc/<pid>/stat` on Linux, and `ps -o lstart=` on macOS. A reused pid then does not count.
 - A record older than 24 hours counts only when its `procStart` matches.
 
-The registry has no parent pid. So the agent tells its own Claude Code processes by their pids. Each Claude Code process gives its pid in its `initialize` response, and the agent records it for each start, a `session/options` probe too. A writer check skips a record with one of these pids while that process lives. When it skips one, it counts every other record. A session that this agent process runs can also have one record that the agent did not identify: that record counts as the process of this agent.
-A session runs here while its query is open. A session whose query closed keeps its record in the agent, but its process ended. While the agent starts or replaces the query of a session, the session still runs here. This covers a load, a resume, a rewind with its recovery, a provider switch, a plan restart, and the respawn after a sign-out. Then the writer check of a load, a resume or a prompt waits until the start or the replacement ends. It also waits while a `session/options` probe of the session runs. When the probe ends, the agent knows the pid of its process. In the first 10 seconds after the agent closed the query of a session, the writer check does not count the process of this agent that ends as another writer: it waits until that process ends, at most for the rest of the 10 seconds. This covers a sign-out, a replacement of the query, and `session/close`. The process that ends is the one that the last writer check saw alone while the session ran here. Without such a check, it is each process with a live record of the session at the close. So a record of another process that was live at the close can delay the refusal by up to 10 seconds. A record of another process that appears later refuses at once. The `held` of a refusal names the newest record that is not the known process of this agent. Without a known process, it can name the process of this agent.
+The registry has no parent pid. So the agent records the pid of each Claude Code process that it spawns, with the start time of the process. The SDK gives the pid to the `onProcessSpawned` option of the query when it spawns the process, before the process writes its record. This covers each query of a session and each `session/options` probe. The agent forgets the pid when the process exits (`onProcessExit`). A writer check skips each record of a process of this agent: the query that runs, a query that a replacement starts, and a closed query whose process did not exit yet. Every other record counts. A record with the pid of a process of this agent but another `procStart` is of a new process with a reused pid, and it counts. A writer check does not wait for a start, a replacement or a close. The `held` of a refusal names the newest record that is not of a process of this agent.
 
-- **Held**: a live record has the session, and this agent process does not run it.
-- The agent advertises `sessionWriterGuard`. A client that declares it gets these refusals:
-  - `session/load` and `session/resume` of a session that this agent process does not run, when one live record has the session;
-  - `session/load`, `session/resume` and `session/prompt` of a session that this agent process runs, when more than one live record has the session. A refused prompt also closes the Claude Code process of the agent: the other process is the newer act of the user.
+- **Held**: a live record has the session, and the record is not of a process of this agent.
+- The agent advertises `sessionWriterGuard`. A client that declares it gets a refusal of `session/load`, `session/resume`, `session/prompt` and an idle steer of a held session. A refused prompt also closes the Claude Code process of the agent: the other process is the newer act of the user.
 - A client that does not declare `sessionWriterGuard` loads and prompts a held session as before.
 
 The refusal has the form that the Codex adapter uses for the same case:
@@ -1969,6 +1966,7 @@ Known gaps:
 - A Claude Code version that writes no registry record is never held.
 - A turn that runs when the other process starts goes on to its end. The next prompt gets the refusal.
 - After an IDE crash, the Claude Code process of that IDE can live on. Its session is held until the process ends.
+- A process that a client's `spawnClaudeCodeProcess` starts is a process of this agent only when the returned process has a `pid`. Without it, the record of that process counts as another writer.
 
 ## Session fork point
 

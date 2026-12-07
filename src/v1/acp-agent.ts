@@ -152,7 +152,7 @@ import {
   clientSupportsAirCapability,
   withAirMeta,
 } from "../air-extension.js";
-import { defaultSessionWriters, type ClosingProcesses } from "./session-writers.js";
+import { defaultSessionWriters } from "./session-writers.js";
 import * as sessionIndex from "./session-index.js";
 import type {
   BatchGetSessionsRequest,
@@ -1735,9 +1735,6 @@ type SessionCreation = {
   optionsOnly?: boolean;
 };
 
-/** How long a writer check after a close of a query waits for the closed process of this agent to end. */
-const CLOSING_HANDOVER_MS = 10_000;
-
 export class ClaudeAcpAgent {
   sessions: {
     [key: string]: Session;
@@ -1810,26 +1807,6 @@ export class ClaudeAcpAgent {
   >();
   /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
   private readonly sessionWriters = defaultSessionWriters();
-  /**
-   * The starts and replacements of the query of each session that run now:
-   * a load, a resume, a rewind with its recovery, a provider switch, a
-   * sign-out respawn, or a plan restart. During one, the session map
-   * holds no session or the closed one, and the old or the new Claude Code
-   * process of this agent has a live registry record. The writer checks count
-   * the session as run here (see {@link replacingQuery}).
-   */
-  private readonly queryReplacements = new Map<string, Set<Promise<unknown>>>();
-  /**
-   * The sessions whose query this agent closed in the last
-   * {@link CLOSING_HANDOVER_MS}, with the processes that end: a sign-out, a
-   * replacement of the query, or a teardown. A writer check waits for these
-   * processes to end, and a record of any other process is another writer
-   * at once.
-   */
-  private readonly closingHandovers = new Map<
-    string,
-    { timer: ReturnType<typeof setTimeout>; closing: ClosingProcesses }
-  >();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -1895,7 +1872,7 @@ export class ClaudeAcpAgent {
       closeQueryStream: (session) => this.closeQueryStream(session),
       restartSession: async (params, options) => {
         const previous = this.sessions[options.publicSessionId];
-        await this.replacingQuery(options.publicSessionId, this.createSession(params, options));
+        await this.createSession(params, options);
         const session = this.sessions[options.publicSessionId];
         if (!session) throw new Error("Fresh Claude context was not created");
         // Remote Control that the user turned off stays off on the fresh query,
@@ -2319,19 +2296,6 @@ export class ClaudeAcpAgent {
     if (!creationParams || session.queryClosed) {
       throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
     }
-    // The mark holds across the replacement and the recovery after a failed one.
-    return this.replacingQuery(
-      sessionId,
-      this.rewindLiveSessionNow(params, session, creationParams),
-    );
-  }
-
-  private rewindLiveSessionNow(
-    params: SessionRewindRequest,
-    session: Session,
-    creationParams: NewSessionRequest,
-  ): Promise<SessionRewindResponse> {
-    const { sessionId } = params;
     return rewindSession(params, {
       logger: this.logger,
       clearedContext: session.claudeSessionId !== undefined,
@@ -2442,13 +2406,7 @@ export class ClaudeAcpAgent {
    */
   private async assertSoleWriter(sessionId: string): Promise<void> {
     if (!this.guardsWriters()) return;
-    await this.queryReplacementsEnded(sessionId);
-    await this.sessionWriters.assertWritable(
-      sessionId,
-      this.runsQueryOf(sessionId),
-      this.closingHandovers.get(sessionId)?.closing,
-      this.writtenClaudeSessionOf(sessionId),
-    );
+    await this.sessionWriters.assertWritable(sessionId, this.writtenClaudeSessionOf(sessionId));
   }
 
   /**
@@ -2464,39 +2422,9 @@ export class ClaudeAcpAgent {
   }
 
   /**
-   * Runs `replacement`, a replacement of the query of `sessionId`, and
-   * records it in {@link queryReplacements} until it ends.
-   */
-  private async replacingQuery<T>(sessionId: string, replacement: Promise<T>): Promise<T> {
-    let running = this.queryReplacements.get(sessionId);
-    if (!running) this.queryReplacements.set(sessionId, (running = new Set()));
-    running.add(replacement);
-    try {
-      return await replacement;
-    } finally {
-      running.delete(replacement);
-      if (running.size === 0 && this.queryReplacements.get(sessionId) === running) {
-        this.queryReplacements.delete(sessionId);
-      }
-    }
-  }
-
-  /**
-   * Waits until no replacement of the query of `sessionId` runs. A writer
-   * check then sees the new query of this agent, not the closed one.
-   */
-  private async queryReplacementsEnded(sessionId: string): Promise<void> {
-    for (let running = this.queryReplacements.get(sessionId); running?.size;) {
-      await Promise.allSettled([...running]);
-      running = this.queryReplacements.get(sessionId);
-    }
-  }
-
-  /**
    * Whether this agent runs a Claude Code process for `sessionId`: the
    * session has a query that is not closed. A session whose query closed
-   * keeps its record here, but its process ended, so a live registry record
-   * of the session is of another process.
+   * keeps its record here, but its process ends.
    */
   private runsQueryOf(sessionId: string): boolean {
     const session = this.sessions[sessionId];
@@ -3234,36 +3162,8 @@ export class ClaudeAcpAgent {
       `Session ${sessionId}: the identity behind the cached account changed (sign-out, or a probe that found a different login); the query is recreated on the next turn`,
     );
     if (options?.endQuery !== false) {
-      // The close hands over the closed process (see `handOverClosingProcess`).
-      // The respawn records a replacement of its own.
-      if (this.sessions[sessionId] !== session) this.handOverClosingProcess(sessionId, session);
       this.closeQueryStream(session);
     }
-  }
-
-  /**
-   * Records that the Claude Code process of this agent for `sessionId` ends
-   * now. Call it before the close. The process can keep its registry record
-   * for a moment, so for {@link CLOSING_HANDOVER_MS} a writer check does not
-   * count that process as another writer. It waits only until that process
-   * ends. The process records the Claude Code session of `session`.
-   */
-  private handOverClosingProcess(sessionId: string, session: Session): void {
-    if (!this.guardsWriters()) return;
-    clearTimeout(this.closingHandovers.get(sessionId)?.timer);
-    const timer = setTimeout(() => {
-      if (this.closingHandovers.get(sessionId)?.timer === timer) {
-        this.closingHandovers.delete(sessionId);
-      }
-    }, CLOSING_HANDOVER_MS);
-    timer.unref?.();
-    this.closingHandovers.set(sessionId, {
-      timer,
-      closing: {
-        pids: this.sessionWriters.closingPids(session.claudeSessionId ?? sessionId),
-        until: Date.now() + CLOSING_HANDOVER_MS,
-      },
-    });
   }
 
   /** Recreate the query of a signed-out session, keeping the ACP session id and
@@ -3306,9 +3206,9 @@ export class ClaudeAcpAgent {
   }
 
   private async awaitSignOutRespawn(sessionId: string, session: Session): Promise<Session> {
-    const respawn = (session.signOutRespawn ??= this.replacingQuery(
+    const respawn = (session.signOutRespawn ??= this.recreateSignedOutQuery(
       sessionId,
-      this.recreateSignedOutQuery(sessionId, session),
+      session,
     ).finally(() => {
       session.signOutRespawn = undefined;
     }));
@@ -8470,7 +8370,6 @@ export class ClaudeAcpAgent {
     session.queryClosed = true;
     for (const [sessionId, candidate] of Object.entries(this.sessions)) {
       if (candidate !== session) continue;
-      this.handOverClosingProcess(sessionId, session);
       // Its list row now shows what the registry and the transcript tell.
       this.sessionIndex.onOwnSessionChanged(sessionId);
     }
@@ -10890,23 +10789,6 @@ export class ClaudeAcpAgent {
     params: NewSessionRequest,
     creationOpts: SessionCreation = {},
   ): Promise<NewSessionResponse> {
-    // The process of a session with a known id starts here: until the session
-    // is in the map, its registry record is of this agent. A `session/options`
-    // probe records the session that it resumes, so a writer check waits
-    // until the probe ends. By then the pid of its process is known.
-    const knownId = creationOpts.forkSession
-      ? undefined
-      : creationOpts.optionsOnly
-        ? creationOpts.resume
-        : (creationOpts.publicSessionId ?? creationOpts.resume ?? creationOpts.reuseSessionId);
-    const start = this.startSessionAroundRefusedMcpServers(params, creationOpts);
-    return knownId ? this.replacingQuery(knownId, start) : start;
-  }
-
-  private startSessionAroundRefusedMcpServers(
-    params: NewSessionRequest,
-    creationOpts: SessionCreation,
-  ): Promise<NewSessionResponse> {
     const names = mcpServerNames(
       params.mcpServers,
       (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.mcpServers,
@@ -11404,6 +11286,10 @@ export class ClaudeAcpAgent {
       options.sessionId = creationOpts.publicSessionId ? randomUUID() : sessionId;
     }
 
+    // Each Claude Code process of this agent, a `session/options` probe too,
+    // is never another writer of its session.
+    if (this.guardsWriters()) this.sessionWriters.trackProcesses(options);
+
     // Handle abort controller from meta options
     if (abortController?.signal.aborted) {
       throw new Error("Cancelled");
@@ -11450,10 +11336,6 @@ export class ClaudeAcpAgent {
         }
         throw startupFailureError(error) ?? error;
       }
-      // Each start, a `session/options` probe too: its process records the
-      // session that it resumes. `pid` is missing from the SDK typings.
-      const startedPid = (initializationResult as { pid?: unknown }).pid;
-      if (typeof startedPid === "number") this.sessionWriters.startedProcess(startedPid);
       // Before a request of the session reaches the provider.
       if (route) await applyProviderRoute(q, route);
       timing.phase("sdk-initialize");
@@ -11873,19 +11755,6 @@ export class ClaudeAcpAgent {
 
   /** Recreates the session's query, restores its choices and reported MCP servers, and starts reading it, unless it was closed meanwhile. */
   private async replaceSessionQuery(
-    sessionId: string,
-    session: Session,
-    creationParams: NewSessionRequest,
-    resumeAt?: { resumeSessionAt: string; resumeDropsTurn?: string },
-    keepState?: ReplayState,
-  ): Promise<void> {
-    await this.replacingQuery(
-      sessionId,
-      this.replaceSessionQueryNow(sessionId, session, creationParams, resumeAt, keepState),
-    );
-  }
-
-  private async replaceSessionQueryNow(
     sessionId: string,
     session: Session,
     creationParams: NewSessionRequest,
