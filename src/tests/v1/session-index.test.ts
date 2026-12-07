@@ -596,6 +596,32 @@ describe("_session/batch_get", () => {
     }
   });
 
+  it("logs the original failure when transcript projection fails", async () => {
+    const sessionId = randomUUID();
+    const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
+    await writeLinkedTranscript(directory, sessionId, [
+      { cwd: workspace, ...transcriptUser("u1", "first") },
+    ]);
+    const failure = new Error("transcript projection failed");
+    vi.mocked(getSessionMessages).mockRejectedValueOnce(failure);
+    const logError = vi.fn();
+    const service = new SessionIndexService({ logError });
+    try {
+      await expect(
+        service.batchGet(
+          {
+            sessionIds: [sessionId],
+            transcriptText: { mode: "transcriptTextSnapshot", cwd: workspace },
+          },
+          () => undefined,
+        ),
+      ).rejects.toMatchObject({ code: -32603 });
+      expect(logError).toHaveBeenCalledWith(expect.stringContaining(sessionId), failure);
+    } finally {
+      service.dispose();
+    }
+  });
+
   it.each(["transcriptRevision", "transcriptTextSnapshot"] as const)(
     "asks for a damaged rewind point to be repaired in %s",
     async (mode) => {

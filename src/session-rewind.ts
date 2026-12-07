@@ -20,11 +20,7 @@
  * `prepareRewoundResume` and read through `cutAtRewindPoint`.
  */
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import {
-  getSessionMessages,
-  type SessionMessage,
-  type SessionStoreEntry,
-} from "@anthropic-ai/claude-agent-sdk";
+import { type SessionMessage, type SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
 import { randomBytes } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -34,6 +30,7 @@ import {
   findTranscript,
   loadFullSessionHistory,
   readHistoryAcrossCompactions,
+  readSessionMessages,
   recordParentUuid,
   recordPositions,
 } from "./resumed-session.js";
@@ -286,7 +283,7 @@ export async function loadRewindableHistory(
 ): Promise<RewindableHistory> {
   const current = await cutAtRewindPoint(
     sessionId,
-    await getSessionMessages(sessionId, dir === undefined ? undefined : { dir }),
+    await readSessionMessages(sessionId, dir),
     logger,
     dir,
   );
@@ -327,7 +324,7 @@ export async function pendingRewindEnd(
 ): Promise<string | undefined> {
   const point = await readRewindPoint(sessionId, logger, undefined, dir);
   if (!point) return undefined;
-  const stored = await getSessionMessages(sessionId, dir === undefined ? undefined : { dir });
+  const stored = await readSessionMessages(sessionId, dir);
   return stored.some((message) => message.uuid === point.droppedPromptUuid)
     ? point.resumeSessionAt
     : undefined;
@@ -450,11 +447,7 @@ export async function readRewindPoint(
     if (typeof options === "object") {
       if (typeof (error as { path?: unknown } | null)?.path === "string") throw error;
       throw Object.assign(new Error("Failed to read the rewind point", { cause: error }), {
-        path: path.join(
-          path.dirname(typeof options === "string" ? options : options.transcript),
-          sessionId,
-          "rewind.json",
-        ),
+        path: path.join(path.dirname(options.transcript), sessionId, "rewind.json"),
       });
     }
     logger?.error(`Failed to read the rewind point of session ${sessionId}:`, error);

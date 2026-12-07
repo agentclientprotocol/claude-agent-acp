@@ -14,6 +14,7 @@ import {
   findTranscript,
   readHistoryAcrossCompactions,
   readResumedTail,
+  readSessionMessages,
   readTranscriptEntries,
   readTranscriptEntriesOf,
   resumedModelFromTranscript,
@@ -165,7 +166,33 @@ describe("readResumedTail", () => {
           : { model: "claude-opus-5", permissionMode: "plan" },
       );
       if (selected !== "present")
-        expect(await findTranscript("copied", "/destination")).toBeUndefined();
+        expect(await findTranscript("copied", "/destination")).toBe(
+          path.join(configDir, "projects", "-workspace", "copied.jsonl"),
+        );
+    },
+  );
+
+  it.each(["missing", "empty", "present"])(
+    "projects SDK message fields from the preferred file with a %s cwd copy",
+    async (selected) => {
+      const sessionId = crypto.randomUUID();
+      await writeTranscript(path.join(configDir, "projects", "-workspace"), sessionId, [
+        { cwd: "/workspace", ...transcriptUser("u1", "source") },
+        transcriptAssistant("a1", "source answer"),
+      ]);
+      const destination = path.join(configDir, "projects", "-destination");
+      await mkdir(destination, { recursive: true });
+      if (selected === "empty") await writeFile(path.join(destination, `${sessionId}.jsonl`), "");
+      if (selected === "present")
+        await writeTranscript(destination, sessionId, [
+          { cwd: "/destination", ...transcriptUser("u2", "selected") },
+          transcriptAssistant("a2", "selected answer"),
+        ]);
+      expect(await readSessionMessages(sessionId, "/destination")).toEqual(
+        await getSessionMessages(sessionId, {
+          dir: selected === "present" ? "/destination" : "/workspace",
+        }),
+      );
     },
   );
 

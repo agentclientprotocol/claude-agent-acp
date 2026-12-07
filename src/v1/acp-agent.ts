@@ -64,7 +64,6 @@ import {
   CanUseTool,
   FastModeDisabledReason,
   FastModeState,
-  getSessionMessages,
   HookCallback,
   listSessions,
   ModelInfo,
@@ -277,6 +276,7 @@ import {
 } from "../subagent-replay.js";
 import {
   readHistoryAcrossCompactions,
+  readSessionMessages,
   readResumedSession,
   readResumedTail,
   type ResumedSessionSnapshot,
@@ -8726,8 +8726,7 @@ export class ClaudeAcpAgent {
       detached?.messages ??
       (await cutAtRewindPoint(
         sessionId,
-        resumedMessages ??
-          (await getSessionMessages(sessionId, cwd === undefined ? undefined : { dir: cwd })),
+        resumedMessages ?? (await readSessionMessages(sessionId, cwd)),
         this.logger,
         cwd,
       ));

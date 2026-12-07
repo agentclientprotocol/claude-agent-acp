@@ -21,7 +21,6 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {
-  getSessionMessages,
   listSessions,
   query,
   type Options,
@@ -66,6 +65,7 @@ import {
 import { applyProviderRoute, sessionSettings } from "../providers.js";
 import {
   readHistoryAcrossCompactions,
+  readSessionMessages,
   readResumedTail,
   resumedModelFromTranscript,
 } from "../resumed-session.js";
@@ -691,10 +691,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       // follows `replay_complete`: an update that the history had too would
       // reach the client twice.
       if (replayFrom != null) {
-        replayed = acrossCompactions(
-          getSessionMessages(sessionId, { dir: session.cwd }),
-          session.cwd,
-        );
+        replayed = acrossCompactions(readSessionMessages(sessionId, session.cwd), session.cwd);
       }
       // Resuming the active session synchronizes it again. Its work goes on,
       // and the request's MCP servers and additional directories replace the
@@ -743,8 +740,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       }
     } else {
       // One read of the transcript serves the replay and the resumed model.
-      const history =
-        replayFrom != null ? getSessionMessages(sessionId, { dir: params.cwd }) : undefined;
+      const history = replayFrom != null ? readSessionMessages(sessionId, params.cwd) : undefined;
       // The read across compactions overlaps the start of the query.
       if (history) replayed = acrossCompactions(history, params.cwd);
       session = await this.startSession(sessionId, params, sessionId, history);
@@ -1656,12 +1652,7 @@ async function validatedSetup(
 async function storedPromptIds(sessionId: string, cwd: string, logger: Logger): Promise<string[]> {
   const messages = await readHistoryAcrossCompactions(
     sessionId,
-    await cutAtRewindPoint(
-      sessionId,
-      await getSessionMessages(sessionId, { dir: cwd }),
-      logger,
-      cwd,
-    ),
+    await cutAtRewindPoint(sessionId, await readSessionMessages(sessionId, cwd), logger, cwd),
     logger,
     cwd,
   );

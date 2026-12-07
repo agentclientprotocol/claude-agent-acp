@@ -556,7 +556,7 @@ export class SessionIndexService {
     const row = rows[0];
     const session = sessions[0];
     if (transcriptText && row && session) {
-      const result = await readTranscriptText(row, transcriptText.mode, signal);
+      const result = await readTranscriptText(row, transcriptText.mode, signal, this.deps.logError);
       if (!result) return { sessions: [] };
       session._meta = withAirMeta(session._meta, TRANSCRIPT_TEXT_SNAPSHOT_KEY, result);
     }

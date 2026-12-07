@@ -5107,6 +5107,20 @@ describe("ACP v2 prompts", () => {
               ),
             ),
           ).rejects.toMatchObject({ code: "ENOENT" });
+          vi.mocked(getSessionMessages).mockImplementation(actual.getSessionMessages);
+          client.sessionUpdates.length = 0;
+          await agent.request(v2.methods.agent.session.resume, {
+            sessionId: fork.sessionId,
+            cwd: destination,
+            replayFrom: { type: "start" },
+          });
+          expect(
+            client.sessionUpdates.flatMap(({ update }) =>
+              update.sessionUpdate === "user_message_chunk"
+                ? [(update.content as { text: string }).text]
+                : [],
+            ),
+          ).toEqual(["first"]);
           await client.authUpdate(1);
         });
       });

@@ -187,9 +187,10 @@ describe("rewindSession", () => {
       ]);
       const read = vi.mocked(getSessionMessages);
       const original = read.getMockImplementation()!;
-      // The read across compactions is the one that gets a session store.
+      // Fail the second projection, which relinks the compacted history.
+      let projections = 0;
       read.mockImplementation(async (sessionId, options) => {
-        if (options?.sessionStore) throw new Error("unreadable");
+        if (++projections === 2) throw new Error("unreadable");
         return original(sessionId, options);
       });
       try {

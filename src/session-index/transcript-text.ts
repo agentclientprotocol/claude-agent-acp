@@ -27,6 +27,7 @@ export async function readTranscriptText(
   row: IndexRow,
   mode: TranscriptTextMode,
   signal?: AbortSignal,
+  logError?: (message: string, error: unknown) => void,
 ): Promise<TranscriptText | undefined> {
   try {
     signal?.throwIfAborted();
@@ -63,6 +64,7 @@ export async function readTranscriptText(
     signal?.throwIfAborted();
     if (errorCode(error) === "ENOENT") return undefined;
     if (error instanceof RequestError) throw error;
+    logError?.(`Failed to read transcript text of session ${row.sessionId}`, error);
     throw RequestError.internalError(
       undefined,
       "Could not read the session transcript text. Retry the request.",

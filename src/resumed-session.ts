@@ -65,7 +65,7 @@ export async function readResumedSession(
 ): Promise<ResumedSessionSnapshot> {
   const timing = new SessionTiming(logger, "models", sessionId);
   try {
-    const messages = await getSessionMessages(sessionId, dir === undefined ? undefined : { dir });
+    const messages = await readSessionMessages(sessionId, dir);
     const model = resumedModelFromTranscript(messages);
     timing.phase("read-transcript", ` messages=${messages.length} model=${model ?? "unknown"}`);
     return { messages, model };
@@ -74,6 +74,19 @@ export async function readResumedSession(
     logger?.error(`Failed to read transcript for resumed session ${sessionId}:`, error);
     return {};
   }
+}
+
+/** The active SDK message chain of the preferred cwd copy, or its global fallback. */
+export async function readSessionMessages(
+  sessionId: string,
+  dir?: string,
+): Promise<SessionMessage[]> {
+  const transcript = await findTranscript(sessionId, dir);
+  if (!transcript) return getSessionMessages(sessionId, dir === undefined ? undefined : { dir });
+  const entries = await readTranscriptEntries(transcript);
+  return getSessionMessages(sessionId, {
+    sessionStore: { append: async () => {}, load: async () => entries },
+  });
 }
 
 /**
@@ -155,6 +168,8 @@ export async function loadFullSessionHistory(
   sessionId: string,
   dir?: string,
 ): Promise<SessionStoreEntry[]> {
+  const transcript = await findTranscript(sessionId, dir);
+  if (transcript) return readTranscriptEntries(transcript);
   const entries: SessionStoreEntry[] = [];
   const store: SessionStore = {
     append: async (_key, batch) => {
@@ -273,11 +288,7 @@ export async function readResumedTail(
 ): Promise<ResumedTail> {
   const timing = new SessionTiming(logger, "models", sessionId);
   try {
-    // SDK forks keep the new transcript in the source project, even when the
-    // fork runs in another cwd. Only metadata falls back; rewind reads stay scoped.
-    const filePath =
-      (await findTranscript(sessionId, dir)) ??
-      (dir === undefined ? undefined : await findTranscript(sessionId));
+    const filePath = await findTranscript(sessionId, dir);
     if (filePath) {
       const tail = await lastTailRecords(filePath, withModel);
       timing.phase(
@@ -294,6 +305,7 @@ export async function readResumedTail(
 }
 
 /** The local transcript in the requested cwd, or any project when omitted.
+ * A cwd without a copy falls back to all projects, as Claude Code resume does.
  * Strict lookup reports storage errors to `_session/read`. */
 export async function findTranscript(
   sessionId: string,
@@ -330,7 +342,8 @@ export async function findTranscript(
     }
   }
   if (lookupError) throw lookupError;
-  return undefined;
+  // SDK forks store the new transcript in the source project, even for another cwd.
+  return dir === undefined ? undefined : findTranscript(sessionId);
 }
 
 /** Read the records once so the SDK projects the active branch and its compactions
