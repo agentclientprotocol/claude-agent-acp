@@ -53,6 +53,8 @@ let mcpAuthenticateImpl: (serverName: string) => Promise<{
 let remoteControlAutoEnable: boolean | undefined;
 /** The pid that `query()` gives to the `onProcessSpawned` hook of its options, as the SDK does at the spawn; no call when unset. */
 let spawnPid: number | undefined;
+/** `pid` of the `initialize` result; left out when unset. */
+let initPid: number | undefined;
 /** The query's `enableRemoteControl`; left off the query when unset. */
 let enableRemoteControlImpl:
   ((enabled: boolean, name?: string) => Promise<{ session_url?: string }>) | undefined;
@@ -123,6 +125,7 @@ function initializationResponse() {
     ...(remoteControlAutoEnable === undefined
       ? {}
       : { remote_control_auto_enable: remoteControlAutoEnable }),
+    ...(initPid === undefined ? {} : { pid: initPid }),
   };
 }
 
@@ -173,6 +176,7 @@ describe("createSession options merging", () => {
     remoteControlAutoEnable = undefined;
     enableRemoteControlImpl = undefined;
     spawnPid = undefined;
+    initPid = undefined;
 
     vi.resetModules();
     const acpAgent = await import("../../v1/acp-agent.js");
@@ -1716,6 +1720,21 @@ describe("createSession options merging", () => {
       await expect(writers.assertWritable(sessionId)).rejects.toMatchObject({
         data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
       });
+    });
+
+    it("records the pid of the initialize response of a probe when a wrapper executable has another pid", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await guardWriters();
+      // The SDK spawns the wrapper, and the wrapper starts Claude Code.
+      spawnPid = await live();
+      initPid = await live();
+      const records = [{ pid: initPid, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      const writers = new SessionWriters({ recordsOf: async () => records });
+      (agent as any).sessionWriters = writers;
+
+      await agent.sessionOptions({ cwd, sessionId });
+      await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
     });
 
     it("skips the record of a session/options probe in a writer check before the probe answers initialize", async () => {

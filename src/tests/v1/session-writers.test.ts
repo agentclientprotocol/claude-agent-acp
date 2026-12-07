@@ -366,7 +366,7 @@ describe("the writer guard", () => {
       await expect(
         (agent as any).admitPromptWriter(sessionId) as Promise<void>,
       ).rejects.toMatchObject(refusal);
-      // A wait for the process of this agent would take up to 10 s. A registry read can take a second under load.
+      // A registry read can take a second under load.
       expect(performance.now() - startedAt).toBeLessThan(3000);
       expect(teardown).toHaveBeenCalledWith(sessionId);
     } finally {
@@ -435,7 +435,7 @@ describe("the writer guard", () => {
       await expect(load()).rejects.toMatchObject({
         data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "idle" } },
       });
-      // A wait for the process of this agent would take up to 10 s. A registry read can take a second under load.
+      // A registry read can take a second under load.
       expect(performance.now() - startedAt).toBeLessThan(3000);
       for (const start of starts) expect(start).not.toHaveBeenCalled();
     } finally {
@@ -511,6 +511,44 @@ describe("the writer guard", () => {
     } finally {
       end();
       await fresh?.stop();
+      delete sessions[sessionId];
+    }
+  });
+
+  it("lets a writer check wait for a running start of the query of the session", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const sessions = (agent as any).sessions;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const start = vi
+      .spyOn(agent as any, "startSessionAroundRefusedMcpServers")
+      .mockImplementation(async () => {
+        await gate;
+        sessions[sessionId] = openSession();
+        return { sessionId };
+      });
+    try {
+      // A load starts the query of the session.
+      const starting = (agent as any).createSession(
+        { cwd, mcpServers: [] },
+        { resume: sessionId },
+      ) as Promise<unknown>;
+      // The writer check of a second load comes during the start.
+      let checked = false;
+      const check = ((agent as any).assertSoleWriter(sessionId) as Promise<void>).then(
+        () => (checked = true),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(checked).toBe(false);
+
+      release();
+      await starting;
+      await check;
+      // The second load then finds the session of the first.
+      expect(sessions[sessionId]).toBeDefined();
+      expect(start).toHaveBeenCalledOnce();
+    } finally {
+      release();
       delete sessions[sessionId];
     }
   });
@@ -621,7 +659,7 @@ describe("the writer guard", () => {
       await expect(
         (agent as any).admitPromptWriter(sessionId) as Promise<void>,
       ).rejects.toMatchObject(refusal);
-      // A wait for the process of this agent would take up to 10 s. A registry read can take a second under load.
+      // A registry read can take a second under load.
       expect(performance.now() - startedAt).toBeLessThan(3000);
       expect(teardown).toHaveBeenCalledWith(sessionId);
     } finally {
@@ -772,12 +810,15 @@ describe("SessionWriters with the processes that the agent spawned", () => {
   });
   /** Query options with the spawn hooks of `writers`, as the SDK reads them. */
   const trackedOptions = (writers: SessionWriters, options: Record<string, unknown> = {}) => {
-    writers.trackProcesses(options as Options);
-    return options as {
-      onProcessSpawned: (pid: number, info: { spawnSyncMs: number }) => void;
-      onProcessExit: (code: number | null) => void;
-      spawnClaudeCodeProcess?: (options: unknown) => unknown;
-    };
+    const tracked = writers.trackProcesses(options as Options);
+    return Object.assign(
+      options as {
+        onProcessSpawned: (pid: number, info: { spawnSyncMs: number }) => void;
+        onProcessExit: (code: number | null) => void;
+        spawnClaudeCodeProcess?: (options: unknown) => unknown;
+      },
+      { initialized: tracked.initialized },
+    );
   };
   const held = {
     data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
@@ -844,6 +885,37 @@ describe("SessionWriters with the processes that the agent spawned", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("skips the record of the pid of the initialize response when a launcher has another pid", async () => {
+    const launcher = await live();
+    const cli = await live();
+    const writers = new SessionWriters({ recordsOf: async () => [recordOf(cli, "cli")] });
+    const options = trackedOptions(writers);
+    options.onProcessSpawned(launcher, { spawnSyncMs: 0 });
+    await expect(writers.assertWritable(sessionId)).rejects.toMatchObject(held);
+
+    options.initialized(cli);
+    await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
+
+    // The launcher exits, and the process of the initialize pid lives on.
+    options.onProcessExit(0);
+    await expect(writers.assertWritable(sessionId)).rejects.toMatchObject(held);
+  });
+
+  it("skips the record of a process that exits while a writer check reads the registry", async () => {
+    const pid = await live();
+    let options!: ReturnType<typeof trackedOptions>;
+    const writers = new SessionWriters({
+      recordsOf: async () => {
+        // The exit hook runs, and the record is still on the disk.
+        options.onProcessExit(0);
+        return [recordOf(pid, "sdk-ts")];
+      },
+    });
+    options = trackedOptions(writers);
+    options.onProcessSpawned(pid, { spawnSyncMs: 0 });
+    await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
   });
 
   it("keeps the spawn hooks of the options and the pid of a spawnClaudeCodeProcess", async () => {

@@ -1807,6 +1807,12 @@ export class ClaudeAcpAgent {
   >();
   /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
   private readonly sessionWriters = defaultSessionWriters();
+  /**
+   * The last start of the query of each session that runs now. A writer
+   * check waits for it: a second load of the session then finds the session
+   * of the first and starts no second Claude Code process.
+   */
+  private readonly sessionStarts = new Map<string, Promise<void>>();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -2406,6 +2412,7 @@ export class ClaudeAcpAgent {
    */
   private async assertSoleWriter(sessionId: string): Promise<void> {
     if (!this.guardsWriters()) return;
+    for (let start; (start = this.sessionStarts.get(sessionId));) await start;
     await this.sessionWriters.assertWritable(sessionId, this.writtenClaudeSessionOf(sessionId));
   }
 
@@ -10789,6 +10796,30 @@ export class ClaudeAcpAgent {
     params: NewSessionRequest,
     creationOpts: SessionCreation = {},
   ): Promise<NewSessionResponse> {
+    const start = this.startSessionAroundRefusedMcpServers(params, creationOpts);
+    // The query of a session with a known id: a load, a resume, a
+    // replacement. A probe and a fork register no session of that id.
+    const knownId =
+      creationOpts.optionsOnly || creationOpts.forkSession
+        ? undefined
+        : (creationOpts.publicSessionId ?? creationOpts.resume ?? creationOpts.reuseSessionId);
+    if (knownId) {
+      const settled = start.then(
+        () => undefined,
+        () => undefined,
+      );
+      this.sessionStarts.set(knownId, settled);
+      void settled.then(() => {
+        if (this.sessionStarts.get(knownId) === settled) this.sessionStarts.delete(knownId);
+      });
+    }
+    return start;
+  }
+
+  private startSessionAroundRefusedMcpServers(
+    params: NewSessionRequest,
+    creationOpts: SessionCreation,
+  ): Promise<NewSessionResponse> {
     const names = mcpServerNames(
       params.mcpServers,
       (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.mcpServers,
@@ -11288,7 +11319,7 @@ export class ClaudeAcpAgent {
 
     // Each Claude Code process of this agent, a `session/options` probe too,
     // is never another writer of its session.
-    if (this.guardsWriters()) this.sessionWriters.trackProcesses(options);
+    const tracked = this.guardsWriters() ? this.sessionWriters.trackProcesses(options) : undefined;
 
     // Handle abort controller from meta options
     if (abortController?.signal.aborted) {
@@ -11336,6 +11367,8 @@ export class ClaudeAcpAgent {
         }
         throw startupFailureError(error) ?? error;
       }
+      // A wrapper of Claude Code has another pid. `pid` is missing from the SDK typings.
+      tracked?.initialized((initializationResult as { pid?: unknown }).pid);
       // Before a request of the session reaches the provider.
       if (route) await applyProviderRoute(q, route);
       timing.phase("sdk-initialize");

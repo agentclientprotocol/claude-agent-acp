@@ -40,6 +40,15 @@ type SpawnHooks = {
   onProcessExit?: (code: number | null) => void;
 };
 
+/** A query whose processes {@link SessionWriters.trackProcesses} tracks. */
+export type TrackedQuery = {
+  /**
+   * Records `pid`, the pid of the `initialize` response, as a process of
+   * this agent until the spawned process exits.
+   */
+  initialized(pid: unknown): void;
+};
+
 /**
  * The writers of a stored session, by the live registry of Claude Code (see
  * {@link LiveSessionRegistry}). Each Claude Code process writes a record
@@ -66,35 +75,47 @@ export class SessionWriters {
    * process that the query spawns is a process of this agent until it
    * exits. A hook of the options and a `spawnClaudeCodeProcess` still run.
    * A process of a `spawnClaudeCodeProcess` counts only when it has a `pid`.
+   * Give the pid of the `initialize` response to the result too: a wrapper
+   * executable or a launcher spawns Claude Code under another pid.
    */
-  trackProcesses(options: Options): void {
+  trackProcesses(options: Options): TrackedQuery {
     const hooks = options as Options & SpawnHooks;
     const { onProcessSpawned, onProcessExit, spawnClaudeCodeProcess } = hooks;
-    let pid: number | undefined;
+    const pids = new Set<number>();
+    const add = (pid: number) => {
+      pids.add(pid);
+      this.spawned(pid);
+    };
+    const exited = () => {
+      for (const pid of pids) this.exited(pid);
+      pids.clear();
+    };
     hooks.onProcessSpawned = (spawned, info) => {
-      pid = spawned;
-      this.spawned(spawned);
+      add(spawned);
       onProcessSpawned?.(spawned, info);
     };
     hooks.onProcessExit = (code) => {
-      if (pid !== undefined) this.exited(pid);
+      exited();
       onProcessExit?.(code);
     };
     if (spawnClaudeCodeProcess) {
       hooks.spawnClaudeCodeProcess = (spawnOptions) => {
         const child: SpawnedProcess = spawnClaudeCodeProcess(spawnOptions);
         const spawned = (child as { pid?: unknown }).pid;
-        if (typeof spawned === "number") {
-          this.spawned(spawned);
-          child.on("exit", () => this.exited(spawned));
-        }
+        if (typeof spawned === "number") add(spawned);
+        child.on("exit", exited);
         return child;
       };
     }
+    return {
+      initialized: (pid) => {
+        if (typeof pid === "number" && !pids.has(pid)) add(pid);
+      },
+    };
   }
 
   /** Records `pid`, a Claude Code process that this agent spawned now, and reads its start time. */
-  spawned(pid: number): void {
+  private spawned(pid: number): void {
     this.started.set(
       pid,
       this.processStart(pid).catch(() => undefined),
@@ -102,7 +123,7 @@ export class SessionWriters {
   }
 
   /** Forgets `pid`: the process exited, so a new process with the pid is another writer. */
-  exited(pid: number): void {
+  private exited(pid: number): void {
     this.started.delete(pid);
   }
 
@@ -112,12 +133,16 @@ export class SessionWriters {
   }
 
   /**
-   * Whether `record` is of a process that this agent spawned. A recorded
+   * Whether `record` is of a process that this agent spawned: one that is
+   * known now or was known in `before`, when the read started. A recorded
    * start time that differs from the start time at the spawn is of a new
    * process with a reused pid.
    */
-  private async isOwn(record: LiveRecord): Promise<boolean> {
-    const start = this.started.get(record.pid);
+  private async isOwn(
+    record: LiveRecord,
+    before: ReadonlyMap<number, Promise<string | undefined>>,
+  ): Promise<boolean> {
+    const start = this.started.get(record.pid) ?? before.get(record.pid);
     if (!start) return false;
     const spawnedAt = await start;
     return (
@@ -135,8 +160,10 @@ export class SessionWriters {
    * `sessionId`, the session of the client, and the newest other record.
    */
   async assertWritable(sessionId: string, claudeSessionId: string = sessionId): Promise<void> {
+    // A process of this agent can exit during the read and keep its record.
+    const before = new Map(this.started);
     const records = await this.records(claudeSessionId);
-    const own = await Promise.all(records.map((record) => this.isOwn(record)));
+    const own = await Promise.all(records.map((record) => this.isOwn(record, before)));
     const others = records.filter((_, index) => !own[index]);
     const held = heldBy(others);
     if (held) throw sessionHeldError(sessionId, held);
