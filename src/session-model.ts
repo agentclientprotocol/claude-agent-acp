@@ -730,26 +730,52 @@ export async function getAvailableModels(
   narrowedByGateway = false,
   /** Claude Code's `get_settings` answer for this query, read after `initialize`. */
   cliSettings?: QuerySettings,
+  /** The model passed to the SDK when this query was created. */
+  startupModel?: string,
 ): Promise<SessionModelState> {
-  // A gateway that lists none of the SDK's models leaves none to offer
-  // (`narrowToGatewayModels`). The session stays on the model the SDK runs,
-  // and the gateway refuses its requests.
-  if (models.length === 0) {
-    return {
-      availableModels: [],
-      currentModelId: (isResumedSession && resumedModelHint) || sdkModels[0]?.value || "default",
-    };
-  }
-
-  // The `model` setting as the running CLI resolved it, which also counts the
-  // tiers that `settingsManager` does not read (the `settings` option of the
-  // query). Without the CLI's answer, the settings of this process.
-  const settings = cliSettings?.effective ?? settingsManager.getSettings();
   const appliedModel =
     typeof cliSettings?.applied?.model === "string" && cliSettings.applied.model.trim()
       ? cliSettings.applied.model
       : undefined;
+  // A fresh query already receives the explicit model at launch. When the
+  // CLI reports its running model, use that value, including policy overrides.
+  const launchedModel =
+    !isResumedSession && typeof startupModel === "string" && startupModel.trim()
+      ? (appliedModel ?? startupModel)
+      : undefined;
+  // A gateway that lists none of the SDK's models leaves none to offer.
+  if (models.length === 0) {
+    return {
+      availableModels: [],
+      currentModelId:
+        launchedModel ??
+        ((isResumedSession && resumedModelHint) || sdkModels[0]?.value || "default"),
+    };
+  }
 
+  const launchRow =
+    launchedModel === undefined ? null : resolveModelPreference(models, launchedModel);
+  const launchId = launchedModel === undefined ? undefined : canonicalizeModelId(launchedModel);
+  const matchesLaunchRow =
+    launchRow !== null &&
+    (canonicalizeModelId(launchRow.value) === launchId ||
+      (launchRow.resolvedModel !== undefined &&
+        canonicalizeModelId(launchRow.resolvedModel) === launchId));
+  const startupOutsideGateway =
+    narrowedByGateway &&
+    launchedModel !== undefined &&
+    (launchRow === null ||
+      (!matchesLaunchRow &&
+        launchRow.resolvedModel !== undefined &&
+        normalizeModelId(launchRow.resolvedModel) !== normalizeModelId(launchedModel)));
+  if (launchedModel !== undefined && !startupOutsideGateway) {
+    // A loose match may name another context window or snapshot of the model.
+    return sessionModelState(models, matchesLaunchRow ? launchRow.value : launchedModel);
+  }
+
+  // The `model` setting as the running CLI resolved it also includes tiers
+  // that `settingsManager` does not read, such as the query's settings option.
+  const settings = cliSettings?.effective ?? settingsManager.getSettings();
   let currentModel = models[0];
   let resolvedFromInput: string | undefined;
   // Model priority (highest to lowest):
@@ -797,16 +823,16 @@ export async function getAvailableModels(
   // Anything else (fuzzy match, allowlist-synthesized value, alias) gets a
   // setModel call so we don't drift from the user's intended pin.
   // Case (a) does not hold when `narrowToGatewayModels` left the SDK on a
-  // model the gateway does not list: the dropped `default` row of a fresh or
-  // transcript-less session, or a resumed transcript model outside the list.
+  // model the gateway does not list: an explicit startup model, the dropped
+  // `default` row of a fresh or transcript-less session, or a resumed model.
   // Such a session switches to models[0].
   const sdkSawSameValue = sdkModels.some((m) => m.value === currentModel.value);
   const sdkDefault = sdkModels.find((m) => m.value === "default");
   const sdkDefaultDropped = sdkDefault !== undefined && !models.some((m) => m.value === "default");
-  let switchToListed = false;
+  let switchToListed = startupOutsideGateway;
   if (resolvedFromInput === undefined) {
     if (!isResumedSession || !resumedModelHint) {
-      switchToListed = sdkDefaultDropped;
+      switchToListed ||= sdkDefaultDropped;
     } else if (
       narrowedByGateway &&
       (!models.some((m) => m.value === currentModel.value) ||
@@ -836,8 +862,9 @@ export async function getAvailableModels(
       canonicalizeModelId(appliedModel);
   const skipSetModel =
     cliRunsSelectedModel ||
-    (resolvedFromInput === undefined && !switchToListed) ||
-    (!isResumedSession && currentModel.value === resolvedFromInput && sdkSawSameValue);
+    (!switchToListed &&
+      (resolvedFromInput === undefined ||
+        (!isResumedSession && currentModel.value === resolvedFromInput && sdkSawSameValue)));
   if (!skipSetModel) {
     const setModelStartedAt = performance.now();
     try {
@@ -871,6 +898,10 @@ export async function getAvailableModels(
         // A switch onto a listed model is advisory too: the session stays on
         // the model the SDK runs and reports it.
         if (!switchToListed && !isPreModelSwitchHookBlock(error)) throw error;
+        if (startupOutsideGateway) {
+          logger.error(`Model switch to "${currentModel.value}" failed:`, error);
+          return sessionModelState(models, launchedModel);
+        }
         logger.error(
           `Model switch to "${currentModel.value}" failed or was vetoed by a PreModelSwitch hook; staying on the default model:`,
           error,
@@ -885,6 +916,10 @@ export async function getAvailableModels(
     }
   }
 
+  return sessionModelState(models, currentModel.value);
+}
+
+function sessionModelState(models: ModelInfo[], currentModelId: string): SessionModelState {
   const displayNames = models.map(versionedModelDisplayName);
   const displayNameCounts = new Map<string, number>();
   for (const name of displayNames) {
@@ -906,7 +941,7 @@ export async function getAvailableModels(
       name: nameCounts.get(names[index]) === 1 ? names[index] : `${names[index]} (${model.value})`,
       description: model.description,
     })),
-    currentModelId: currentModel.value,
+    currentModelId,
   };
 }
 

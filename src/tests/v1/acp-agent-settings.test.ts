@@ -661,6 +661,112 @@ describe("ClaudeAcpAgent settings", () => {
     expect(response.modes.currentModeId).toBe("auto");
   });
 
+  it.each([
+    { name: "fuzzy settings alias", setting: "opus[1m]", sdkValue: "opus" },
+    { name: "exact settings alias", setting: "opus[1m]", sdkValue: "opus[1m]" },
+    { name: "environment override", setting: undefined, sdkValue: "opus", env: "opus" },
+    {
+      name: "no CLI settings response",
+      setting: "opus[1m]",
+      sdkValue: "opus",
+      applied: null,
+    },
+    {
+      name: "a running model outside the selector",
+      setting: "opus[1m]",
+      sdkValue: "opus",
+      requested: "fixture-model",
+      applied: "fixture-model",
+      reported: "fixture-model",
+    },
+    {
+      name: "an unlisted context window",
+      setting: "opus[1m]",
+      sdkValue: "opus",
+      requested: "claude-sonnet-4-6[1m]",
+      applied: "claude-sonnet-4-6[1m]",
+      sonnetModel: "claude-sonnet-4-6",
+      reported: "claude-sonnet-4-6[1m]",
+    },
+    {
+      name: "a CLI-applied managed model",
+      setting: "opus[1m]",
+      sdkValue: "opus",
+      policy: { model: "opus[1m]" },
+      applied: "claude-opus-5-5",
+      reported: "opus",
+    },
+  ])(
+    "reports the SDK startup model with $name",
+    async ({
+      setting,
+      sdkValue,
+      env,
+      requested = "sonnet",
+      applied = "claude-sonnet-5-5",
+      policy,
+      reported = "sonnet",
+      sonnetModel = "claude-sonnet-5-5",
+    }) => {
+      vi.stubEnv("ANTHROPIC_MODEL", env);
+      let agent: ClaudeAcpAgentType | undefined;
+      try {
+        await fs.promises.writeFile(
+          path.join(tempDir, "settings.json"),
+          JSON.stringify({ model: setting }),
+        );
+        const setModel = vi.fn();
+        querySpy.mockImplementation(() =>
+          Object.assign(
+            (async function* () {})(),
+            makeMockQuery({
+              initializationResult: async () => ({
+                models: [
+                  { value: "default", displayName: "Default", description: "" },
+                  {
+                    value: "sonnet",
+                    resolvedModel: sonnetModel,
+                    displayName: "Sonnet",
+                    description: "",
+                  },
+                  {
+                    value: sdkValue,
+                    resolvedModel: "claude-opus-5-5",
+                    displayName: "Opus",
+                    description: "",
+                  },
+                ],
+              }),
+              getSettings: async () =>
+                applied === null
+                  ? undefined
+                  : cliSettingsReport({ user: { model: setting }, policy, model: applied }),
+              setModel,
+            }),
+          ),
+        );
+        const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
+        agent = new ClaudeAcpAgent(createMockClient());
+        const response = await agent.newSession({
+          cwd: tempDir,
+          mcpServers: [],
+          _meta: { claudeCode: { options: { model: requested } } },
+        });
+
+        expect(querySpy).toHaveBeenCalledWith(
+          expect.objectContaining({ options: expect.objectContaining({ model: requested }) }),
+        );
+        expect({
+          reported: response.configOptions?.find((option) => option.id === "model")?.currentValue,
+          switches: setModel.mock.calls,
+        }).toEqual({ reported, switches: [] });
+      } finally {
+        vi.unstubAllEnvs();
+        await agent?.dispose();
+      }
+    },
+  );
+
   it("reports the CLI's managed model instead of the host resolver's user model", async () => {
     await fs.promises.writeFile(
       path.join(tempDir, "settings.json"),

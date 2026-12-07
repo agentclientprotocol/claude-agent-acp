@@ -11301,6 +11301,7 @@ export class ClaudeAcpAgent {
         resumedModel,
         resolvedProvider?.listedModels !== undefined,
         cliSettings,
+        options.model,
       );
       timing.phase("models");
 
