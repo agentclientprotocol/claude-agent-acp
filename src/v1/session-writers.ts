@@ -12,7 +12,13 @@ import {
  * come from its record in the live registry.
  */
 export type HeldSession = {
-  /** How the process started, such as `cli` or `sdk-ts`. */
+  /**
+   * How the process started: its `CLAUDE_CODE_ENTRYPOINT`, such as `cli`
+   * for a terminal, `sdk-ts` or `sdk-py` for a process that an SDK starts,
+   * or `sdk-cli` for a run without a terminal, such as `claude -p` or an SDK
+   * process that got `cli` from its environment. The value is passed on as
+   * it is.
+   */
   entrypoint?: string;
   /** What the process does, such as `busy` or `idle`. */
   status?: string;
@@ -65,16 +71,6 @@ export class SessionWriters {
   /** The live records of `sessionId`. A registry that cannot be read has none. */
   private records(sessionId: string): Promise<LiveRecord[]> {
     return this.registry.recordsOf(sessionId).catch(() => []);
-  }
-
-  /**
-   * Whether another live process holds `sessionId`. A session that this
-   * agent runs (`runsHere`) is never held here: the record of its own Claude
-   * Code process is in the registry too.
-   */
-  async held(sessionId: string, runsHere: boolean): Promise<HeldSession | undefined> {
-    if (runsHere) return undefined;
-    return heldBy(await this.records(sessionId));
   }
 
   /**

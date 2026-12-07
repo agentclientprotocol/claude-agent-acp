@@ -1962,6 +1962,8 @@ The refusal has the form that the Codex adapter uses for the same case:
 }
 ```
 
+`held` comes from the record of the other process. `entrypoint` is the `CLAUDE_CODE_ENTRYPOINT` of that process, such as `cli` for a terminal, `sdk-ts` or `sdk-py` for a process that an SDK starts, or `sdk-cli` for a run without a terminal, such as `claude -p` or an SDK process that got `cli` from its environment. The agent passes the value on as it is.
+
 Known gaps:
 
 - A Claude Code version that writes no registry record is never held.
