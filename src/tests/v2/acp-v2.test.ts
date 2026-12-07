@@ -5121,6 +5121,26 @@ describe("ACP v2 prompts", () => {
                 : [],
             ),
           ).toEqual(["first"]);
+          const expectedMessages = (await actual.getSessionMessages(fork.sessionId)).map(
+            (entry) => entry.message,
+          );
+          for (const warm of [true, false]) {
+            if (!warm)
+              await agent.request(v2.methods.agent.session.close, { sessionId: fork.sessionId });
+            const repeated = await agent.request(v2.methods.agent.session.fork, {
+              sessionId: fork.sessionId,
+              cwd: destination,
+            });
+            expect(repeated.configOptions).toContainEqual(
+              expect.objectContaining({ configId: "mode", currentValue: "acceptEdits" }),
+            );
+            expect(repeated.configOptions).toContainEqual(
+              expect.objectContaining({ configId: "model", currentValue: "haiku" }),
+            );
+            expect(
+              (await actual.getSessionMessages(repeated.sessionId)).map((entry) => entry.message),
+            ).toEqual(expectedMessages);
+          }
           await client.authUpdate(1);
         });
       });

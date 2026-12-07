@@ -1,3 +1,4 @@
+import { forkSession as forkClaudeSession } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
 import { createHash, randomUUID } from "node:crypto";
@@ -8,6 +9,11 @@ import { messageIdForGrouping } from "../../sdk-to-acp.js";
 import { forkSession } from "../../fork-session.js";
 import { writeRewindPoint } from "../../session-rewind.js";
 import { encodeProjectPath } from "../../session-index/project-dirs.js";
+
+vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@anthropic-ai/claude-agent-sdk")>();
+  return { ...actual, forkSession: vi.fn(actual.forkSession) };
+});
 
 // Use the real SDK against temporary transcripts, without starting Claude Code.
 let root: string;
@@ -110,6 +116,24 @@ it.each([undefined, "/missing-source"])(
   },
 );
 
+it.each([new Error("EACCES: transcript read denied"), new SyntaxError("Invalid transcript")])(
+  "does not retry unrelated SDK failures: %s",
+  async (error) => {
+    const sdkFork = vi.mocked(forkClaudeSession).mockClear().mockRejectedValueOnce(error);
+    try {
+      await expect(
+        forkSession(
+          { sessionId, cwd: destinationCwd, mcpServers: [] },
+          { sourceCwd, messageIdForGrouping },
+        ),
+      ).rejects.toBe(error);
+      expect(sdkFork).toHaveBeenCalledTimes(1);
+    } finally {
+      sdkFork.mockClear();
+    }
+  },
+);
+
 describe.each(["same directory", "different directory"])("fork into %s", (directory) => {
   it.each([
     { resolution: "latest", messageId: undefined, expectedAnswer: "Active answer", count: 4 },
@@ -200,6 +224,35 @@ describe.each(["same directory", "different directory"])("fork into %s", (direct
   });
 });
 
+describe.each(["absent", "empty"])("source cwd has an %s copy", (copy) => {
+  beforeEach(async () => {
+    if (copy === "empty") {
+      const directory = path.join(root, "config", "projects", encodeProjectPath(destinationCwd));
+      await fs.mkdir(directory, { recursive: true });
+      await fs.writeFile(path.join(directory, `${sessionId}.jsonl`), "");
+    }
+  });
+
+  it.each(["whole", "cursor", "legacy"])("forks through global lookup for %s", async (kind) => {
+    const history = await getSessionMessages(sessionId, { dir: sourceCwd });
+    const result = await forkSession(
+      {
+        sessionId,
+        cwd: destinationCwd,
+        mcpServers: [],
+        ...(kind === "cursor" ? { cursorId: `before:${history[2]!.uuid}` } : {}),
+        ...(kind === "legacy"
+          ? { _meta: { jetbrains: { air: { fork: { version: 1, messageId: "msg_first" } } } } }
+          : {}),
+      },
+      { sourceCwd: destinationCwd, messageIdForGrouping },
+    );
+    expect((await getSessionMessages(result.sessionId)).map((message) => message.message)).toEqual(
+      history.slice(0, kind === "whole" ? 4 : 2).map((message) => message.message),
+    );
+  });
+});
+
 describe("fork at a session cursor", () => {
   /** The entries of the source transcript, as `getSessionMessages` returns its active chain. */
   const history = () => getSessionMessages(sessionId, { dir: sourceCwd });
@@ -241,11 +294,15 @@ describe("fork at a session cursor", () => {
   });
 });
 
-describe("fork after a rewind", () => {
+describe.each(["preferred copy", "global fallback"])("fork after a rewind via %s", (selection) => {
   const fork = (extra: Partial<Parameters<typeof forkSession>[0]>, deps = {}) =>
     forkSession(
       { sessionId, cwd: sourceCwd, mcpServers: [], ...extra },
-      { messageIdForGrouping, sourceCwd, ...deps },
+      {
+        messageIdForGrouping,
+        sourceCwd: selection === "preferred copy" ? sourceCwd : destinationCwd,
+        ...deps,
+      },
     );
   const messagePoint = (messageId: string) => ({
     _meta: { jetbrains: { air: { fork: { version: 1, messageId } } } },
@@ -256,9 +313,19 @@ describe("fork after a rewind", () => {
     // The user rewound the follow-up: it and its answers stay in the transcript.
     const [, firstAnswer, followup] = await getSessionMessages(sessionId, { dir: sourceCwd });
     droppedPrompt = followup!.uuid;
-    const other = path.join(root, "config", "projects", encodeProjectPath("/aaa-other-project"));
+    const other = path.join(
+      root,
+      "config",
+      "projects",
+      encodeProjectPath(
+        selection === "preferred copy" ? "/aaa-other-project" : "/zzz-other-project",
+      ),
+    );
     await fs.mkdir(other, { recursive: true });
-    await fs.writeFile(path.join(other, `${sessionId}.jsonl`), transcript);
+    await fs.writeFile(
+      path.join(other, `${sessionId}.jsonl`),
+      transcript.replaceAll("First prompt", "Other project prompt"),
+    );
     await writeRewindPoint(
       sessionId,
       {

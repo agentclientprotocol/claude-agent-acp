@@ -16123,7 +16123,7 @@ describe("session/fork", () => {
     });
 
     expect(response.sessionId).toBe("fork-id");
-    expect(getSessionMessages).toHaveBeenCalledWith("source-id");
+    expect(getSessionMessages).toHaveBeenCalledWith("source-id", undefined);
     expect(importSessionToStore).not.toHaveBeenCalled();
     expect(forkSession).toHaveBeenCalledWith("source-id", {
       upToMessageId: "assistant-uuid",

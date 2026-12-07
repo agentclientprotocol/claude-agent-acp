@@ -5,11 +5,10 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import {
   forkSession as forkClaudeSession,
-  getSessionMessages,
   type SessionStoreEntry,
 } from "@anthropic-ai/claude-agent-sdk";
 import { createHash } from "node:crypto";
-import { loadFullSessionHistory } from "./resumed-session.js";
+import { loadFullSessionHistory, readSessionMessages } from "./resumed-session.js";
 import { forkPointOf } from "./session-cursors.js";
 import {
   cutAtRewindPoint,
@@ -170,6 +169,30 @@ function resolveFromFullHistory(
   return occurrenceMatches.length === 1 ? occurrenceMatches[0]?.uuid : undefined;
 }
 
+function isScopedSessionMissing(error: unknown, sessionId: string, dir: string): boolean {
+  return (
+    error instanceof Error &&
+    error.message === `Session ${sessionId} not found in project directory for ${dir}`
+  );
+}
+
+async function forkStoredSession(sessionId: string, dir?: string, upToMessageId?: string) {
+  const point = upToMessageId === undefined ? {} : { upToMessageId };
+  if (dir !== undefined) {
+    try {
+      return await forkClaudeSession(sessionId, { dir, ...point });
+    } catch (error) {
+      if (!isScopedSessionMissing(error, sessionId, dir)) throw error;
+    }
+  }
+  // SDK forks stay in the source project, even when the live session runs elsewhere.
+  // Its global lookup uses the same readdir order as findTranscript; cuts and copy
+  // therefore select the same global copy, assuming the files do not change between calls.
+  return upToMessageId === undefined
+    ? forkClaudeSession(sessionId)
+    : forkClaudeSession(sessionId, point);
+}
+
 /**
  * Whether `error` is the Claude SDK's report that `sessionId` has no
  * transcript: `forkSession` and `importSessionToStore` throw
@@ -181,8 +204,7 @@ function isUnknownSessionError(error: unknown, sessionId: string, dir?: string):
   if (!(error instanceof Error)) return false;
   return (
     error.message === `Session ${sessionId} not found` ||
-    (dir !== undefined &&
-      error.message === `Session ${sessionId} not found in project directory for ${dir}`) ||
+    (dir !== undefined && isScopedSessionMissing(error, sessionId, dir)) ||
     error.message === `Invalid sessionId: ${sessionId}`
   );
 }
@@ -216,7 +238,6 @@ async function forkTranscript(
 ): Promise<ForkSessionResponse> {
   const timing = new SessionTiming(dependencies.logger, "fork", params.sessionId);
   const dir = dependencies.sourceCwd;
-  const source = dir === undefined ? {} : { dir };
   if (params.cursorId != null) {
     // The history as a replay reads it, which announces the cursors: cut at a
     // pending rewind, so a cursor of a dropped turn is no cursor.
@@ -229,22 +250,16 @@ async function forkTranscript(
         `Session ${params.sessionId} has no cursor ${params.cursorId} that a fork can start at. Use a cursor that the session announced with the fork capability, or send the request without cursorId to fork the whole session.`,
       );
     }
-    const forked = await forkClaudeSession(params.sessionId, { ...source, upToMessageId });
+    const forked = await forkStoredSession(params.sessionId, dir, upToMessageId);
     timing.phase("sdk-fork");
     return { sessionId: forked.sessionId };
   }
   const point = forkPoint(params._meta);
-  // SDK `dir` scopes source lookup, not the fork's working directory. Search
-  // all projects for an unloaded source: params.cwd can name the fork's new workspace.
+  // Prefer the live source cwd, then fall back globally; params.cwd is the destination.
   if (!point) {
     // A pending rewind ends the conversation at its point, not at the newest leaf.
     const rewoundEnd = await pendingRewindEnd(params.sessionId, undefined, dir);
-    const forked = await forkClaudeSession(
-      params.sessionId,
-      ...(rewoundEnd || dir !== undefined
-        ? [{ ...source, ...(rewoundEnd ? { upToMessageId: rewoundEnd } : {}) }]
-        : []),
-    );
+    const forked = await forkStoredSession(params.sessionId, dir, rewoundEnd);
     timing.phase("sdk-fork", " resolution=latest");
     return { sessionId: forked.sessionId };
   }
@@ -257,9 +272,7 @@ async function forkTranscript(
     ? undefined
     : await cutAtRewindPoint(
         params.sessionId,
-        dir === undefined
-          ? await getSessionMessages(params.sessionId)
-          : await getSessionMessages(params.sessionId, { dir }),
+        await readSessionMessages(params.sessionId, dir),
         undefined,
         dir,
       );
@@ -301,10 +314,7 @@ async function forkTranscript(
     );
   }
 
-  const forked = await forkClaudeSession(params.sessionId, {
-    ...source,
-    upToMessageId: messageUuid ?? fullHistoryUuid,
-  });
+  const forked = await forkStoredSession(params.sessionId, dir, messageUuid ?? fullHistoryUuid);
   timing.phase("sdk-fork");
   return { sessionId: forked.sessionId };
 }

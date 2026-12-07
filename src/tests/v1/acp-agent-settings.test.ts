@@ -1,3 +1,4 @@
+import { getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -540,6 +541,24 @@ describe("ClaudeAcpAgent settings", () => {
             expect.objectContaining({ id: "model", currentValue: "haiku" }),
           );
           expect(fork.modes?.currentModeId).toBe("acceptEdits");
+          const expectedMessages = (await getSessionMessages(fork.sessionId)).map(
+            (entry) => entry.message,
+          );
+          for (const warm of [true, false]) {
+            if (!warm) await agent.closeSession({ sessionId: fork.sessionId });
+            const repeated = await agent.unstable_forkSession({
+              sessionId: fork.sessionId,
+              cwd: destination,
+              mcpServers: [],
+            });
+            expect(repeated.modes?.currentModeId).toBe("acceptEdits");
+            expect(repeated.configOptions).toContainEqual(
+              expect.objectContaining({ id: "model", currentValue: "haiku" }),
+            );
+            expect(
+              (await getSessionMessages(repeated.sessionId)).map((entry) => entry.message),
+            ).toEqual(expectedMessages);
+          }
           const source = path.join(
             tempDir,
             "projects",
