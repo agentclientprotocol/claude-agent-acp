@@ -17,6 +17,7 @@ import {
   listSessions,
 } from "@anthropic-ai/claude-agent-sdk";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { ClaudeAcpAgent, v1AgentApp } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
 import {
@@ -595,6 +596,44 @@ describe("_session/batch_get", () => {
       await agent.dispose();
     }
   });
+
+  it.each(["after-open", "after-stat", "in-flight"])(
+    "survives transcript cancellation %s and closes its file",
+    async (timing) => {
+      const sessionId = randomUUID();
+      const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
+      await writeLinkedTranscript(directory, sessionId, [
+        { cwd: workspace, ...transcriptUser("u1", "surviving read") },
+      ]);
+      const loader = new URL("../fixtures/typescript-loader.mjs", import.meta.url).href;
+      const fixture = fileURLToPath(
+        new URL("../fixtures/transcript-text-abort.mjs", import.meta.url),
+      );
+      // registerHooks needs Node >=22.15; register also supports earlier Node 22 releases.
+      const child = spawn(process.execPath, [
+        "--disable-warning=DEP0205",
+        "--import",
+        `data:text/javascript,${encodeURIComponent(`import { register } from "node:module"; register(${JSON.stringify(loader)});`)}`,
+        fixture,
+        path.join(directory, `${sessionId}.jsonl`),
+        sessionId,
+        timing,
+      ]);
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => (stdout += chunk));
+      child.stderr.on("data", (chunk) => (stderr += chunk));
+      try {
+        const code = await new Promise((resolve, reject) => {
+          child.once("error", reject);
+          child.once("close", resolve);
+        });
+        expect({ code, stderr, stdout }).toEqual({ code: 0, stderr: "", stdout: "survived\n" });
+      } finally {
+        child.kill();
+      }
+    },
+  );
 
   it("logs the original failure when transcript projection fails", async () => {
     const sessionId = randomUUID();

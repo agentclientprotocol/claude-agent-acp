@@ -103,6 +103,8 @@ async function readEntries(
     if (revision !== revisionOf(await file.stat({ bigint: true }))) {
       throw new Error("The transcript changed before the read");
     }
+    // An already-aborted stream can emit an error before its async iterator subscribes.
+    signal?.throwIfAborted();
     const chunks: Buffer[] = [];
     for await (const chunk of file.createReadStream({ end: bytes - 1, autoClose: false, signal })) {
       chunks.push(chunk as Buffer);
