@@ -2777,6 +2777,12 @@ describe("ACP v2 core", () => {
       [{ type: "text", text: "/clear" }],
       [{ type: "text", text: "Implement the following plan:\n\nDo it" }],
     ]);
+    // A person typed the client's prompt, not the adapter's two.
+    expect(sdk.processes[0].prompts.map((prompt) => prompt.origin)).toEqual([
+      { kind: "human" },
+      undefined,
+      undefined,
+    ]);
   });
 
   it("ends a cycle at its own result, not at a placeholder or at the idle of the turn before", async () => {

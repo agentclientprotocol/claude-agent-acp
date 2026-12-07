@@ -1030,8 +1030,9 @@ export type Session = {
    *  these are filtered out of `available_commands_update` payloads. */
   terminalSlashCommands?: string[];
   /** The uuids of the user messages this adapter pushed whose echo has not come
-   *  back yet. Claude Code stamps the echo with the same human origin as a
-   *  message typed in another client, so the uuid is what tells the two apart. */
+   *  back yet. The echo of a client's prompt or steer has the same human origin
+   *  as a message typed in another client, so the uuid is what tells the two
+   *  apart. */
   sentUserUuids?: Set<string>;
   /** The adapter commands and their slot, created by `adapterCommandsOf`. */
   adapterCommands?: AdapterCommands;
@@ -2773,7 +2774,7 @@ export class ClaudeAcpAgent {
       if (origin === "client") session.idleCompaction?.disarm("prompt");
     }
 
-    const userMessage = promptToClaude(params);
+    const userMessage = promptToClaude(params, origin === "client" ? "client" : "adapter");
     const promptUuid = randomUUID();
     userMessage.uuid = promptUuid;
 
@@ -7144,10 +7145,10 @@ export class ClaudeAcpAgent {
                   session.activeTurn.steeredAwaitingResult = true;
                 }
                 // A message typed in another client of the session (Remote
-                // Control from claude.ai or the mobile app). The adapter's own
-                // prompts and steers are stamped human too, so they are told
-                // apart by uuid: a steer matches no turn, and a turn can settle
-                // before its echo comes.
+                // Control from claude.ai or the mobile app). The prompts and
+                // steers of this adapter's client are stamped human too, so
+                // they are told apart by uuid: a steer matches no turn, and a
+                // turn can settle before its echo comes.
                 const remoteContent =
                   !sentByAdapter && isRemoteHumanMessage(message)
                     ? stripLocalCommandMetadata(message.message.content)

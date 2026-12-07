@@ -5241,6 +5241,13 @@ describe("request validation", () => {
 });
 
 describe("prompt conversion", () => {
+  it("marks a client's prompt as typed by a person, and a prompt of the adapter's own as not", () => {
+    const prompt = { sessionId: "test", prompt: [{ type: "text" as const, text: "/compact" }] };
+
+    expect(promptToClaude(prompt).origin).toEqual({ kind: "human" });
+    expect(promptToClaude(prompt, "adapter")).not.toHaveProperty("origin");
+  });
+
   it("should not change built-in slash commands", () => {
     const message = promptToClaude({
       sessionId: "test",
@@ -24411,6 +24418,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       expect(JSON.stringify(continuation)).toContain(
         "Implement the following plan:\\n\\nImplement it",
       );
+      // The adapter wrote it, with Claude's plan: no person typed it.
+      expect(continuation).not.toHaveProperty("origin");
       // Settled by the continuation's own result, not the pre-restart hold.
       expect(response.stopReason).toBe("max_tokens");
       expect(updates).toContainEqual(
