@@ -29990,6 +29990,64 @@ describe("turn steering (_session/steering)", () => {
   });
 });
 
+describe("side questions (_session/side_question)", () => {
+  function createRecordingAgent() {
+    const updates: unknown[] = [];
+    const client = {
+      sessionUpdate: async (notification: unknown) => {
+        updates.push(notification);
+      },
+    } as unknown as AcpClient;
+    return { agent: new ClaudeAcpAgent(client, { log: () => {}, error: () => {} }), updates };
+  }
+
+  it("advertises the request during initialize", async () => {
+    const { agent } = createRecordingAgent();
+    const response = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+    expect((response._meta as any)?.sideQuestion).toEqual({ supported: true });
+  });
+
+  it("answers beside a running turn without touching it or the client's updates", async () => {
+    const { agent, updates } = createRecordingAgent();
+    const input = new Pushable<any>();
+    const turn = {
+      promptUuid: "x",
+      isLocalOnlyCommand: false,
+      settled: false,
+      resolve: () => {},
+      reject: () => {},
+    };
+    const ask = vi.fn(async () => ({ response: "You asked for a story.", synthetic: false }));
+    agent.sessions["test-session"] = mockSessionState({
+      input,
+      turnQueue: [turn],
+      query: { askSideQuestion: ask },
+    });
+    const signal = new AbortController().signal;
+
+    await expect(
+      agent.sideQuestion({ sessionId: "test-session", question: "what did I ask?" }, signal),
+    ).resolves.toEqual({ answer: "You asked for a story." });
+    expect(ask).toHaveBeenCalledWith("what did I ask?", { signal });
+    expect(agent.sessions["test-session"].turnQueue).toEqual([turn]);
+    expect(turn.settled).toBe(false);
+    expect(updates).toEqual([]);
+  });
+
+  it.each<[string, Record<string, unknown> | undefined, object]>([
+    ["unknown", undefined, { code: -32002, data: { sessionId: "test-session" } }],
+    ["closed", { queryClosed: true }, { message: expect.stringContaining("session has ended") }],
+  ])("rejects a session that is %s", async (_, state, error) => {
+    const { agent } = createRecordingAgent();
+    if (state) {
+      agent.sessions["test-session"] = mockSessionState({ input: new Pushable<any>(), ...state });
+    }
+    await expect(
+      agent.sideQuestion({ sessionId: "test-session", question: "q" }),
+    ).rejects.toMatchObject(error);
+  });
+});
+
 describe("session/cancel wedge recovery (issue #680)", () => {
   function createMockAgent() {
     const mockClient = {

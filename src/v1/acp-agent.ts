@@ -188,6 +188,13 @@ import {
   type SteerResponse,
 } from "./steering.js";
 import {
+  SIDE_QUESTION_METHOD,
+  askSideQuestion,
+  parseSideQuestionRequest,
+  type SideQuestionRequest,
+  type SideQuestionResponse,
+} from "../side-question.js";
+import {
   AUTH_STATUS_UPDATE_METHOD,
   type AuthStatus,
   type AuthStatusKind,
@@ -2123,6 +2130,9 @@ export class ClaudeAcpAgent {
         steering: {
           supported: true,
         },
+        sideQuestion: {
+          supported: true,
+        },
       },
     };
   }
@@ -2877,15 +2887,8 @@ export class ClaudeAcpAgent {
       (session.creationParams?._meta as NewSessionMeta | undefined)?.claudeCode?.options?.env,
     );
     void this.authStatus.probe();
-    const signOutRespawn = this.respawnSignedOutSession(params.sessionId, session);
-    if (signOutRespawn) {
-      await signOutRespawn;
-      // A provider update can queue its replacement behind the sign-out respawn.
-      // Wait for that replacement too before a prompt starts on the old route.
-      while (this.providerUpdate) await this.providerUpdate;
-      session = this.sessions[params.sessionId];
-      if (!session) throw RequestError.sessionNotFound(params.sessionId);
-    }
+    const respawned = this.sessionAfterSignOut(params.sessionId, session);
+    if (respawned) session = await respawned;
     // The SDK query stream already terminated (see `queryClosed`); its iterator
     // can't be revived, so enqueueing here would hang on a deferred that never
     // settles. Fail clearly and let the client start a fresh session.
@@ -3457,6 +3460,46 @@ export class ClaudeAcpAgent {
           session.settingsManager.getApiKeyHelper(session.effortSettingsOverride),
         ),
     });
+  }
+
+  /** The replacement of a session that a sign-out respawns, once any provider
+   *  update queued behind the respawn is done. `undefined`, not a resolved
+   *  promise, when nothing respawns: `prompt` must not yield there. */
+  private sessionAfterSignOut(sessionId: string, session: Session): Promise<Session> | undefined {
+    const signOutRespawn = this.respawnSignedOutSession(sessionId, session);
+    if (!signOutRespawn) return undefined;
+    return (async () => {
+      await signOutRespawn;
+      // A provider update can queue its replacement behind the sign-out respawn.
+      // Wait for that replacement too before a model call starts on the old route.
+      while (this.providerUpdate) await this.providerUpdate;
+      const current = this.sessions[sessionId];
+      if (!current) throw RequestError.sessionNotFound(sessionId);
+      return current;
+    })();
+  }
+
+  /** Answers a side question (`_session/side_question`) beside the turn in
+   *  flight, if any. It starts no turn and sends no `session/update`. */
+  async sideQuestion(
+    params: SideQuestionRequest,
+    signal?: AbortSignal,
+  ): Promise<SideQuestionResponse> {
+    while (this.providerUpdate) await this.providerUpdate;
+    let session = this.sessions[params.sessionId];
+    if (!session) {
+      throw RequestError.sessionNotFound(params.sessionId);
+    }
+    const respawned = this.sessionAfterSignOut(params.sessionId, session);
+    if (respawned) session = await respawned;
+    // The answer is a model call, refused like a turn under `--hide-claude-auth`.
+    const subscriptionGuard = this.runClaudeSubscriptionGuard(params.sessionId, session);
+    if (subscriptionGuard) await subscriptionGuard;
+    // After the guard's await: the session can end while it reads the account.
+    if (session.queryClosed) {
+      throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
+    }
+    return askSideQuestion(session.query, params.question, signal);
   }
 
   async goal(params: GoalRequest): Promise<GoalControlResponse> {
@@ -6246,7 +6289,7 @@ export class ClaudeAcpAgent {
                 }
                 break;
               // `control_request_progress` only reports on side_question
-              // control requests, which this adapter never issues.
+              // control requests, whose answer `sideQuestion` returns itself.
               case "control_request_progress":
                 break;
               case "background_tasks_changed": {
@@ -12559,6 +12602,11 @@ export function v1AgentApp(
     .onNotification(methods.agent.session.cancel, (ctx) => agent.cancel(ctx.params))
     .onRequest<SteerRequest, SteerResponse>(STEER_METHOD, { parse: parseSteerRequest }, (ctx) =>
       agent.steer(ctx.params),
+    )
+    .onRequest<SideQuestionRequest, SideQuestionResponse>(
+      SIDE_QUESTION_METHOD,
+      { parse: parseSideQuestionRequest },
+      ofRootSession("question", (ctx) => agent.sideQuestion(ctx.params, ctx.signal)),
     )
     .onRequest<AsyncTaskStopRequest, AsyncTaskStopResponse>(
       ASYNC_TASK_STOP_METHOD,
