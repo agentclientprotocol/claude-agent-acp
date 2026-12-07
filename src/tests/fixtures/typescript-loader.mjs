@@ -3,11 +3,13 @@ import { readFile } from "node:fs/promises";
 import ts from "typescript";
 import { URL } from "node:url";
 
+const sourceRoot = new URL("../../", import.meta.url).href;
+
 export async function resolve(specifier, context, nextResolve) {
   if (
     specifier.startsWith(".") &&
     specifier.endsWith(".js") &&
-    context.parentURL?.includes("/src/")
+    context.parentURL?.startsWith(sourceRoot)
   ) {
     try {
       return await nextResolve(specifier.slice(0, -3) + ".ts", context);
@@ -19,7 +21,7 @@ export async function resolve(specifier, context, nextResolve) {
 }
 
 export async function load(url, context, nextLoad) {
-  if (!url.endsWith(".ts")) return nextLoad(url, context);
+  if (!url.startsWith(sourceRoot) || !url.endsWith(".ts")) return nextLoad(url, context);
   const source = await readFile(new URL(url), "utf8");
   return {
     format: "module",

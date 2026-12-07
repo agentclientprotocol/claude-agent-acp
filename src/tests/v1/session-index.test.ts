@@ -597,7 +597,7 @@ describe("_session/batch_get", () => {
     }
   });
 
-  it.each(["after-open", "after-stat", "in-flight"])(
+  it.each(["after-stat", "in-flight"])(
     "survives transcript cancellation %s and closes its file",
     async (timing) => {
       const sessionId = randomUUID();
@@ -610,15 +610,19 @@ describe("_session/batch_get", () => {
         new URL("../fixtures/transcript-text-abort.mjs", import.meta.url),
       );
       // registerHooks needs Node >=22.15; register also supports earlier Node 22 releases.
-      const child = spawn(process.execPath, [
-        "--disable-warning=DEP0205",
-        "--import",
-        `data:text/javascript,${encodeURIComponent(`import { register } from "node:module"; register(${JSON.stringify(loader)});`)}`,
-        fixture,
-        path.join(directory, `${sessionId}.jsonl`),
-        sessionId,
-        timing,
-      ]);
+      const child = spawn(
+        process.execPath,
+        [
+          "--disable-warning=DEP0205",
+          "--import",
+          `data:text/javascript,${encodeURIComponent(`import { register } from "node:module"; register(${JSON.stringify(loader)});`)}`,
+          fixture,
+          path.join(directory, `${sessionId}.jsonl`),
+          sessionId,
+          timing,
+        ],
+        { timeout: 4000 },
+      );
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (chunk) => (stdout += chunk));

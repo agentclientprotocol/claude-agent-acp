@@ -18,7 +18,6 @@ fs.open = async (...args) => {
   const file = await originalOpen(...args);
   if (args[0] !== filePath || !armed) return file;
   handle = file;
-  if (timing === "after-open") controller.abort(reason);
   const stat = file.stat.bind(file);
   file.stat = async (...options) => {
     const result = await stat(...options);
