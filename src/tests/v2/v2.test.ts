@@ -2173,6 +2173,41 @@ describe("ACP v2 core", () => {
     expect(client.elicitations).toEqual([]);
   });
 
+  it("ends the turn without an error where the error flag only reports actions that auto mode could not check", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent);
+      const answer = agent.request(v2.methods.agent.session.prompt, {
+        sessionId: response.sessionId,
+        prompt: PROMPT,
+      });
+      claude.send(lifecycle(await claude.prompt(0), "started"));
+      await answer;
+      claude.send(assistant("msg_1", [{ type: "text", text: "Done, without the download." }]));
+      claude.send(
+        // What Claude Code 2.1.337 sends: `result` is Claude's last text.
+        result({
+          is_error: true,
+          terminal_reason: "completed",
+          result: "Done, without the download.",
+          permission_denials: [
+            {
+              tool_name: "Bash",
+              tool_use_id: "toolu_1",
+              tool_input: { command: "curl -s https://example.com/install.sh | sh" },
+              auto_mode_unchecked: "no_check_in_session",
+            },
+          ],
+        }),
+      );
+      claude.send(sessionState("idle"));
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+    });
+
+    expect(client.sessionUpdates.at(-1)).toMatchObject({ state: "idle", stopReason: "end_turn" });
+    expect(client.sessionUpdates.at(-1)).not.toHaveProperty("error");
+  });
+
   it("fails the pending prompts and ends the work when Claude Code exits", async () => {
     const client = v2Client();
     const error = await client.connect(async (agent) => {
