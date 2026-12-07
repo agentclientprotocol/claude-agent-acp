@@ -490,7 +490,7 @@ import {
   providerCacheKeyFor,
   readContextWindow,
 } from "../context-window.js";
-import { isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
+import { isFailedResult, isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
 import {
   STARTUP_FAILURE_RESULTS_ENV,
   rejectSkippedSettings,
@@ -6122,7 +6122,9 @@ export class ClaudeAcpAgent {
               asyncTasks.autonomousTurnOpen &&
               (message.num_turns > 0 || message.is_error)
             ) {
-              await asyncTasks.autonomousTurnEnded(message.is_error ? "failed" : "completed");
+              await asyncTasks.autonomousTurnEnded(
+                isFailedResult(message) ? "failed" : "completed",
+              );
             }
             const pendingExitPlanModeInterruption = session.pendingExitPlanModeInterruption;
             const pendingExitPlanContextReset = session.pendingExitPlanContextReset;
@@ -6196,7 +6198,7 @@ export class ClaudeAcpAgent {
                   const pendingGoalUpdate = session.pendingGoalUpdate;
                   session.pendingGoalUpdate = undefined;
                   const goalCommandFailed =
-                    message.is_error ||
+                    isFailedResult(message) ||
                     message.stop_reason === "refusal" ||
                     ("result" in message &&
                       message.is_error &&
@@ -6633,7 +6635,7 @@ export class ClaudeAcpAgent {
               // not the steered command's outcome: keep it on the steer lane
               // and let the cycle after the pending echo decide the turn.
               if (
-                message.is_error &&
+                isFailedResult(message) &&
                 isSteering(session.activeTurn) &&
                 session.activeTurn.steeredEchoes.size > 0
               ) {
@@ -6644,10 +6646,10 @@ export class ClaudeAcpAgent {
               // An error result ends the turn with an error, unless it was
               // cancelled: the session's list row shows `error` once idle.
               session.lastTurnFailed =
-                !session.cancelled && (message.is_error || message.subtype !== "success");
+                !session.cancelled && (isFailedResult(message) || message.subtype !== "success");
               this.sessionIndex.onOwnSessionChanged(params.sessionId);
 
-              if (!message.is_error && lastAssistantModel !== null) {
+              if (!isFailedResult(message) && lastAssistantModel !== null) {
                 const activeTurnId = session.activeTurn?.promptUuid;
                 await sessionFailures.clear(
                   (failure) =>
