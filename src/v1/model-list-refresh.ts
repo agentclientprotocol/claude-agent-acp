@@ -1,0 +1,100 @@
+/**
+ * The refresh of a running v1 session's models after its route got another
+ * model list and kept its env (`refreshesModelsInPlace`), besides what both
+ * cores share (`../model-list-refresh.ts`). The session keeps its query.
+ */
+import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
+import type { ModelInfo, Settings } from "@anthropic-ai/claude-agent-sdk";
+import type { Logger } from "../logger.js";
+import { type ModelRefresh, refreshedSessionModels } from "../model-list-refresh.js";
+import type { ProviderConfig } from "../providers.js";
+import type { ModelSelectionSettings, SessionModelState } from "../session-model.js";
+
+/** What a refresh reads and sets of a v1 session. */
+export type RefreshSession = {
+  query: ModelRefresh["query"];
+  settingsManager: ModelSelectionSettings;
+  /** The settings of the client and the environment that the session started with. */
+  effortSettingsOverride?: Settings;
+  models: SessionModelState;
+  modelInfos: ModelInfo[];
+  modelsNarrowedByGateway?: boolean;
+  configOptions: SessionConfigOption[];
+  queryClosed?: boolean;
+  tornDown?: boolean;
+};
+
+/** What a refresh needs of the v1 agent. */
+export type RefreshAgent = {
+  /** The session of `sessionId` now: a restart or a close replaces or drops it. */
+  current(): RefreshSession | undefined;
+  /**
+   * Resolves once Claude is not working in the session: no turn and no cycle
+   * that Claude Code started on its own (`claudeIsWorking`).
+   */
+  idle(): Promise<void>;
+  /** Sets the `model` option to `modelId`, as a client choice does (`applyConfigOptionValue`). */
+  applyModel(modelId: string): Promise<void>;
+  /** Starts a new query for the session under the new provider (`restartSessionForProvider`). */
+  restart(): Promise<void>;
+  /** Sends the options of the session as a `config_option_update`. */
+  sendOptions(configOptions: SessionConfigOption[]): Promise<void>;
+  logger: Logger;
+};
+
+/**
+ * Gives the running query of the session `sessionId` the models of `config`,
+ * which has the route of the query (`refreshedSessionModels`), and sends the
+ * new options. It waits until Claude is not working in the session first, so
+ * that the `config_option_update` and a model switch do not land in its
+ * work. When the refresh fails, the session restarts, as for another route.
+ */
+export async function refreshSessionModelList(
+  sessionId: string,
+  config: ProviderConfig,
+  agent: RefreshAgent,
+): Promise<void> {
+  await agent.idle();
+  const session = agent.current();
+  if (!session || session.queryClosed || session.tornDown) return;
+  const replaced = () => agent.current() !== session || session.tornDown;
+  let refreshed;
+  try {
+    refreshed = await refreshedSessionModels(
+      {
+        query: session.query,
+        config,
+        settings: session.settingsManager,
+        configured: session.effortSettingsOverride,
+        sessionId,
+        logger: agent.logger,
+      },
+      session.models.currentModelId,
+    );
+  } catch (error) {
+    if (replaced()) return;
+    (agent.logger.warn ?? agent.logger.error).call(
+      agent.logger,
+      `Session ${sessionId}: could not take the new model list; restarting the session:`,
+      error,
+    );
+    await agent.restart();
+    return;
+  }
+  if (replaced()) return;
+  session.modelInfos = refreshed.modelInfos;
+  session.modelsNarrowedByGateway = config.listedModels !== undefined;
+  // The previous current model, so that a switch seeds the context window again.
+  session.models = { ...refreshed.models, currentModelId: session.models.currentModelId };
+  try {
+    await agent.applyModel(refreshed.models.currentModelId);
+  } catch (error) {
+    agent.logger.error(`Session ${sessionId}: could not rebuild the options of the model:`, error);
+  }
+  await agent.sendOptions(session.configOptions).catch((error: unknown) => {
+    agent.logger.error(
+      `Session ${sessionId}: could not publish the options of the new model list:`,
+      error,
+    );
+  });
+}

@@ -14,6 +14,9 @@
  * a gateway login also route the live sessions: each one's query restarts at
  * its next turn boundary (see `restarts.ts`). The request answers once the
  * sessions at a turn boundary restarted, and does not wait for the busy ones.
+ * A `providers/set` that keeps the env of the route and changes only the model
+ * list restarts only a busy session and one whose refresh fails: each other
+ * running query takes the new model list (`SessionRestarts.refreshModels`).
  */
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
@@ -42,6 +45,7 @@ import {
   providerConfigFromSetRequest,
   type ProviderRouteSettings,
   providerRouteSettings,
+  refreshesModelsInPlace,
   validatedGatewayAuthRequest,
   withListedModels,
 } from "../providers.js";
@@ -62,6 +66,12 @@ export interface SessionRouting {
   models(models: ModelInfo[]): ModelInfo[];
   /** Whether {@link models} narrows the models to a gateway's list. */
   narrowsModels: boolean;
+  /**
+   * The provider of `providers/set`, for a running session that takes its
+   * new model list (`refreshedSessionModels`). Absent without one, also
+   * under a gateway login.
+   */
+  provider?: ProviderConfig;
 }
 
 /** What the auth state tells the rest of the core. */
@@ -71,6 +81,11 @@ export interface AuthEvents {
    * boundary restarted (see `SessionRestarts.reroute`).
    */
   routeChanged(): Promise<void>;
+  /**
+   * The provider kept its route and got another model list: resolves once
+   * the live sessions took it (see `SessionRestarts.refreshModels`).
+   */
+  modelListChanged(): Promise<void>;
   /** An auth status probe read the identity `kind`. */
   probed(kind: AuthStatusKind): void;
 }
@@ -86,9 +101,11 @@ export class V2Auth {
   private readonly sessionSettings = new Map<string, AuthStatusSettings>();
   private readonly status: AuthStatusReporter;
   /**
-   * Counts the route changes that restarted the live sessions. A session
-   * whose start read {@link routing} before one is not live yet then, so it
-   * restarts once its setup answered (see `SessionRestarts.track`).
+   * Counts the route changes that reached the live sessions: a new route,
+   * which restarts them, and a new model list of the same route, which they
+   * take in place. A session whose start read {@link routing} before one is
+   * not live yet then, so it restarts once its setup answered (see
+   * `SessionRestarts.track`).
    */
   private routeChanges = 0;
 
@@ -198,10 +215,20 @@ export class V2Auth {
 
   async setProvider(params: v2.SetProviderRequest): Promise<v2.SetProviderResponse> {
     const config = providerConfigFromSetRequest(params);
+    let inPlace = false;
     await this.updateProvider(async () => {
-      this.provider = await withListedModels(config, this.provider, this.logger);
+      const previous = this.provider;
+      this.provider = await withListedModels(config, previous, this.logger);
+      inPlace = refreshesModelsInPlace(previous, this.provider);
     });
-    await this.rerouted();
+    if (inPlace) {
+      // A session that is still starting read the previous model list: it
+      // restarts once its setup answered (see `SessionRestarts.track`).
+      this.routeChanges++;
+      await this.events.modelListChanged();
+    } else {
+      await this.rerouted();
+    }
     return {};
   }
 
@@ -239,13 +266,17 @@ export class V2Auth {
     await this.providerUpdate.catch(() => undefined);
   }
 
-  /** The route of a session that starts now: the provider, else the gateway login. */
+  /**
+   * The route of a session that starts now: the provider, else the gateway
+   * login.
+   */
   routing(): SessionRouting {
     const config = this.provider ?? gatewayRequestToProviderConfig(this.gatewayLogin);
-    const env = createEnvForProvider(config);
+    const providerEnv = createEnvForProvider(config);
     return {
-      env,
-      ...(config ? { settings: providerRouteSettings(env, config) } : {}),
+      env: providerEnv,
+      ...(config ? { settings: providerRouteSettings(providerEnv, config) } : {}),
+      ...(this.provider ? { provider: this.provider } : {}),
       models: (models) => routedModels(config, models, this.logger),
       narrowsModels: config?.listedModels !== undefined,
     };

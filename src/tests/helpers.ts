@@ -35,6 +35,7 @@ const CATALOG: Record<string, string> = {
   "anthropic/claude-sonnet-4.6": "Sonnet 4.6",
   "anthropic/claude-sonnet-5": "Sonnet 5",
   "claude-fable-4": "Fable 4",
+  "claude-opus-4-6[1m]": "Opus 4.6 (1M context)",
 };
 
 /**

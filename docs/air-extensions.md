@@ -1059,12 +1059,23 @@ The `model` option of a subagent's session has no `reasoningEfforts`.
 
 ## Model list
 
-AIR keeps a model list for each API key source.
-AIR sends one model list for every agent.
-The AIR LLM proxy renders the model list into the `/v1/models` listing of the route.
-The adapter decides which listed models Claude Code can run, and in which order the session offers them.
+AIR keeps a model list for each API key source, and lets the agent offer every model of it, also the models that Claude Code does not know.
+The `providers/set` request carries no models. The models come from the listing that the adapter already reads for a gateway (see `docs/model-configuration.md`):
+
+1. AIR sends `providers/set` with the proxy URL and headers, plus the [revision](#revision) of the model list.
+2. The adapter sends `GET {baseUrl}/v1/models` to AIR's LLM proxy.
+   The proxy renders the model list into this listing: it adds `x_air` fields and the `X-Air-Model-List-Revision` header (see [Listing entries](#listing-entries)).
+   "The listing" below means this response.
+3. The adapter matches each entry to a Claude Code model (see [Targets](#targets)).
+4. The [body flags](#body-flags) select the entries and give their order, and each entry becomes a model row (see [Rows](#rows)).
+5. The sessions offer these rows in their `model` config option (`models` on ACP v1).
+   That option is "the picker" below.
+   It is in the responses of `session/new`, `session/load`, `session/resume` and `session/fork`, and in `config_option_update`.
+
 The agent lists `modelList` in its `initialize` response to an AIR client, on ACP v1 and v2.
 The client does not declare it.
+The capability only tells AIR to send the revision.
+The adapter applies a listing with `x_air` for every client, also one that is not AIR and sends no revision.
 
 ### Revision
 
@@ -1075,16 +1086,44 @@ AIR sends the revision of the model list in `providers/set`:
 ```
 
 The revision only starts a new listing.
-It is not a condition of the model list.
 A malformed `modelList` does not reject the request.
 A `providers/set` of the same route with another revision lists the gateway again.
 With the same revision, the adapter uses the listing that it has.
-
-A `providers/set` restarts the sessions, also with another revision only, as do a `providers/disable` and a logout.
-After a restart, the sessions keep the model that the client chose.
+Without a revision, a list edit in AIR with the same route does not make the adapter list again.
 
 The listing has the header `X-Air-Model-List-Revision`.
 When the header is lower than the revision, the adapter lists once more after 500 ms and uses that result.
+
+### Sessions after a new model list
+
+Claude Code reads the env of the route once, when its process starts, but it takes the picker through `applyFlagSettings`.
+So a running session can take a new model list in its query when the env of the route stays the same: the protocol, the base URL, the headers, and what the listing adds to the env, such as the Bedrock region prefix.
+The adapter refreshes the sessions in place when a `providers/set` keeps that env and gives another revision, or another model list.
+The model list also differs after a failed probe of Claude Code: the same `providers/set` probes again, and the sessions then take the probed list in place.
+A refresh in place goes as follows:
+
+- Each running session gets the picker of the new model list through `applyFlagSettings`.
+- The session then sends a `config_option_update` with the new model rows.
+- A session keeps its model when the new list has it.
+  Otherwise, the session switches to the first row that the [body flags](#body-flags) give.
+- The change does not land in a turn.
+  On ACP v1, it waits for the active turns and for a cycle that Claude Code started on its own, as a restart for another route waits for the turns.
+  On ACP v2, a prompt that comes during the refresh waits for it.
+
+These sessions restart under the new route instead:
+
+- On ACP v2, a session in a turn: it restarts with the new model list at its turn boundary, and `providers/set` does not wait for it.
+- On ACP v2, a session whose restart or model list refresh still runs: it restarts after that one.
+- A session whose refresh fails, and the adapter logs a warning.
+  Claude Code can refuse the new settings or the model switch.
+  The new route can also have no compatible model: that session then fails to start again, as below.
+
+Any other `providers/set`, a `providers/disable`, and a logout restart the sessions.
+The same `providers/set` again, with the same revision and a model list that did not change, also restarts them.
+A restart resumes each session under the same id.
+The session keeps the model that the client chose when the new route offers it, and falls back as a new session starts otherwise.
+A session without a prompt yet has no stored conversation, so it starts afresh under the same id.
+A session that cannot start again under the new route fails as described in `docs/model-configuration.md`.
 
 ### Listing entries
 
@@ -1117,16 +1156,14 @@ The `x_air` of the body is valid when `v` is `1`.
 The `x_air` of an entry is valid when `v` is `1` and `key` is a non-empty string.
 `behavesAs` is optional. It is the "Behaves as" value of the user, and Claude Code may not know it.
 A value that is not a non-empty string counts as absent.
-`rank` is the place of the entry in the model list. An agent that joins two routes of a source sorts by it.
-The adapter reads one route, so it keeps the array order and ignores `rank`.
+The adapter ignores `rank`, and keeps the array order.
 The body has two flags, `onlyCompatible` and `keepOrder` (see [Body flags](#body-flags)).
 
 The adapter ignores the other fields of `x_air`.
 The adapter leaves out an entry without a valid `x_air`.
 The model list applies when the body has a valid `x_air`, also when no entry has one.
 Else the listing gives the models of a gateway without a model list (see `docs/model-configuration.md`).
-So a listing without `x_air`, or with another version such as `2`, has no model list.
-The adapter does not look at the revision for this decision.
+So a listing without `x_air`, or with another version such as `2`, has no model list, whatever the revision.
 A model list without a valid entry offers no model (see [Rows](#rows)).
 Of the upstream fields of an entry, the adapter reads only `id` and `display_name`.
 The adapter reads a model list only from an `anthropic` listing.
@@ -1143,8 +1180,6 @@ An entry whose listed `id` Claude Code does not know has no own match.
 A `behavesAs` that Claude Code knows becomes the `knownId` of its candidate.
 So `opus` and `anthropic/claude-opus-5.5` both become `claude-opus-5-5`, in the picker row and in the target.
 When Claude Code does not know a `behavesAs`, the adapter logs a warning and drops the value.
-The adapter keeps the probe row of each target that is not a built-in model.
-The probe keeps its answers until the account changes, so a new listing probes only the new ids.
 When the probe fails, the adapter logs an error, no entry has an own match, and each `behavesAs` stays as listed.
 The next `providers/set` probes again, also with the same revision.
 
@@ -1159,12 +1194,6 @@ An entry without a row for either id has no target.
 
 ### Body flags
 
-AIR sets the two flags of the body from the editor of the API key source:
-
-- `onlyCompatible` is the "Only provide compatible models to each agent" checkbox.
-- `keepOrder` is `true` when the source has rows in use. The user then set the order of the rows.
-
-AIR always sends both flags.
 The adapter reads a flag as `true` only when its value is `true`.
 A missing flag, `null`, or another value is `false`.
 
@@ -1174,9 +1203,6 @@ The flags select the entries of the session and give their order:
 | ------------------ | ------------------------------------------------------------------ | ------------------------------- |
 | `keepOrder: false` | Only the entries with a target, in the picker order of Claude Code | Every entry, in the array order |
 | `keepOrder: true`  | Only the entries with a target, in the array order                 | Every entry, in the array order |
-
-`keepOrder` has an effect only with `onlyCompatible`.
-Without `onlyCompatible`, the session always keeps the array order.
 
 The picker order of Claude Code is the order of the targets in the rows of Claude Code.
 It is also the order of `knownModels`.
@@ -1204,7 +1230,6 @@ The session settings get a `modelPicker` with one row for each entry, in the lis
 A picker row has `display_name` as `label`.
 Its `behavesAs` is the `behavesAs` of the entry, else the own match, so Claude Code handles the listed `id` as that model.
 An own match that is the listed `id` gives no `behavesAs`.
-These settings go into the launch of the session, before Claude Code lists its models.
 The settings have no `availableModels` and no `replaceBuiltInOptions`.
 So Claude Code keeps its own rows, and the adapter finds the target of an entry in them.
 Claude Code refuses a model outside an `availableModels` allowlist.

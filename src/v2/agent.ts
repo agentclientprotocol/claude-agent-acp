@@ -64,7 +64,7 @@ import {
   promptSuggestionOptions,
   type PromptSuggestionForms,
 } from "../prompt-suggestions.js";
-import { applyProviderRoute, routedSettings } from "../providers.js";
+import { applyProviderRoute, sessionSettings } from "../providers.js";
 import {
   readHistoryAcrossCompactions,
   readResumedTail,
@@ -255,6 +255,11 @@ class V2Agent implements AgentHandle, SessionConnection {
   ) {
     this.auth = new V2Auth(ctx, logger, {
       routeChanged: () => this.restarts.reroute(),
+      modelListChanged: () => {
+        const provider = this.auth.routing().provider;
+        if (!provider) return this.restarts.reroute();
+        return this.restarts.refreshModels((session) => session.refreshModels(provider));
+      },
       probed: (kind) => this.guard.probed(kind),
     });
     this.guard = new SubscriptionGuard(this.auth, logger, (sessionId) =>
@@ -1294,13 +1299,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     // Claude Code applies the env of settings.json after the process env: the
     // route goes into the programmatic settings too. The allowlist of the
     // session models reads the same settings (`sessionModels`).
-    const querySettings = routing.settings
-      ? routedSettings(
-          configured,
-          routing.settings,
-          settings.getModelSelectionSettings(configured).availableModels !== undefined,
-        )
-      : configured;
+    const querySettings = sessionSettings(configured, routing.settings, settings);
     const options: Options = {
       systemPrompt: sessionSystemPrompt(clientPrompt, params._meta?.systemPrompt),
       settingSources: ["user", "project", "local"],
@@ -1492,6 +1491,7 @@ class V2Agent implements AgentHandle, SessionConnection {
           recommendedValue: this.air.recommendedValue,
           airClient: this.air.client,
           narrowsModels: routing.narrowsModels,
+          modelSelection: { settings, configured },
         },
         (notification) => session.output.emitV1([notification]),
         this.logger,

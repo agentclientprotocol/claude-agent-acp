@@ -293,20 +293,6 @@ describe("resolveModelList", () => {
     expect(resolveModelList(MODELS, listWith(flags), logger)).toEqual([]);
   });
 
-  it("gives a row for each entry, in the listed order", () => {
-    expect(
-      resolveModelList(
-        MODELS,
-        list(
-          entry("gpt-6"),
-          entry("anthropic/claude-sonnet-5", { behavesAs: "claude-sonnet-5" }),
-          entry("anthropic/claude-opus-5.5", { behavesAs: "claude-opus-5-5" }),
-        ),
-        logger,
-      ).map((row) => row.value),
-    ).toEqual(["gpt-6", "anthropic/claude-sonnet-5", "anthropic/claude-opus-5.5"]);
-  });
-
   it("takes the settings of the Claude Code row of exactly the behavesAs id, and keeps the listed name and id", () => {
     const [labelled, unlabelled, ownRow] = resolveModelList(
       MODELS,

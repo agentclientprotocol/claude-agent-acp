@@ -11,6 +11,7 @@ import { AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY, withAirMeta } from "./air-exte
 import { bedrockRegionPrefix, PROVIDER_ID } from "./gateway-models.js";
 import { modelReasoningEffortsMeta } from "./session-effort.js";
 import type { QuerySettings } from "./query-settings.js";
+import type { SettingsManager } from "./settings.js";
 
 export const MODEL_CONFIG_ID = "model";
 
@@ -896,7 +897,7 @@ export async function getAvailableModels(
 }
 
 /** The rows of the `model` option for `models`, each with a name that no other row has. */
-function modelRows(models: ModelInfo[]): SessionModelState["availableModels"] {
+export function modelRows(models: ModelInfo[]): SessionModelState["availableModels"] {
   const displayNames = models.map(versionedModelDisplayName);
   const displayNameCounts = new Map<string, number>();
   for (const name of displayNames) {
@@ -916,6 +917,49 @@ function modelRows(models: ModelInfo[]): SessionModelState["availableModels"] {
     name: nameCounts.get(names[index]) === 1 ? names[index] : `${names[index]} (${model.value})`,
     description: model.description,
   }));
+}
+
+/** The parts of `SettingsManager` that pick the models of a session. */
+export type ModelSelectionSettings = Pick<
+  SettingsManager,
+  "getModelSelectionSettings" | "getManagedDeniedModels"
+>;
+
+/**
+ * Whether the settings files or `configured` have an `availableModels`
+ * allowlist: the listed ids of a model list then join it (`routedSettings`).
+ */
+export function hasAllowlist(
+  settings: Pick<SettingsManager, "getModelSelectionSettings">,
+  configured: Settings | undefined,
+): boolean {
+  return settings.getModelSelectionSettings(configured).availableModels !== undefined;
+}
+
+/**
+ * The rows of a session: `sdkModels` narrowed by the `availableModels`
+ * allowlist of `querySettings`, the settings that the query got, and then by
+ * the route (`narrow`, which is `routedModels`). The allowlist rebuilds the
+ * rows from the user's exact spellings and `modelOverrides` targets, and drops
+ * the managed `deniedModels`. Session setup on v1 and v2 and the refresh of a
+ * running session's model list all pick their rows here.
+ */
+export async function sessionModelRows(
+  sdkModels: ModelInfo[],
+  settings: ModelSelectionSettings,
+  querySettings: Settings | undefined,
+  narrow: (models: ModelInfo[]) => ModelInfo[],
+): Promise<ModelInfo[]> {
+  const { availableModels, modelOverrides } = settings.getModelSelectionSettings(querySettings);
+  const allowed = Array.isArray(availableModels)
+    ? await applyAvailableModelsAllowlist(
+        sdkModels,
+        availableModels,
+        modelOverrides,
+        settings.getManagedDeniedModels(),
+      )
+    : sdkModels;
+  return narrow(allowed);
 }
 
 /** The display name of the model id `model` in `modelInfos`, if it is there. */

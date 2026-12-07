@@ -37,6 +37,8 @@ import {
   withKnownIds,
 } from "./model-list.js";
 import type { ProbeOptions } from "./known-models.js";
+import { hasAllowlist } from "./session-model.js";
+import type { SettingsManager } from "./settings.js";
 
 export { PROVIDER_ID };
 
@@ -117,16 +119,31 @@ export type ProviderConfig = {
    */
   bedrockRegionPrefix?: string;
   /**
-   * The revision of `_meta.jetbrains.air.modelList` of `providers/set`.
-   * A new revision lists the same gateway again. It is not a condition of the
-   * model list.
+   * The revision of `_meta.jetbrains.air.modelList` of `providers/set`, read
+   * from every client by {@link providerConfigFromSetRequest}. AIR raises it
+   * when the user edits the model list. {@link withListedModels} reuses the
+   * listing of `current` only for the same revision, so a new one lists the
+   * same gateway again. It is not a condition of {@link modelList}.
    */
   modelListRevision?: number;
   /**
-   * The model list of an `anthropic` gateway listing (`model-list.ts`).
-   * Present only for a listing whose body has a valid `x_air` of version 1,
-   * also when no entry has one. The sessions then offer the models of the model
-   * list in place of the narrowed SDK models.
+   * The model list of an `anthropic` gateway listing (`model-list.ts`), with
+   * the own match of each entry from the probe of Claude Code
+   * (`withKnownIds`). Present only for a listing whose body has a valid
+   * `x_air` of version 1, also when no entry has one; see the Model list
+   * section of `docs/air-extensions.md`.
+   *
+   * It lives here, set by {@link withListedModels}, so that it is replaced or
+   * cleared together with the route, like {@link listedModels}. The same
+   * route and revision reuse it, and probe it again when its probe failed
+   * (`unprobed`). Readers:
+   * - `routedModels`: the model rows of a session, in place of the narrowed
+   *   SDK models.
+   * - {@link providerRouteSettings} and {@link routedSettings}: the
+   *   `modelPicker` and the allowlist additions at the launch of a session.
+   * - {@link modelListFlagSettings}: the same keys for a running session.
+   * - {@link refreshesModelsInPlace}: compares it, with the revision, to
+   *   choose between a refresh in place and a restart of the sessions.
    */
   modelList?: ModelList;
 };
@@ -321,6 +338,61 @@ export async function applyProviderRoute(
       "The session was not started, because Claude Code did not take its provider or gateway route. Try again, or set the provider or the gateway login again.",
     );
   }
+}
+
+/**
+ * Whether the live sessions take `next` without a restart: `current` and
+ * `next` give the same env (`createEnvForProvider`), and only the model list
+ * revision or the model list changed. Claude Code reads the env once, when its
+ * process starts. Call it after {@link withListedModels}: the listing of
+ * `bedrock` sets the region prefix of the env. Without `current` or `next`, the
+ * route changes. The same configuration again, with the same revision and the
+ * same model list, restarts the sessions, as before. A probe of Claude Code
+ * that failed for the current model list runs again (`listProviderModels`):
+ * the probed list then differs, and the sessions take it in place.
+ */
+export function refreshesModelsInPlace(
+  current: ProviderConfig | null | undefined,
+  next: ProviderConfig | null | undefined,
+): boolean {
+  return (
+    current != null &&
+    next != null &&
+    sameHeaders(createEnvForProvider(current), createEnvForProvider(next)) &&
+    (current.modelListRevision !== next.modelListRevision ||
+      JSON.stringify(current.modelList) !== JSON.stringify(next.modelList))
+  );
+}
+
+/**
+ * The `settings` option of a session under `route`: the `configured` settings
+ * merged with the route (`routedSettings`), whose listed ids join an
+ * allowlist of the settings files or of `configured` (`hasAllowlist`).
+ * `configured` as is without a route.
+ */
+export function sessionSettings(
+  configured: Settings | undefined,
+  route: ProviderRouteSettings | undefined,
+  settings: Pick<SettingsManager, "getModelSelectionSettings">,
+): Settings | undefined {
+  return route ? routedSettings(configured, route, hasAllowlist(settings, configured)) : configured;
+}
+
+/**
+ * The model keys of the `settings` option of a session (`sessionSettings`),
+ * for the flag settings layer of a running session. The `modelPicker` is
+ * `null` when the settings have none: `null` clears the picker of the
+ * previous model list. The `availableModels` key is present only when the
+ * settings have an allowlist. Claude Code unions the allowlists, so an ID of
+ * the previous list stays allowed, but no row offers it.
+ */
+export function modelListFlagSettings(
+  querySettings: Settings | undefined,
+): Pick<Settings, "availableModels"> & { modelPicker: Settings["modelPicker"] | null } {
+  return {
+    modelPicker: querySettings?.modelPicker ?? null,
+    ...(querySettings?.availableModels ? { availableModels: querySettings.availableModels } : {}),
+  };
 }
 
 function sameHeaders(a: Record<string, string>, b: Record<string, string>): boolean {

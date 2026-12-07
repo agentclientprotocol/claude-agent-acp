@@ -418,12 +418,12 @@ import {
 } from "../session-mode.js";
 import {
   aliasResumedModelRow,
-  applyAvailableModelsAllowlist,
   getAvailableModels,
   MODEL_CONFIG_ID,
   modelDisplayName,
   modelEntryFor,
   resolveModelPreference,
+  sessionModelRows,
   type SessionModelState,
   withCurrentModelInfo,
 } from "../session-model.js";
@@ -440,11 +440,13 @@ import {
   type ProviderConfig,
   providerConfigFromSetRequest,
   providerRouteSettings,
-  routedSettings,
+  refreshesModelsInPlace,
+  sessionSettings,
   validatedGatewayAuthRequest,
   withListedModels,
 } from "../providers.js";
 import { AIR_MODEL_LIST_CAPABILITY, routedModels } from "../model-list.js";
+import { refreshSessionModelList } from "./model-list-refresh.js";
 import {
   AIR_KNOWN_MODELS_CAPABILITY,
   parseProviderModelsRequest,
@@ -1838,6 +1840,8 @@ export class ClaudeAcpAgent {
    * {@link Session}.
    */
   private readonly foregroundWork = new Map<string, ForegroundOwner>();
+  /** What waits for the end of the foreground work of each session (see {@link whenClaudeIdle}). */
+  private readonly foregroundEndWaiters = new Map<string, Array<() => void>>();
   /** The session index (docs/air-extensions.md, "Session index"). */
   private readonly sessionIndex = new sessionIndex.SessionIndexConnection({
     agent: this,
@@ -9469,7 +9473,35 @@ export class ClaudeAcpAgent {
   /** End the foreground work of the session `sessionId`, if `owner` is that
    *  work. */
   private endForeground(sessionId: string, owner: ForegroundOwner): void {
-    if (this.foregroundWork.get(sessionId) === owner) this.foregroundWork.delete(sessionId);
+    if (this.foregroundWork.get(sessionId) !== owner) return;
+    this.foregroundWork.delete(sessionId);
+    const waiters = this.foregroundEndWaiters.get(sessionId);
+    this.foregroundEndWaiters.delete(sessionId);
+    for (const wake of waiters ?? []) wake();
+  }
+
+  /** Resolves once Claude is not working in the session `sessionId`
+   *  ({@link claudeIsWorking}), or once the session is torn down. Each
+   *  removal of foreground work goes through {@link endForeground}, the
+   *  teardown too, so a wait for it ends. A cycle that Claude Code starts
+   *  after this resolved is not waited for. */
+  private async whenClaudeIdle(sessionId: string, session: Session): Promise<void> {
+    while (!session.tornDown && this.claudeIsWorking(sessionId, session)) {
+      if (this.foregroundWork.has(sessionId)) {
+        await new Promise<void>((wake) => {
+          const waiters = this.foregroundEndWaiters.get(sessionId) ?? [];
+          waiters.push(wake);
+          this.foregroundEndWaiters.set(sessionId, waiters);
+        });
+        continue;
+      }
+      const turns = (session.turnQueue ?? []).flatMap((turn) =>
+        !turn.settled && turn.completion ? [turn.completion] : [],
+      );
+      // An unsettled turn without a completion: nothing to wait for.
+      if (turns.length === 0) return;
+      await Promise.all(turns);
+    }
   }
 
   /** Start a model cycle that Claude Code started on its own as the foreground
@@ -11109,14 +11141,7 @@ export class ClaudeAcpAgent {
     const route = resolvedProvider
       ? providerRouteSettings(providerEnv, resolvedProvider)
       : undefined;
-    const settings = route
-      ? routedSettings(
-          configuredSettingsObject,
-          route,
-          settingsManager.getModelSelectionSettings(configuredSettingsObject).availableModels !==
-            undefined,
-        )
-      : configuredSettingsObject;
+    const settings = sessionSettings(configuredSettingsObject, route, settingsManager);
     const env = {
       ...process.env,
       ...userProvidedOptions?.env,
@@ -11505,11 +11530,8 @@ export class ClaudeAcpAgent {
       // so the user's exact spellings (and `modelOverrides` targets) are the
       // values passed to `setModel`, keeping configOptions, the current-model
       // resolver, and the stored modelInfos consistent with what the user
-      // configured. Managed `deniedModels` drops entries the CLI would refuse.
-      // The allowlist is that of the settings the query got: the listed ids
-      // of a model list join an allowlist of the user (`routedSettings`).
-      const { availableModels: settingsAvailableModels, modelOverrides: settingsModelOverrides } =
-        settingsManager.getModelSelectionSettings(settings);
+      // configured. Then keep only the models of the `providers/set` gateway:
+      // its model list, else the models it listed (`sessionModelRows`).
       const resumedModel = await resumedModelHint;
       // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new
       // session does (see `aliasResumedModelRow`).
@@ -11517,17 +11539,9 @@ export class ClaudeAcpAgent {
         initializationResult.models,
         creationOpts.resume !== undefined ? resumedModel : undefined,
       );
-      const settingsAllowedModels = Array.isArray(settingsAvailableModels)
-        ? await applyAvailableModelsAllowlist(
-            sdkModels,
-            settingsAvailableModels,
-            settingsModelOverrides,
-            settingsManager.getManagedDeniedModels(),
-          )
-        : sdkModels;
-      // Then keep only the models of the `providers/set` gateway: its model
-      // list, else the models it listed.
-      const allowedModels = routedModels(resolvedProvider, settingsAllowedModels, this.logger);
+      const allowedModels = await sessionModelRows(sdkModels, settingsManager, settings, (models) =>
+        routedModels(resolvedProvider, models, this.logger),
+      );
 
       const models = await getAvailableModels(
         q,
@@ -11793,6 +11807,11 @@ export class ClaudeAcpAgent {
    * Provider routing is baked into the environment of each SDK Query. Wait for
    * all submitted turns to settle, close every query, then resume each Claude
    * session with the same ID so subsequent turns inherit the new environment.
+   * A `providers/set` that keeps the env and changes only the model list
+   * closes no query (`refreshesModelsInPlace`, `refreshSessionModelList`).
+   * Its `config_option_update` must not land in a turn: after the same wait,
+   * each session also waits until Claude Code's own cycle ends
+   * (`whenClaudeIdle`). The prompts wait for this update meanwhile.
    */
   private async enqueueProviderUpdate(config: ProviderConfig | undefined): Promise<void> {
     const previous = this.providerUpdate?.catch(() => undefined) ?? Promise.resolve();
@@ -11803,6 +11822,7 @@ export class ClaudeAcpAgent {
       if (config) {
         await withListedModels(config, this.providerConfig, this.logger);
       }
+      const inPlace = config !== undefined && refreshesModelsInPlace(this.providerConfig, config);
       const sessions = Object.entries(this.sessions);
       const activeTurns = sessions.flatMap(([, session]) =>
         (session.turnQueue ?? []).flatMap((turn) => (turn.completion ? [turn.completion] : [])),
@@ -11817,7 +11837,30 @@ export class ClaudeAcpAgent {
       this.providerConfig = config;
       for (const [sessionId] of sessions) {
         await this.serializeConfigurationChange(sessionId, () =>
-          this.restartSessionForProvider(sessionId),
+          // The same route with another model list: the session keeps its query.
+          inPlace
+            ? refreshSessionModelList(sessionId, config, {
+                current: () => this.sessions[sessionId],
+                idle: async () => {
+                  const session = this.sessions[sessionId];
+                  if (session) await this.whenClaudeIdle(sessionId, session);
+                },
+                applyModel: (modelId) =>
+                  this.applyConfigOptionValue(
+                    sessionId,
+                    this.sessions[sessionId],
+                    MODEL_CONFIG_ID,
+                    modelId,
+                  ),
+                restart: () => this.restartSessionForProvider(sessionId),
+                sendOptions: (configOptions) =>
+                  this.client.sessionUpdate({
+                    sessionId,
+                    update: { sessionUpdate: "config_option_update", configOptions },
+                  }),
+                logger: this.logger,
+              })
+            : this.restartSessionForProvider(sessionId),
         );
       }
     });

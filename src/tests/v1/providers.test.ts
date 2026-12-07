@@ -4,7 +4,9 @@ import * as path from "node:path";
 import { describe, expect, it, Mock, vi, afterEach, beforeEach } from "vitest";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import { AcpClient } from "../../acp-client.js";
+import type { ModelInfo, Options, Settings } from "@anthropic-ai/claude-agent-sdk";
 import { loggableBaseUrl } from "../../providers.js";
+import { catalogRows } from "../helpers.js";
 
 const mockQuery = vi.hoisted(() =>
   vi.fn(() => {
@@ -670,19 +672,65 @@ describe("providers", () => {
       { value: "haiku", resolvedModel: "claude-haiku-4-5", displayName: "Haiku", description: "" },
     ];
 
-    function mockQueryWithModels(mockQuery: Mock, models: unknown[] = GATEWAY_MODELS): Mock {
+    /**
+     * A Claude Code in the shape of the real CLI. A query started with
+     * `options` lists the rows of `models`, and a row for each picker row of
+     * its settings (`catalogRows`), at its start. It drops the rows outside
+     * its allowlist: the `availableModels` of its settings, of its flag
+     * settings, and `userAllowlist`, which stands for the user's
+     * `settings.json` of a query that reads it. Its `setModel` refuses a
+     * model outside that allowlist. Its stream stays open until it closes.
+     * The result records the models of every `setModel`.
+     */
+    function mockQueryWithModels(
+      mockQuery: Mock,
+      models: unknown[] = GATEWAY_MODELS,
+      userAllowlist?: string[],
+    ): Mock {
       const setModel = vi.fn();
-      mockQuery.mockImplementation(() => ({
-        initializationResult: vi.fn().mockResolvedValue({ models }),
-        setModel,
-        setPermissionMode: vi.fn(),
-        applyFlagSettings: vi.fn().mockResolvedValue(undefined),
-        supportedCommands: vi.fn().mockResolvedValue([]),
-        close: vi.fn(),
-        interrupt: vi.fn().mockResolvedValue(undefined),
-        getContextUsage: vi.fn().mockResolvedValue({ totalTokens: 0, rawMaxTokens: 200000 }),
-        [Symbol.asyncIterator]: async function* () {},
-      }));
+      mockQuery.mockImplementation(({ options }: { options: Options }) => {
+        const closed = Promise.withResolvers<void>();
+        let flagAllowlist: string[] | undefined;
+        const readsUser = options.settingSources?.includes("user") ?? true;
+        const allowlist = () => {
+          const lists = [
+            readsUser ? userAllowlist : undefined,
+            (options.settings as Settings | undefined)?.availableModels,
+            flagAllowlist,
+          ].filter((list) => list !== undefined);
+          return lists.length > 0 ? new Set(lists.flat()) : undefined;
+        };
+        const allowed = (row: ModelInfo, ids = allowlist()) =>
+          !ids || row.value === "default" || ids.has(row.value) || ids.has(row.resolvedModel ?? "");
+        const rows = catalogRows(options, models as ModelInfo[]).filter((row) => allowed(row));
+        return {
+          initializationResult: vi.fn().mockResolvedValue({ models: rows }),
+          setModel: vi.fn(async (model: string) => {
+            setModel(model);
+            const ids = allowlist();
+            if (
+              ids &&
+              !ids.has(model) &&
+              !rows.some((row) => row.value === model && allowed(row, ids))
+            ) {
+              throw new Error(`Model ${model} is not in availableModels`);
+            }
+          }),
+          setPermissionMode: vi.fn(),
+          applyFlagSettings: vi.fn(async (settings: Settings) => {
+            if (settings.availableModels) flagAllowlist = settings.availableModels;
+          }),
+          supportedCommands: vi.fn().mockResolvedValue([]),
+          close: vi.fn(() => closed.resolve()),
+          interrupt: vi.fn().mockResolvedValue(undefined),
+          getContextUsage: vi.fn().mockResolvedValue({ totalTokens: 0, rawMaxTokens: 200000 }),
+          next: async () => {
+            await closed.promise;
+            return { done: true as const, value: undefined };
+          },
+          [Symbol.asyncIterator]: async function* () {},
+        };
+      });
       return setModel;
     }
 
@@ -1127,6 +1175,18 @@ describe("providers", () => {
           _meta: { jetbrains: { air: { modelList: { revision } } } },
         });
 
+      function lastModelOption(sessionUpdate: Mock, sessionId: string): any {
+        const update = sessionUpdate.mock.calls
+          .map(([notification]) => notification)
+          .filter(
+            (notification) =>
+              notification.sessionId === sessionId &&
+              notification.update.sessionUpdate === "config_option_update",
+          )
+          .at(-1);
+        return update?.update.configOptions.find((option: any) => option.id === "model");
+      }
+
       beforeEach(() => {
         // An allowlist in the user settings of the machine would change the settings.
         vi.stubEnv("CLAUDE_CONFIG_DIR", fs.mkdtempSync(path.join(os.tmpdir(), "claude-config-")));
@@ -1142,7 +1202,8 @@ describe("providers", () => {
       }
 
       describe("with an allowlist in the user settings", () => {
-        // Claude Code gives a listed id a row of its own: the legacy model has no built-in row.
+        // The built-in rows. Claude Code gives a listed id a row of its own
+        // when a picker row names it: the legacy model has no built-in row.
         const ROWS = [
           {
             value: "default",
@@ -1152,18 +1213,20 @@ describe("providers", () => {
           },
           { value: "opus", resolvedModel: "claude-opus-5", displayName: "Opus", description: "" },
           {
-            value: "claude-opus-4-6[1m]",
-            resolvedModel: "claude-opus-4-6[1m]",
-            displayName: "Opus 4.6 (1M context)",
+            value: "sonnet",
+            resolvedModel: "claude-sonnet-5",
+            displayName: "Sonnet",
             description: "",
           },
         ];
+        /** The allowlist of the user's `settings.json` below. */
+        const USER_ALLOWLIST = ["claude-opus-5"];
 
         beforeEach(() => {
           const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-config-"));
           fs.writeFileSync(
             path.join(dir, "settings.json"),
-            JSON.stringify({ availableModels: ["claude-opus-5"] }),
+            JSON.stringify({ availableModels: USER_ALLOWLIST }),
           );
           vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
         });
@@ -1187,41 +1250,222 @@ describe("providers", () => {
 
         it("a new session offers a listed model outside the allowlist, after the allowed models", async () => {
           const [agent] = await createAgentWithUpdates();
-          mockQueryWithModels(mockQuery, ROWS);
-          stubCompatibleLists(["claude-opus-4-6[1m]", "claude-opus-5"]);
+          mockQueryWithModels(mockQuery, ROWS, USER_ALLOWLIST);
+          // Sonnet is a built-in model outside the allowlist: only the allowlist
+          // of the settings that the query got keeps its row.
+          stubCompatibleLists(["claude-opus-4-6[1m]", "claude-sonnet-5", "claude-opus-5"]);
           await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
           await setModelList(agent, 1);
 
           const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
 
-          expect(modelOptionValues(session)).toEqual(["claude-opus-5", "claude-opus-4-6[1m]"]);
+          // The rows of the allowlist come in the order that the allowlist rebuilds them.
+          expect(modelOptionValues(session)).toEqual([
+            "claude-opus-5",
+            "claude-opus-4-6[1m]",
+            "claude-sonnet-5",
+          ]);
+        });
+
+        it("a running session offers a listed model outside the allowlist after a new model list", async () => {
+          const [agent, sessionUpdate] = await createAgentWithUpdates();
+          mockQueryWithModels(mockQuery, ROWS, USER_ALLOWLIST);
+          stubCompatibleLists(
+            ["claude-sonnet-5", "claude-opus-5"],
+            ["claude-opus-4-6[1m]", "claude-sonnet-5", "claude-opus-5"],
+          );
+          await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+          await setModelList(agent, 1);
+          const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+          expect(modelOptionValues(session)).toEqual(["claude-opus-5", "claude-sonnet-5"]);
+
+          await setModelList(agent, 2);
+
+          // As a new session offers them.
+          const option = lastModelOption(sessionUpdate, session.sessionId);
+          expect(option.options.map((entry: any) => entry.value)).toEqual([
+            "claude-opus-5",
+            "claude-opus-4-6[1m]",
+            "claude-sonnet-5",
+          ]);
         });
       });
 
-      it("restarts the sessions with the new picker for a new revision, and keeps the model of the client", async () => {
-        const [agent] = await createAgentWithUpdates();
+      it("restarts no session, applies the new picker, and switches a session whose model left the list", async () => {
+        const [agent, sessionUpdate] = await createAgentWithUpdates();
         const setModel = mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
-        stubModelLists(["claude-sonnet-5", "claude-opus-5"], ["claude-opus-5", "claude-sonnet-5"]);
+        stubModelLists(["claude-sonnet-5", "claude-opus-5"], ["claude-opus-5", "gpt-6"]);
         await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
         await setModelList(agent, 1);
         const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
-        await agent.setSessionConfigOption({
-          sessionId: session.sessionId,
-          configId: "model",
-          value: "claude-opus-5",
-        });
+        expect(modelOptionValues(session)).toEqual(["claude-sonnet-5", "claude-opus-5"]);
         const [{ query }] = sessionQueries();
 
         await setModelList(agent, 2);
 
-        expect(query.close).toHaveBeenCalledOnce();
-        expect(sessionQueries()).toHaveLength(2);
-        const [, restarted] = sessionQueries();
-        expect(restarted.options.resume).toBe(session.sessionId);
-        expect(restarted.options.settings.modelPicker).toEqual({
-          options: [{ model: "claude-opus-5" }, { model: "claude-sonnet-5" }],
+        expect(sessionQueries()).toHaveLength(1);
+        expect(query.close).not.toHaveBeenCalled();
+        expect(query.applyFlagSettings).toHaveBeenCalledWith({
+          modelPicker: { options: [{ model: "claude-opus-5" }, { model: "gpt-6" }] },
         });
         expect(setModel).toHaveBeenLastCalledWith("claude-opus-5");
+        const option = lastModelOption(sessionUpdate, session.sessionId);
+        expect(option.currentValue).toBe("claude-opus-5");
+        expect(option.options.map((entry: any) => entry.value)).toEqual(["claude-opus-5", "gpt-6"]);
+      });
+
+      it("clears the picker of the previous model list for a listing without x_air", async () => {
+        const [agent, sessionUpdate] = await createAgentWithUpdates();
+        mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
+        const bodies = [
+          {
+            data: [{ id: "claude-sonnet-5", x_air: { v: 1, key: "sonnet" } }],
+            x_air: { v: 1 },
+          },
+          { data: [{ id: "claude-opus-5" }] },
+        ];
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(
+            async () =>
+              new Response(JSON.stringify(bodies.length > 1 ? bodies.shift() : bodies[0])),
+          ),
+        );
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+        await setModelList(agent, 1);
+        const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        const [{ query }] = sessionQueries();
+
+        await setModelList(agent, 2);
+
+        expect(sessionQueries()).toHaveLength(1);
+        expect(query.applyFlagSettings).toHaveBeenLastCalledWith({ modelPicker: null });
+        const option = lastModelOption(sessionUpdate, session.sessionId);
+        // The listing narrows the models, and the Default row resolves to a listed model.
+        expect(option.currentValue).toBe("default");
+        expect(option.options.map((entry: any) => entry.value)).toEqual([
+          "default",
+          "claude-opus-5",
+        ]);
+      });
+
+      it("seeds the context window of the model that the session switched to", async () => {
+        const [agent] = await createAgentWithUpdates();
+        mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
+        stubModelLists(["claude-sonnet-5", "claude-opus-5"], ["claude-opus-5"]);
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+        await setModelList(agent, 1);
+        const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        // A window that no model has: the switch replaces it.
+        agent.sessions[session.sessionId].contextWindowSize = 1;
+
+        await setModelList(agent, 2);
+
+        expect(agent.sessions[session.sessionId].models.currentModelId).toBe("claude-opus-5");
+        expect(agent.sessions[session.sessionId].contextWindowSize).not.toBe(1);
+      });
+
+      it("refreshes a session only after a cycle that Claude Code started on its own", async () => {
+        const [agent, sessionUpdate] = await createAgentWithUpdates();
+        mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
+        const fetchMock = stubModelLists(["claude-sonnet-5"], ["claude-sonnet-5", "claude-opus-5"]);
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+        await setModelList(agent, 1);
+        const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        const [{ query }] = sessionQueries();
+        // A background task ended, and Claude Code streams its follow-up.
+        (agent as any).startForeground(session.sessionId, "autonomous-cycle");
+        const pickerUpdates = () =>
+          query.applyFlagSettings.mock.calls.filter(
+            ([settings]: [object]) => "modelPicker" in settings,
+          );
+
+        let answered = false;
+        const set = setModelList(agent, 2).then(() => {
+          answered = true;
+        });
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+        // Time for the listing and the probe to end; nothing signals the wait.
+        await vi.advanceTimersByTimeAsync(50);
+        expect(pickerUpdates()).toHaveLength(0);
+        expect(lastModelOption(sessionUpdate, session.sessionId)).toBeUndefined();
+        expect(answered).toBe(false);
+
+        (agent as any).endAutonomousCycle(session.sessionId);
+        await set;
+
+        expect(pickerUpdates()).toHaveLength(1);
+        expect(
+          lastModelOption(sessionUpdate, session.sessionId).options.map(
+            (entry: any) => entry.value,
+          ),
+        ).toEqual(["claude-sonnet-5", "claude-opus-5"]);
+      });
+
+      it("restarts only the session whose query refuses the new model list", async () => {
+        const [agent] = await createAgentWithUpdates();
+        mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
+        stubModelLists(["claude-sonnet-5"], ["claude-sonnet-5", "claude-opus-5"]);
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+        await setModelList(agent, 1);
+        const first = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        const second = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        const [firstQuery, secondQuery] = sessionQueries().map(({ query }) => query);
+        secondQuery.applyFlagSettings.mockImplementation(async (settings: object) => {
+          if ("modelPicker" in settings) throw new Error("refused");
+        });
+
+        await setModelList(agent, 2);
+
+        // providers/set answers once the restart ran.
+        expect(sessionQueries()).toHaveLength(3);
+        expect(secondQuery.close).toHaveBeenCalled();
+        const [, , restarted] = sessionQueries();
+        expect(restarted.options.resume).toBe(second.sessionId);
+        expect(restarted.options.settings.modelPicker).toEqual({
+          options: [{ model: "claude-sonnet-5" }, { model: "claude-opus-5" }],
+        });
+        expect(firstQuery.applyFlagSettings).toHaveBeenCalledWith({
+          modelPicker: { options: [{ model: "claude-sonnet-5" }, { model: "claude-opus-5" }] },
+        });
+        expect(agent.sessions[first.sessionId]?.query).toBe(firstQuery);
+      });
+
+      it("takes the new model list only after the active turn of a session ends", async () => {
+        const [agent, sessionUpdate] = await createAgentWithUpdates();
+        mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
+        // The stream of a session stays open: its end would drop the turn.
+        const queryOf = (mockQuery as Mock).getMockImplementation()!;
+        (mockQuery as Mock).mockImplementation((params: any) =>
+          params.options.settingSources?.length === 0
+            ? queryOf(params)
+            : { ...queryOf(params), next: () => new Promise(() => {}) },
+        );
+        const fetchMock = stubModelLists(["claude-sonnet-5"], ["claude-sonnet-5", "claude-opus-5"]);
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+        await setModelList(agent, 1);
+        const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        const [{ query }] = sessionQueries();
+        let endTurn!: () => void;
+        const completion = new Promise<void>((resolve) => (endTurn = resolve));
+        agent.sessions[session.sessionId]!.turnQueue = [{ completion, settled: false } as any];
+        const pickerSettings = expect.objectContaining({ modelPicker: expect.anything() });
+
+        const set = setModelList(agent, 2);
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+        await vi.advanceTimersByTimeAsync(20);
+
+        expect(query.applyFlagSettings).not.toHaveBeenCalledWith(pickerSettings);
+        expect(lastModelOption(sessionUpdate, session.sessionId)).toBeUndefined();
+        endTurn();
+        agent.sessions[session.sessionId]!.turnQueue = [];
+        await set;
+        expect(query.applyFlagSettings).toHaveBeenCalledWith(pickerSettings);
+        expect(
+          lastModelOption(sessionUpdate, session.sessionId).options.map(
+            (entry: any) => entry.value,
+          ),
+        ).toEqual(["claude-sonnet-5", "claude-opus-5"]);
       });
 
       it("restarts the sessions for a new base URL", async () => {

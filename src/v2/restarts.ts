@@ -22,6 +22,9 @@
  *   setup response went out.
  *   A session that cannot start again stops: its requests then fail with
  *   what happened, until a resume starts it again.
+ *   A `providers/set` that keeps the env and changes only the model list
+ *   restarts only a busy session and one whose refresh fails (see
+ *   {@link SessionRestarts.refreshModels}).
  * - The additional directories: a resume can replace them only at a work
  *   boundary. It waits for the restart before reporting success. Claude Code
  *   reads workspace roots at process start; flag settings cannot replace them.
@@ -87,6 +90,11 @@ export class SessionRestarts {
   private readonly reroutes = new Map<string, Reroute>();
   /** The restarts that run: from the new query's start to the old one's end. */
   private readonly swaps = new Map<string, Promise<void>>();
+  /**
+   * The model list refreshes that run (see {@link refreshModels}). Prompts and
+   * other requests wait for them as for {@link swaps}.
+   */
+  private readonly refreshes = new Map<string, Promise<void>>();
   /** The session that each running restart replaces. */
   private readonly retiring = new Map<string, V2Session>();
   /** The sessions that `session/close` closes: a restart that runs does not track them again. */
@@ -161,6 +169,62 @@ export class SessionRestarts {
     await Promise.all([...this.setups.keys()].map((sessionId) => this.rerouteSession(sessionId)));
   }
 
+  /**
+   * The route got another model list, and kept its env: each live session at
+   * a turn boundary takes it in its running query (`refresh`), and its
+   * prompts wait meanwhile ({@link refreshSession}). A busy session, one
+   * whose restart or refresh runs, or one whose refresh fails restarts as for
+   * a new route ({@link reroute}): the `config_option_update` of a refresh
+   * must not land in a turn. Resolves
+   * once each session took the model list, or once its restart ran or
+   * became due.
+   */
+  async refreshModels(refresh: (session: V2Session) => Promise<void>): Promise<void> {
+    await Promise.all(
+      [...this.setups.keys()].map((sessionId) => {
+        const session = this.host.active(sessionId);
+        return session &&
+          !this.swaps.has(sessionId) &&
+          !this.refreshes.has(sessionId) &&
+          session.atTurnBoundary(true)
+          ? this.refreshSession(sessionId, session, refresh)
+          : this.rerouteSession(sessionId);
+      }),
+    );
+  }
+
+  /**
+   * Runs `refresh` on `session`, and holds its prompts and requests until it
+   * is done (`beforePrompt`, `settled`). It is in {@link refreshes} from this
+   * call on, before its first await, so a prompt that comes during its
+   * requests to Claude Code waits. When it fails, the session restarts, and
+   * the held prompts wait for that restart too.
+   */
+  private refreshSession(
+    sessionId: string,
+    session: V2Session,
+    refresh: (session: V2Session) => Promise<void>,
+  ): Promise<void> {
+    const drop = () => {
+      if (this.refreshes.get(sessionId) === run) this.refreshes.delete(sessionId);
+    };
+    const run: Promise<void> = refresh(session).then(drop, (error: unknown) => {
+      drop();
+      if (!this.setups.has(sessionId) || this.host.active(sessionId) !== session) return;
+      const logger = this.host.logger;
+      (logger.warn ?? logger.error).call(
+        logger,
+        `Session ${sessionId}: could not take the new model list; restarting the session`,
+        error,
+      );
+      // In the same call as `drop`: at the turn boundary, the restart is in
+      // `swaps` when this returns, before a held prompt goes on.
+      return this.rerouteSession(sessionId);
+    });
+    this.refreshes.set(sessionId, run);
+    return run;
+  }
+
   /** The session's account may have changed: its next prompt at a turn boundary restarts it. */
   accountMayHaveChanged(sessionId: string): void {
     if (this.setups.has(sessionId)) this.accountChanged.add(sessionId);
@@ -174,7 +238,7 @@ export class SessionRestarts {
    * the prompt goes to the current query.
    */
   beforePrompt(sessionId: string): Promise<void> | undefined {
-    const running = this.swaps.get(sessionId);
+    const running = this.swaps.get(sessionId) ?? this.refreshes.get(sessionId);
     if (running) return this.hold(sessionId, running);
     const session = this.host.active(sessionId);
     if (this.accountChanged.has(sessionId) && session?.atTurnBoundary(true)) {
@@ -191,9 +255,9 @@ export class SessionRestarts {
     return this.swaps.has(sessionId);
   }
 
-  /** What a request other than a prompt waits for: a restart that runs. */
+  /** What a request other than a prompt waits for: a restart or a model list refresh that runs. */
   settled(sessionId: string): Promise<void> | undefined {
-    return this.swaps.get(sessionId)?.catch(() => {});
+    return (this.swaps.get(sessionId) ?? this.refreshes.get(sessionId))?.catch(() => {});
   }
 
   /**
@@ -251,7 +315,12 @@ export class SessionRestarts {
       this.host.logger.error(`Session ${sessionId}: could not restart for the new route`, error);
     };
     const session = this.host.active(sessionId);
-    if (session && !this.swaps.has(sessionId) && session.atTurnBoundary(true)) {
+    if (
+      session &&
+      !this.swaps.has(sessionId) &&
+      !this.refreshes.has(sessionId) &&
+      session.atTurnBoundary(true)
+    ) {
       // A restart due at the boundary that came has not resumed yet: this
       // one runs in its place.
       this.reroutes.delete(sessionId);
@@ -268,8 +337,10 @@ export class SessionRestarts {
       await waiting?.done;
       let session: V2Session | undefined;
       for (;;) {
-        // After an account restart that runs, on the session it started.
+        // After an account restart or a model list refresh that runs, on the
+        // session it leaves.
         await this.swaps.get(sessionId)?.catch(() => {});
+        await this.refreshes.get(sessionId);
         session = this.host.active(sessionId);
         if (!current() || !session) return;
         // `false` once the session closed.
@@ -278,6 +349,7 @@ export class SessionRestarts {
         // can end the boundary again before this resumes: wait again then.
         if (
           !this.swaps.has(sessionId) &&
+          !this.refreshes.has(sessionId) &&
           this.host.active(sessionId) === session &&
           session.atTurnBoundary(true)
         ) {
