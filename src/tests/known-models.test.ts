@@ -246,12 +246,16 @@ describe("probeKnownModels", () => {
         id: "claude-opus-5-5",
         name: expect.stringMatching(/^Opus 5\.5\b/),
       });
+      // The model that Claude Code names "Opus 4.8" is the candidate itself, or
+      // the built-in row `claude-opus-4-8` on an account whose picker lists it.
+      const opus48 = knownCandidates.find(({ id }) => id === "anthropic/claude-opus-4.8");
+      expect(["anthropic/claude-opus-4.8", "claude-opus-4-8"]).toContain(opus48?.knownId);
       expect(knownModels).toContainEqual({
-        id: "anthropic/claude-opus-4.8",
+        id: opus48?.knownId,
         name: expect.stringMatching(/^Opus 4\.8\b/),
       });
       expect(knownCandidates).toEqual([
-        { id: "anthropic/claude-opus-4.8", knownId: "anthropic/claude-opus-4.8" },
+        opus48,
         { id: "claude-opus-5-5", knownId: "claude-opus-5-5" },
       ]);
     },
