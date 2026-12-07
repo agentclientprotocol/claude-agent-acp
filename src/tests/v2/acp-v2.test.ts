@@ -6151,12 +6151,14 @@ describe("ACP v2 idle compaction", () => {
    */
   async function promptAndIdle(meta?: Record<string, unknown>) {
     const received: string[] = [];
+    const origins: unknown[] = [];
     sdk.run = async function* (prompts, options) {
       const input = prompts[Symbol.asyncIterator]();
       for (;;) {
         const { value, done } = await input.next();
         if (done) return;
         received.push((value.message.content as Array<{ text: string }>)[0].text);
+        origins.push(value.origin);
         if (received.length === 1) {
           yield {
             type: "user",
@@ -6190,16 +6192,18 @@ describe("ACP v2 idle compaction", () => {
       }
       await client.authUpdate(1);
     });
-    return { received, client };
+    return { received, origins, client };
   }
 
   /** The session is idle for 54 minutes after a large one-hour request, and the adapter's `/compact` runs. */
   it("reports the compaction that the adapter starts as running, then idle, with no user_message", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
-      const { received, client } = await promptAndIdle();
+      const { received, origins, client } = await promptAndIdle();
 
       expect(received).toEqual(["hi", "/compact"]);
+      // A person typed the client's prompt, not the adapter's `/compact`.
+      expect(origins).toEqual([{ kind: "human" }, undefined]);
       expect(turnTrace(client.sessionUpdates)).toEqual([
         "user_message",
         "running",

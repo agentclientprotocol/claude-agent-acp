@@ -718,10 +718,10 @@ export class V2Session implements RequestTarget {
       this.ownCommandDone?.();
       this.ownCommandDone = resolve;
       const message = {
-        ...promptToClaude({
-          sessionId: this.sessionId,
-          prompt: [{ type: "text", text: "/compact" }],
-        }),
+        ...promptToClaude(
+          { sessionId: this.sessionId, prompt: [{ type: "text", text: "/compact" }] },
+          "adapter",
+        ),
         uuid: randomUUID(),
       };
       this.pushes = this.pushes
@@ -740,8 +740,7 @@ export class V2Session implements RequestTarget {
   /**
    * Sends Claude Code the adapter's own prompt `text`, after the interrupt of
    * an earlier `session/cancel`, as {@link prompt} does. It is no prompt of
-   * the client's: it gets no `user_message`, also when its echo carries the
-   * human `origin` that `promptToClaude` stamps.
+   * the client's: it gets no `user_message`, and no `human` origin.
    *
    * These prompts continue the open turn (`clear-context.ts`), so they do not
    * wait on {@link pushes}: an adapter command (`/remote-control`) there waits for the turn to
@@ -750,7 +749,7 @@ export class V2Session implements RequestTarget {
    */
   private pushOwnPrompt(text: string, uuid: ReturnType<typeof randomUUID>): void {
     const message = {
-      ...promptToClaude({ sessionId: this.sessionId, prompt: [{ type: "text", text }] }),
+      ...promptToClaude({ sessionId: this.sessionId, prompt: [{ type: "text", text }] }, "adapter"),
       uuid,
     };
     this.ownPushes = this.ownPushes
