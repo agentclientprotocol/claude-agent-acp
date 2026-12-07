@@ -15,7 +15,6 @@ import {
   forkSession,
   getSessionInfo,
   getSessionMessages,
-  deleteSession,
   type McpHttpServerConfig,
   type ModelInfo,
   type Options,
@@ -877,6 +876,7 @@ describe("ACP v2 sessions", () => {
             expect(capabilities).toEqual([
               "agentFileChangeReport",
               "recommendedValue",
+              "knownModels",
               "sessionIndex",
               "sessionBatchGet",
               "sessionArchive",
@@ -5035,6 +5035,83 @@ describe("ACP v2 prompts", () => {
       "idle end_turn",
     ]);
   });
+
+  it.each([false, true])(
+    "preserves copied model and mode when forking into another cwd, live=%s",
+    async (live) => {
+      const sourceId = randomUUID();
+      const sourceCwd = await realpath(cwd);
+      const directory = path.join(tempDir, "claude", "projects", encodeProjectPath(sourceCwd));
+      await writeTranscript(directory, sourceId, [
+        { cwd: sourceCwd, permissionMode: "acceptEdits", ...transcriptUser("u1", "first") },
+        {
+          ...transcriptAssistant("a1", "answer"),
+          message: {
+            role: "assistant",
+            model: "claude-haiku-4-5",
+            content: [{ type: "text", text: "answer" }],
+          },
+        },
+      ]);
+      const destination = await mkdtemp(path.join(tempDir, "fork-destination-"));
+      sdk.initializationResult = async () => ({
+        models: [
+          {
+            value: "sonnet",
+            resolvedModel: "claude-sonnet-4-6",
+            displayName: "Sonnet",
+            description: "",
+          },
+          {
+            value: "haiku",
+            resolvedModel: "claude-haiku-4-5",
+            displayName: "Haiku",
+            description: "",
+          },
+        ],
+      });
+      const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+        "@anthropic-ai/claude-agent-sdk",
+      );
+      await vi.mocked(forkSession).withImplementation(actual.forkSession, async () => {
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent);
+          if (live)
+            await agent.request(v2.methods.agent.session.resume, {
+              sessionId: sourceId,
+              cwd: sourceCwd,
+            });
+          const fork = await agent.request(v2.methods.agent.session.fork, {
+            sessionId: sourceId,
+            cwd: destination,
+          });
+          expect(sdk.queryOptions.at(-1)?.permissionMode).toBe("acceptEdits");
+          expect(fork.configOptions).toContainEqual(
+            expect.objectContaining({ configId: "model", currentValue: "haiku" }),
+          );
+          expect(fork.configOptions).toContainEqual(
+            expect.objectContaining({ configId: "mode", currentValue: "acceptEdits" }),
+          );
+          await expect(
+            readFile(path.join(directory, `${fork.sessionId}.jsonl`)),
+          ).resolves.toBeDefined();
+          await expect(
+            readFile(
+              path.join(
+                tempDir,
+                "claude",
+                "projects",
+                encodeProjectPath(await realpath(destination)),
+                `${fork.sessionId}.jsonl`,
+              ),
+            ),
+          ).rejects.toMatchObject({ code: "ENOENT" });
+          await client.authUpdate(1);
+        });
+      });
+    },
+  );
 
   it.each(["same", "different"])("forks a promptable session in the %s cwd", async (dir) => {
     const forkId = "99999999-8888-4777-8666-555555555555";

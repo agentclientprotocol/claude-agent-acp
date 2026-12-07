@@ -959,12 +959,12 @@ class V2Agent implements AgentHandle, SessionConnection {
   async deleteSession({ sessionId }: v2.DeleteSessionRequest): Promise<v2.DeleteSessionResponse> {
     if (this.children.has(sessionId)) throw restrictedChild(sessionId, "delete");
     return this.sessionReads.transition(sessionId, "close", async () => {
-    // A resume that runs, or its start, may make the session live.
-    await this.setupSettled(sessionId);
-    const live = this.sessions.get(sessionId);
-    if (live || this.stopped.has(sessionId)) await this.close(sessionId);
-    await this.sessionIndex.delete(sessionId, live?.cwd);
-    return {};
+      // A resume that runs, or its start, may make the session live.
+      await this.setupSettled(sessionId);
+      const live = this.sessions.get(sessionId);
+      if (live || this.stopped.has(sessionId)) await this.close(sessionId);
+      await this.sessionIndex.delete(sessionId, live?.cwd);
+      return {};
     });
   }
 

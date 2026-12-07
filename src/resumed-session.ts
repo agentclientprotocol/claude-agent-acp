@@ -5,7 +5,7 @@ import {
   type SessionStore,
   type SessionStoreEntry,
 } from "@anthropic-ai/claude-agent-sdk";
-import { access, open, readdir, type FileHandle } from "node:fs/promises";
+import { open, readdir, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { isCompactSummaryMessage } from "./context-compaction.js";
 import { projectsRoot } from "./paths.js";
@@ -109,7 +109,10 @@ export async function readHistoryAcrossCompactions(
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
-    const records = typeof snapshot === "function" ? await snapshot() : snapshot ?? (await loadFullSessionHistory(sessionId, dir));
+    const records =
+      typeof snapshot === "function"
+        ? await snapshot()
+        : (snapshot ?? (await loadFullSessionHistory(sessionId, dir)));
     const positions = recordPositions(records);
     const entries = records.map((entry) =>
       linkCompactBoundary(entry, positions, sessionId, logger),
@@ -127,7 +130,8 @@ export async function readHistoryAcrossCompactions(
     const leaf = messages.at(-1)?.uuid;
     const end = history.findIndex((message) => message.uuid === leaf);
     if (end < 0) {
-      if (snapshot) throw new Error("Compacted history does not reach the active branch");
+      if (Array.isArray(snapshot))
+        throw new Error("Compacted history does not reach the active branch");
       logger?.error(
         `The history before the last compaction of session ${sessionId} does not reach message ${leaf}: replaying the messages after it`,
       );
@@ -135,7 +139,7 @@ export async function readHistoryAcrossCompactions(
     }
     return history.slice(0, end + 1);
   } catch (error) {
-    if (snapshot) throw error;
+    if (Array.isArray(snapshot)) throw error;
     logger?.error(
       `Failed to read the history before the last compaction of session ${sessionId}:`,
       error,
@@ -269,7 +273,11 @@ export async function readResumedTail(
 ): Promise<ResumedTail> {
   const timing = new SessionTiming(logger, "models", sessionId);
   try {
-    const filePath = await findTranscript(sessionId, dir);
+    // SDK forks keep the new transcript in the source project, even when the
+    // fork runs in another cwd. Only metadata falls back; rewind reads stay scoped.
+    const filePath =
+      (await findTranscript(sessionId, dir)) ??
+      (dir === undefined ? undefined : await findTranscript(sessionId));
     if (filePath) {
       const tail = await lastTailRecords(filePath, withModel);
       timing.phase(
@@ -285,7 +293,8 @@ export async function readResumedTail(
   return withModel ? { model: (await readResumedSession(sessionId, logger, dir)).model } : {};
 }
 
-/** The local transcript of a session in any project directory, as the SDK looks it up. */
+/** The local transcript in the requested cwd, or any project when omitted.
+ * Strict lookup reports storage errors to `_session/read`. */
 export async function findTranscript(
   sessionId: string,
   options?: { strict: boolean } | string,
@@ -295,24 +304,25 @@ export async function findTranscript(
   const projects = projectsRoot();
   let directories: string[];
   try {
-    directories = await readdir(projects);
+    if (dir === undefined) {
+      directories = await readdir(projects);
+    } else {
+      // Reuse index discovery for canonical paths, long project names and linked worktrees.
+      const index = new SessionIndex();
+      directories = (await index.projectDirs(await index.listedPaths(dir, true))).map(
+        ({ dirName }) => dirName,
+      );
+    }
   } catch (error) {
     if (strict && errorCode(error) !== "ENOENT") throw error;
     return undefined;
   }
   let lookupError: unknown;
-  if (dir !== undefined) {
-    // Reuse index discovery for canonical paths, long project names and linked worktrees.
-    const index = new SessionIndex();
-    directories = (await index.projectDirs(await index.listedPaths(dir, true))).map(
-      ({ dirName }) => dirName,
-    );
-  }
   for (const directory of directories) {
     const candidate = path.join(projects, directory, `${sessionId}.jsonl`);
     try {
-      await access(candidate);
-      return candidate;
+      const info = await stat(candidate);
+      if (info.isFile() && info.size > 0) return candidate;
     } catch (error) {
       if (strict && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR")
         lookupError ??= error;

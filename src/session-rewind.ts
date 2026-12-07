@@ -304,7 +304,15 @@ export async function cutAtRewindPoint<M extends { uuid?: string | null }>(
   logger?: Logger,
   dir?: string | { transcript: string },
 ): Promise<M[]> {
-  return activeSessionMessages(stored, await readRewindPoint(sessionId, logger, typeof dir === "object" ? dir : undefined, typeof dir === "string" ? dir : undefined));
+  return activeSessionMessages(
+    stored,
+    await readRewindPoint(
+      sessionId,
+      logger,
+      typeof dir === "object" ? dir : undefined,
+      typeof dir === "string" ? dir : undefined,
+    ),
+  );
 }
 
 /**
@@ -410,7 +418,7 @@ export async function writeRewindPoint(
  * `rewind.json`, ENOENT). A record that cannot be read (EACCES, EISDIR) or
  * parsed fails with an internal error: reading it as "no rewind" would show or
  * resume the dropped turns. The file stays for repair.
- * `transcriptPath` selects an already resolved copy; otherwise `dir` scopes
+ * `options` selects an already resolved copy; otherwise `dir` scopes
  * transcript discovery, as it does for history reads and resume preparation.
  */
 export async function readRewindPoint(
@@ -420,7 +428,11 @@ export async function readRewindPoint(
   dir?: string,
 ): Promise<RewindPoint | undefined> {
   try {
-    const file = await rewindPointFile(sessionId, typeof options === "string" ? options : options?.transcript, dir);
+    const file = await rewindPointFile(
+      sessionId,
+      typeof options === "string" ? options : options?.transcript,
+      dir,
+    );
     if (!file) return undefined;
     let point: Partial<RewindPoint>;
     try {
@@ -435,10 +447,14 @@ export async function readRewindPoint(
     }
     return { resumeSessionAt, droppedPromptUuid };
   } catch (error) {
-    if (options) {
+    if (typeof options === "object") {
       if (typeof (error as { path?: unknown } | null)?.path === "string") throw error;
       throw Object.assign(new Error("Failed to read the rewind point", { cause: error }), {
-        path: path.join(path.dirname(typeof options === "string" ? options : options.transcript), sessionId, "rewind.json"),
+        path: path.join(
+          path.dirname(typeof options === "string" ? options : options.transcript),
+          sessionId,
+          "rewind.json",
+        ),
       });
     }
     logger?.error(`Failed to read the rewind point of session ${sessionId}:`, error);

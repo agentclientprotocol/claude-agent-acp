@@ -8726,7 +8726,8 @@ export class ClaudeAcpAgent {
       detached?.messages ??
       (await cutAtRewindPoint(
         sessionId,
-        resumedMessages ?? (await getSessionMessages(sessionId, cwd === undefined ? undefined : { dir: cwd })),
+        resumedMessages ??
+          (await getSessionMessages(sessionId, cwd === undefined ? undefined : { dir: cwd })),
         this.logger,
         cwd,
       ));

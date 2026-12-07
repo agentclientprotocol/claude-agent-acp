@@ -98,6 +98,18 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
+it.each([undefined, "/missing-source"])(
+  "maps SDK missing-transcript errors with sourceCwd=%s",
+  async (sourceCwd) => {
+    await expect(
+      forkSession(
+        { sessionId: randomUUID(), cwd: destinationCwd, mcpServers: [] },
+        { sourceCwd, messageIdForGrouping },
+      ),
+    ).rejects.toMatchObject({ code: -32002 });
+  },
+);
+
 describe.each(["same directory", "different directory"])("fork into %s", (directory) => {
   it.each([
     { resolution: "latest", messageId: undefined, expectedAnswer: "Active answer", count: 4 },

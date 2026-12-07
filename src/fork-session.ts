@@ -173,13 +173,16 @@ function resolveFromFullHistory(
 /**
  * Whether `error` is the Claude SDK's report that `sessionId` has no
  * transcript: `forkSession` and `importSessionToStore` throw
- * `Error("Session <id> not found")`, and both throw
+ * `Error("Session <id> not found")` (fork adds "in project directory for <dir>"
+ * with a source directory), and both throw
  * `"Invalid sessionId: <id>"` for an id that is not a UUID.
  */
-function isUnknownSessionError(error: unknown, sessionId: string): boolean {
+function isUnknownSessionError(error: unknown, sessionId: string, dir?: string): boolean {
   if (!(error instanceof Error)) return false;
   return (
     error.message === `Session ${sessionId} not found` ||
+    (dir !== undefined &&
+      error.message === `Session ${sessionId} not found in project directory for ${dir}`) ||
     error.message === `Invalid sessionId: ${sessionId}`
   );
 }
@@ -200,7 +203,7 @@ export async function forkSession(
   try {
     return await forkTranscript(params, dependencies);
   } catch (error) {
-    if (isUnknownSessionError(error, params.sessionId)) {
+    if (isUnknownSessionError(error, params.sessionId, dependencies.sourceCwd)) {
       throw RequestError.sessionNotFound(params.sessionId);
     }
     throw error;

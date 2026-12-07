@@ -134,6 +134,41 @@ describe("readResumedTail", () => {
   });
   const userLine = (text: string) => ({ type: "user", message: { role: "user", content: text } });
 
+  it.each(["missing", "empty", "present"])(
+    "restores metadata with a %s selected transcript",
+    async (selected) => {
+      await transcript("copied", [
+        { type: "user", permissionMode: "plan", message: { role: "user", content: "prompt" } },
+        record("claude-opus-5"),
+      ]);
+      const directory = path.join(configDir, "projects", "-destination");
+      await mkdir(directory, { recursive: true });
+      if (selected !== "missing")
+        await writeFile(
+          path.join(directory, "copied.jsonl"),
+          selected === "empty"
+            ? ""
+            : [
+                {
+                  type: "user",
+                  permissionMode: "acceptEdits",
+                  message: { role: "user", content: "selected" },
+                },
+                record("claude-haiku-4-5"),
+              ]
+                .map((entry) => JSON.stringify(entry))
+                .join("\n") + "\n",
+        );
+      expect(await readResumedTail("copied", undefined, true, "/destination")).toEqual(
+        selected === "present"
+          ? { model: "claude-haiku-4-5", permissionMode: "acceptEdits" }
+          : { model: "claude-opus-5", permissionMode: "plan" },
+      );
+      if (selected !== "present")
+        expect(await findTranscript("copied", "/destination")).toBeUndefined();
+    },
+  );
+
   it("reads the last real main-thread model across many backward reads", async () => {
     // The model record is followed by about 3 MB of later records.
     await transcript("long", [

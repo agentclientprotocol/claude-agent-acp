@@ -432,7 +432,7 @@ describe("ClaudeAcpAgent settings", () => {
   });
 
   describe("on resume", () => {
-    const sessionId = "resumed-mode-session";
+    const sessionId = "11111111-2222-4333-8444-555555555555";
 
     async function setup(records: unknown[], models?: unknown[]) {
       await fs.promises.writeFile(
@@ -505,6 +505,62 @@ describe("ClaudeAcpAgent settings", () => {
       previousUuid = uuid;
       return record;
     };
+
+    it.each([false, true])(
+      "preserves copied model and mode when forking into another cwd, live=%s",
+      async (live) => {
+        const { agent, projectDir, getCapturedOptions } = await setup(
+          [user("acceptEdits"), assistant("claude-haiku-4-5")],
+          [
+            {
+              value: "sonnet",
+              resolvedModel: "claude-sonnet-4-6",
+              displayName: "Sonnet",
+              description: "",
+            },
+            {
+              value: "haiku",
+              resolvedModel: "claude-haiku-4-5",
+              displayName: "Haiku",
+              description: "",
+            },
+          ],
+        );
+        const destination = path.join(tempDir, "destination");
+        await fs.promises.mkdir(destination);
+        try {
+          if (live) await agent.resumeSession({ sessionId, cwd: projectDir, mcpServers: [] });
+          const fork = await agent.unstable_forkSession({
+            sessionId,
+            cwd: destination,
+            mcpServers: [],
+          });
+          expect(getCapturedOptions().permissionMode).toBe("acceptEdits");
+          expect(fork.configOptions).toContainEqual(
+            expect.objectContaining({ id: "model", currentValue: "haiku" }),
+          );
+          expect(fork.modes?.currentModeId).toBe("acceptEdits");
+          const source = path.join(
+            tempDir,
+            "projects",
+            encodeProjectPath(await fs.promises.realpath(projectDir)),
+          );
+          expect(fs.existsSync(path.join(source, `${fork.sessionId}.jsonl`))).toBe(true);
+          expect(
+            fs.existsSync(
+              path.join(
+                tempDir,
+                "projects",
+                encodeProjectPath(await fs.promises.realpath(destination)),
+                `${fork.sessionId}.jsonl`,
+              ),
+            ),
+          ).toBe(false);
+        } finally {
+          await agent.dispose();
+        }
+      },
+    );
 
     it("continues in the last permission mode of the transcript", async () => {
       const { permissionMode, response } = await resume([user("plan"), user("acceptEdits")]);
