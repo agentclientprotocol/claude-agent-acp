@@ -1982,7 +1982,7 @@ export class ClaudeAcpAgent {
       delete: {},
       fork: {},
       list: {},
-      // `session/options`, and `configOptions` on `session/new`, `load` and `resume`.
+      // `session/options`, and `configOptions` on `session/new`, `load`, `resume` and `fork`.
       options: SESSION_OPTIONS_CAPABILITY,
       resume: {},
       status: SESSION_STATUS_CAPABILITY,
