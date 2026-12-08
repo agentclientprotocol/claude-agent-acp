@@ -18490,23 +18490,31 @@ describe("assembled assistant text fallback", () => {
     expect(messageChunkTexts(updates)).toEqual(["the final answer"]);
   });
 
-  it("does not re-emit text already streamed via content_block_delta", async () => {
-    const { agent, updates } = createMockAgentWithCapture();
+  it.each([
     // Normal streaming: deltas arrive, then the consolidated message repeats them.
-    injectSession(agent, [
-      messageStart("msg-streamed"),
-      textDelta("hello "),
-      textDelta("world"),
-      assistantMessage("msg-streamed", [{ type: "text", text: "hello world" }]),
-      result(),
-      idle,
-    ]);
+    { consolidated: "hello world" },
+    // Claude Code puts a MessageDisplay hook's displayContent in the
+    // consolidated message, but not in the deltas: a timestamp plugin's stamp.
+    { consolidated: "[11:05:31 +13s] hello world" },
+  ])(
+    "does not re-emit text already streamed via content_block_delta: $consolidated",
+    async ({ consolidated }) => {
+      const { agent, updates } = createMockAgentWithCapture();
+      injectSession(agent, [
+        messageStart("msg-streamed"),
+        textDelta("hello "),
+        textDelta("world"),
+        assistantMessage("msg-streamed", [{ type: "text", text: consolidated }]),
+        result(),
+        idle,
+      ]);
 
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
 
-    // Only the two streamed deltas — the assembled block is filtered out.
-    expect(messageChunkTexts(updates)).toEqual(["hello ", "world"]);
-  });
+      // Only the two streamed deltas — the assembled block is filtered out.
+      expect(messageChunkTexts(updates)).toEqual(["hello ", "world"]);
+    },
+  );
 
   it("dedupes streamed text even when the stream arrives before the user echo", async () => {
     const { agent, updates } = createMockAgentWithCapture();
@@ -18584,6 +18592,23 @@ describe("assembled assistant text fallback", () => {
     expect(messageChunkTexts(updates)).toEqual(["streamed text"]);
     // The un-streamed thinking block is forwarded despite text having streamed.
     expect(thoughtChunkTexts(updates)).toEqual(["private reasoning"]);
+  });
+
+  it("sends the whole thinking block when only its tail streamed", async () => {
+    const { agent, updates } = createMockAgentWithCapture();
+    injectSession(agent, [
+      messageStart("msg-thinking"),
+      thinkingDelta("another option"),
+      assistantMessage("msg-thinking", [
+        { type: "thinking", thinking: "Consider another option", signature: "signature" },
+      ]),
+      result(),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    expect(thoughtChunkTexts(updates)).toEqual(["another option", "Consider another option"]);
   });
 
   it("forwards only the un-streamed remainder when the stream is cut short mid-block", async () => {
