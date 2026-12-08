@@ -233,6 +233,17 @@ export function setModelRefusal(message: string, errorCode: string): Error {
  * Declares the client capabilities through `initialize`, as a real client
  * does. The agent reads its capability choices only there.
  */
+/**
+ * Whether `update` announces the session cursor before a user message, which
+ * a fork or a rewind starts at, and not the one at the end of the conversation.
+ */
+export function isCursorBeforeMessage(update: {
+  sessionUpdate?: unknown;
+  cursorId?: unknown;
+}): boolean {
+  return update.sessionUpdate === "cursor_update" && String(update.cursorId).startsWith("before:");
+}
+
 export async function initializeClient(
   agent: { initialize(request: InitializeRequest): Promise<unknown> },
   clientCapabilities: ClientCapabilities,

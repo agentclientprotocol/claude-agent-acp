@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
 import { Pushable } from "../../utils.js";
-import { initializeClient } from "../helpers.js";
+import { initializeClient, isCursorBeforeMessage } from "../helpers.js";
 import { AIR_SESSION_REWIND_CAPABILITY } from "../../air-extension.js";
 import { mockSessionState, successfulResultMessage, wrapQuery } from "./session-doubles.js";
 
@@ -240,7 +240,7 @@ describe("the cursor of a user message typed in another client", () => {
     }
     agent.sessions["test-session"] = mockSessionState({ query: wrapQuery(generator()), input });
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "typed" }] });
-    return updates.filter((update) => update.sessionUpdate === "cursor_update");
+    return updates.filter(isCursorBeforeMessage);
   }
 
   it("is announced before the message, with the capabilities of the client", async () => {
