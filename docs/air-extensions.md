@@ -1923,15 +1923,21 @@ replay's visibility rules: messages from other agents, sessions or channels
 local command metadata and injected `system-reminder` / `task-notification` tags
 in user text, and non-text blocks (tool calls, tool results, thinking).
 
-Search excludes messages discarded by the rewind point beside the transcript
-copy selected for `cwd`. The same revision means the same `messages`; the
-revision changes when that transcript or its rewind point changes, including
-before another prompt or resume.
+Search excludes messages discarded by the session's rewind point, using the
+same selection rule as replay, resume and fork. The point belongs to the first
+non-empty transcript file found across projects. The text still comes from the
+copy selected for `cwd`. Copies with different contents can therefore return
+different histories; this does not isolate rewind points per copy.
+The same revision means the same `messages`. The revision changes when the
+selected transcript or the applied rewind point's message UUIDs change,
+including before another prompt or resume.
 
 - A missing session or a session without a transcript copy for `cwd` is omitted
   (`sessions: []`). Ordinary batch and list requests return metadata only.
-- A change during a snapshot read, including a concurrent rewind, returns
-  `-32603`: retry the request. A damaged or unreadable `rewind.json` also returns
+- A change to the transcript copy or the applied rewind point's message UUIDs
+  during a snapshot read returns
+  `-32603`: retry the request. Both paths stay fixed for that request; a later
+  request selects them again. A damaged or unreadable `rewind.json` also returns
   `-32603`, with a message asking to repair the file or its permissions.
 - A transcript over 64 MiB returns `messages: []` with `truncated: true`.
   Messages are capped at about 4 MiB of JSON, ending before the first message

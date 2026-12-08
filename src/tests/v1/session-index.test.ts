@@ -43,6 +43,7 @@ import {
   parseListUnsubscribeRequest,
   type ListChanges,
 } from "../../session-index/list-subscriptions.js";
+import { findTranscript } from "../../resumed-session.js";
 import { SessionTitles } from "../../session-titles.js";
 import { writeRewindPoint } from "../../session-rewind.js";
 import {
@@ -382,7 +383,6 @@ describe("_session/batch_get", () => {
 
   it("projects the selected copy before opening it and detects edits at the same mtime", async () => {
     const sessionId = randomUUID();
-    // An id-only rewind lookup must encounter the foreign copy before `chosen`.
     const otherCwd = path.join(workspace, "a-other");
     const cwd = path.join(workspace, "chosen");
     const directory = path.join(configDir, "projects", encodeProjectPath(cwd));
@@ -447,12 +447,6 @@ describe("_session/batch_get", () => {
       prompt: "other project",
       mtimeMs: mtime.getTime() + 5000,
     });
-    const otherSidecar = path.join(configDir, "projects", encodeProjectPath(otherCwd), sessionId);
-    await fs.mkdir(otherSidecar, { recursive: true });
-    await fs.writeFile(
-      path.join(otherSidecar, "rewind.json"),
-      JSON.stringify({ resumeSessionAt: "summary", droppedPromptUuid: "later" }),
-    );
 
     let agent!: ClaudeAcpAgent;
     const connection = acpClient({ name: "search-text-test" }).connect(
@@ -525,77 +519,120 @@ describe("_session/batch_get", () => {
     }
   });
 
-  it("uses replay's rewind point for transcript text and changes its revision", async () => {
-    const sessionId = randomUUID();
-    const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
-    await writeLinkedTranscript(directory, sessionId, [
-      { cwd: workspace, ...transcriptUser("u1", "first question") },
-      transcriptAssistant("a1", "first answer"),
-      transcriptUser("u2", "dropped question"),
-      transcriptAssistant("a2", "dropped answer"),
-    ]);
-    const otherCwd = "/aaa-other-project";
-    await writeLinkedTranscript(
-      path.join(configDir, "projects", encodeProjectPath(otherCwd)),
-      sessionId,
-      [{ cwd: otherCwd, ...transcriptUser("other", "other project") }],
-    );
-    const { agent, updates } = createAgent();
-    try {
-      await initializeClient(agent, air("sessionIndex", "sessionTranscriptText"));
-      const read = async (mode: "transcriptRevision" | "transcriptTextSnapshot") => {
-        const result = await agent.batchGetSessions({
-          sessionIds: [sessionId],
-          transcriptText: { mode, cwd: workspace },
-        });
-        return (result.sessions[0]?._meta as any)?.jetbrains.air.transcriptTextSnapshot;
-      };
-      const before = await read("transcriptTextSnapshot");
-      expect(before.messages).toHaveLength(4);
-      await writeRewindPoint(
-        sessionId,
-        { resumeSessionAt: "a1", droppedPromptUuid: "u2" },
-        workspace,
+  it.each(["same", "different"])(
+    "uses replay's rewind point for transcript text with %s UUIDs and changes its revision",
+    async (uuids) => {
+      const sessionId = randomUUID();
+      const cwds = [workspace, "/other-project"];
+      const files = cwds.map((cwd) =>
+        path.join(configDir, "projects", encodeProjectPath(cwd), `${sessionId}.jsonl`),
       );
-      await (agent as any).replaySessionHistory(sessionId, undefined, {
-        state: {
-          cwd: workspace,
-          messageIdToUuid: new Map(),
-          taskState: new Map(),
-          subagentChecklists: new Set(),
-        },
-        stopped: false,
-      });
-      const replayed = updates.flatMap((notification: any) => {
-        const update = notification.update;
-        return update.sessionUpdate === "user_message_chunk" ||
+      const records = (cwd: string, prefix = "") => [
+        { cwd, ...transcriptUser(`${prefix}u1`, "first question") },
+        transcriptAssistant(`${prefix}a1`, "first answer"),
+        transcriptUser(`${prefix}u2`, "dropped question"),
+        transcriptAssistant(`${prefix}a2`, "dropped answer"),
+      ];
+      for (const [index, file] of files.entries())
+        await writeLinkedTranscript(path.dirname(file), sessionId, records(cwds[index]!));
+      const canonical = await findTranscript(sessionId);
+      const selected = files.findIndex((file) => file !== canonical);
+      const cwd = cwds[selected]!;
+      if (uuids === "different")
+        await writeLinkedTranscript(
+          path.dirname(files[selected]!),
+          sessionId,
+          records(cwd, "other-"),
+        );
+      const { agent, updates } = createAgent();
+      try {
+        await initializeClient(agent, air("sessionIndex", "sessionTranscriptText"));
+        const read = async (mode: "transcriptRevision" | "transcriptTextSnapshot") => {
+          const result = await agent.batchGetSessions({
+            sessionIds: [sessionId],
+            transcriptText: { mode, cwd },
+          });
+          return (result.sessions[0]?._meta as any)?.jetbrains.air.transcriptTextSnapshot;
+        };
+        const listings = vi.mocked(fs.readdir).mockClear();
+        const before = await read("transcriptTextSnapshot");
+        expect(
+          listings.mock.calls.filter(([dir]) => dir === path.join(configDir, "projects")),
+        ).toHaveLength(1);
+        expect(before.messages).toHaveLength(4);
+        await writeRewindPoint(sessionId, { resumeSessionAt: "a1", droppedPromptUuid: "u2" });
+        await (agent as any).replaySessionHistory(sessionId);
+        const replayed = updates.flatMap(({ update }: any) =>
+          update.sessionUpdate === "user_message_chunk" ||
           update.sessionUpdate === "agent_message_chunk"
-          ? [update.content.text]
-          : [];
-      });
-      expect(replayed).toEqual(["first question", "first answer"]);
-      const after = await read("transcriptTextSnapshot");
-      expect(after).toEqual({
-        revision: expect.any(String),
-        messages: [
-          { role: "user", text: replayed[0] },
-          { role: "assistant", text: replayed[1] },
-        ],
-        truncated: false,
-      });
-      expect(after.revision).not.toBe(before.revision);
-      expect(await read("transcriptRevision")).toEqual({ revision: after.revision });
-      const other = await agent.batchGetSessions({
-        sessionIds: [sessionId],
-        transcriptText: { mode: "transcriptTextSnapshot", cwd: otherCwd },
-      });
-      expect(
-        (other.sessions[0]?._meta as any).jetbrains.air.transcriptTextSnapshot.messages,
-      ).toEqual([{ role: "user", text: "other project" }]);
-    } finally {
-      await agent.dispose();
-    }
-  });
+            ? [update.content.text]
+            : [],
+        );
+        expect(replayed).toEqual(["first question", "first answer"]);
+        const after = await read("transcriptTextSnapshot");
+        expect(after.messages).toEqual(
+          uuids === "same" ? before.messages.slice(0, 2) : before.messages,
+        );
+        expect(after.truncated).toBe(false);
+        expect(after.revision).not.toBe(before.revision);
+        expect(await read("transcriptRevision")).toEqual({ revision: after.revision });
+        // The next request must select anew, even with warm row metadata and an orphan sidecar.
+        await fs.rm(canonical!);
+        expect((await read("transcriptRevision")).revision).not.toBe(after.revision);
+      } finally {
+        await agent.dispose();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "reuses the first nonempty transcript for rewind before metadata filtering, unlistable=%s",
+    async (unlistable) => {
+      const sessionId = randomUUID();
+      const projects = path.join(configDir, "projects");
+      const cwdByDirectory = new Map(
+        [workspace, "/other-project", "/empty-project"].map((cwd) => [encodeProjectPath(cwd), cwd]),
+      );
+      for (const directory of cwdByDirectory.keys())
+        await fs.mkdir(path.join(projects, directory), { recursive: true });
+      const [empty, ...nonempty] = await fs.readdir(projects);
+      await fs.writeFile(path.join(projects, empty!, `${sessionId}.jsonl`), "");
+      const cwds = nonempty.map((directory) => cwdByDirectory.get(directory)!);
+      const files = nonempty.map((directory) =>
+        path.join(projects, directory, `${sessionId}.jsonl`),
+      );
+      for (const [index, file] of files.entries())
+        await writeLinkedTranscript(path.dirname(file), sessionId, [
+          { cwd: cwds[index], ...transcriptUser("u1", "first question") },
+          transcriptAssistant("a1", "first answer"),
+          transcriptUser("u2", "dropped question"),
+        ]);
+      const canonical = await findTranscript(sessionId);
+      expect(files).toContain(canonical);
+      if (unlistable) await fs.writeFile(canonical!, "not JSON\n");
+      await fs.utimes(canonical!, 1, 1);
+      await writeRewindPoint(sessionId, { resumeSessionAt: "a1", droppedPromptUuid: "u2" });
+      const { agent } = createAgent();
+      try {
+        await initializeClient(agent, air("sessionIndex", "sessionTranscriptText"));
+        for (const [index, file] of files.entries()) {
+          if (unlistable && file === canonical) continue;
+          const response = await agent.batchGetSessions({
+            sessionIds: [sessionId],
+            transcriptText: { mode: "transcriptTextSnapshot", cwd: cwds[index]! },
+          });
+          expect(
+            (response.sessions[0]?._meta as any).jetbrains.air.transcriptTextSnapshot.messages,
+          ).toEqual([
+            { role: "user", text: "first question" },
+            { role: "assistant", text: "first answer" },
+          ]);
+        }
+      } finally {
+        await agent.dispose();
+      }
+    },
+  );
 
   it.each(["after-stat", "in-flight"])(
     "survives transcript cancellation %s and closes its file",

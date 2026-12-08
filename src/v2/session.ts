@@ -213,6 +213,8 @@ export class V2Session implements RequestTarget {
    * a session cursor (see {@link inserted}).
    */
   private hasHistory = false;
+  /** Whether this query started from a stored conversation. */
+  private resumedFromHistory = false;
   /** The last entity of the session that the client holds: the end cursor is placed after it. */
   private readonly entities = new LastReportedEntity();
   /**
@@ -223,8 +225,6 @@ export class V2Session implements RequestTarget {
   private lastEntry: string | undefined;
   /** The entry that the end cursor which the client holds lies after, if it holds one. */
   private endCursorEntry: string | undefined;
-  /** Whether this query started from a stored conversation. */
-  private resumedFromHistory = false;
   /** Set by `session/close`, or when the query ends: nothing more goes out. */
   private closed = false;
   private closing: Promise<void> | undefined;

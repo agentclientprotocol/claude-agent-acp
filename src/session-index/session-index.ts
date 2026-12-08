@@ -153,6 +153,11 @@ export type IndexRow = {
   agentWorktree?: true;
 };
 
+/** A known-id lookup row and the transcript whose adjacent rewind point it uses. */
+export type SessionLookupRow = IndexRow & {
+  readonly rewindTranscriptPath: string;
+};
+
 /** A keyset position: the order key and the session id of the last row. */
 export type ListCursor = { orderAtMs: number; sessionId: string };
 
@@ -578,7 +583,10 @@ export class SessionIndex {
 
   /** Known ids in request order, using the same rows as the list.
    *  Addresses exact filenames; only rows without a cwd need sibling discovery. */
-  async getSessions(sessionIds: readonly string[], requestedCwd?: string): Promise<IndexRow[]> {
+  async getSessions(
+    sessionIds: readonly string[],
+    requestedCwd?: string,
+  ): Promise<SessionLookupRow[]> {
     if (sessionIds.length === 0) return [];
     const root = projectsRoot();
     let projectEntries: string[];
@@ -591,7 +599,7 @@ export class SessionIndex {
       throw new SessionStoreUnavailableError("Session store could not be read", { cause });
     }
     const ids = sessionIds.filter(isSessionId);
-    const byId = new Map<string, IndexRow>();
+    const byId = new Map<string, SessionLookupRow>();
     // Paths are project directories × ids: bound them per chunk, not per request.
     for (let start = 0; start < ids.length; start += LOOKUP_CHUNK_SIZE) {
       const chunk = ids.slice(start, start + LOOKUP_CHUNK_SIZE);
@@ -612,7 +620,7 @@ export class SessionIndex {
     projectEntries: readonly string[],
     ids: readonly string[],
     requestedCwd?: string,
-  ): Promise<IndexRow[]> {
+  ): Promise<SessionLookupRow[]> {
     let candidates = await transcriptCandidates(
       projectEntries.flatMap((dirName) =>
         ids.map((sessionId) => ({
@@ -622,6 +630,12 @@ export class SessionIndex {
         })),
       ),
     );
+    // Match global findTranscript before row eligibility or in-place mtime sorting.
+    const rewindTranscripts = new Map<string, string>();
+    for (const candidate of candidates) {
+      if (!rewindTranscripts.has(candidate.sessionId))
+        rewindTranscripts.set(candidate.sessionId, candidate.filePath);
+    }
     if (CASE_INSENSITIVE_PATHS) {
       // On a case-insensitive file system, stat of `ABC.jsonl` also finds
       // `abc.jsonl`. Keep a file only when its real name is the requested one,
@@ -640,7 +654,7 @@ export class SessionIndex {
       );
       candidates = candidates.filter((_, i) => exact[i]);
     }
-    return this.collectRows(candidates.sort(byMtimeDescending), {
+    const rows = await this.collectRows(candidates.sort(byMtimeDescending), {
       inScope: scopeOf(undefined),
       requestedCwd,
       archived: "all",
@@ -659,6 +673,15 @@ export class SessionIndex {
         );
         return (await transcriptCandidates(siblings)).sort(byMtimeDescending);
       },
+    });
+    return rows.map((row) => {
+      const rewindTranscriptPath = rewindTranscripts.get(row.sessionId);
+      if (rewindTranscriptPath === undefined) {
+        throw new SessionStoreUnavailableError(
+          "Session transcript source could not be resolved. Retry the request.",
+        );
+      }
+      return { ...row, rewindTranscriptPath };
     });
   }
 

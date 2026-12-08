@@ -677,12 +677,6 @@ describe("ACP v2 sessions", () => {
             origin: { kind: "voice-call" },
           }),
         ]);
-        const otherCwd = "/aaa-other-project";
-        await writeTranscript(
-          path.join(tempDir, "claude", "projects", encodeProjectPath(otherCwd)),
-          sessionId,
-          [{ cwd: otherCwd, ...transcriptUser("other", "other project") }],
-        );
         const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
           "@anthropic-ai/claude-agent-sdk",
         );
@@ -709,11 +703,7 @@ describe("ACP v2 sessions", () => {
               expect(await read()).toBeUndefined();
               const before = await read("transcriptTextSnapshot");
               expect(before.messages).toHaveLength(4);
-              await writeRewindPoint(
-                sessionId,
-                { resumeSessionAt: "a1", droppedPromptUuid: "u2" },
-                sessionCwd,
-              );
+              await writeRewindPoint(sessionId, { resumeSessionAt: "a1", droppedPromptUuid: "u2" });
               const afterRevision = await read("transcriptRevision");
               expect(afterRevision.revision).not.toBe(before.revision);
               const after = await read("transcriptTextSnapshot");
@@ -5107,20 +5097,6 @@ describe("ACP v2 prompts", () => {
               ),
             ),
           ).rejects.toMatchObject({ code: "ENOENT" });
-          vi.mocked(getSessionMessages).mockImplementation(actual.getSessionMessages);
-          client.sessionUpdates.length = 0;
-          await agent.request(v2.methods.agent.session.resume, {
-            sessionId: fork.sessionId,
-            cwd: destination,
-            replayFrom: { type: "start" },
-          });
-          expect(
-            client.sessionUpdates.flatMap(({ update }) =>
-              update.sessionUpdate === "user_message_chunk"
-                ? [(update.content as { text: string }).text]
-                : [],
-            ),
-          ).toEqual(["first"]);
           const expectedMessages = (await actual.getSessionMessages(fork.sessionId)).map(
             (entry) => entry.message,
           );
@@ -5166,7 +5142,7 @@ describe("ACP v2 prompts", () => {
 
       expect(fork.sessionId).toBe(forkId);
       expect(fork.configOptions?.map((option) => option.configId)).toContain("mode");
-      expect(forkSession).toHaveBeenCalledWith(sessionId, { dir: cwd });
+      expect(forkSession).toHaveBeenCalledWith(sessionId);
       // The fork runs as its own Claude Code session, resumed from the copied
       // transcript, with the MCP servers of the fork request.
       const forkQuery = sdk.queryOptions.at(-1)!;

@@ -8,7 +8,7 @@ import { messageIdForGrouping } from "../sdk-to-acp.js";
 import { messageText } from "../session-failure-extension.js";
 import { activeSessionMessages, readRewindPoint } from "../session-rewind.js";
 import { errorCode } from "./project-dirs.js";
-import type { IndexRow } from "./session-index.js";
+import type { SessionLookupRow } from "./session-index.js";
 
 export const TRANSCRIPT_TEXT_SNAPSHOT_KEY = "transcriptTextSnapshot";
 export type TranscriptTextMode = "transcriptRevision" | "transcriptTextSnapshot";
@@ -24,7 +24,7 @@ const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 const MAX_PROJECTION_JSON_BYTES = 4 * 1024 * 1024;
 
 export async function readTranscriptText(
-  row: IndexRow,
+  row: SessionLookupRow,
   mode: TranscriptTextMode,
   signal?: AbortSignal,
   logError?: (message: string, error: unknown) => void,
@@ -72,9 +72,9 @@ export async function readTranscriptText(
   }
 }
 
-async function transcriptState(row: IndexRow) {
+async function transcriptState(row: SessionLookupRow) {
   const initial = await bigintStat(row.filePath);
-  const rewindPoint = await readRewindPoint(row.sessionId, undefined, row.filePath);
+  const rewindPoint = await readRewindPoint(row.sessionId, undefined, row.rewindTranscriptPath);
   const revision = JSON.stringify([
     revisionOf(initial),
     rewindPoint?.resumeSessionAt,

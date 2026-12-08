@@ -1,4 +1,3 @@
-import { encodeProjectPath } from "../../session-index/project-dirs.js";
 /**
  * The ACP v2 core (`src/v2/`), driven through the protocol
  * router with the SDK's v2 client app. Raw notifications are checked against
@@ -3599,12 +3598,7 @@ describe("ACP v2 core", () => {
     describe("after a rewind", () => {
       /** `u2` was rewound: it stays in the transcript as the dropped branch. */
       async function rewound(sessionId: string) {
-        const directory = path.join(
-          tempDir,
-          "claude",
-          "projects",
-          encodeProjectPath(await realpath(cwd)),
-        );
+        const directory = path.join(tempDir, "claude", "projects", "project");
         await writeTranscript(directory, sessionId, [
           transcriptUser("u1", "Build it"),
           transcriptAssistant("a1", "Built."),
@@ -3710,10 +3704,7 @@ describe("ACP v2 core", () => {
         const fork = agent.request(v2.methods.agent.session.fork, { sessionId, cwd, cursorId });
         if (forkedAt) {
           await fork;
-          expect(forkSession).toHaveBeenCalledExactlyOnceWith(sessionId, {
-            ...forkedAt,
-            dir: cwd,
-          });
+          expect(forkSession).toHaveBeenCalledExactlyOnceWith(sessionId, forkedAt);
         } else {
           await expect(fork).rejects.toMatchObject({ code: -32602, data: { cursorId } });
           expect(forkSession).not.toHaveBeenCalled();

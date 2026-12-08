@@ -21,6 +21,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {
+  getSessionMessages,
   listSessions,
   query,
   type Options,
@@ -65,7 +66,6 @@ import {
 import { applyProviderRoute, sessionSettings } from "../providers.js";
 import {
   readHistoryAcrossCompactions,
-  readSessionMessages,
   readResumedTail,
   resumedModelFromTranscript,
 } from "../resumed-session.js";
@@ -591,7 +591,6 @@ class V2Agent implements AgentHandle, SessionConnection {
     const initial = initialConfigRequests(params.sessionId, params.configOptions);
     await validatedSetup(params);
     const { sessionId } = await forkSession(v1ForkSessionRequest(params), {
-      sourceCwd: this.sessions.get(params.sessionId)?.cwd,
       logger: this.logger,
       messageIdForGrouping,
     });
@@ -669,7 +668,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       const messages = chain.then(async (read) =>
         readHistoryAcrossCompactions(
           sessionId,
-          await cutAtRewindPoint(sessionId, read, this.logger, cwd),
+          await cutAtRewindPoint(sessionId, read, this.logger),
           this.logger,
           cwd,
         ),
@@ -691,7 +690,10 @@ class V2Agent implements AgentHandle, SessionConnection {
       // follows `replay_complete`: an update that the history had too would
       // reach the client twice.
       if (replayFrom != null) {
-        replayed = acrossCompactions(readSessionMessages(sessionId, session.cwd), session.cwd);
+        replayed = acrossCompactions(
+          getSessionMessages(sessionId, { dir: session.cwd }),
+          session.cwd,
+        );
       }
       // Resuming the active session synchronizes it again. Its work goes on,
       // and the request's MCP servers and additional directories replace the
@@ -740,7 +742,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       }
     } else {
       // One read of the transcript serves the replay and the resumed model.
-      const history = replayFrom != null ? readSessionMessages(sessionId, params.cwd) : undefined;
+      const history =
+        replayFrom != null ? getSessionMessages(sessionId, { dir: params.cwd }) : undefined;
       // The read across compactions overlaps the start of the query.
       if (history) replayed = acrossCompactions(history, params.cwd);
       session = await this.startSession(sessionId, params, sessionId, history);
@@ -1305,9 +1308,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     // The `session/options` probe (`persist: false`) leaves the transcript and
     // `rewind.json` alone.
     const resumeSessionAt =
-      resume !== undefined && persist
-        ? await prepareRewoundResume(resume, this.logger, request.cwd)
-        : undefined;
+      resume !== undefined && persist ? await prepareRewoundResume(resume, this.logger) : undefined;
     const served = await this.mcpServersOf(sessionId, request, client, mcpServersRefused);
     const mcpServers = served.configs;
     // After a provider change that is still listing its models.
@@ -1318,10 +1319,10 @@ class V2Agent implements AgentHandle, SessionConnection {
         ? undefined
         : history
           ? {
-              ...(await readResumedTail(resume, this.logger, false, request.cwd)),
+              ...(await readResumedTail(resume, this.logger, false)),
               model: await history.then(resumedModelFromTranscript, () => undefined),
             }
-          : await readResumedTail(resume, this.logger, true, request.cwd);
+          : await readResumedTail(resume, this.logger);
     // Read before the settings watchers open: only a failed query start disposes them.
     const configured = await configuredSettings(client?.settings, request.cwd);
     const pathToClaudeCodeExecutable = await claudeCliPath();
@@ -1652,7 +1653,7 @@ async function validatedSetup(
 async function storedPromptIds(sessionId: string, cwd: string, logger: Logger): Promise<string[]> {
   const messages = await readHistoryAcrossCompactions(
     sessionId,
-    await cutAtRewindPoint(sessionId, await readSessionMessages(sessionId, cwd), logger, cwd),
+    await cutAtRewindPoint(sessionId, await getSessionMessages(sessionId, { dir: cwd }), logger),
     logger,
     cwd,
   );

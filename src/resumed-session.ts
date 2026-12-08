@@ -10,7 +10,6 @@ import path from "node:path";
 import { isCompactSummaryMessage } from "./context-compaction.js";
 import { projectsRoot } from "./paths.js";
 import { errorCode } from "./session-index/project-dirs.js";
-import { SessionIndex } from "./session-index/session-index.js";
 import { SessionTiming } from "./session-timing.js";
 import { withReplyBranches } from "./transcript-branches.js";
 
@@ -61,11 +60,13 @@ function concreteModel(model: unknown): string | undefined {
 export async function readResumedSession(
   sessionId: string,
   logger?: ResumeLogger,
-  dir?: string,
 ): Promise<ResumedSessionSnapshot> {
   const timing = new SessionTiming(logger, "models", sessionId);
   try {
-    const messages = await readSessionMessages(sessionId, dir);
+    // Deliberately search all project directories, matching replaySessionHistory.
+    // A client may reopen a session from a worktree or normalized path that is
+    // different from the directory under which Claude persisted the transcript.
+    const messages = await getSessionMessages(sessionId);
     const model = resumedModelFromTranscript(messages);
     timing.phase("read-transcript", ` messages=${messages.length} model=${model ?? "unknown"}`);
     return { messages, model };
@@ -74,19 +75,6 @@ export async function readResumedSession(
     logger?.error(`Failed to read transcript for resumed session ${sessionId}:`, error);
     return {};
   }
-}
-
-/** The active SDK message chain of the preferred cwd copy, or its global fallback. */
-export async function readSessionMessages(
-  sessionId: string,
-  dir?: string,
-): Promise<SessionMessage[]> {
-  const transcript = await findTranscript(sessionId, dir);
-  if (!transcript) return getSessionMessages(sessionId, dir === undefined ? undefined : { dir });
-  const entries = await readTranscriptEntries(transcript);
-  return getSessionMessages(sessionId, {
-    sessionStore: { append: async () => {}, load: async () => entries },
-  });
 }
 
 /**
@@ -168,8 +156,6 @@ export async function loadFullSessionHistory(
   sessionId: string,
   dir?: string,
 ): Promise<SessionStoreEntry[]> {
-  const transcript = await findTranscript(sessionId, dir);
-  if (transcript) return readTranscriptEntries(transcript);
   const entries: SessionStoreEntry[] = [];
   const store: SessionStore = {
     append: async (_key, batch) => {
@@ -284,11 +270,10 @@ export async function readResumedTail(
   sessionId: string,
   logger?: ResumeLogger,
   withModel = true,
-  dir?: string,
 ): Promise<ResumedTail> {
   const timing = new SessionTiming(logger, "models", sessionId);
   try {
-    const filePath = await findTranscript(sessionId, dir);
+    const filePath = await findTranscript(sessionId);
     if (filePath) {
       const tail = await lastTailRecords(filePath, withModel);
       timing.phase(
@@ -301,32 +286,20 @@ export async function readResumedTail(
     timing.phase("read-transcript-tail", " outcome=error");
     logger?.error(`Failed to read the transcript tail of resumed session ${sessionId}:`, error);
   }
-  return withModel ? { model: (await readResumedSession(sessionId, logger, dir)).model } : {};
+  return withModel ? { model: (await readResumedSession(sessionId, logger)).model } : {};
 }
 
-/** The local transcript in the requested cwd, or any project when omitted.
- * A cwd without a copy falls back to all projects, as Claude Code resume does.
- * Strict lookup reports storage errors to `_session/read`. */
+/** The first non-empty regular transcript file in project-directory order. */
 export async function findTranscript(
   sessionId: string,
-  options?: { strict: boolean } | string,
+  options?: { strict: boolean },
 ): Promise<string | undefined> {
-  const dir = typeof options === "string" ? options : undefined;
-  const strict = typeof options === "object" && options.strict;
   const projects = projectsRoot();
   let directories: string[];
   try {
-    if (dir === undefined) {
-      directories = await readdir(projects);
-    } else {
-      // Reuse index discovery for canonical paths, long project names and linked worktrees.
-      const index = new SessionIndex();
-      directories = (await index.projectDirs(await index.listedPaths(dir, true))).map(
-        ({ dirName }) => dirName,
-      );
-    }
+    directories = await readdir(projects);
   } catch (error) {
-    if (strict && errorCode(error) !== "ENOENT") throw error;
+    if (options?.strict && errorCode(error) !== "ENOENT") throw error;
     return undefined;
   }
   let lookupError: unknown;
@@ -336,14 +309,13 @@ export async function findTranscript(
       const info = await stat(candidate);
       if (info.isFile() && info.size > 0) return candidate;
     } catch (error) {
-      if (strict && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR")
+      if (options?.strict && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR")
         lookupError ??= error;
       // Not in this project directory.
     }
   }
   if (lookupError) throw lookupError;
-  // SDK forks store the new transcript in the source project, even for another cwd.
-  return dir === undefined ? undefined : findTranscript(sessionId);
+  return undefined;
 }
 
 /** Read the records once so the SDK projects the active branch and its compactions

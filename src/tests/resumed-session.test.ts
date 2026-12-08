@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import {
   transcriptAssistant,
   transcriptCompactBoundary,
@@ -14,7 +14,6 @@ import {
   findTranscript,
   readHistoryAcrossCompactions,
   readResumedTail,
-  readSessionMessages,
   readTranscriptEntries,
   readTranscriptEntriesOf,
   resumedModelFromTranscript,
@@ -135,66 +134,16 @@ describe("readResumedTail", () => {
   });
   const userLine = (text: string) => ({ type: "user", message: { role: "user", content: text } });
 
-  it.each(["missing", "empty", "present"])(
-    "restores metadata with a %s selected transcript",
-    async (selected) => {
-      await transcript("copied", [
-        { type: "user", permissionMode: "plan", message: { role: "user", content: "prompt" } },
-        record("claude-opus-5"),
-      ]);
-      const directory = path.join(configDir, "projects", "-destination");
-      await mkdir(directory, { recursive: true });
-      if (selected !== "missing")
-        await writeFile(
-          path.join(directory, "copied.jsonl"),
-          selected === "empty"
-            ? ""
-            : [
-                {
-                  type: "user",
-                  permissionMode: "acceptEdits",
-                  message: { role: "user", content: "selected" },
-                },
-                record("claude-haiku-4-5"),
-              ]
-                .map((entry) => JSON.stringify(entry))
-                .join("\n") + "\n",
-        );
-      expect(await readResumedTail("copied", undefined, true, "/destination")).toEqual(
-        selected === "present"
-          ? { model: "claude-haiku-4-5", permissionMode: "acceptEdits" }
-          : { model: "claude-opus-5", permissionMode: "plan" },
-      );
-      if (selected !== "present")
-        expect(await findTranscript("copied", "/destination")).toBe(
-          path.join(configDir, "projects", "-workspace", "copied.jsonl"),
-        );
-    },
-  );
-
-  it.each(["missing", "empty", "present"])(
-    "projects SDK message fields from the preferred file with a %s cwd copy",
-    async (selected) => {
-      const sessionId = crypto.randomUUID();
-      await writeTranscript(path.join(configDir, "projects", "-workspace"), sessionId, [
-        { cwd: "/workspace", ...transcriptUser("u1", "source") },
-        transcriptAssistant("a1", "source answer"),
-      ]);
-      const destination = path.join(configDir, "projects", "-destination");
-      await mkdir(destination, { recursive: true });
-      if (selected === "empty") await writeFile(path.join(destination, `${sessionId}.jsonl`), "");
-      if (selected === "present")
-        await writeTranscript(destination, sessionId, [
-          { cwd: "/destination", ...transcriptUser("u2", "selected") },
-          transcriptAssistant("a2", "selected answer"),
-        ]);
-      expect(await readSessionMessages(sessionId, "/destination")).toEqual(
-        await getSessionMessages(sessionId, {
-          dir: selected === "present" ? "/destination" : "/workspace",
-        }),
-      );
-    },
-  );
+  it("skips empty transcript copies in global lookup", async () => {
+    const projects = path.join(configDir, "projects");
+    for (const directory of ["-workspace", "-empty"])
+      await mkdir(path.join(projects, directory), { recursive: true });
+    const [empty, nonempty] = await readdir(projects);
+    await writeFile(path.join(projects, empty!, "copied.jsonl"), "");
+    const selected = path.join(projects, nonempty!, "copied.jsonl");
+    await writeFile(selected, JSON.stringify(record("claude-opus-5")) + "\n");
+    expect(await findTranscript("copied")).toBe(selected);
+  });
 
   it("reads the last real main-thread model across many backward reads", async () => {
     // The model record is followed by about 3 MB of later records.

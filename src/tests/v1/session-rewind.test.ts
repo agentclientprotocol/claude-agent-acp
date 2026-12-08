@@ -259,7 +259,9 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
       );
       (current[0] as any).isCompactSummary = true;
       (visible[4] as any).isCompactSummary = true;
-      sdk.getSessionMessages.mockResolvedValueOnce(current).mockResolvedValueOnce(visible);
+      sdk.getSessionMessages.mockImplementation(async (_id: string, options?: any) =>
+        options?.sessionStore ? visible : current,
+      );
       updates.length = 0;
 
       await (agent as any).replaySessionHistory(sessionId);
@@ -320,9 +322,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
             update.sessionUpdate === "user_message_chunk" ? [update.content.text] : [],
           );
         expect(userText()).toEqual(["one", "two", "three"]);
-        const cursor = updates
-          .map(({ update }) => update)
-          .findLast((update) => update.sessionUpdate === "cursor_update");
+        const cursor = updates.map(({ update }) => update).findLast(isCursorBeforeMessage);
         expect(await agent.rewindSession({ sessionId, cursorId: cursor.cursorId })).toEqual({
           rewound: true,
         });

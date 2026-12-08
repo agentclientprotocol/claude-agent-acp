@@ -64,6 +64,7 @@ import {
   CanUseTool,
   FastModeDisabledReason,
   FastModeState,
+  getSessionMessages,
   HookCallback,
   listSessions,
   ModelInfo,
@@ -276,7 +277,6 @@ import {
 } from "../subagent-replay.js";
 import {
   readHistoryAcrossCompactions,
-  readSessionMessages,
   readResumedSession,
   readResumedTail,
   type ResumedSessionSnapshot,
@@ -2199,7 +2199,7 @@ export class ClaudeAcpAgent {
     await this.validateCwd(params.cwd, params.additionalDirectories);
     clientSystemPrompt(params.systemPrompt);
     const pending = this.pendingReplay(params.cwd, params._meta);
-    const transcript = readResumedSession(params.sessionId, this.logger, params.cwd);
+    const transcript = readResumedSession(params.sessionId, this.logger);
     const replay = transcript
       .then(({ messages }) => this.replaySessionHistory(params.sessionId, messages, pending))
       .then(
@@ -2257,7 +2257,6 @@ export class ClaudeAcpAgent {
     await this.validateCwd(params.cwd, params.additionalDirectories);
     clientSystemPrompt(params.systemPrompt);
     const { sessionId } = await forkSession(params, {
-      sourceCwd: this.sessions[params.sessionId]?.cwd,
       liveMessageIdToUuid: this.sessions[params.sessionId]?.messageIdToUuid,
       logger: this.logger,
       messageIdForGrouping,
@@ -2327,7 +2326,6 @@ export class ClaudeAcpAgent {
     }
     return rewindSession(params, {
       logger: this.logger,
-      cwd: creationParams.cwd,
       clearedContext: session.claudeSessionId !== undefined,
       // An adapter command in flight answers into the session's output
       // after the query that the rewind closes was asked for it.
@@ -2336,7 +2334,7 @@ export class ClaudeAcpAgent {
       // A closed query also ends the background tasks and subagents.
       hasBackgroundWork: () =>
         [...session.liveBackgroundTasks.values()].some((task) => !task.endedPerLevel),
-      loadHistory: () => loadRewindableHistory(sessionId, this.logger, creationParams.cwd),
+      loadHistory: () => loadRewindableHistory(sessionId, this.logger),
       // The task list and the published failures outlive the dropped turns (and
       // a failed cut): their entries carry ids of their own, which the transcript
       // does not attribute to a turn. The ACP message ids are not carried: they
@@ -2425,7 +2423,7 @@ export class ClaudeAcpAgent {
     await this.assertSoleWriter(params.sessionId);
     let result: NewSessionResponse;
     if (this.sessions[params.sessionId]) {
-      const resumedSession = await readResumedSession(params.sessionId, this.logger, params.cwd);
+      const resumedSession = await readResumedSession(params.sessionId, this.logger);
       result = await this.getOrCreateSession(params, { resumedSession });
       timing.phase("session-ready");
       await this.replaySessionHistory(params.sessionId, resumedSession.messages);
@@ -8721,18 +8719,16 @@ export class ClaudeAcpAgent {
     if (!detached) this.lastEntities.forget(sessionId);
     // A load replays the messages before each compaction too, unless reading them fails.
     // The rewind cut comes first: the dropped turns get no replay and no cursor.
-    const cwd = pending?.state.cwd ?? this.sessions[sessionId]?.cwd;
     const current =
       detached?.messages ??
       (await cutAtRewindPoint(
         sessionId,
-        resumedMessages ?? (await readSessionMessages(sessionId, cwd)),
+        resumedMessages ?? (await getSessionMessages(sessionId)),
         this.logger,
-        cwd,
       ));
     const messages = detached
       ? current
-      : await readHistoryAcrossCompactions(sessionId, current, this.logger, cwd);
+      : await readHistoryAcrossCompactions(sessionId, current, this.logger);
     // A cursor whose resume point a compaction left out cannot be rewound to.
     const currentUuids = new Set(current.map((message) => message.uuid));
     const historyLoadedAt = performance.now();
@@ -11005,7 +11001,7 @@ export class ClaudeAcpAgent {
     const resumeSessionAt =
       creationOpts.resumeSessionAt ??
       (creationOpts.resume !== undefined && !creationOpts.optionsOnly
-        ? await prepareRewoundResume(creationOpts.resume, this.logger, params.cwd)
+        ? await prepareRewoundResume(creationOpts.resume, this.logger)
         : undefined);
 
     // Most session/load calls already carry a transcript snapshot so history
@@ -11019,7 +11015,7 @@ export class ClaudeAcpAgent {
     let resumedPermissionMode: string | undefined;
     if (creationOpts.resume !== undefined) {
       const withModel = !Object.prototype.hasOwnProperty.call(creationOpts, "resumedModelHint");
-      const tail = await readResumedTail(creationOpts.resume, this.logger, withModel, params.cwd);
+      const tail = await readResumedTail(creationOpts.resume, this.logger, withModel);
       if (withModel) resumedModelHint = tail.model;
       resumedPermissionMode = tail.permissionMode;
       timing.phase("resume-transcript");

@@ -20,7 +20,11 @@
  * `prepareRewoundResume` and read through `cutAtRewindPoint`.
  */
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import { type SessionMessage, type SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
+import {
+  getSessionMessages,
+  type SessionMessage,
+  type SessionStoreEntry,
+} from "@anthropic-ai/claude-agent-sdk";
 import { randomBytes } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -30,7 +34,6 @@ import {
   findTranscript,
   loadFullSessionHistory,
   readHistoryAcrossCompactions,
-  readSessionMessages,
   recordParentUuid,
   recordPositions,
 } from "./resumed-session.js";
@@ -93,7 +96,6 @@ export type RewindableHistory = {
 /** What the rewind needs from the agent that holds the session. */
 export type SessionRewindHost = {
   logger: Logger;
-  cwd?: string;
   /** The context of the session was cleared into another Claude session. */
   clearedContext: boolean;
   /** Whether Claude works, or a prompt is queued: `startTurn`'s check. */
@@ -172,9 +174,9 @@ export async function rewindSession(
     return refuse("beforeCompaction");
   }
   // Before the query closes: marks the branch a second rewind resumes on.
-  const earlierCut = await prepareRewoundResume(sessionId, host.logger, host.cwd);
+  const earlierCut = await prepareRewoundResume(sessionId, host.logger);
   // Read after the preparation, which removes a point that is no longer pending.
-  const previousPoint = await readRewindPoint(sessionId, host.logger, undefined, host.cwd);
+  const previousPoint = await readRewindPoint(sessionId, host.logger);
   const dropped = history.visible.findIndex((message) => message.uuid === droppedPromptUuid);
   // `resumeDropsTurn` makes Claude Code refuse a cut that discards anything
   // the named turn does not account for, so it can guard only the last turn:
@@ -182,7 +184,7 @@ export async function rewindSession(
   const dropsOneTurn = !history.visible.slice(dropped + 1).some(startsTurn);
 
   try {
-    await writeRewindPoint(sessionId, { resumeSessionAt, droppedPromptUuid }, host.cwd);
+    await writeRewindPoint(sessionId, { resumeSessionAt, droppedPromptUuid });
   } catch (error) {
     host.logger.error(`Failed to record the rewind point of session ${sessionId}:`, error);
     return refuse("persistFailed");
@@ -191,8 +193,8 @@ export async function rewindSession(
   // the new point in place, which the next resume of the session applies.
   const restorePoint = async () => {
     try {
-      if (previousPoint) await writeRewindPoint(sessionId, previousPoint, host.cwd);
-      else await clearRewindPoint(sessionId, host.cwd);
+      if (previousPoint) await writeRewindPoint(sessionId, previousPoint);
+      else await clearRewindPoint(sessionId);
       return true;
     } catch (error) {
       host.logger.error(
@@ -234,7 +236,7 @@ export async function rewindSession(
     const restored = await restorePoint();
     try {
       const recoveredCut = restored
-        ? ((await prepareRewoundResume(sessionId, host.logger, host.cwd)) ?? earlierCut)
+        ? ((await prepareRewoundResume(sessionId, host.logger)) ?? earlierCut)
         : earlierCut;
       await host.replaceQuery(recoveredCut ? { resumeSessionAt: recoveredCut } : undefined);
     } catch (recoveryError) {
@@ -279,15 +281,9 @@ function startsTurn(message: SessionMessage): boolean {
 export async function loadRewindableHistory(
   sessionId: string,
   logger?: Logger,
-  dir?: string,
 ): Promise<RewindableHistory> {
-  const current = await cutAtRewindPoint(
-    sessionId,
-    await readSessionMessages(sessionId, dir),
-    logger,
-    dir,
-  );
-  return { current, visible: await readHistoryAcrossCompactions(sessionId, current, logger, dir) };
+  const current = await cutAtRewindPoint(sessionId, await getSessionMessages(sessionId), logger);
+  return { current, visible: await readHistoryAcrossCompactions(sessionId, current, logger) };
 }
 
 /**
@@ -299,17 +295,9 @@ export async function cutAtRewindPoint<M extends { uuid?: string | null }>(
   sessionId: string,
   stored: readonly M[],
   logger?: Logger,
-  dir?: string | { transcript: string },
+  options?: { transcript: string },
 ): Promise<M[]> {
-  return activeSessionMessages(
-    stored,
-    await readRewindPoint(
-      sessionId,
-      logger,
-      typeof dir === "object" ? dir : undefined,
-      typeof dir === "string" ? dir : undefined,
-    ),
-  );
+  return activeSessionMessages(stored, await readRewindPoint(sessionId, logger, options));
 }
 
 /**
@@ -320,11 +308,10 @@ export async function cutAtRewindPoint<M extends { uuid?: string | null }>(
 export async function pendingRewindEnd(
   sessionId: string,
   logger?: Logger,
-  dir?: string,
 ): Promise<string | undefined> {
-  const point = await readRewindPoint(sessionId, logger, undefined, dir);
+  const point = await readRewindPoint(sessionId, logger);
   if (!point) return undefined;
-  const stored = await readSessionMessages(sessionId, dir);
+  const stored = await getSessionMessages(sessionId);
   return stored.some((message) => message.uuid === point.droppedPromptUuid)
     ? point.resumeSessionAt
     : undefined;
@@ -339,9 +326,8 @@ export async function withoutRewoundBranch(
   sessionId: string,
   entries: SessionStoreEntry[],
   logger?: Logger,
-  dir?: string,
 ): Promise<SessionStoreEntry[]> {
-  const point = await readRewindPoint(sessionId, logger, undefined, dir);
+  const point = await readRewindPoint(sessionId, logger);
   if (!point) return entries;
   const dropped = new Set<string>([point.droppedPromptUuid]);
   const positions = recordPositions(entries);
@@ -382,22 +368,14 @@ export type RewindPoint = {
 };
 
 /** `<projectDir>/<sessionId>/rewind.json`, beside the session's `subagents/`. */
-async function rewindPointFile(
-  sessionId: string,
-  transcriptPath?: string,
-  dir?: string,
-): Promise<string | undefined> {
-  const transcript = transcriptPath ?? (await findTranscript(sessionId, dir));
-  return transcript ? path.join(path.dirname(transcript), sessionId, "rewind.json") : undefined;
+async function rewindPointFile(sessionId: string): Promise<string | undefined> {
+  const transcript = await findTranscript(sessionId);
+  return transcript && path.join(path.dirname(transcript), sessionId, "rewind.json");
 }
 
 /** Records the last rewind of a session. */
-export async function writeRewindPoint(
-  sessionId: string,
-  point: RewindPoint,
-  dir?: string,
-): Promise<void> {
-  const target = await rewindPointFile(sessionId, undefined, dir);
+export async function writeRewindPoint(sessionId: string, point: RewindPoint): Promise<void> {
+  const target = await rewindPointFile(sessionId);
   if (!target) throw new Error(`Session ${sessionId} has no transcript`);
   await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
   const temporary = `${target}.tmp.${randomBytes(8).toString("hex")}`;
@@ -414,22 +392,23 @@ export async function writeRewindPoint(
  * The last rewind of a session, or undefined for one that has none (no
  * `rewind.json`, ENOENT). A record that cannot be read (EACCES, EISDIR) or
  * parsed fails with an internal error: reading it as "no rewind" would show or
- * resume the dropped turns. The file stays for repair.
- * `options` selects an already resolved copy; otherwise `dir` scopes
- * transcript discovery, as it does for history reads and resume preparation.
+ * resume the dropped turns. The file stays, so the client can retry.
+ * An explicit transcript path skips discovery: a string reports a repair
+ * RequestError; `{ transcript }` preserves a raw Error with the failing `.path`.
  */
 export async function readRewindPoint(
   sessionId: string,
   logger?: Logger,
   options?: { transcript: string } | string,
-  dir?: string,
 ): Promise<RewindPoint | undefined> {
   try {
-    const file = await rewindPointFile(
-      sessionId,
-      typeof options === "string" ? options : options?.transcript,
-      dir,
-    );
+    const file = options
+      ? path.join(
+          path.dirname(typeof options === "string" ? options : options.transcript),
+          sessionId,
+          "rewind.json",
+        )
+      : await rewindPointFile(sessionId);
     if (!file) return undefined;
     let point: Partial<RewindPoint>;
     try {
@@ -459,8 +438,8 @@ export async function readRewindPoint(
 }
 
 /** Removes the record of the last rewind. */
-export async function clearRewindPoint(sessionId: string, dir?: string): Promise<void> {
-  const file = await rewindPointFile(sessionId, undefined, dir);
+export async function clearRewindPoint(sessionId: string): Promise<void> {
+  const file = await rewindPointFile(sessionId);
   if (file) await rm(file, { force: true });
 }
 
@@ -483,20 +462,19 @@ export async function clearRewindPoint(sessionId: string, dir?: string): Promise
 export async function prepareRewoundResume(
   sessionId: string,
   logger?: Logger,
-  dir?: string,
 ): Promise<string | undefined> {
-  const point = await readRewindPoint(sessionId, logger, undefined, dir);
+  const point = await readRewindPoint(sessionId, logger);
   if (!point) return undefined;
   try {
-    const history = await loadFullSessionHistory(sessionId, dir);
+    const history = await loadFullSessionHistory(sessionId);
     const byUuid = entriesByUuid(history);
     const newest = newestMainChainUuid(history);
     if (!newest) return undefined;
     const active = chainUuids(newest, history, byUuid);
     const pending = isPending(point, history, active);
     const leaf = pending ? point.resumeSessionAt : newest;
-    await markResumedLeaf(sessionId, history, byUuid, leaf, pending, dir);
-    if (!pending) await clearRewindPoint(sessionId, dir);
+    await markResumedLeaf(sessionId, history, byUuid, leaf, pending);
+    if (!pending) await clearRewindPoint(sessionId);
     return pending ? point.resumeSessionAt : undefined;
   } catch (error) {
     // A plain resume would bring the dropped turns back, so the resume fails
@@ -534,9 +512,8 @@ async function markResumedLeaf(
   byUuid: Map<string, SessionStoreEntry>,
   leaf: string,
   explicit: boolean,
-  dir?: string,
 ): Promise<void> {
-  const transcript = await findTranscript(sessionId, dir);
+  const transcript = await findTranscript(sessionId);
   if (!transcript) return;
   const lines = (await readFile(transcript, "utf8")).split("\n");
   for (let index = lines.length - 1; index >= 0; index--) {

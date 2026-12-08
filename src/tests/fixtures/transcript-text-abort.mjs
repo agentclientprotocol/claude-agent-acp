@@ -33,7 +33,7 @@ fs.open = async (...args) => {
   return file;
 };
 syncBuiltinESMExports();
-const row = { filePath, sessionId };
+const row = { filePath, sessionId, rewindTranscriptPath: filePath };
 const failures = [];
 await assert.rejects(
   readTranscriptText(row, "transcriptTextSnapshot", controller.signal, (...args) =>

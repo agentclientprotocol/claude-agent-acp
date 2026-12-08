@@ -2519,9 +2519,7 @@ describe("createSession options merging", () => {
       // Kicked off in the background, never awaited: it never answers here.
       expect(sessionFor("resumed-model-probe").contextWindowAuthoritative).toBe(false);
       expect(getSessionMessages).toHaveBeenCalledTimes(1);
-      expect(getSessionMessages).toHaveBeenCalledWith("resumed-model-probe", {
-        dir: process.cwd(),
-      });
+      expect(getSessionMessages).toHaveBeenCalledWith("resumed-model-probe");
     });
 
     it("resume remains best-effort when the transcript hint cannot be read", async () => {
@@ -2575,9 +2573,7 @@ describe("createSession options merging", () => {
         "haiku",
       );
       expect(getSessionMessages).toHaveBeenCalledOnce();
-      expect(getSessionMessages).toHaveBeenCalledWith("direct-resume-probe", {
-        dir: process.cwd(),
-      });
+      expect(getSessionMessages).toHaveBeenCalledWith("direct-resume-probe");
     });
 
     it("scopes providerCacheKey by per-session env routing", async () => {
