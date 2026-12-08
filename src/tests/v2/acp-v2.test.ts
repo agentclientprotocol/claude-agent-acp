@@ -551,6 +551,42 @@ describe("ACP protocol routing", () => {
     expect(response).toMatchObject({ id: 1, result: { protocolVersion: 1 } });
   });
 
+  it("serves a client that repeats initialize with v1 after v2 with the v1 core", async () => {
+    // On the raw stream, since a client app sends `initialize` only once.
+    const stream = connectRouter();
+    const writer = stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    const response = async (id: number) => {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("The router closed the connection");
+        if ("id" in value && value.id === id && !("method" in value)) return value;
+      }
+    };
+    const send = (id: number, method: string, params: unknown) =>
+      writer.write({ jsonrpc: "2.0", id, method, params } as v2.AnyMessage);
+
+    await send(1, "initialize", {
+      protocolVersion: v2.PROTOCOL_VERSION,
+      info: V2_CLIENT_INFO,
+      capabilities: {},
+    });
+    expect(await response(1)).toMatchObject({ result: { protocolVersion: 2 } });
+    await send(2, "initialize", { protocolVersion: 1, clientCapabilities: {} });
+    expect(await response(2)).toMatchObject({
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    });
+    await send(3, "session/new", { cwd, mcpServers: [] });
+    const created = await response(3);
+    await writer.close();
+
+    // A v1 config option has an `id`; a v2 one has a `configId`.
+    expect(created).toMatchObject({
+      result: { configOptions: expect.arrayContaining([expect.objectContaining({ id: "model" })]) },
+    });
+    expect(agents).toHaveLength(2);
+  });
+
   it("rejects a v1 client when limited to v2", async () => {
     const initialize = v1
       .client({ name: "v1-test-client" })
