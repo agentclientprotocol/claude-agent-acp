@@ -229,10 +229,13 @@ import {
 import { forkSession } from "../fork-session.js";
 import {
   anchoredForkCursorUpdate,
+  endCursorUpdate,
+  endEntryAfter,
   type CursorEntity,
   forkCursorUpdate,
   hasForkCursor,
   LastReportedEntity,
+  lastEntryOf,
   promptGetsCursor,
   withRewindCapability,
 } from "../session-cursors.js";
@@ -1486,6 +1489,10 @@ export type Session = {
    *  `unstable_forkSession` reads it to find the fork point without a read of
    *  the transcript. The map lives until the session closes. */
   messageIdToUuid: Map<string, string>;
+  /** The uuid of the newest entry of the conversation that Claude Code stored,
+   *  as far as the message loop saw it (see `endEntryAfter`): the end cursor
+   *  lies after it. Unset while it is not known, such as after a compaction. */
+  lastEntryUuid?: string;
   /** Durable-for-this-consumer failure state shared with session/load replay.
    *  Keeping it on the Session lets replay seed a failure that the persistent
    *  consumer can later clear with the same id and a higher revision. */
@@ -2982,6 +2989,8 @@ export class ClaudeAcpAgent {
       }),
       resolve: (outcome) => {
         this.endForeground(params.sessionId, turn);
+        // Before the response: the client holds the end cursor when the turn has ended.
+        this.announceEndCursor(params.sessionId, session.lastEntryUuid);
         events.ended(outcome);
         completeTurn();
       },
@@ -3075,6 +3084,28 @@ export class ClaudeAcpAgent {
         update: rewindable ? withRewindCapability(update) : update,
       } as AcpSessionNotification)
       .catch((error) => this.logger.error(`Session ${sessionId}: cursor_update failed:`, error));
+  }
+
+  /**
+   * Announces the session cursor at the end of the conversation, which
+   * `session/fork` takes to copy all of it (see `endCursorUpdate`): after the
+   * stored entry `entryId`, placed after the last entity that the client
+   * holds. None while either is missing, such as in a session that was resumed
+   * without a replay and has reported nothing yet. `_session/rewind` takes
+   * the cursor before a prompt, not this one.
+   *
+   * A turn that stored nothing, such as a local command, ends where the turn
+   * before it did. That cursor stands: its anchor must not change, so it is
+   * not announced again after the command's output.
+   */
+  private announceEndCursor(sessionId: string, entryId: string | undefined): void {
+    const anchor = this.lastEntities.after(sessionId);
+    if (!entryId || !anchor) return;
+    const update = endCursorUpdate(entryId, anchor);
+    if (this.lastEntities.announced(sessionId, update.cursorId)) return;
+    this.announceCursor(sessionId, update, this.lastEntities.last(sessionId), {
+      rewindable: false,
+    });
   }
 
   /** Asks whether the prompt is an adapter command, following a rewind. The
@@ -4158,6 +4189,8 @@ export class ClaudeAcpAgent {
           this.lastEntities.last(params.sessionId),
         );
       }
+      // Claude Code stores a prompt that gets a cursor: it is the newest entry now.
+      if (turn.getsCursor) session.lastEntryUuid = turn.promptUuid;
     };
 
     /** Ensure there is an active turn before a user-turn result that carries no
@@ -5444,6 +5477,9 @@ export class ClaudeAcpAgent {
                 break;
               }
               case "compact_boundary": {
+                // The stream carries no uuid of what a compaction stores: the
+                // end of the conversation is unknown until the next message.
+                session.lastEntryUuid = endEntryAfter(message, session.lastEntryUuid);
                 // Refresh the displayed usage immediately so the client doesn't
                 // keep showing the stale pre-compaction size (e.g. "944k/1m")
                 // right after the user sees "Compacting completed", which is
@@ -7168,6 +7204,7 @@ export class ClaudeAcpAgent {
             if (mappedMessageId && typeof message.uuid === "string" && message.uuid.length > 0) {
               session.messageIdToUuid.set(mappedMessageId, message.uuid);
             }
+            session.lastEntryUuid = endEntryAfter(message, session.lastEntryUuid);
 
             // A replayed user message echoes a queued turn back in submission
             // order. The first echo promotes that turn to active; if a different
@@ -9260,6 +9297,9 @@ export class ClaudeAcpAgent {
         }
       }
     }
+    // The end of the replayed history gets the end cursor. A detached read
+    // tracks no entities to place it after.
+    if (!detached && !pending?.stopped) this.announceEndCursor(sessionId, lastEntryOf(messages));
     detached?.endHistory();
     if (rfdReplay && !pending?.stopped) {
       detached?.subagentStatus?.report(rfdReplay.statusEntries(detached.subagentStatus, sessionId));

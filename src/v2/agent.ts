@@ -698,6 +698,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         {
           background: session.tasks.backgroundWork(sessionId),
           running: session.tasks.replayedBackground(sessionId),
+          beforeFinish: () => session.replayed(messages),
         },
       );
       const end = replayEndUpdate(this.clientCapabilities);

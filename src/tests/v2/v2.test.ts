@@ -32,6 +32,7 @@ import { v2ElicitationRequest } from "../../v2/elicitation.js";
 import { StoppedWork } from "../../v2/stopped-work.js";
 import {
   cliSettingsReport,
+  isCursorBeforeMessage,
   transcriptAssistant,
   transcriptCompactBoundary,
   transcriptCompactSummary,
@@ -1400,6 +1401,8 @@ describe("ACP v2 core", () => {
       "usage_update",
       "agent_message_chunk",
       "usage_update",
+      // The end cursor: the client holds it when the work has ended.
+      "cursor_update",
       "state_update",
     ]);
     expect(client.sessionUpdates.at(-1)).toEqual({
@@ -3393,6 +3396,13 @@ describe("ACP v2 core", () => {
         messageId: "msg_a",
         content: { type: "text", text: "Done" },
       },
+      // The end of the history: a fork at this cursor copies all of it.
+      {
+        sessionUpdate: "cursor_update",
+        cursorId: "after:a1",
+        capabilities: { fork: {} },
+        anchor: { type: "agent_message", messageId: "msg_a", position: "after" },
+      },
       { sessionUpdate: "replay_complete" },
       // A snapshot, not a completion: no stop reason.
       { sessionUpdate: "state_update", state: "idle", background: [] },
@@ -3431,8 +3441,15 @@ describe("ACP v2 core", () => {
       });
     });
 
-    expect(client.sessionUpdates.slice(-3)).toEqual([
+    expect(client.sessionUpdates.slice(-4)).toEqual([
       { sessionUpdate: "tool_call_update", toolCallId: "toolu_make", status: "failed" },
+      // The end cursor, after the last entity: the tool call.
+      {
+        sessionUpdate: "cursor_update",
+        cursorId: "after:a1",
+        capabilities: { fork: {} },
+        anchor: { type: "tool_call", toolCallId: "toolu_make", position: "after" },
+      },
       { sessionUpdate: "replay_complete" },
       { sessionUpdate: "state_update", state: "idle", background: [] },
     ]);
@@ -3484,8 +3501,8 @@ describe("ACP v2 core", () => {
         return ids;
       });
 
-      const kinds = client.sessionUpdates.filter((update) =>
-        ["user_message", "cursor_update"].includes(update.sessionUpdate),
+      const kinds = client.sessionUpdates.filter(
+        (update) => update.sessionUpdate === "user_message" || isCursorBeforeMessage(update),
       );
       // The first prompt has nothing before it. The cursor follows its message.
       expect(kinds).toEqual([
@@ -3494,6 +3511,47 @@ describe("ACP v2 core", () => {
         cursorOf(ids[1]!),
         expect.objectContaining({ sessionUpdate: "user_message", messageId: ids[2] }),
       ]);
+    });
+
+    it("announces the end cursor before the idle, and not again after work that stored nothing", async () => {
+      const client = v2Client();
+      const answer = assistant("msg_1", [{ type: "text", text: "Built." }]);
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        for (const [index, text] of ["Build it", "/context"].entries()) {
+          const prompted = agent.request(v2.methods.agent.session.prompt, {
+            sessionId: response.sessionId,
+            prompt: [{ type: "text", text }],
+          });
+          claude.send(lifecycle(await claude.prompt(index), "started"));
+          await prompted;
+          if (index === 0) {
+            for (const event of textDelta("msg_1", "Built.")) claude.send(event);
+            claude.send(answer);
+          }
+          claude.send(result());
+          await vi.waitFor(() =>
+            expect(client.states().filter((state) => state === "idle")).toHaveLength(index + 1),
+          );
+        }
+      });
+
+      const cursors = client.sessionUpdates.filter(
+        (update) => update.sessionUpdate === "cursor_update",
+      );
+      // One cursor: `/context` stored no entry, so the end is where it was.
+      expect(cursors).toEqual([
+        {
+          sessionUpdate: "cursor_update",
+          cursorId: `after:${answer.uuid}`,
+          capabilities: { fork: {} },
+          anchor: { type: "agent_message", messageId: "msg_1", position: "after" },
+        },
+      ]);
+      expect(client.sessionUpdates[client.sessionUpdates.indexOf(cursors[0]!) + 1]).toMatchObject({
+        sessionUpdate: "state_update",
+        state: "idle",
+      });
     });
 
     it("replays the cursor of each user message after it, with the id of the live one", async () => {
@@ -3524,8 +3582,16 @@ describe("ACP v2 core", () => {
         "user_message",
         "user_message_chunk",
         "cursor_update",
+        "cursor_update",
       ]);
-      expect(replayed.at(-1)).toEqual(cursorOf("u2"));
+      expect(replayed.at(-2)).toEqual(cursorOf("u2"));
+      // The history ends with the prompt, so the end cursor lies after it.
+      expect(replayed.at(-1)).toEqual({
+        sessionUpdate: "cursor_update",
+        cursorId: "after:u2",
+        capabilities: { fork: {} },
+        anchor: { type: "user_message", messageId: "u2", position: "after" },
+      });
     });
 
     describe("after a rewind", () => {
@@ -3575,7 +3641,12 @@ describe("ACP v2 core", () => {
             update.sessionUpdate === "user_message" ? [update.messageId] : [],
           ),
         ).toEqual(["u1"]);
-        expect(replayed.map((update) => update.sessionUpdate)).not.toContain("cursor_update");
+        // No cursor of the dropped `u2`: the end cursor lies at the rewind point.
+        expect(
+          replayed.flatMap((update) =>
+            update.sessionUpdate === "cursor_update" ? [update.cursorId] : [],
+          ),
+        ).toEqual(["after:a1"]);
       });
 
       it("rejects a fork at a cursor of the dropped turn", async () => {
@@ -3621,6 +3692,7 @@ describe("ACP v2 core", () => {
 
     it.each([
       ["forks the history before a cursor's message", "before:u2", { upToMessageId: "a1" }],
+      ["forks the history up to the entry of an end cursor", "after:u2", { upToMessageId: "u2" }],
       ["rejects a cursor that the history does not have", "before:u9", undefined],
     ])("%s", async (_, cursorId, forkedAt) => {
       const client = v2Client();
@@ -3722,7 +3794,11 @@ describe("ACP v2 core", () => {
       const received = kinds(client.sessionUpdates);
       const complete = received.indexOf("replay_complete");
       // Only the history comes before it.
-      expect(received.slice(0, complete)).toEqual(["user_message", "user_message_chunk"]);
+      expect(received.slice(0, complete)).toEqual([
+        "user_message",
+        "user_message_chunk",
+        "cursor_update",
+      ]);
       expect(received.slice(complete + 1)).toContain("agent_message_chunk");
       expect(receivedAtRequest).toContain("replay_complete");
     });
@@ -4239,7 +4315,9 @@ describe("ACP v2 core", () => {
       await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
     });
 
-    expect(client.sessionUpdates.slice(-2)).toMatchObject([
+    expect(
+      client.sessionUpdates.filter((update) => update.sessionUpdate !== "cursor_update").slice(-2),
+    ).toMatchObject([
       {
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "This request is declined." },

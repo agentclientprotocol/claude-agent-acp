@@ -4285,6 +4285,7 @@ describe("ACP v2 prompts", () => {
       "user_message_chunk",
       "agent_message",
       "agent_message_chunk",
+      "cursor_update",
       "replay_complete",
       "session_info_update",
       "state_update",
@@ -4486,6 +4487,7 @@ describe("ACP v2 prompts", () => {
           summary: text("1. Primary Request and Intent:\n   Count upward."),
         },
         { sessionUpdate: "agent_message", messageId: "msg_after", content: [] },
+        expect.objectContaining({ sessionUpdate: "cursor_update" }),
         { sessionUpdate: "replay_complete" },
         { sessionUpdate: "state_update", state: "idle", background: [] },
       ]);
@@ -4540,6 +4542,7 @@ describe("ACP v2 prompts", () => {
           messageId: "msg_answer",
           content: text("Hello!")[0],
         },
+        expect.objectContaining({ sessionUpdate: "cursor_update" }),
         { sessionUpdate: "replay_complete" },
         // The current foreground state, after the replay and before the response.
         { sessionUpdate: "state_update", state: "idle", background: [] },
@@ -4608,6 +4611,7 @@ describe("ACP v2 prompts", () => {
         [
           "agent_message",
           "agent_message_chunk",
+          "cursor_update",
           "replay_complete",
           "session_info_update",
           "state_update",

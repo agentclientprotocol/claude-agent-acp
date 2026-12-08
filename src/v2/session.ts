@@ -52,6 +52,7 @@ import type {
   SDKMessage,
   SDKResultMessage,
   SDKUserMessage,
+  SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
 import { promptToClaude } from "../prompt-to-claude.js";
@@ -70,7 +71,14 @@ import { modelRefusalFallback, noticeUpdate } from "../session-notices.js";
 import { planModeUpdate } from "../exit-plan.js";
 import { resetPlanUpdates } from "../plans.js";
 import type { PromptSuggestionForms } from "../prompt-suggestions.js";
-import { forkCursorUpdate, promptGetsCursor } from "../session-cursors.js";
+import {
+  endCursorUpdate,
+  endEntryAfter,
+  forkCursorUpdate,
+  LastReportedEntity,
+  lastEntryOf,
+  promptGetsCursor,
+} from "../session-cursors.js";
 import type { ClearContextReset } from "../clear-context-coordinator.js";
 import { agentFileChangeReportMeta } from "../file-change-audit.js";
 import type { AirSupport } from "./air.js";
@@ -197,6 +205,16 @@ export class V2Session implements RequestTarget {
    * a session cursor (see {@link inserted}).
    */
   private hasHistory = false;
+  /** The last entity of the session that the client holds: the end cursor is placed after it. */
+  private readonly entities = new LastReportedEntity();
+  /**
+   * The uuid of the newest entry of the conversation that Claude Code stored,
+   * as far as the session saw it (see `endEntryAfter`): the end cursor lies
+   * after it. Undefined while it is not known, such as after a compaction.
+   */
+  private lastEntry: string | undefined;
+  /** The entry that the end cursor which the client holds lies after, if it holds one. */
+  private endCursorEntry: string | undefined;
   /** Set by `session/close`, or when the query ends: nothing more goes out. */
   private closed = false;
   private closing: Promise<void> | undefined;
@@ -1153,6 +1171,7 @@ export class V2Session implements RequestTarget {
     // Task events, and a subagent's messages, which go to its session.
     // A subagent that a task restores from the history is read before the next message.
     if (this.tasks.handle(message)) return this.tasks.restored();
+    this.lastEntry = endEntryAfter(message, this.lastEntry);
     switch (message.type) {
       case "conversation_reset":
         this.conversationReset();
@@ -1367,7 +1386,11 @@ export class V2Session implements RequestTarget {
     if (!prompt) return;
     this.fileChanges?.promptStarted(uuid);
     this.send({ sessionUpdate: "user_message", messageId: uuid, content: prompt.prompt });
-    if (this.hasHistory && promptGetsCursor(prompt.prompt)) this.send(forkCursorUpdate(uuid));
+    // Claude Code stores a prompt that gets a cursor: it is the newest entry now.
+    if (promptGetsCursor(prompt.prompt)) {
+      if (this.hasHistory) this.send(forkCursorUpdate(uuid));
+      this.lastEntry = uuid;
+    }
     this.hasHistory = true;
     prompt.resolve({ messageId: uuid });
   }
@@ -1678,6 +1701,8 @@ export class V2Session implements RequestTarget {
     if (withdrawnByCancel && state === "running") return;
     this.reportedState = state;
     const update = this.stateUpdate(state);
+    // Before the idle: the client holds the end cursor when the work has ended.
+    if (state === "idle") this.announceEnd();
     this.send(update);
     const error = (update as { error?: { code?: unknown } }).error;
     if (state === "idle" && error?.code === RequestError.authRequired().code) {
@@ -1706,7 +1731,38 @@ export class V2Session implements RequestTarget {
   }
 
   private send(update: v2.SessionUpdate): void {
-    this.sendNotification({ sessionId: this.sessionId, update });
+    const notification = { sessionId: this.sessionId, update };
+    this.entities.sending(notification as Parameters<LastReportedEntity["sending"]>[0], 2);
+    this.sendNotification(notification);
+  }
+
+  /**
+   * Announces the session cursor at the end of the conversation, which
+   * `session/fork` takes to copy all of it (see `endCursorUpdate`): after the
+   * newest stored entry, placed after the last entity that the client holds.
+   * None while either is missing, such as in a session that was resumed
+   * without a replay and has reported nothing yet.
+   *
+   * Work that stored nothing, such as a local command, ends where the work
+   * before it did. That cursor stands: its anchor must not change, so it is
+   * not announced again after the command's output.
+   */
+  private announceEnd(): void {
+    const anchor = this.entities.after(this.sessionId);
+    if (!this.lastEntry || !anchor || this.lastEntry === this.endCursorEntry) return;
+    this.endCursorEntry = this.lastEntry;
+    this.send(endCursorUpdate(this.lastEntry, anchor) as v2.SessionUpdate);
+  }
+
+  /**
+   * The replay of the stored history `messages` went out: its end gets the
+   * end cursor, again if the client held it, as a replay rebuilds the
+   * client's cursors.
+   */
+  replayed(messages: readonly SessionMessage[]): void {
+    this.lastEntry = lastEntryOf(messages) ?? this.lastEntry;
+    this.endCursorEntry = undefined;
+    this.announceEnd();
   }
 
   /** Sends an update of the session or of a child, with its `background` list. */
