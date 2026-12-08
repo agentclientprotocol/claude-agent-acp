@@ -33,6 +33,7 @@ It describes only this adapter.
 - [Context compaction](#context-compaction)
 - [Question custom answers](#question-custom-answers)
 - [Load replay end](#load-replay-end)
+- [Session writers](#session-writers)
 - [Session fork point](#session-fork-point)
 - [Session rewind](#session-rewind)
 - [Presentation hints](#presentation-hints)
@@ -131,6 +132,7 @@ The `initialize` response of an AIR client carries the agent side of the extensi
           "diffPatch",
           "planFile",
           "backgroundSubagents",
+          "sessionWriterGuard",
           "knownModels"
         ],
         "goal": {
@@ -184,6 +186,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                      | [List subscription](#list-subscription)                 |
 | `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made. | [List response](#list-response)                         |
 | `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                      | [Session rewind](#session-rewind)                       |
+| `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.     | [Session writers](#session-writers)                     |
 | `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                             | [Load replay end](#load-replay-end)                     |
 | `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                            | [Tool call contract](#tool-call-contract)               |
 
@@ -1921,6 +1924,50 @@ After the history replay of the loaded session, the agent then sends one more up
 - It does not come when the replay stops or fails. The replay stops when the CLI start fails during the replay.
 - It does not come for a live update, and it does not come to a client without the capability.
 - The `session/load` can still fail after it, for example when the CLI start fails after the replay. The event means that the recorded history arrived whole. The client decides what to do with the failed load.
+
+## Session writers
+
+Each Claude Code process writes a record in its live registry, `<config>/sessions/<pid>.json`, with the id of its session.
+Two processes that write one transcript damage it. So the agent tells and guards the writers of a session by this registry.
+
+A record is live when all of these are true:
+
+- The file name is `<pid>.json`, and the record has this `pid` and a `sessionId`.
+- The record has no `pidDomain`, or the pid domain of this machine.
+- The process is alive: `kill(pid, 0)` succeeds or fails with `EPERM`.
+- The recorded `procStart` equals the start time of the process: field 22 of `/proc/<pid>/stat` on Linux, and `ps -o lstart=` on macOS. A reused pid then does not count.
+- A record older than 24 hours counts only when its `procStart` matches.
+
+The registry has no parent pid. So the agent records the pid of each Claude Code process that it spawns, with the start time of the process. The SDK gives the pid to the `onProcessSpawned` option of the query when it spawns the process, before the process writes its record. This covers each query of a session and each `session/options` probe. A wrapper executable (`CLAUDE_CODE_EXECUTABLE`) or a launcher can start Claude Code under another pid, so the agent also records the pid of the `initialize` response. The agent forgets these pids when the spawned process exits (`onProcessExit`). A writer check skips each record of a process of this agent: the query that runs, a query that a replacement starts, and a closed query whose process did not exit yet. Every other record counts. A record with the pid of a process of this agent but another `procStart` is of a new process with a reused pid, and it counts. A writer check does not wait for a close. It waits while the agent starts the query of the session: a load, a resume, or a replacement of the query. The agent also runs the loads and resumes of one session one after another, so a second load finds the session of the first and starts no second process. The `held` of a refusal names the newest record that is not of a process of this agent.
+
+- **Held**: a live record has the session, and the record is not of a process of this agent.
+- The agent advertises `sessionWriterGuard`. A client that declares it gets a refusal of `session/load`, `session/resume`, `session/prompt` and an idle steer of a held session. A refused prompt also closes the Claude Code process of the agent: the other process is the newer act of the user.
+- A client that does not declare `sessionWriterGuard` loads and prompts a held session as before.
+
+The refusal has the form that the Codex adapter uses for the same case:
+
+```json
+{
+  "code": -32600,
+  "message": "This Claude session is in use by another Claude Code process. Close it there, or continue the session there.",
+  "data": {
+    "reason": "thread_active_writer",
+    "sessionId": "…",
+    "held": { "entrypoint": "cli", "status": "busy" },
+    "details": "session … already has an active writer"
+  }
+}
+```
+
+`held` comes from the record of the other process. `entrypoint` is the `CLAUDE_CODE_ENTRYPOINT` of that process, such as `cli` for a terminal, `sdk-ts` or `sdk-py` for a process that an SDK starts, or `sdk-cli` for a run without a terminal, such as `claude -p` or an SDK process that got `cli` from its environment. The agent passes the value on as it is.
+
+Known gaps:
+
+- A Claude Code version that writes no registry record is never held.
+- A turn that runs when the other process starts goes on to its end. The next prompt gets the refusal.
+- After an IDE crash, the Claude Code process of that IDE can live on. Its session is held until the process ends.
+- With a wrapper executable or a launcher, the agent knows the pid of Claude Code only when Claude Code answers `initialize`. Claude Code can write its record a moment before that. A writer check of the session in that moment counts the record as another writer. A check of a load, a resume or a replacement waits for the start, so only a probe has this gap.
+- A process that a client's `spawnClaudeCodeProcess` starts is a process of this agent only when the returned process has a `pid`. Without it, the record of that process counts as another writer.
 
 ## Session fork point
 

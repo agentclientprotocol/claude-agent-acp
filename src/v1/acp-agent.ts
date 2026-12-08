@@ -148,9 +148,11 @@ import {
   AIR_LOAD_REPLAY_END_CAPABILITY,
   AIR_LOAD_REPLAY_END_KEY,
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
+  AIR_SESSION_WRITER_GUARD_CAPABILITY,
   clientSupportsAirCapability,
   withAirMeta,
 } from "../air-extension.js";
+import { defaultSessionWriters } from "./session-writers.js";
 import * as sessionIndex from "./session-index.js";
 import type {
   BatchGetSessionsRequest,
@@ -267,6 +269,7 @@ import {
   type ReplayChild,
   RfdSubagentReplay,
   ReplayTranscript,
+  isBackgroundLaunchResult,
   replaySubagentTerminalState,
 } from "../subagent-replay.js";
 import {
@@ -1803,6 +1806,16 @@ export class ClaudeAcpAgent {
     string,
     Map<string, { model: string; sent: ModelEntry }>
   >();
+  /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
+  private readonly sessionWriters = defaultSessionWriters();
+  /**
+   * The last start of the query of each session that runs now: a load, a
+   * resume, or a replacement of the query. A writer check waits for it, so
+   * a prompt during a replacement checks after the new query started.
+   */
+  private readonly sessionStarts = new Map<string, Promise<void>>();
+  /** The last load or resume of each session that runs now (see {@link openingInTurn}). */
+  private readonly sessionOpens = new Map<string, Promise<void>>();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -2057,6 +2070,7 @@ export class ClaudeAcpAgent {
                 AIR_DIFF_PATCH_CAPABILITY,
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
+                AIR_SESSION_WRITER_GUARD_CAPABILITY,
                 AIR_KNOWN_MODELS_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
@@ -2339,26 +2353,55 @@ export class ClaudeAcpAgent {
   }
 
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-    return this.sessionReads.transition(params.sessionId, "open", async () => {
-      const initial = initialConfigOptions(params.configOptions);
-      while (this.providerUpdate) await this.providerUpdate;
-      const result = await this.withInitialConfigOptions(
-        await this.getOrCreateSession(params),
-        initial,
-      );
-      this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
-      return result;
+    return this.sessionReads.transition(params.sessionId, "open", () =>
+      this.openingInTurn(params.sessionId, () => this.resumeNow(params)),
+    );
+  }
+
+  private async resumeNow(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+    const initial = initialConfigOptions(params.configOptions);
+    while (this.providerUpdate) await this.providerUpdate;
+    await this.assertSoleWriter(params.sessionId);
+    const result = await this.withInitialConfigOptions(
+      await this.getOrCreateSession(params),
+      initial,
+    );
+    this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
+    return result;
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, runs `open`, a load or
+   * a resume of `sessionId`, after the last load or resume of the session
+   * ends. A second load then finds the session of the first, and starts no
+   * second Claude Code process. The mark is set before the first `await`.
+   */
+  private openingInTurn<T>(sessionId: string, open: () => Promise<T>): Promise<T> {
+    if (!this.guardsWriters()) return open();
+    const previous = this.sessionOpens.get(sessionId);
+    const run = previous ? previous.then(open) : open();
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionOpens.set(sessionId, settled);
+    void settled.then(() => {
+      if (this.sessionOpens.get(sessionId) === settled) this.sessionOpens.delete(sessionId);
     });
+    return run;
   }
 
   loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
-    return this.sessionReads.transition(params.sessionId, "open", () => this.loadAndReplay(params));
+    return this.sessionReads.transition(params.sessionId, "open", () =>
+      this.openingInTurn(params.sessionId, () => this.loadAndReplay(params)),
+    );
   }
 
   private async loadAndReplay(params: LoadSessionRequest): Promise<LoadSessionResponse> {
     const timing = new SessionTiming(this.logger, "load", params.sessionId);
     const initial = initialConfigOptions(params.configOptions);
     while (this.providerUpdate) await this.providerUpdate;
+    await this.assertSoleWriter(params.sessionId);
     let result: NewSessionResponse;
     if (this.sessions[params.sessionId]) {
       const resumedSession = await readResumedSession(params.sessionId, this.logger);
@@ -2389,6 +2432,65 @@ export class ClaudeAcpAgent {
       render: (sessionId, cwd, replay) =>
         this.replaySessionHistory(sessionId, undefined, this.pendingReplay(cwd), replay),
     });
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, refuses a second writer
+   * of the session: another live process holds it (see
+   * `SessionWriters.assertWritable`). A client that did not declare it loads
+   * and prompts such a session as before.
+   */
+  private async assertSoleWriter(sessionId: string): Promise<void> {
+    if (!this.guardsWriters()) return;
+    for (let start; (start = this.sessionStarts.get(sessionId));) await start;
+    await this.sessionWriters.assertWritable(sessionId, this.writtenClaudeSessionOf(sessionId));
+  }
+
+  /**
+   * The Claude Code session that the query of `sessionId` writes, by its id
+   * in the live registry. An open query writes its `claudeSessionId`. A
+   * closed query, or a session that is not here, starts again with a resume
+   * of `sessionId` itself (`recreateLiveSession`): a sign-out respawn and a
+   * load do not keep a cleared context.
+   */
+  private writtenClaudeSessionOf(sessionId: string): string {
+    if (!this.runsQueryOf(sessionId)) return sessionId;
+    return this.sessions[sessionId]?.claudeSessionId ?? sessionId;
+  }
+
+  /**
+   * Whether this agent runs a Claude Code process for `sessionId`: the
+   * session has a query that is not closed. A session whose query closed
+   * keeps its record here, but its process ends.
+   */
+  private runsQueryOf(sessionId: string): boolean {
+    const session = this.sessions[sessionId];
+    return session !== undefined && !session.queryClosed;
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, refuses a prompt of a
+   * session that another live process holds too. That process is the newer
+   * act of the user, and the agent cannot close it, so the agent closes its
+   * own session before it throws. A prompt and an idle steer both admit
+   * their turn here.
+   */
+  private async admitPromptWriter(sessionId: string): Promise<void> {
+    if (!this.guardsWriters()) return;
+    try {
+      await this.assertSoleWriter(sessionId);
+    } catch (error) {
+      await this.teardownSession(sessionId);
+      throw error;
+    }
+  }
+
+  /** Whether the client declared `sessionWriterGuard`. */
+  private guardsWriters(): boolean {
+    return clientSupportsAirCapability(
+      this.clientCapabilities,
+      AIR_SESSION_WRITER_GUARD_CAPABILITY,
+    );
   }
 
   /**
@@ -2710,6 +2812,13 @@ export class ClaudeAcpAgent {
     let session = this.sessions[params.sessionId];
     if (!session) {
       throw RequestError.sessionNotFound(params.sessionId);
+    }
+    // Only a client with the guard awaits here (see the remote control
+    // command below for why a prompt does not await without a reason).
+    if (this.guardsWriters()) {
+      await this.admitPromptWriter(params.sessionId);
+      session = this.sessions[params.sessionId];
+      if (!session) throw RequestError.sessionNotFound(params.sessionId);
     }
     // The one re-read per user prompt, fired here and never awaited: a prompt
     // must not wait on a CLI process, and its result is pushed on change
@@ -3123,13 +3232,14 @@ export class ClaudeAcpAgent {
     sessionId: string,
     session: Session,
   ): Promise<Session> | undefined {
-    if (!session.needsSignOutRespawn) {
-      return undefined;
-    }
-    if (!session.queryClosed && (session.turnQueue ?? []).some((turn) => !turn.settled)) {
-      return undefined;
-    }
+    if (!this.signOutRespawnDue(session)) return undefined;
     return this.awaitSignOutRespawn(sessionId, session);
+  }
+
+  /** Whether {@link respawnSignedOutSession} recreates the query of `session` now. */
+  private signOutRespawnDue(session: Session): boolean {
+    if (!session.needsSignOutRespawn) return false;
+    return session.queryClosed || !(session.turnQueue ?? []).some((turn) => !turn.settled);
   }
 
   private async awaitSignOutRespawn(sessionId: string, session: Session): Promise<Session> {
@@ -3406,6 +3516,15 @@ export class ClaudeAcpAgent {
     if (!session) {
       throw RequestError.sessionNotFound(sessionId);
     }
+    // As in `startTurn`: the writer check comes before the respawn starts a
+    // new Claude Code process. A steer into a running turn respawns nothing,
+    // so it does no check here.
+    if (this.guardsWriters() && this.signOutRespawnDue(session)) {
+      await this.admitPromptWriter(sessionId);
+      const current = this.sessions[sessionId];
+      if (!current) throw RequestError.sessionNotFound(sessionId);
+      session = current;
+    }
     const signOutRespawn = this.respawnSignedOutSession(sessionId, session);
     if (signOutRespawn) session = await signOutRespawn;
     if (session.queryClosed) {
@@ -3470,6 +3589,9 @@ export class ClaudeAcpAgent {
       // "startedNewTurn" for a turn that never started.
       const subscriptionGuard = this.runClaudeSubscriptionGuard(sessionId, session);
       if (subscriptionGuard) await subscriptionGuard;
+      // The same for the writer guard: a refusal rejects `steer`, after the
+      // agent closed its session, and no turn starts.
+      if (this.guardsWriters()) await this.admitPromptWriter(sessionId);
 
       // Preserve the established default for Hosts that do not opt in. This is
       // intentionally detached for compatibility with the existing contract.
@@ -8597,6 +8719,8 @@ export class ClaudeAcpAgent {
     const nativeReplayEnabled = form === "air";
     const replayCompactionUpdates = clientSupportsCompactionUpdates(this.clientCapabilities);
     const replayTerminalStates = new Map<string, "completed" | "failed" | "cancelled">();
+    // The launches whose tool_result only tells that a background child started.
+    const replayBackgroundLaunches = new Set<string>();
     const replayChildren = new Map<
       string,
       {
@@ -8607,9 +8731,14 @@ export class ClaudeAcpAgent {
         reconstructable: boolean;
         announced: boolean;
         terminalState?: "completed" | "failed" | "cancelled";
+        /** Whether the child runs in the background: only its task
+         *  notification tells its end. */
+        background?: boolean;
         /** The state of the last persisted task notification of the child.
          *  It comes after the launch tool_result, so it wins. */
         notifiedState?: SubagentState;
+        /** The state that the replay sent at the position of a task notification. */
+        sentState?: SubagentState;
         /** The model id of the child's latest response in its transcript. */
         responseModel?: string;
         /** The `model` option entry that the replay sent to the child. */
@@ -8657,7 +8786,8 @@ export class ClaudeAcpAgent {
             "tool_use_id" in block &&
             typeof block.tool_use_id === "string"
           ) {
-            replayTerminalStates.set(block.tool_use_id, replaySubagentTerminalState(block));
+            if (isBackgroundLaunchResult(block)) replayBackgroundLaunches.add(block.tool_use_id);
+            else replayTerminalStates.set(block.tool_use_id, replaySubagentTerminalState(block));
           }
           if (
             typeof block !== "object" ||
@@ -8695,12 +8825,17 @@ export class ClaudeAcpAgent {
             reconstructable: true,
             announced: false,
             terminalState: replayTerminalStates.get(block.id),
+            background: input.run_in_background === true,
           });
         }
       }
       for (const [toolUseId, terminalState] of replayTerminalStates) {
         const child = replayChildren.get(toolUseId);
         if (child) child.terminalState = terminalState;
+      }
+      for (const toolUseId of replayBackgroundLaunches) {
+        const child = replayChildren.get(toolUseId);
+        if (child) child.background = true;
       }
     };
     if (nativeReplayEnabled) registerLaunches(messages);
@@ -8811,7 +8946,32 @@ export class ClaudeAcpAgent {
       const toolUse = replayToolUses.get(toolUseId);
       if (child || (toolUse && isNativeSubagentControlTool(toolUse.name))) {
         const state = nativeSubagentState(notification.status);
-        if (child && state) child.notifiedState = state;
+        if (!child || !state) return;
+        child.notifiedState = state;
+        // The end goes at the position of the notification, as the live frame
+        // sends it. A follow of a big history then ends each child in order,
+        // and a tail after the cursor gives the end of a background child.
+        // A status read reports the states in its status update, outside the cursor.
+        if (
+          !detached?.subagentStatus &&
+          child.announced &&
+          child.reconstructable &&
+          child.sentState !== state
+        ) {
+          child.sentState = state;
+          await publish(
+            asSdkSessionNotification({
+              sessionId: child.parentToolUseId
+                ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
+                : sessionId,
+              update: {
+                sessionUpdate: "subagent_state_update",
+                subagentSessionId: child.sessionId,
+                state,
+              },
+            }),
+          );
+        }
         return;
       }
       // Like live, a task that no tool call started stays unknown.
@@ -9137,8 +9297,17 @@ export class ClaudeAcpAgent {
       // state from the launch tool_result. Missing results and malformed or
       // orphan lineage use the draft protocol's deterministic disconnected state.
       // A status read reports the states in its status update, outside the cursor.
+      // A background child ends only on its task notification. A detached
+      // replay (a `_session/read`) reads a session that another process can
+      // still run, so such a child without a notification gets no state.
       for (const child of status ? [] : [...replayChildren.values()].reverse()) {
         if (!child.announced) continue;
+        const state = child.reconstructable
+          ? (child.notifiedState ??
+            child.terminalState ??
+            (child.background && detached ? undefined : "disconnected"))
+          : "disconnected";
+        if (!state) continue;
         const parentSessionId = child.parentToolUseId
           ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
           : sessionId;
@@ -9148,9 +9317,7 @@ export class ClaudeAcpAgent {
             update: {
               sessionUpdate: "subagent_state_update",
               subagentSessionId: child.sessionId,
-              state: child.reconstructable
-                ? (child.notifiedState ?? child.terminalState ?? "disconnected")
-                : "disconnected",
+              state,
             },
           }),
         );
@@ -10661,6 +10828,30 @@ export class ClaudeAcpAgent {
     params: NewSessionRequest,
     creationOpts: SessionCreation = {},
   ): Promise<NewSessionResponse> {
+    const start = this.startSessionAroundRefusedMcpServers(params, creationOpts);
+    // The query of a session with a known id: a load, a resume, a
+    // replacement. A probe and a fork register no session of that id.
+    const knownId =
+      creationOpts.optionsOnly || creationOpts.forkSession
+        ? undefined
+        : (creationOpts.publicSessionId ?? creationOpts.resume ?? creationOpts.reuseSessionId);
+    if (knownId) {
+      const settled = start.then(
+        () => undefined,
+        () => undefined,
+      );
+      this.sessionStarts.set(knownId, settled);
+      void settled.then(() => {
+        if (this.sessionStarts.get(knownId) === settled) this.sessionStarts.delete(knownId);
+      });
+    }
+    return start;
+  }
+
+  private startSessionAroundRefusedMcpServers(
+    params: NewSessionRequest,
+    creationOpts: SessionCreation,
+  ): Promise<NewSessionResponse> {
     const names = mcpServerNames(
       params.mcpServers,
       (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.mcpServers,
@@ -11158,6 +11349,10 @@ export class ClaudeAcpAgent {
       options.sessionId = creationOpts.publicSessionId ? randomUUID() : sessionId;
     }
 
+    // Each Claude Code process of this agent, a `session/options` probe too,
+    // is never another writer of its session.
+    const tracked = this.guardsWriters() ? this.sessionWriters.trackProcesses(options) : undefined;
+
     // Handle abort controller from meta options
     if (abortController?.signal.aborted) {
       throw new Error("Cancelled");
@@ -11204,6 +11399,8 @@ export class ClaudeAcpAgent {
         }
         throw startupFailureError(error) ?? error;
       }
+      // A wrapper of Claude Code has another pid. `pid` is missing from the SDK typings.
+      tracked?.initialized((initializationResult as { pid?: unknown }).pid);
       // Before a request of the session reaches the provider.
       if (route) await applyProviderRoute(q, route);
       timing.phase("sdk-initialize");
