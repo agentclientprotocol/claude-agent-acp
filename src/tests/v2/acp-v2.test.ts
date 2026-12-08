@@ -13023,6 +13023,32 @@ describe("ACP v2 auth", () => {
       expect((await authUpdate(3)).authStatus).toMatchObject({ kind: "account" });
     });
   });
+
+  it("reports the user signed out when the read after auth/logout times out", async () => {
+    const { app, authUpdate, acpAuthUpdates } = v2Client();
+    await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await authUpdate(1);
+      // Node kills `claude auth status` at the 5 s timeout of the exec.
+      execFileSpy.mockImplementation((...invocation: unknown[]) => {
+        const args = invocation[1] as string[];
+        const callback = invocation[invocation.length - 1] as (...a: unknown[]) => void;
+        if (args[1] !== "status") return callback(null, { stdout: "", stderr: "" });
+        callback(
+          Object.assign(new Error("Command failed"), {
+            killed: true,
+            signal: "SIGTERM",
+            stdout: "",
+          }),
+        );
+      });
+
+      await agent.request(v2.methods.agent.auth.logout, {});
+
+      expect((await authUpdate(2)).authStatus).toEqual({ kind: "none", label: "Not logged in" });
+      await vi.waitFor(() => expect(acpAuthUpdates.at(-1)).toEqual({ state: "unauthenticated" }));
+    });
+  });
 });
 
 describe("ACP v2 subscription guard (--hide-claude-auth)", () => {

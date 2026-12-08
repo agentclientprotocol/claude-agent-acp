@@ -1404,6 +1404,16 @@ describe("auth status over ACP", () => {
       );
     });
 
+    it("drops the identity when the post-logout probe times out", async () => {
+      agent.setAuthStatus({ kind: "account", label: "Claude Max", account: { plan: "max" } });
+
+      const logout = agent.logout({});
+      await vi.advanceTimersByTimeAsync(5000);
+      await logout;
+
+      expect(lastPush()).toEqual({ kind: "none", label: "Not logged in" });
+    });
+
     it("answers auth/status with unknown when the first probe times out", async () => {
       const status = agent.authStatusResponse();
       await vi.advanceTimersByTimeAsync(0);
