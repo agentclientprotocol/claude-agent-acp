@@ -289,6 +289,8 @@ describe("sessionIndex negotiation", () => {
     "diffPatch",
     "planFile",
     "backgroundSubagents",
+    "sessionWriterGuard",
+    "knownModels",
   ];
 
   it("is advertised with sessionArchive and sessionRename only to an AIR client that declares it", async () => {
@@ -315,7 +317,10 @@ describe("sessionIndex negotiation", () => {
       protocolVersion: 1,
       clientCapabilities: {},
     });
-    expect(nonAir._meta).toEqual({ steering: { supported: true } });
+    expect(nonAir._meta).toEqual({
+      sessionRead: { supported: true },
+      steering: { supported: true },
+    });
   });
 
   it("answers method-not-found to the new methods without the capability", async () => {
@@ -3818,7 +3823,7 @@ describe("session list extensions RFD", () => {
 describe("load and resume of a session that another process holds", () => {
   const stubOpen = (agent: ClaudeAcpAgent) => {
     const opened = vi.fn(async () => ({ sessionId: "x" }) as any);
-    (agent as any).getOrCreateSession = opened;
+    (agent as any).getOrCreateSessionLocked = opened;
     (agent as any).createSessionWhileReplaying = opened;
     return opened;
   };

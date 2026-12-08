@@ -28,6 +28,7 @@ import {
   toAcpAuthStatus,
 } from "./auth-status.js";
 import { claudeCliPath } from "./claude-cli.js";
+import { forgetKnownModels } from "./known-models.js";
 import {
   claudeAuthRefusal,
   isClaudeEnterprisePlan,
@@ -110,6 +111,8 @@ export class AuthStatusReporter {
       return;
     }
     if (!sameAuthStatus(this.current, next)) {
+      // The built-in models of Claude Code can depend on the account.
+      if (this.current) forgetKnownModels();
       this.current = next;
       // Older clients still get the actual identity, including one the guard refused.
       void Promise.resolve()
@@ -146,6 +149,12 @@ export class AuthStatusReporter {
    * The probe is an ordinary one: it runs under the settings of the session
    * that last started or prompted, pushes a change, and reports its kind to
    * `onProbe`. Under an ACP gateway login it reads nothing.
+   *
+   * ACP defines `auth/status` as read-only. The probe changes state only to
+   * follow a login or logout made outside the client, as the probe at the
+   * start of each prompt does: a changed identity clears the known models,
+   * and while the `--hide-claude-auth` guard applies, each session that
+   * started on another kind of identity restarts at its next prompt.
    */
   async status(): Promise<AcpAuthStatus> {
     if (this.current) {
@@ -156,9 +165,10 @@ export class AuthStatusReporter {
     return this.acpStatus;
   }
 
-  /** A login or a logout: any probe already running read the world before it. */
+  /** A login or a logout: any probe already running read the world before it, and so did the probes of the known models. */
   changed(): void {
     this.epoch += 1;
+    forgetKnownModels();
   }
 
   /**
@@ -242,7 +252,12 @@ export class AuthStatusReporter {
    *  promise is released once settled so a later call re-probes instead of
    *  replaying a stale verdict. `fresh` forces a new run even when one is in
    *  flight — `logout` needs a read that started after the credentials were
-   *  cleared. */
+   *  cleared.
+   *
+   *  Resolves to the identity the read published. Resolves to the identity
+   *  already known when a login, a logout or a later read overtook the read,
+   *  or under a gateway login, which skips it. Resolves to `undefined` when the
+   *  CLI failed, timed out or printed output that is not its status JSON. */
   probe(options?: { fresh?: boolean }): Promise<AuthStatus | undefined> {
     if (!options?.fresh && this.probing) {
       return this.probing;
@@ -291,7 +306,8 @@ export class AuthStatusReporter {
       const failed = error as { stdout?: unknown; killed?: boolean; signal?: unknown } | null;
       // Node killed the child on the timeout. Whatever it printed so far is a
       // truncated fragment, never valid JSON: report nothing and keep the last
-      // known state, so nothing regresses and no push goes out.
+      // known state, so nothing regresses and no push goes out. A logout
+      // treats this like any failed read and drops the identity it cleared.
       if (failed?.killed === true && failed.signal) {
         if (!this.loggedProbeTimeout) {
           this.loggedProbeTimeout = true;
@@ -299,7 +315,7 @@ export class AuthStatusReporter {
             "claude auth status did not answer within 5 s; the identity is not refreshed",
           );
         }
-        return this.current;
+        return undefined;
       }
       // The logged-out case exits 1 while still printing valid JSON, so the
       // stdout of a failed exec is parsed just like a successful one.

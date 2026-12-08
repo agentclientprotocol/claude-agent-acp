@@ -48,10 +48,33 @@ export function isLoginRequiredText(text: string): boolean {
 }
 
 /**
+ * Whether the error flag of `result` says that its work failed.
+ *
+ * Not on a `success` result whose flag only says that auto mode refused
+ * actions it could not check (Claude Code 2.1.337): `terminal_reason` is
+ * `completed`, a `permission_denials` entry has `auto_mode_unchecked`, and
+ * `result` is Claude's last text, not an error text. The work ran to its end.
+ * Claude Code tells the user of the refusals in an `informational` warning,
+ * and each refused call fails with the reason. Before 2.1.337 such a result
+ * had no error flag.
+ *
+ * An API error that ends such a turn still fails it: `terminal_reason` is
+ * then `api_error`, and `result` is the error text.
+ */
+export function isFailedResult(result: SDKResultMessage): boolean {
+  if (!result.is_error) return false;
+  return !(
+    result.subtype === "success" &&
+    result.terminal_reason === "completed" &&
+    result.permission_denials.some((denial) => denial.auto_mode_unchecked !== undefined)
+  );
+}
+
+/**
  * - Any subtype with `stop_reason: "refusal"`: `refusal`, also on an error.
  * - `success`: an error with the `/login` text fails the work, then
- *   `stop_reason: "max_tokens"` is `max_tokens`, then any other error fails
- *   the work. Otherwise `end_turn`.
+ *   `stop_reason: "max_tokens"` is `max_tokens`, then any other error that
+ *   {@link isFailedResult} counts fails the work. Otherwise `end_turn`.
  * - `error_during_execution`: `max_tokens` as for `success`, then an error
  *   fails the work. Otherwise `end_turn`.
  * - `error_max_turns`, `error_max_budget_usd` and
@@ -66,7 +89,7 @@ export function resultEnd(result: SDKResultMessage): ResultEnd {
         return { error: result.result, loginRequired: true };
       }
       if (result.stop_reason === "max_tokens") return { stopReason: "max_tokens" };
-      if (result.is_error) return { error: result.result, loginRequired: false };
+      if (isFailedResult(result)) return { error: result.result, loginRequired: false };
       return { stopReason: "end_turn" };
     case "error_during_execution":
       if (result.stop_reason === "max_tokens") return { stopReason: "max_tokens" };

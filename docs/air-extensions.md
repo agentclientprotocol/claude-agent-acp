@@ -23,6 +23,7 @@ It describes only this adapter.
 - [Predicted follow-up prompt](#predicted-follow-up-prompt)
 - [Recommended config values](#recommended-config-values)
 - [Model reasoning efforts](#model-reasoning-efforts)
+- [Known models](#known-models)
 - [Async tasks](#async-tasks)
 - [Agent file-change report](#agent-file-change-report)
 - [Session failure](#session-failure)
@@ -32,6 +33,7 @@ It describes only this adapter.
 - [Context compaction](#context-compaction)
 - [Question custom answers](#question-custom-answers)
 - [Load replay end](#load-replay-end)
+- [Session writers](#session-writers)
 - [Session fork point](#session-fork-point)
 - [Session rewind](#session-rewind)
 - [Presentation hints](#presentation-hints)
@@ -129,7 +131,9 @@ The `initialize` response of an AIR client carries the agent side of the extensi
           "recommendedValue",
           "diffPatch",
           "planFile",
-          "backgroundSubagents"
+          "backgroundSubagents",
+          "sessionWriterGuard",
+          "knownModels"
         ],
         "goal": {
           "version": 1,
@@ -156,7 +160,7 @@ On ACP v1, an ordinary `session/prompt` queues behind the current turn.
 The separate `_session/steering` request steers that turn.
 
 The v2 core (`src/v2/`) serves an AIR client only the extensions that ACP v2 does not cover.
-Its `initialize` response lists `agentFileChangeReport` and `recommendedValue`.
+Its `initialize` response lists `agentFileChangeReport`, `recommendedValue` and `knownModels`.
 It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
 ACP v2 covers subagents, background work, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
@@ -174,6 +178,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `nativeSubagentSessions` | yes                 | Reports an Agent or Task subagent as a native ACP child session.                                                | [Native subagent sessions](#native-subagent-sessions)   |
 | `planFile`               | yes                 | Sends the path of the plan file in place of the plan text of an ExitPlanMode.                                   | [Plan file](#plan-file)                                 |
 | `backgroundSubagents`    | yes                 | Ends a prompt turn at its result while background subagents still run.                                          | [Background subagents](#background-subagents)           |
+| `knownModels`            | yes                 | Nothing on its own: the agent lists it to tell that it serves `_providers/models` without a session.            | [Known models](#known-models)                           |
 | `sessionIndex`           | on request          | Pages, orders and annotates `session/list`; adds rename, archive and a list subscription.                       | [Session index](#session-index)                         |
 | `sessionBatchGet`        | with `sessionIndex` | Supports `_session/batch_get` for metadata of known session IDs.                                                | [Batch get](#batch-get)                                 |
 | `sessionArchive`         | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/archive` and `_session/unarchive`.    | [Archive](#archive)                                     |
@@ -181,6 +186,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                      | [List subscription](#list-subscription)                 |
 | `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made. | [List response](#list-response)                         |
 | `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                      | [Session rewind](#session-rewind)                       |
+| `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.     | [Session writers](#session-writers)                     |
 | `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                             | [Load replay end](#load-replay-end)                     |
 | `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                            | [Tool call contract](#tool-call-contract)               |
 
@@ -1047,6 +1053,67 @@ The entries carry the metadata in each answer that carries config options, on AC
 These are `session/new`, `session/load` on v1, `session/resume`, `session/fork`, `session/set_config_option`, and `config_option_update`.
 The `model` option of a subagent's session has no `reasoningEfforts`.
 
+## Known models
+
+`_providers/models` tells AIR which models Claude Code knows, and which of AIR's own model IDs are the same model.
+The adapter has no list of its own: each answer comes from Claude Code.
+The agent lists `knownModels` in its `initialize` response to an AIR client, on ACP v1 and v2.
+The client does not declare it.
+
+### Request
+
+`params` is an object with an optional `candidateModels`, an array of strings, for example
+`{ "candidateModels": ["anthropic/claude-opus-5.5", "anthropic/claude-opus-4.8", "gpt-6"] }`.
+Any other shape gives `invalid_params`. Other fields are ignored.
+The request needs no session and no sign-in, and changes no provider or session.
+
+### Answer
+
+```json
+{
+  "knownModels": [
+    { "id": "claude-opus-5-5", "name": "Opus 5.5" },
+    { "id": "claude-sonnet-5-5", "name": "Sonnet 5.5" },
+    { "id": "anthropic/claude-opus-4.8", "name": "Opus 4.8" }
+  ],
+  "knownCandidates": [
+    { "id": "anthropic/claude-opus-5.5", "knownId": "claude-opus-5-5" },
+    { "id": "anthropic/claude-opus-4.8", "knownId": "anthropic/claude-opus-4.8" }
+  ]
+}
+```
+
+- `knownModels` lists each model once: first the models Claude Code offers by default, under its own IDs,
+  then each other model that a candidate names, under the first candidate that names it.
+  It is not Claude Code's whole catalog: a model that no candidate names is missing.
+- `name` is Claude Code's name of the model. A model that Claude Code offers by default takes the versioned name
+  that the session `model` option gives its rows, such as "Opus 5.5" for `opus`.
+- `knownCandidates` lists each known candidate once, in the request order. `knownId` is always an `id` of `knownModels`.
+- Two IDs are the same model when Claude Code gives them the same name. `anthropic/claude-opus-5.5`,
+  `us.anthropic.claude-opus-5-5-v1:0` and `claude-opus-5-5` are all "Opus 5.5", so all three have the `knownId` `claude-opus-5-5`.
+  An alias that Claude Code offers to the account, such as `opus`, has the `knownId` of the model it runs.
+- A candidate is missing from `knownCandidates` when Claude Code does not know it (`gpt-6`, `claude-opus-99`),
+  has retired it (`claude-3-5-haiku`), or does not take it as a model name (`default`, `sonnet[1m]`).
+- Claude Code never rewrites an ID. So the `id` of a model that Claude Code does not offer by default depends
+  on the order of the candidates: send them in a stable order to get stable IDs.
+
+### What the answer depends on
+
+The answer is that of Claude Code started with no settings files, under the agent's environment and signed-in account.
+The provider set through `providers/set` and the user's settings, including `availableModels`, do not change it:
+under OpenRouter, `knownModels` still lists `claude-opus-5-5`.
+
+The first request starts Claude Code at most twice. A later one starts it only for candidates that no earlier request sent,
+and a candidate that names a model Claude Code offers by default, such as `opus`, needs no start.
+Each start waits up to 30 s. A login, a logout, or a change of identity in `auth/status` clears what the adapter
+has learned, so the answer can change after it. A failed start of Claude Code keeps nothing, so the next request starts it again.
+
+### Errors
+
+A Claude Code that does not start gives the same error as a session start: its own message with `startupFailureReason`
+in the error data, or, for a `CLAUDE_CODE_EXECUTABLE` older than 2.1.328, `internal_error` with the version to
+update to and the failure text in `data.details`. Any other failure gives `internal_error`.
+
 ## Async tasks
 
 Claude can run work in the background, for example a backgrounded Bash command or a workflow.
@@ -1116,7 +1183,8 @@ It ends `completed` at the result of the turn or at the SDK `idle` state, and `f
 A coalesced placeholder result (`num_turns: 0`) does not end it.
 A prompt that the turn takes in ends the task, because that prompt owns the turn now.
 A stop request interrupts the turn instead of stopping an SDK task.
-It returns `{ "stopped": false }` while a prompt waits for its turn, because the interrupt would drop that prompt.
+A prompt that waits for its turn survives the stop and runs next.
+It returns `{ "stopped": false }` only while a prompt waits and either Claude Code already took it into the turn or the CLI sends no message lifecycle frames.
 
 ### Stop request
 
@@ -1856,6 +1924,50 @@ After the history replay of the loaded session, the agent then sends one more up
 - It does not come when the replay stops or fails. The replay stops when the CLI start fails during the replay.
 - It does not come for a live update, and it does not come to a client without the capability.
 - The `session/load` can still fail after it, for example when the CLI start fails after the replay. The event means that the recorded history arrived whole. The client decides what to do with the failed load.
+
+## Session writers
+
+Each Claude Code process writes a record in its live registry, `<config>/sessions/<pid>.json`, with the id of its session.
+Two processes that write one transcript damage it. So the agent tells and guards the writers of a session by this registry.
+
+A record is live when all of these are true:
+
+- The file name is `<pid>.json`, and the record has this `pid` and a `sessionId`.
+- The record has no `pidDomain`, or the pid domain of this machine.
+- The process is alive: `kill(pid, 0)` succeeds or fails with `EPERM`.
+- The recorded `procStart` equals the start time of the process: field 22 of `/proc/<pid>/stat` on Linux, and `ps -o lstart=` on macOS. A reused pid then does not count.
+- A record older than 24 hours counts only when its `procStart` matches.
+
+The registry has no parent pid. So the agent records the pid of each Claude Code process that it spawns, with the start time of the process. The SDK gives the pid to the `onProcessSpawned` option of the query when it spawns the process, before the process writes its record. This covers each query of a session and each `session/options` probe. A wrapper executable (`CLAUDE_CODE_EXECUTABLE`) or a launcher can start Claude Code under another pid, so the agent also records the pid of the `initialize` response. The agent forgets these pids when the spawned process exits (`onProcessExit`). A writer check skips each record of a process of this agent: the query that runs, a query that a replacement starts, and a closed query whose process did not exit yet. Every other record counts. A record with the pid of a process of this agent but another `procStart` is of a new process with a reused pid, and it counts. A writer check does not wait for a close. It waits while the agent starts the query of the session: a load, a resume, or a replacement of the query. The agent also runs the loads and resumes of one session one after another, so a second load finds the session of the first and starts no second process. The `held` of a refusal names the newest record that is not of a process of this agent.
+
+- **Held**: a live record has the session, and the record is not of a process of this agent.
+- The agent advertises `sessionWriterGuard`. A client that declares it gets a refusal of `session/load`, `session/resume`, `session/prompt` and an idle steer of a held session. A refused prompt also closes the Claude Code process of the agent: the other process is the newer act of the user.
+- A client that does not declare `sessionWriterGuard` loads and prompts a held session as before.
+
+The refusal has the form that the Codex adapter uses for the same case:
+
+```json
+{
+  "code": -32600,
+  "message": "This Claude session is in use by another Claude Code process. Close it there, or continue the session there.",
+  "data": {
+    "reason": "thread_active_writer",
+    "sessionId": "…",
+    "held": { "entrypoint": "cli", "status": "busy" },
+    "details": "session … already has an active writer"
+  }
+}
+```
+
+`held` comes from the record of the other process. `entrypoint` is the `CLAUDE_CODE_ENTRYPOINT` of that process, such as `cli` for a terminal, `sdk-ts` or `sdk-py` for a process that an SDK starts, or `sdk-cli` for a run without a terminal, such as `claude -p` or an SDK process that got `cli` from its environment. The agent passes the value on as it is.
+
+Known gaps:
+
+- A Claude Code version that writes no registry record is never held.
+- A turn that runs when the other process starts goes on to its end. The next prompt gets the refusal.
+- After an IDE crash, the Claude Code process of that IDE can live on. Its session is held until the process ends.
+- With a wrapper executable or a launcher, the agent knows the pid of Claude Code only when Claude Code answers `initialize`. Claude Code can write its record a moment before that. A writer check of the session in that moment counts the record as another writer. A check of a load, a resume or a replacement waits for the start, so only a probe has this gap.
+- A process that a client's `spawnClaudeCodeProcess` starts is a process of this agent only when the returned process has a `pid`. Without it, the record of that process counts as another writer.
 
 ## Session fork point
 

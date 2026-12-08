@@ -84,16 +84,17 @@ import {
 import {
   MODE_CONFIG_ID,
   SessionModeManager,
-  type ModeAvailability,
   type SessionMode,
+  type StartMode,
 } from "../session-mode.js";
 import { noticeUpdate } from "../session-notices.js";
 import {
   createUltracodeConfigOption,
-  readUltracodeSettings,
+  readSettingsReport,
   ultracodeSupported,
   ultracodeWorkflowsEnabled,
 } from "../session-ultracode.js";
+import { rejectSkippedSettings } from "../startup-failure.js";
 import { v1SetSessionConfigOptionRequest, v2ConfigOptions } from "./session-requests.js";
 
 type ConfigQuery = Pick<
@@ -214,7 +215,8 @@ export class SessionConfig {
   static async start(
     sessionId: string,
     query: ConfigQuery & Query,
-    mode: { mode: PermissionMode; builtInDefault: boolean } & ModeAvailability,
+    /** The start mode, and the mode that the query was started in. */
+    mode: StartMode & { startedIn: PermissionMode },
     models: SessionModelState,
     modelInfos: ModelInfo[],
     currentModelInfo: ModelInfo | undefined,
@@ -233,6 +235,7 @@ export class SessionConfig {
       query,
       requestedMode: mode.mode,
       builtInDefault: mode.builtInDefault,
+      startedIn: mode.startedIn,
       currentModelInfo,
       currentModelId: models.currentModelId,
       allowBypass: mode.allowBypass,
@@ -252,7 +255,8 @@ export class SessionConfig {
       ? undefined
       : normalizeFastModeDisabledReason(setup.fastMode.disabledReason);
     const settings = setup.effortSettings();
-    const ultracodeReport = await readUltracodeSettings(query);
+    const { ultracode: ultracodeReport, settingsErrors } = await readSettingsReport(query);
+    rejectSkippedSettings(settingsErrors);
     const ultracodeEnabled = ultracodeReport?.requested ?? settings.ultracode === true;
     const workflowsEnabled = ultracodeWorkflowsEnabled(ultracodeReport, currentModelInfo);
     const clientEffort = setup.client?.effort;
@@ -508,9 +512,9 @@ export class SessionConfig {
   }
 
   /**
-   * Sets the mode `requested` on the query, and records it once Claude Code
-   * took it: `auto` that the model cannot serve runs as its fallback, with a
-   * notice.
+   * Sets the mode `requested` on the query, and records the mode that Claude
+   * Code then names as in effect (see `SessionModeManager.setQueryMode`):
+   * `auto` that the model cannot serve runs as its fallback, with a notice.
    */
   enterMode(requested: PermissionMode): Promise<void> {
     return this.serialized(() => this.applyMode(requested));
@@ -522,10 +526,10 @@ export class SessionConfig {
   }
 
   private async applyMode(requested: PermissionMode, duringSetup = false): Promise<void> {
-    const mode = this.rules.effectiveMode(this.session, requested);
-    await this.session.query.setPermissionMode(mode);
-    this.rules.syncConfig(this.session, mode);
-    if (mode !== requested) await this.warnOfFallback(duringSetup);
+    const asked = this.rules.effectiveMode(this.session, requested);
+    // The mode that Claude Code names in its answer, not always the one asked for.
+    this.rules.syncConfig(this.session, await this.rules.setQueryMode(this.session, asked));
+    if (asked !== requested) await this.warnOfFallback(duringSetup);
   }
 
   /** The notice of an Auto mode fallback: now, or with the next prompt during setup. */

@@ -5,6 +5,7 @@ import {
   buildModelConfigOption,
   getAvailableModels,
 } from "../session-model.js";
+import { cliSettingsReport } from "./helpers.js";
 
 const OPUS: ModelInfo = {
   value: "opus[1m]",
@@ -329,3 +330,95 @@ it.skipIf(!process.env.RUN_INTEGRATION_TESTS)(
   },
   30000,
 );
+
+describe("the current model under Claude Code's settings report", () => {
+  beforeEach(() => vi.stubEnv("ANTHROPIC_MODEL", undefined));
+  afterEach(() => vi.unstubAllEnvs());
+
+  const SONNET_4_6: ModelInfo = {
+    value: "claude-sonnet-4-6",
+    resolvedModel: "claude-sonnet-4-6",
+    displayName: "Sonnet 4.6",
+    description: "",
+  };
+  const models: ModelInfo[] = [
+    { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default", description: "" },
+    { value: "sonnet", resolvedModel: "claude-sonnet-5-5", displayName: "Sonnet", description: "" },
+    { value: "fable", resolvedModel: "claude-fable-5-2", displayName: "Fable", description: "" },
+    SONNET_4_6,
+  ];
+  const currentModel = async (
+    cliSettings: Parameters<typeof getAvailableModels>[9],
+    resumedModel?: string,
+  ) => {
+    const setModel = vi.fn();
+    const state = await getAvailableModels(
+      { setModel } as unknown as Query,
+      models,
+      models,
+      // This process resolved the user's pin and no policy.
+      { getSettings: () => ({ model: "fable" }) },
+      { log: vi.fn(), error: vi.fn() },
+      resumedModel !== undefined,
+      "model-settings-test",
+      resumedModel,
+      false,
+      cliSettings,
+    );
+    return { current: state.currentModelId, setModel };
+  };
+
+  it.each([
+    { report: "no report", cliSettings: undefined, expected: "fable" },
+    {
+      report: "a report without effective settings",
+      cliSettings: { applied: {} },
+      expected: "fable",
+    },
+    {
+      report: "a report without a model pin",
+      cliSettings: cliSettingsReport(),
+      expected: "default",
+    },
+  ])("takes the model pin from $report", async ({ cliSettings, expected }) => {
+    const { current, setModel } = await currentModel(cliSettings);
+    expect(current).toBe(expected);
+    // Neither the pin of this process nor the default is set again.
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      session: "a new session on the pin's model",
+      pin: "claude-sonnet-5-5[1m]",
+      runs: "claude-sonnet-5-5",
+      resumedModel: undefined,
+      current: "sonnet",
+      sets: [],
+    },
+    {
+      session: "a resumed session on the pin's model",
+      pin: "claude-sonnet-4-6",
+      runs: "claude-sonnet-4-6",
+      resumedModel: "claude-sonnet-4-6",
+      current: "claude-sonnet-4-6",
+      sets: [],
+    },
+    {
+      // The pin and the transcript name the same model on two context lanes.
+      session: "a resumed session on the 1M lane of the pin's model",
+      pin: "claude-sonnet-4-6",
+      runs: "claude-sonnet-4-6[1m]",
+      resumedModel: "claude-sonnet-4-6[1m]",
+      current: "claude-sonnet-4-6",
+      sets: [["claude-sonnet-4-6"]],
+    },
+  ])("sets the pinned model only where needed for $session", async (scenario) => {
+    const { current, setModel } = await currentModel(
+      cliSettingsReport({ policy: { model: scenario.pin }, model: scenario.runs }),
+      scenario.resumedModel,
+    );
+    expect(current).toBe(scenario.current);
+    expect(setModel.mock.calls).toEqual(scenario.sets);
+  });
+});

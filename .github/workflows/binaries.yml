@@ -13,6 +13,9 @@ on:
         description: Upload each archive as a workflow artifact for the release job.
         type: boolean
         default: false
+      release_sha:
+        description: Commit SHA verified against the release tag for a manual rebuild.
+        type: string
 
 permissions:
   contents: read
@@ -24,6 +27,8 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
+      # scripts/missing-release-archives.sh reads the `archive:` lines to know
+      # which archives a release needs.
       matrix:
         include:
           - target: bun-linux-x64
@@ -60,9 +65,24 @@ jobs:
         shell: bash
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Select the release commit for a manual rebuild
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload }}
+        id: release
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::A manual binary rebuild requires the full commit SHA from find-release."
+            exit 1
+          fi
+          echo "sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.release.outputs.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "lts/*"
           check-latest: true

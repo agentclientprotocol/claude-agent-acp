@@ -16,6 +16,7 @@ import type { AcpSessionNotification } from "../../acp-subagents.js";
 import { ALLOW_BYPASS } from "../../permissions/modes.js";
 import { NativeSubagentRuntime } from "../../native-subagents.js";
 import { setModelRefusal, sideloadRefusal, startupFailure } from "../helpers.js";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -32,6 +33,8 @@ let initModels: Record<string, unknown>[] | undefined;
 /** Holds the CLI initialization until the test resolves it. */
 let initGate: Promise<void> | undefined;
 let initError: Error | undefined;
+/** The settings files that Claude Code reports as skipped (`get_settings` `errors`). */
+let settingsErrors: Array<{ file?: string; path: string; message: string }> | undefined;
 /** When set, Claude Code refuses a start that has MCP servers with it. */
 let mcpServersRefusal: Error | undefined;
 let missingConversation: string | undefined;
@@ -48,6 +51,10 @@ let mcpAuthenticateImpl: (serverName: string) => Promise<{
 }>;
 /** `remote_control_auto_enable` of the `initialize` result; left out when unset. */
 let remoteControlAutoEnable: boolean | undefined;
+/** The pid that `query()` gives to the `onProcessSpawned` hook of its options, as the SDK does at the spawn; no call when unset. */
+let spawnPid: number | undefined;
+/** `pid` of the `initialize` result; left out when unset. */
+let initPid: number | undefined;
 /** The query's `enableRemoteControl`; left off the query when unset. */
 let enableRemoteControlImpl:
   ((enabled: boolean, name?: string) => Promise<{ session_url?: string }>) | undefined;
@@ -61,6 +68,10 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
     query: (args: { prompt: unknown; options: Options }) => {
       if (optionsRefusal) throw optionsRefusal;
       capturedOptions = args.options;
+      if (spawnPid !== undefined) {
+        const hooks = args.options as { onProcessSpawned?: (pid: number, info: object) => void };
+        hooks.onProcessSpawned?.(spawnPid, { spawnSyncMs: 0 });
+      }
       // Like Claude Code's, the stream stays open until the query is closed.
       let streamClosed = () => {};
       const closed = new Promise<void>((resolve) => (streamClosed = resolve));
@@ -90,6 +101,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
           contextUsageCalls.push(opts);
           return contextUsageResult ? contextUsageResult() : Promise.resolve(DEFAULT_CONTEXT_USAGE);
         },
+        getSettings: async () => ({ applied: {}, errors: settingsErrors }),
         mcpServerStatus: () => mcpServerStatusResult(),
         mcpAuthenticate: (serverName: string) => mcpAuthenticateImpl(serverName),
         ...(enableRemoteControlImpl ? { enableRemoteControl: enableRemoteControlImpl } : {}),
@@ -113,6 +125,7 @@ function initializationResponse() {
     ...(remoteControlAutoEnable === undefined
       ? {}
       : { remote_control_auto_enable: remoteControlAutoEnable }),
+    ...(initPid === undefined ? {} : { pid: initPid }),
   };
 }
 
@@ -148,6 +161,7 @@ describe("createSession options merging", () => {
     initModels = undefined;
     initGate = undefined;
     initError = undefined;
+    settingsErrors = undefined;
     mcpServersRefusal = undefined;
     missingConversation = undefined;
     optionsRefusal = undefined;
@@ -161,6 +175,8 @@ describe("createSession options merging", () => {
     });
     remoteControlAutoEnable = undefined;
     enableRemoteControlImpl = undefined;
+    spawnPid = undefined;
+    initPid = undefined;
 
     vi.resetModules();
     const acpAgent = await import("../../v1/acp-agent.js");
@@ -719,33 +735,18 @@ describe("createSession options merging", () => {
   });
 
   it.each([
-    { name: "sends MCP servers as the CLI takes them", option: "mcpServersDelivery" },
-    {
-      name: "lets a caller choose the MCP delivery",
-      option: "mcpServersDelivery",
-      own: "initialize",
-    },
-    { name: "sends settings as the CLI takes them", option: "settingsDelivery" },
-    {
-      name: "lets a caller choose settings delivery",
-      option: "settingsDelivery",
-      own: "initialize",
-    },
+    { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
+    { name: "lets a caller choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },
+    { name: "sends settings over stdin", option: "settingsDelivery" },
+    { name: "lets a caller choose settings delivery", option: "settingsDelivery", own: "argv" },
   ])("$name", async ({ option, own }) => {
-    // A CLI that CLAUDE_CODE_EXECUTABLE names gets both in flags.
-    // `vitest.config.ts` sets the variable for unit runs only.
-    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false");
-    onTestFinished(() => {
-      vi.unstubAllEnvs();
-    });
-
     await agent.newSession({
       cwd: process.cwd(),
       mcpServers: [],
       ...(own && { _meta: { claudeCode: { options: { [option]: own } } } }),
     });
 
-    expect((capturedOptions as Record<string, unknown>)[option]).toBe(own ?? "argv");
+    expect((capturedOptions as Record<string, unknown>)[option]).toBe(own ?? "initialize");
   });
 
   it("defaults tools to claude_code preset when not provided", async () => {
@@ -1683,6 +1684,83 @@ describe("createSession options merging", () => {
       expect(agent.sessions).toEqual({});
     });
 
+    /** Lets the agent guard the writers of a session, as AIR does. */
+    const guardWriters = () =>
+      agent.initialize({
+        protocolVersion: 1,
+        clientCapabilities: {
+          _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionWriterGuard"] } } },
+        },
+      });
+    /** The pid of a new live process. */
+    const live = async () => {
+      const child = spawn("sleep", ["30"]);
+      await new Promise((resolve) => child.once("spawn", resolve));
+      onTestFinished(() => void child.kill());
+      return child.pid!;
+    };
+
+    it("records the process of a session/options probe at its spawn, so a writer check skips its record", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await guardWriters();
+      // The probe resumes the session, and its process records it.
+      const probe = await live();
+      spawnPid = probe;
+      let records = [{ pid: probe, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      const writers = new SessionWriters({ recordsOf: async () => records });
+      (agent as any).sessionWriters = writers;
+
+      await agent.sessionOptions({ cwd, sessionId });
+      // The probe is closed and can still be alive, as right before a load.
+      await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
+
+      const terminal = await live();
+      records = [...records, { pid: terminal, sessionId, entrypoint: "cli", status: "busy" }];
+      await expect(writers.assertWritable(sessionId)).rejects.toMatchObject({
+        data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
+      });
+    });
+
+    it("records the pid of the initialize response of a probe when a wrapper executable has another pid", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await guardWriters();
+      // The SDK spawns the wrapper, and the wrapper starts Claude Code.
+      spawnPid = await live();
+      initPid = await live();
+      const records = [{ pid: initPid, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      const writers = new SessionWriters({ recordsOf: async () => records });
+      (agent as any).sessionWriters = writers;
+
+      await agent.sessionOptions({ cwd, sessionId });
+      await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
+    });
+
+    it("skips the record of a session/options probe in a writer check before the probe answers initialize", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await guardWriters();
+      spawnPid = await live();
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      // The probe process writes its record before it answers `initialize`.
+      const records = [{ pid: spawnPid, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      (agent as any).sessionWriters = new SessionWriters({ recordsOf: async () => records });
+      let release!: () => void;
+      initGate = new Promise<void>((resolve) => (release = resolve));
+
+      const probing = agent.sessionOptions({ cwd, sessionId });
+      try {
+        // The probe process is spawned and writes its record.
+        await vi.waitFor(() => expect(capturedOptions).toBeDefined());
+        await expect(
+          (agent as any).assertSoleWriter(sessionId) as Promise<void>,
+        ).resolves.toBeUndefined();
+      } finally {
+        release();
+        await probing;
+      }
+    });
+
     it("fails session/options of an unknown session with -32002", async () => {
       const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
       missingConversation = sessionId;
@@ -1971,6 +2049,25 @@ describe("createSession options merging", () => {
       expect(closeSpy).toHaveBeenCalled();
     });
 
+    it.each([
+      ["session/new", () => agent.newSession({ cwd: process.cwd(), mcpServers: [] })],
+      ["session/options", () => agent.sessionOptions({ cwd: process.cwd() })],
+    ])("refuses %s when Claude Code skipped a settings file", async (_method, request) => {
+      settingsErrors = [
+        { file: "/home/u/.claude/settings.json", path: "", message: "Invalid or malformed JSON" },
+      ];
+      await expect(request()).rejects.toMatchObject({
+        code: RequestError.internalError().code,
+        message:
+          "Internal error: Claude Code skipped the invalid settings file /home/u/.claude/settings.json " +
+          "(Invalid or malformed JSON), so its permission rules, sandbox settings and hooks would not apply. " +
+          "Fix the file and start the session again.",
+        data: { settingsErrors },
+      });
+      expect(closeSpy).toHaveBeenCalledOnce();
+      expect(Object.keys(agent.sessions)).toEqual([]);
+    });
+
     it("starts a session without the MCP servers that Claude Code refuses", async () => {
       mcpServersRefusal = sideloadRefusal();
 
@@ -2020,6 +2117,24 @@ describe("createSession options merging", () => {
       await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toBe(
         initError,
       );
+    });
+
+    it("names CLAUDE_CODE_EXECUTABLE when its Claude Code is too old for stdin", async () => {
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/opt/claude");
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      // What Claude Code 2.1.326 exits with.
+      initError = new Error(
+        "Claude Code process exited with code 1. stderr: error: unknown option '--initialize-fields=settings'",
+      );
+      await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toMatchObject({
+        code: RequestError.internalError().code,
+        message: expect.stringContaining(
+          "The Claude Code that CLAUDE_CODE_EXECUTABLE names (/opt/claude) is too old",
+        ),
+        data: { details: initError.message },
+      });
     });
 
     it("disposes the settings of a session whose options the SDK refuses", async () => {
@@ -2075,56 +2190,69 @@ describe("createSession options merging", () => {
       expect(typeof capturedOptions!.onElicitation).toBe("function");
     });
 
-    it("starts MCP OAuth as an ACP URL elicitation and completes it after reconnect", async () => {
-      let statusCall = 0;
-      mcpServerStatusResult = async () =>
-        statusCall++ === 0
-          ? [{ name: "linear", status: "needs-auth" }]
-          : [{ name: "linear", status: "connected" }];
-      const authenticate = vi.fn(async () => ({
-        authUrl: "https://example.com/oauth/authorize",
-        requiresUserAction: true,
-        callbackExpected: true,
-      }));
-      mcpAuthenticateImpl = authenticate;
-      const createElicitation = vi.fn(async (_request: CreateElicitationRequest) => ({
-        action: "accept" as const,
-      }));
-      const completeElicitation = vi.fn(async () => {});
-      Object.assign((agent as unknown as { client: object }).client, {
-        createElicitation,
-        completeElicitation,
-      });
+    it.each([
+      ["needs authentication", ["needs-auth"]],
+      // Claude Code still connects it when a warm `session/new` returns.
+      ["is still connecting", ["pending", "needs-auth"]],
+    ])(
+      "starts MCP OAuth as an ACP URL elicitation for a server that %s and completes it after reconnect",
+      async (_, before) => {
+        let statusCall = 0;
+        mcpServerStatusResult = async () => [
+          { name: "linear", status: before[statusCall++] ?? "connected" },
+        ];
+        const authenticate = vi.fn(async () => ({
+          authUrl: "https://example.com/oauth/authorize",
+          requiresUserAction: true,
+          callbackExpected: true,
+        }));
+        mcpAuthenticateImpl = authenticate;
+        const createElicitation = vi.fn(async (_request: CreateElicitationRequest) => ({
+          action: "accept" as const,
+        }));
+        const completeElicitation = vi.fn(async () => {});
+        Object.assign((agent as unknown as { client: object }).client, {
+          createElicitation,
+          completeElicitation,
+        });
 
-      await agent.initialize({
-        protocolVersion: 1,
-        clientCapabilities: { elicitation: { url: {} } },
-      });
-      const { sessionId } = await agent.newSession({
-        cwd: process.cwd(),
-        mcpServers: [
-          { name: "linear", type: "http", url: "https://mcp.linear.app/mcp", headers: [] },
-        ],
-      });
+        await agent.initialize({
+          protocolVersion: 1,
+          clientCapabilities: { elicitation: { url: {} } },
+        });
+        const { sessionId } = await agent.newSession({
+          cwd: process.cwd(),
+          mcpServers: [
+            { name: "linear", type: "http", url: "https://mcp.linear.app/mcp", headers: [] },
+          ],
+        });
+        // A `pending` read waits one status poll (1 s) before it reads again.
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        onTestFinished(() => {
+          vi.useRealTimers();
+        });
+        await vi.waitFor(() => expect(statusCall).toBeGreaterThan(0));
+        await vi.advanceTimersByTimeAsync(1_000);
 
-      await vi.waitFor(() => expect(completeElicitation).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(completeElicitation).toHaveBeenCalledOnce());
 
-      expect(authenticate).toHaveBeenCalledWith("linear");
-      expect(createElicitation).toHaveBeenCalledOnce();
-      const request = createElicitation.mock.calls[0]![0];
-      expect(request.mode).toBe("url");
-      if (request.mode !== "url") throw new Error("Expected a URL elicitation");
-      expect(request).toMatchObject({
-        mode: "url",
-        sessionId,
-        message: "Authenticate with MCP server linear",
-        url: "https://example.com/oauth/authorize",
-        elicitationId: expect.stringMatching(/^mcp-oauth-/),
-      });
-      expect(completeElicitation).toHaveBeenCalledWith({
-        elicitationId: request.elicitationId,
-      });
-    });
+        expect(authenticate).toHaveBeenCalledWith("linear");
+        expect(createElicitation).toHaveBeenCalledOnce();
+        const request = createElicitation.mock.calls[0]![0];
+        expect(request.mode).toBe("url");
+        if (request.mode !== "url") throw new Error("Expected a URL elicitation");
+        expect(request).toMatchObject({
+          mode: "url",
+          sessionId,
+          message: "Authenticate with MCP server linear",
+          url: "https://example.com/oauth/authorize",
+          elicitationId: expect.stringMatching(/^mcp-oauth-/),
+        });
+        expect(completeElicitation).toHaveBeenCalledWith({
+          elicitationId: request.elicitationId,
+        });
+      },
+    );
 
     it("still merges user-provided disallowedTools when AskUserQuestion is enabled", async () => {
       await agent.initialize({

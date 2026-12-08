@@ -12,7 +12,7 @@ import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
 import { initializeClient } from "../helpers.js";
-import { successfulResultMessage } from "./session-doubles.js";
+import { runningAdapterCommands, successfulResultMessage } from "./session-doubles.js";
 
 const execFileSpy = vi.hoisted(() => vi.fn());
 
@@ -155,6 +155,7 @@ function scriptClaudeCode({
   responseTakesMs?: number;
 } = {}) {
   const received: string[] = [];
+  const origins: unknown[] = [];
   /** Resolves each time the consumer has handled an `idle` message. */
   let idleHandled = Promise.withResolvers<void>();
   sdk.run = async function* (prompts, options) {
@@ -164,6 +165,7 @@ function scriptClaudeCode({
       if (done) return;
       const text = (value.message.content as Array<{ text: string }>)[0].text;
       received.push(text);
+      origins.push(value.origin);
       if (text === "/compact") {
         yield system(options, "status", { status: "compacting" });
         if (compactResult === "success") {
@@ -218,6 +220,8 @@ function scriptClaudeCode({
   };
   return {
     received,
+    /** The `origin` of each of them. */
+    origins,
     /** Waits until the consumer has handled an `idle`, then re-arms for the next. */
     async untilIdle() {
       await idleHandled.promise;
@@ -265,6 +269,8 @@ describe("idle compaction in the agent", () => {
     await vi.advanceTimersByTimeAsync(1);
 
     expect(claude.received).toEqual(["hi", "/compact"]);
+    // A person typed the client's prompt, not the adapter's `/compact`.
+    expect(claude.origins).toEqual([{ kind: "human" }, undefined]);
     await agent.dispose();
   });
 
@@ -460,6 +466,21 @@ describe("idle compaction in the agent", () => {
     await waiting;
 
     expect(claude.received).toEqual(["hi", "hi"]);
+    await agent.dispose();
+  });
+
+  it("does not compact while an adapter command runs", async () => {
+    const claude = scriptClaudeCode();
+    const { agent, sessionId } = await connect();
+    await promptHi(agent, sessionId);
+    await claude.untilIdle();
+
+    agent.sessions[sessionId]!.adapterCommands = runningAdapterCommands(new Promise(() => {}), {
+      abortable: true,
+    });
+    await vi.advanceTimersByTimeAsync(54 * MINUTE_MS);
+
+    expect(claude.received).toEqual(["hi"]);
     await agent.dispose();
   });
 

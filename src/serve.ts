@@ -33,6 +33,10 @@ export function serveAcp(
   const input = nodeToWebReadable(process.stdin);
   // The router opens the connection of the negotiated version only when it
   // reads `initialize`, so a client that leaves before then leaves no agent.
+  // A client that repeats `initialize` with the other version gets a second
+  // agent, which serves the connection from then on. The router allows a
+  // repeat only before any other request, so the first agent has no session
+  // to dispose.
   let agent: AgentHandle | undefined;
   const onAgent = (created: AgentHandle) => {
     agent = created;

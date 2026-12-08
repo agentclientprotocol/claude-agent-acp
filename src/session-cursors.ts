@@ -88,26 +88,39 @@ export class LastReportedEntity {
   /** Per session, in announcement order: the entity before each announced cursor. */
   private readonly beforeCursor = new Map<string, Map<string, CursorEntity | undefined>>();
 
-  sending(notification: {
-    sessionId: string;
-    update: { sessionUpdate: string; _meta?: unknown } & Record<string, unknown>;
-  }): void {
+  sending(
+    notification: {
+      sessionId: string;
+      update: { sessionUpdate: string; _meta?: unknown } & Record<string, unknown>;
+    },
+    protocol: 1 | 2 = 1,
+    /** The session is a child's own stream, whose entities name their launch. */
+    child = false,
+  ): void {
     const { sessionId, update } = notification;
     const meta = update._meta as { claudeCode?: { parentToolUseId?: unknown } } | null | undefined;
-    if (meta?.claudeCode?.parentToolUseId) return;
+    if (!child && meta?.claudeCode?.parentToolUseId) return;
     const messageId = typeof update.messageId === "string" ? update.messageId : undefined;
     switch (update.sessionUpdate) {
+      case "user_message":
       case "user_message_chunk":
         if (messageId) this.bySession.set(sessionId, { type: "user_message", messageId });
         break;
+      case "agent_message":
       case "agent_message_chunk":
         if (messageId) this.bySession.set(sessionId, { type: "agent_message", messageId });
         break;
+      case "agent_thought":
       case "agent_thought_chunk":
         if (messageId) this.bySession.set(sessionId, { type: "agent_thought", messageId });
         break;
       case "tool_call":
-        if (typeof update.toolCallId === "string") {
+      case "tool_call_update":
+        if (
+          (update.sessionUpdate === "tool_call" ||
+            (protocol === 2 && typeof update.name === "string")) &&
+          typeof update.toolCallId === "string"
+        ) {
           this.bySession.set(sessionId, { type: "tool_call", toolCallId: update.toolCallId });
         }
         break;

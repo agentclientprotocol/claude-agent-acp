@@ -19,6 +19,7 @@ This tool implements an ACP agent by using the official [Claude Agent SDK](https
 - Client MCP servers, including the ones that the client serves over the ACP connection ([MCP-over-ACP](https://agentclientprotocol.com/rfds/mcp-over-acp), `"type": "acp"`). Where an organization's managed settings (`disableSideloadFlags`) keep them out, a session starts without them and says so in a notice
 - An Ultracode session config option, which turns on Claude Code's dynamic workflows for every task. It appears when dynamic workflows are enabled and the model supports ultracode (any model with `xhigh` effort)
 - `/mcp` in the chat: the MCP server status as a list. The adapter runs `/mcp reconnect`, `/mcp enable`, and `/mcp disable` through the SDK control API, because Claude Code refuses them in SDK mode. A reconnect of an ACP server that needs authentication starts MCP OAuth through URL elicitation
+- `/plugin` (aliases `/plugins`, `/marketplace`) in the chat: the adapter runs `claude plugin …` for install, uninstall, enable, disable, update, and list, and `marketplace add|list|remove|update`, because Claude Code refuses `/plugin` in SDK mode, then reloads the session's plugins. It is not available in remote (`sdk-url`) sessions
 - Prompt suggestions: the prompt that Claude Code predicts the user sends next, as ACP's unstable `prompt_suggestions_update`, for a client that advertises `session.promptSuggestions`
 - Session-scoped long-running goals for AIR through the [goal extension](docs/air-extensions.md#goal) under `_meta.jetbrains.air.goal`
 - Structured errors, recovery, and warnings through the opt-in [session failure extension](docs/air-extensions.md#session-failure)
@@ -47,9 +48,9 @@ Claude CLI (`claude`) it runs. Keep them in the same directory; a symlink to
 instead, set `CLAUDE_CODE_EXECUTABLE`. On Alpine, install `libgcc` and
 `libstdc++` first.
 
-A CLI named with `CLAUDE_CODE_EXECUTABLE` gets a session's MCP servers on its
-command line, where other users of the machine can read their `env` and
-`headers`. The CLI that comes with the adapter gets them over stdin.
+A CLI named with `CLAUDE_CODE_EXECUTABLE` must be Claude Code 2.1.328 or newer:
+the adapter sends a session's MCP servers and settings to Claude Code over
+stdin. With an older one, a session that has either does not start.
 
 To build one for your machine (needs [Bun](https://bun.sh)) and check it:
 
@@ -83,6 +84,8 @@ On v2, the `command` of a stdio MCP server must be an absolute path, such as `/u
 is inserted once, and the retry gets the first `messageId`. The key is known for as long as Claude
 Code stores the message, also after a restart. A prompt that Claude Code does not store, such as a
 local command, keeps its key until `session/close` or the end of the connection.
+
+A client can [read and follow a stored session](docs/session-read.md) through `_session/read` while a terminal continues writing it.
 
 The adapter announces a session cursor (`cursor_update`) before each user message that follows
 another entry of the conversation, live and in a replay. `session/fork` with its `cursorId` copies

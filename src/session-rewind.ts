@@ -34,6 +34,8 @@ import {
   findTranscript,
   loadFullSessionHistory,
   readHistoryAcrossCompactions,
+  recordParentUuid,
+  recordPositions,
 } from "./resumed-session.js";
 import { cursorMessageId, forkPointOf } from "./session-cursors.js";
 
@@ -293,8 +295,9 @@ export async function cutAtRewindPoint<M extends { uuid?: string | null }>(
   sessionId: string,
   stored: readonly M[],
   logger?: Logger,
+  options?: { transcript: string },
 ): Promise<M[]> {
-  return activeSessionMessages(stored, await readRewindPoint(sessionId, logger));
+  return activeSessionMessages(stored, await readRewindPoint(sessionId, logger, options));
 }
 
 /**
@@ -327,9 +330,10 @@ export async function withoutRewoundBranch(
   const point = await readRewindPoint(sessionId, logger);
   if (!point) return entries;
   const dropped = new Set<string>([point.droppedPromptUuid]);
+  const positions = recordPositions(entries);
   return entries.filter((entry) => {
     if (typeof entry.uuid !== "string") return true;
-    const parent = entry.parentUuid || entry.logicalParentUuid;
+    const parent = recordParentUuid(entry, positions);
     const inDropped =
       entry.uuid === point.droppedPromptUuid || (typeof parent === "string" && dropped.has(parent));
     if (inDropped) dropped.add(entry.uuid);
@@ -393,9 +397,12 @@ export async function writeRewindPoint(sessionId: string, point: RewindPoint): P
 export async function readRewindPoint(
   sessionId: string,
   logger?: Logger,
+  options?: { transcript: string },
 ): Promise<RewindPoint | undefined> {
   try {
-    const file = await rewindPointFile(sessionId);
+    const file = options
+      ? path.join(path.dirname(options.transcript), sessionId, "rewind.json")
+      : await rewindPointFile(sessionId);
     if (!file) return undefined;
     let point: Partial<RewindPoint>;
     try {
@@ -410,6 +417,12 @@ export async function readRewindPoint(
     }
     return { resumeSessionAt, droppedPromptUuid };
   } catch (error) {
+    if (options) {
+      if (typeof (error as { path?: unknown } | null)?.path === "string") throw error;
+      throw Object.assign(new Error("Failed to read the rewind point", { cause: error }), {
+        path: path.join(path.dirname(options.transcript), sessionId, "rewind.json"),
+      });
+    }
     logger?.error(`Failed to read the rewind point of session ${sessionId}:`, error);
     throw RequestError.internalError(
       undefined,
@@ -451,7 +464,7 @@ export async function prepareRewoundResume(
     const byUuid = entriesByUuid(history);
     const newest = newestMainChainUuid(history);
     if (!newest) return undefined;
-    const active = chainUuids(newest, byUuid);
+    const active = chainUuids(newest, history, byUuid);
     const pending = isPending(point, history, active);
     const leaf = pending ? point.resumeSessionAt : newest;
     await markResumedLeaf(sessionId, history, byUuid, leaf, pending);
@@ -509,7 +522,7 @@ async function markResumedLeaf(
       continue;
     }
   }
-  const branch = chainUuids(leaf, byUuid);
+  const branch = chainUuids(leaf, history, byUuid);
   const lastPrompt = history
     .filter((entry) => branch.has(entry.uuid as string) && entry.type === "user")
     .map(promptText)
@@ -570,20 +583,22 @@ function newestMainChainUuid(entries: SessionStoreEntry[]): string | undefined {
   )?.uuid;
 }
 
-/** The uuids of `leaf` and of every entry it descends from. A compaction
- *  boundary has no `parentUuid`; its `logicalParentUuid` carries the chain on. */
+/** The uuids of `leaf` and of every entry of `history` it descends from. A
+ *  compaction boundary has no `parentUuid`; the message before the compaction
+ *  carries the chain on (see `recordParentUuid`). */
 function chainUuids(
   leaf: string | undefined,
+  history: SessionStoreEntry[],
   byUuid: ReadonlyMap<string, SessionStoreEntry>,
 ): Set<string> {
+  const positions = recordPositions(history);
   const chain = new Set<string>();
   let cursor = leaf;
   while (cursor && !chain.has(cursor)) {
     const entry = byUuid.get(cursor);
     if (!entry) break;
     chain.add(cursor);
-    const parent = entry.parentUuid || entry.logicalParentUuid;
-    cursor = typeof parent === "string" ? parent : undefined;
+    cursor = recordParentUuid(entry, positions);
   }
   return chain;
 }

@@ -28,6 +28,7 @@ import {
   type SessionModelState,
   withCurrentModelInfo,
 } from "../session-model.js";
+import type { QuerySettings } from "../query-settings.js";
 import type { SettingsManager } from "../settings.js";
 import type { SetupParams } from "./restarts.js";
 import type { V2Session } from "./session.js";
@@ -69,6 +70,8 @@ export async function sessionModels(
   sessionId: string,
   logger: Logger,
   configuredSettings?: Settings,
+  /** Claude Code's `get_settings` answer for this query (see `followQueryPolicy`). */
+  cliSettings?: QuerySettings,
 ): Promise<{
   models: SessionModelState;
   modelInfos: ModelInfo[];
@@ -98,6 +101,7 @@ export async function sessionModels(
     sessionId,
     resumed?.model,
     narrowedByProvider,
+    cliSettings,
   );
   return { models, ...withCurrentModelInfo(narrowed, listed, models.currentModelId) };
 }

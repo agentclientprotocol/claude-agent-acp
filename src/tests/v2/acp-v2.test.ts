@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as v1 from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {
+  deleteSession,
   forkSession,
   getSessionInfo,
   getSessionMessages,
@@ -25,6 +26,8 @@ import { v2DiffContent } from "../../diff.js";
 import { type AcpProtocols, acpProtocolRouter, acpProtocolsFromEnv } from "../../serve.js";
 import { v1PermissionResponse, v2PermissionRequest } from "../../v2/permissions.js";
 import { v1PromptRequest } from "../../v2/prompt.js";
+import { SessionConfig } from "../../v2/config.js";
+import { SessionReports } from "../../v2/reports.js";
 import { V2Terminals } from "../../v2/terminal.js";
 import { V2ToolCallMeta } from "../../v2/tool-call-meta.js";
 import { v2RestartedToolCall } from "../../v2/tool-call.js";
@@ -38,15 +41,27 @@ import {
   v2ConfigOptions,
 } from "../../v2/session-requests.js";
 import { encodeProjectPath } from "../../session-index/project-dirs.js";
+import { writeCustomTitleSidecar } from "../../session-index/service.js";
+import { customTitleSidecarPath } from "../../session-index/transcript-scan.js";
 import {
+  catalogRows,
   claudeCodeMcpRequest,
+  cliSettingsReport,
+  parallelToolCallRecords,
   runMcpToolHooks,
   setModelRefusal,
   startupFailure,
+  writeTranscript,
 } from "../helpers.js";
 import packageJson from "../../../package.json" with { type: "json" };
 
 const execFileSpy = vi.hoisted(() => vi.fn());
+const pluginRunner = vi.hoisted(() => ({ run: vi.fn() }));
+
+vi.mock("../../plugin-command.js", async () => ({
+  ...(await vi.importActual<typeof import("../../plugin-command.js")>("../../plugin-command.js")),
+  runPluginCommand: pluginRunner.run,
+}));
 
 vi.mock("node:child_process", async () => {
   const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
@@ -83,6 +98,8 @@ const sdk = vi.hoisted(() => ({
   }),
   /** The query is closed, as `session/close` closes it. */
   close: (): void => {},
+  /** What Claude Code answers to `get_settings`. */
+  getSettings: async (): Promise<Record<string, unknown>> => ({ applied: {} }),
   initializationResult: async (): Promise<Record<string, unknown>> => ({
     models: [
       {
@@ -158,6 +175,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         stopTask: (taskId: string) => sdk.stopTask(taskId),
         getTaskOutput: (taskId: string) => sdk.getTaskOutput(taskId),
         close: () => sdk.close(),
+        getSettings: () => sdk.getSettings(),
         accountInfo: () => sdk.accountInfo(),
         setMcpServers: (servers: Record<string, unknown>) => sdk.setMcpServers(servers),
         setModel: (model?: string) => sdk.setModel(model),
@@ -226,7 +244,10 @@ afterEach(async () => {
 });
 
 /** Connects a fresh router to a client, and returns the client end of the stream. */
-function connectRouter(protocols?: AcpProtocols): v2.Stream {
+function connectRouter(
+  protocols?: AcpProtocols,
+  onAgentMessage?: (message: v2.AnyMessage) => void,
+): v2.Stream {
   let v2Connection = false;
   const toAgent = new TransformStream<v2.AnyMessage, v2.AnyMessage>({
     transform(message, controller) {
@@ -240,6 +261,7 @@ function connectRouter(protocols?: AcpProtocols): v2.Stream {
   const toClient = new TransformStream<v2.AnyMessage, v2.AnyMessage>({
     transform(message, controller) {
       if (v2Connection) notificationErrors.push(...validateV2Notification(message));
+      onAgentMessage?.(message);
       controller.enqueue(message);
     },
   });
@@ -359,6 +381,7 @@ function v2Client({
   return {
     app,
     authUpdate,
+    authUpdates,
     acpAuthUpdates,
     sessionUpdates,
     updates,
@@ -463,9 +486,46 @@ describe("ACP protocol routing", () => {
     // The core lists only the AIR extensions that v2 does not cover (see
     // "ACP v2" in docs/air-extensions.md).
     const air = (response._meta as any)?.jetbrains?.air;
-    expect(air.capabilities).toEqual(["agentFileChangeReport", "recommendedValue"]);
+    expect(air.capabilities).toEqual(["agentFileChangeReport", "recommendedValue", "knownModels"]);
     expect(air.capabilities).not.toContain("asyncTasks");
     expect(air).not.toHaveProperty("goal");
+  });
+
+  it("answers _providers/models without a session from a probe of Claude Code", async () => {
+    sdk.initializationResult = async () => ({ models: catalogRows(sdk.queryOptions.at(-1)!) });
+    const { app, authUpdate } = v2Client();
+    const { answer, invalid } = await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent, {
+        _meta: { jetbrains: { air: { version: 1, capabilities: [] } } },
+      });
+      await authUpdate(1);
+      const answer = await agent.request("_providers/models", {
+        candidateModels: ["anthropic/claude-opus-5.5", "anthropic/claude-opus-4.8", "gpt-6"],
+        apiType: "anthropic",
+      });
+      const invalid = await agent.request("_providers/models", { candidateModels: "gpt-6" }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      return { answer, invalid };
+    });
+
+    expect(answer).toEqual({
+      knownModels: [
+        { id: "claude-opus-5-5", name: "Opus 5.5" },
+        { id: "claude-fable-5-2", name: "Fable 5.2" },
+        { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
+        { id: "claude-haiku-5-5", name: "Haiku 5.5" },
+        // No built-in model has the name of Opus 4.8, so the candidate is a known model itself.
+        { id: "anthropic/claude-opus-4.8", name: "Opus 4.8" },
+      ],
+      knownCandidates: [
+        { id: "anthropic/claude-opus-5.5", knownId: "claude-opus-5-5" },
+        { id: "anthropic/claude-opus-4.8", knownId: "anthropic/claude-opus-4.8" },
+      ],
+    });
+    expect(invalid).toMatchObject({ code: -32602 });
+    expect(sdk.queryOptions.at(-1)).toMatchObject({ settingSources: [], persistSession: false });
   });
 
   it("negotiates a v2 client down to v1 when limited to v1", async () => {
@@ -489,6 +549,42 @@ describe("ACP protocol routing", () => {
     await writer.close();
 
     expect(response).toMatchObject({ id: 1, result: { protocolVersion: 1 } });
+  });
+
+  it("serves a client that repeats initialize with v1 after v2 with the v1 core", async () => {
+    // On the raw stream, since a client app sends `initialize` only once.
+    const stream = connectRouter();
+    const writer = stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    const response = async (id: number) => {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("The router closed the connection");
+        if ("id" in value && value.id === id && !("method" in value)) return value;
+      }
+    };
+    const send = (id: number, method: string, params: unknown) =>
+      writer.write({ jsonrpc: "2.0", id, method, params } as v2.AnyMessage);
+
+    await send(1, "initialize", {
+      protocolVersion: v2.PROTOCOL_VERSION,
+      info: V2_CLIENT_INFO,
+      capabilities: {},
+    });
+    expect(await response(1)).toMatchObject({ result: { protocolVersion: 2 } });
+    await send(2, "initialize", { protocolVersion: 1, clientCapabilities: {} });
+    expect(await response(2)).toMatchObject({
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    });
+    await send(3, "session/new", { cwd, mcpServers: [] });
+    const created = await response(3);
+    await writer.close();
+
+    // A v1 config option has an `id`; a v2 one has a `configId`.
+    expect(created).toMatchObject({
+      result: { configOptions: expect.arrayContaining([expect.objectContaining({ id: "model" })]) },
+    });
+    expect(agents).toHaveLength(2);
   });
 
   it("rejects a v1 client when limited to v2", async () => {
@@ -529,6 +625,7 @@ const SESSION_COMMANDS: v2.AvailableCommand[] = [
     description: "Show the MCP servers and their status, or reconnect, enable, or disable a server",
     input: { type: "text", hint: "[reconnect|enable|disable [<server>|all]]" },
   },
+  expect.objectContaining({ type: "command", name: "plugin" }),
 ];
 
 describe("ACP v2 sessions", () => {
@@ -702,6 +799,55 @@ describe("ACP v2 sessions", () => {
         message: 'Internal error: Invalid proxy URL in HTTPS_PROXY: "not a url".',
         data: { startupFailureReason: "proxy_invalid" },
       });
+      await authUpdate(1);
+    });
+  });
+
+  it("rejects session/new for a CLAUDE_CODE_EXECUTABLE whose Claude Code is too old for stdin", async () => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/opt/claude");
+    // What Claude Code 2.1.326 exits with.
+    const failure =
+      "Claude Code process exited with code 1. stderr: error: unknown option '--initialize-fields=settings'";
+    sdk.initializationResult = async () => {
+      throw new Error(failure);
+    };
+    const { app, authUpdate } = v2Client();
+    await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await expect(agent.request(v2.methods.agent.session.new, { cwd })).rejects.toMatchObject({
+        code: -32603,
+        message: expect.stringContaining(
+          "The Claude Code that CLAUDE_CODE_EXECUTABLE names (/opt/claude) is too old",
+        ),
+        data: { details: failure },
+      });
+      await authUpdate(1);
+    });
+  });
+
+  it.each([
+    ["session/new", v2.methods.agent.session.new],
+    ["session/options", v2.methods.agent.session.options],
+  ])("rejects %s when Claude Code skipped a settings file", async (_name, method) => {
+    const errors = [
+      { file: "/home/u/.claude/settings.json", path: "", message: "Invalid or malformed JSON" },
+    ];
+    sdk.getSettings = async () => ({ applied: {}, errors });
+    const close = vi.fn();
+    sdk.close = close;
+    const { app, authUpdate } = v2Client();
+    await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await expect(agent.request(method, { cwd })).rejects.toMatchObject({
+        code: -32603,
+        message:
+          "Internal error: Claude Code skipped the invalid settings file /home/u/.claude/settings.json " +
+          "(Invalid or malformed JSON), so its permission rules, sandbox settings and hooks would not apply. " +
+          "Fix the file and start the session again.",
+        data: { settingsErrors: errors },
+      });
+      expect(close).toHaveBeenCalledOnce();
+      expect((agents[0] as unknown as { sessions: Map<string, unknown> }).sessions.size).toBe(0);
       await authUpdate(1);
     });
   });
@@ -997,6 +1143,446 @@ describe("ACP v2 sessions", () => {
         "running",
         "idle end_turn",
       ]);
+    });
+  });
+
+  describe("_session/read", () => {
+    const read = (
+      agent: v2.ClientContext,
+      sessionId: string,
+      replayFrom?: { type: "start" } | { type: "cursor"; cursorId: string },
+      cancellationSignal?: AbortSignal,
+    ) =>
+      agent.request<{ cursorId?: string }>(
+        "_session/read",
+        { sessionId, replayFrom },
+        { cancellationSignal },
+      );
+
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+        "@anthropic-ai/claude-agent-sdk",
+      );
+      vi.mocked(getSessionMessages).mockImplementation(actual.getSessionMessages);
+    });
+
+    afterEach(() => {
+      vi.mocked(getSessionMessages).mockReset();
+    });
+
+    it("follows detached root and child history with v2 replay delimiters", async () => {
+      const sessionId = randomUUID();
+      const childId = "abc123";
+      const rootPrompt = randomUUID();
+      const launch = randomUUID();
+      const childPrompt = randomUUID();
+      const childReply = randomUUID();
+      const pendingRead = (id: string) => ({
+        type: "tool_use",
+        id,
+        name: "Read",
+        input: { file_path: path.join(cwd, "readme.md") },
+      });
+      const root = [
+        transcriptRecord(sessionId, rootPrompt, null, { role: "user", content: "Explore it" }),
+        transcriptRecord(sessionId, launch, rootPrompt, {
+          id: "msg_launch",
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_agent",
+              name: "Agent",
+              input: { prompt: "Look around", description: "Explore" },
+            },
+          ],
+        }),
+        { type: "custom-title", sessionId, customTitle: "Stored history" },
+      ];
+      const child = [
+        transcriptRecord(sessionId, childPrompt, null, { role: "user", content: "Look around" }),
+        transcriptRecord(sessionId, childReply, childPrompt, {
+          id: "msg_child",
+          role: "assistant",
+          content: text("Found the entry point"),
+        }),
+      ];
+      const meta = { agentType: "Explore", name: "scout", toolUseId: "toolu_agent" };
+      await writeSubagentHistory(sessionId, root, childId, meta, child);
+      const client = v2Client();
+      const wire: v2.AnyMessage[] = [];
+      const stream = connectRouter(undefined, (message) => wire.push(message));
+
+      await client.app.connectWith(stream, async (agent) => {
+        const initialized = await initializeV2(agent);
+        expect(initialized._meta?.sessionRead).toEqual({
+          supported: true,
+          subagents: {},
+          filters: { subagents: {} },
+        });
+        const { cursorId } = await read(agent, sessionId, { type: "start" });
+        expect(cursorId).toEqual(expect.any(String));
+        expect(client.sessionUpdates.slice(-5)).toMatchObject([
+          { sessionId, update: { sessionUpdate: "subagent_update", sessionId: childId } },
+          { sessionId: childId, update: { sessionUpdate: "replay_complete" } },
+          { sessionId, update: { sessionUpdate: "cursor_update", cursorId } },
+          { sessionId, update: { sessionUpdate: "replay_complete" } },
+          { sessionId, update: { sessionUpdate: "session_info_update", title: "Stored history" } },
+        ]);
+        // The v2 client decoder strips the experimental capability from the update.
+        expect(wire).toContainEqual(
+          expect.objectContaining({
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "cursor_update",
+                cursorId,
+                capabilities: { read: {} },
+                anchor: { type: "user_message", messageId: rootPrompt, position: "after" },
+              },
+            },
+          }),
+        );
+        expect(client.sessionUpdates).toContainEqual({
+          sessionId: childId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "msg_child",
+            content: text("Found the entry point")[0],
+          },
+        });
+        expect(client.updates("state_update")).toEqual([]);
+        expect(await agent.request(v2.methods.agent.session.status, { sessionId })).toEqual({
+          status: "saved",
+        });
+        await expect(
+          agent.request(v2.methods.agent.session.status, { sessionId: childId }),
+        ).rejects.toMatchObject({ code: -32002 });
+
+        // The custom `_subagent_status` variant reaches the client through the v2 SDK.
+        client.sessionUpdates.length = 0;
+        await agent.request("_session/read", {
+          sessionId,
+          replayFrom: { type: "start" },
+          filters: { subagents: "status" },
+        });
+        expect(client.sessionUpdates).toContainEqual({
+          sessionId,
+          update: {
+            sessionUpdate: "_subagent_status",
+            subagents: [
+              expect.objectContaining({
+                sessionId: childId,
+                agentType: "Explore",
+                size: expect.any(Number),
+              }),
+            ],
+          },
+        });
+
+        child.push(
+          transcriptRecord(sessionId, randomUUID(), childReply, {
+            id: "msg_append",
+            role: "assistant",
+            content: [...text("Found the test too"), pendingRead("toolu_child")],
+          }),
+        );
+        await writeSubagentHistory(sessionId, root, childId, meta, child);
+        client.sessionUpdates.length = 0;
+        const next = await agent.request<{ cursorId?: string }>("_session/read", {
+          sessionId,
+          cwd,
+          replayFrom: { type: "cursor", cursorId },
+        });
+        expect(next.cursorId).not.toBe(cursorId);
+        expect(client.sessionUpdates).toMatchObject([
+          {
+            sessionId: childId,
+            update: { sessionUpdate: "agent_message", messageId: "msg_append" },
+          },
+          {
+            sessionId: childId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: text("Found the test too")[0],
+            },
+          },
+          {
+            sessionId: childId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "toolu_child",
+              status: "pending",
+            },
+          },
+          { sessionId: childId, update: { sessionUpdate: "replay_complete" } },
+          { sessionId, update: { sessionUpdate: "cursor_update", cursorId: next.cursorId } },
+          { sessionId, update: { sessionUpdate: "replay_complete" } },
+          { sessionId, update: { sessionUpdate: "session_info_update", title: "Stored history" } },
+        ]);
+
+        const newPrompt = randomUUID();
+        root.push(
+          transcriptRecord(sessionId, newPrompt, launch, { role: "user", content: "Check it" }),
+          transcriptRecord(sessionId, randomUUID(), newPrompt, {
+            id: "msg_open",
+            role: "assistant",
+            content: [pendingRead("toolu_root")],
+          }),
+        );
+        await writeSubagentHistory(sessionId, root, childId, meta, child);
+        client.sessionUpdates.length = 0;
+        const latest = await read(agent, sessionId, { type: "cursor", cursorId: next.cursorId! });
+        expect(latest.cursorId).not.toBe(next.cursorId);
+        expect(client.sessionUpdates).toMatchObject([
+          { sessionId, update: { sessionUpdate: "user_message", messageId: newPrompt } },
+          {
+            sessionId,
+            update: { sessionUpdate: "user_message_chunk", content: text("Check it")[0] },
+          },
+          {
+            sessionId,
+            update: { sessionUpdate: "cursor_update", cursorId: `before:${newPrompt}` },
+          },
+          {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "toolu_root",
+              status: "pending",
+            },
+          },
+          { sessionId, update: { sessionUpdate: "cursor_update", cursorId: latest.cursorId } },
+          { sessionId, update: { sessionUpdate: "replay_complete" } },
+          { sessionId, update: { sessionUpdate: "session_info_update", title: "Stored history" } },
+        ]);
+        expect(sdk.queryOptions).toEqual([]);
+      });
+    });
+
+    it.each(["results", "third call", "streamed call"] as const)(
+      "keeps a cursor valid while the results of parallel tool calls of a child arrive: %s",
+      async (variant) => {
+        const sessionId = randomUUID();
+        const childId = "abc123";
+        const prompt = randomUUID();
+        const root = [
+          transcriptRecord(sessionId, prompt, null, { role: "user", content: "Explore it" }),
+          transcriptRecord(sessionId, randomUUID(), prompt, {
+            id: "msg_launch",
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_agent",
+                name: "Agent",
+                input: { prompt: "Read the files", description: "Explore" },
+              },
+            ],
+          }),
+        ];
+        const records = parallelToolCallRecords(variant).map((record) => ({
+          sessionId,
+          cwd,
+          ...record,
+        }));
+        const meta = { agentType: "Explore", toolUseId: "toolu_agent" };
+        // The prompt and the two tool_use records: the cursor comes after `p134`.
+        await writeSubagentHistory(sessionId, root, childId, meta, records.slice(0, 3));
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent);
+          let { cursorId } = await read(agent, sessionId, { type: "start" });
+          for (let count = 4; count <= records.length; count++) {
+            await writeSubagentHistory(sessionId, root, childId, meta, records.slice(0, count));
+            ({ cursorId } = await read(agent, sessionId, { type: "cursor", cursorId: cursorId! }));
+          }
+          const completed = client.sessionUpdates.flatMap(({ update }) =>
+            update.sessionUpdate === "tool_call_update" && update.status === "completed"
+              ? [update.toolCallId]
+              : [],
+          );
+          expect(completed).toEqual(expect.arrayContaining(["toolu_1", "toolu_2"]));
+        });
+      },
+    );
+
+    it("delivers the current title after replay without changing the saved cursor", async () => {
+      const sessionId = randomUUID();
+      const project = path.join(tempDir, "claude", "projects", "-project");
+      const transcript = path.join(project, `${sessionId}.jsonl`);
+      await writeTranscript(project, sessionId, [
+        transcriptRecord(sessionId, randomUUID(), null, { role: "user", content: "Build it" }),
+      ]);
+      await writeCustomTitleSidecar(transcript, "Original");
+      const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+        "@anthropic-ai/claude-agent-sdk",
+      );
+      vi.mocked(getSessionMessages).mockImplementationOnce(async (...args) => {
+        const messages = await actual.getSessionMessages(...args);
+        // Rename between the first render and its confirmation.
+        await writeCustomTitleSidecar(transcript, "Renamed");
+        return messages;
+      });
+
+      const client = v2Client();
+      let saved!: { type: "cursor"; cursorId: string };
+      const titleUpdates = (title: string | null) => [
+        { sessionId, update: { sessionUpdate: "replay_complete" } },
+        { sessionId, update: { sessionUpdate: "session_info_update", title } },
+      ];
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const { cursorId } = await read(agent, sessionId, { type: "start" });
+        expect(cursorId).toEqual(expect.any(String));
+        expect(client.sessionUpdates.slice(-2)).toEqual(titleUpdates("Original"));
+        saved = { type: "cursor", cursorId: cursorId! };
+        const expectTitle = async (title: string | null) => {
+          client.sessionUpdates.length = 0;
+          expect(await read(agent, sessionId, saved)).toEqual({ cursorId });
+          expect(client.sessionUpdates).toEqual(titleUpdates(title));
+        };
+        await expectTitle("Renamed");
+        vi.mocked(getSessionMessages).mockClear();
+        await expectTitle("Renamed");
+        expect(getSessionMessages).not.toHaveBeenCalled();
+        await rm(customTitleSidecarPath(transcript));
+        await expectTitle(null);
+      });
+
+      const reconnect = v2Client();
+      await reconnect.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        expect(await read(agent, sessionId, saved)).toEqual({ cursorId: saved.cursorId });
+        expect(reconnect.sessionUpdates).toEqual(titleUpdates(null));
+      });
+    });
+
+    it("keeps the AI title when an append moves it out of the 64 KB windows", async () => {
+      const sessionId = randomUUID();
+      const project = path.join(tempDir, "claude", "projects", "-project");
+      const large = "x".repeat(70_000);
+      const prompt = randomUUID();
+      const records: Record<string, unknown>[] = [
+        transcriptRecord(sessionId, prompt, null, { role: "user", content: large }),
+        { type: "ai-title", sessionId, aiTitle: "Generated" },
+      ];
+      await writeTranscript(project, sessionId, records);
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const { cursorId } = await read(agent, sessionId, { type: "start" });
+        expect(client.sessionUpdates.at(-1)).toEqual({
+          sessionId,
+          update: { sessionUpdate: "session_info_update", title: "Generated" },
+        });
+
+        records.push(
+          transcriptRecord(sessionId, randomUUID(), prompt, {
+            id: "msg_large",
+            role: "assistant",
+            content: text(large),
+          }),
+        );
+        await writeTranscript(project, sessionId, records);
+        client.sessionUpdates.length = 0;
+        await read(agent, sessionId, { type: "cursor", cursorId: cursorId! });
+        expect(client.sessionUpdates.at(-1)).toEqual({
+          sessionId,
+          update: { sessionUpdate: "session_info_update", title: "Generated" },
+        });
+      });
+    });
+
+    it.each([
+      ["a close", -32600],
+      ["a delete", -32600],
+      ["request cancellation", -32800],
+    ])("discards a pending replay on %s", async (interruption, code) => {
+      const sessionId = randomUUID();
+      const project = path.join(tempDir, "claude", "projects", "-project");
+      await mkdir(project, { recursive: true });
+      await writeFile(
+        path.join(project, `${sessionId}.jsonl`),
+        JSON.stringify(
+          transcriptRecord(sessionId, randomUUID(), null, { role: "user", content: "Build it" }),
+        ) + "\n",
+      );
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      vi.mocked(getSessionMessages).mockImplementationOnce(async () => {
+        entered.resolve();
+        await release.promise;
+        return [];
+      });
+      const controller = new AbortController();
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const pending = read(agent, sessionId, undefined, controller.signal);
+        const deleting = Promise.withResolvers<void>();
+        const deleted = Promise.withResolvers<void>();
+        let deletion: Promise<v2.DeleteSessionResponse> | undefined;
+        const open = { code: -32600, data: { reason: "session_already_open" } };
+        await entered.promise;
+        try {
+          await expect(
+            agent.request(v2.methods.agent.session.resume, { sessionId, cwd }),
+          ).rejects.toMatchObject(open);
+          if (interruption === "a close") {
+            expect(await agent.request(v2.methods.agent.session.close, { sessionId })).toEqual({});
+          } else if (interruption === "a delete") {
+            vi.mocked(deleteSession).mockImplementationOnce(async () => {
+              deleting.resolve();
+              await deleted.promise;
+            });
+            deletion = agent.request(v2.methods.agent.session.delete, { sessionId });
+            await deleting.promise;
+          } else {
+            controller.abort();
+            await agent.request(v2.methods.agent.session.status, { sessionId });
+          }
+        } finally {
+          release.resolve();
+        }
+        try {
+          await expect(pending).rejects.toMatchObject({ code });
+          if (deletion) await expect(read(agent, sessionId)).rejects.toMatchObject(open);
+        } finally {
+          deleted.resolve();
+          await deletion;
+        }
+        expect(client.sessionUpdates).toEqual([]);
+        await expect(read(agent, sessionId)).resolves.toEqual({});
+        expect(client.sessionUpdates.at(-1)?.update).toEqual({ sessionUpdate: "replay_complete" });
+        expect(sdk.queryOptions).toEqual([]);
+      });
+    });
+
+    it("refuses an opening and open session", async () => {
+      const sessionId = randomUUID();
+      const release = Promise.withResolvers<void>();
+      const initialize = sdk.initializationResult;
+      sdk.initializationResult = async () => {
+        await release.promise;
+        return initialize();
+      };
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const opened = agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
+        const open = { code: -32600, data: { reason: "session_already_open" } };
+        try {
+          await vi.waitFor(() => expect(sdk.queryOptions).toHaveLength(1));
+          await expect(read(agent, sessionId)).rejects.toMatchObject(open);
+        } finally {
+          release.resolve();
+        }
+        await opened;
+        await expect(read(agent, sessionId)).rejects.toMatchObject(open);
+        await client.authUpdate(1);
+      });
     });
   });
 
@@ -4367,15 +4953,14 @@ describe("ACP v2 prompts", () => {
       sdk.interrupt = () => guard.promise;
       await agent.notify(v2.methods.agent.session.cancel, { sessionId });
       guarded.resolve();
-      const prompt = agent.request(v2.methods.agent.session.prompt, {
-        sessionId,
-        prompt: text("go"),
-      });
+      const cancelled = expect(
+        agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("go") }),
+      ).rejects.toMatchObject({ code: -32800 });
       await guarded.promise;
       await agent.request(v2.methods.agent.session.close, { sessionId });
       guard.resolve();
 
-      await expect(prompt).rejects.toMatchObject({ code: -32800 });
+      await cancelled;
       await client.authUpdate(1);
     });
 
@@ -5602,12 +6187,14 @@ describe("ACP v2 idle compaction", () => {
    */
   async function promptAndIdle(meta?: Record<string, unknown>) {
     const received: string[] = [];
+    const origins: unknown[] = [];
     sdk.run = async function* (prompts, options) {
       const input = prompts[Symbol.asyncIterator]();
       for (;;) {
         const { value, done } = await input.next();
         if (done) return;
         received.push((value.message.content as Array<{ text: string }>)[0].text);
+        origins.push(value.origin);
         if (received.length === 1) {
           yield {
             type: "user",
@@ -5641,16 +6228,18 @@ describe("ACP v2 idle compaction", () => {
       }
       await client.authUpdate(1);
     });
-    return { received, client };
+    return { received, origins, client };
   }
 
   /** The session is idle for 54 minutes after a large one-hour request, and the adapter's `/compact` runs. */
   it("reports the compaction that the adapter starts as running, then idle, with no user_message", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
-      const { received, client } = await promptAndIdle();
+      const { received, origins, client } = await promptAndIdle();
 
       expect(received).toEqual(["hi", "/compact"]);
+      // A person typed the client's prompt, not the adapter's `/compact`.
+      expect(origins).toEqual([{ kind: "human" }, undefined]);
       expect(turnTrace(client.sessionUpdates)).toEqual([
         "user_message",
         "running",
@@ -12340,6 +12929,27 @@ describe("ACP v2 auth", () => {
     expect(acpAuthUpdates).toEqual([status]);
   });
 
+  it("reports the identity of a helper that only Claude Code's policy names", async () => {
+    const user = { apiKeyHelper: "ordinary-helper" };
+    await mkdir(path.join(tempDir, "claude"), { recursive: true });
+    await writeFile(path.join(tempDir, "claude", "settings.json"), JSON.stringify(user));
+    sdk.initializationResult = async () => ({
+      ...(await sdkDefaults.initializationResult()),
+      account: { apiProvider: "firstParty", apiKeySource: "apiKeyHelper" },
+    });
+    sdk.getSettings = async () =>
+      cliSettingsReport({ user, policy: { apiKeyHelper: "central proxy start" } });
+    const { app, authUpdates } = v2Client();
+    const kinds = () => authUpdates.map((update) => update.authStatus.kind);
+    await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await agent.request(v2.methods.agent.session.new, { cwd });
+      await vi.waitFor(() => expect(kinds()).toContain("gateway"));
+    });
+    // Never the identity of the user's own helper, which the session does not run.
+    expect(kinds()).not.toContain("api_key");
+  });
+
   it.each(["max_5x", undefined, "future_tier"])(
     "keeps Ultra across session reads and refreshes the label for CLI tier %j",
     async (nextTier) => {
@@ -12447,6 +13057,32 @@ describe("ACP v2 auth", () => {
         expect.any(Function),
       );
       expect((await authUpdate(3)).authStatus).toMatchObject({ kind: "account" });
+    });
+  });
+
+  it("reports the user signed out when the read after auth/logout times out", async () => {
+    const { app, authUpdate, acpAuthUpdates } = v2Client();
+    await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await authUpdate(1);
+      // Node kills `claude auth status` at the 5 s timeout of the exec.
+      execFileSpy.mockImplementation((...invocation: unknown[]) => {
+        const args = invocation[1] as string[];
+        const callback = invocation[invocation.length - 1] as (...a: unknown[]) => void;
+        if (args[1] !== "status") return callback(null, { stdout: "", stderr: "" });
+        callback(
+          Object.assign(new Error("Command failed"), {
+            killed: true,
+            signal: "SIGTERM",
+            stdout: "",
+          }),
+        );
+      });
+
+      await agent.request(v2.methods.agent.auth.logout, {});
+
+      expect((await authUpdate(2)).authStatus).toEqual({ kind: "none", label: "Not logged in" });
+      await vi.waitFor(() => expect(acpAuthUpdates.at(-1)).toEqual({ state: "unauthenticated" }));
     });
   });
 });
@@ -12950,3 +13586,303 @@ async function previewToolUse(
     }
   }
 }
+
+describe("ACP v2 /plugin", () => {
+  const pluginReply = (message: string) => ({ ok: false, operation: "install", message });
+
+  beforeEach(() => {
+    pluginRunner.run.mockReset();
+    pluginRunner.run.mockResolvedValue(pluginReply("INSTALLED"));
+  });
+
+  it("runs /plugin itself, without Claude Code, and answers as agent text", async () => {
+    const echoed = scriptTurns(async function* (options) {
+      yield result(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      await agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: text("/plugin install foo@bar"),
+      });
+      await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
+      await client.authUpdate(1);
+    });
+
+    expect(pluginRunner.run).toHaveBeenCalledOnce();
+    expect(pluginRunner.run.mock.calls[0][1]).toMatchObject({ cwd });
+    expect(echoed).toEqual([]);
+    expect(client.updates("agent_message_chunk")[0].content).toMatchObject({
+      text: expect.stringContaining("INSTALLED"),
+    });
+    expect(turnTrace(client.sessionUpdates)).toEqual([
+      "user_message",
+      "running",
+      "agent_message_chunk",
+      "idle end_turn",
+    ]);
+  });
+
+  it("runs /plugin sent while Claude works once the turn ends", async () => {
+    const release = Promise.withResolvers<void>();
+    scriptTurns(async function* (options) {
+      await release.promise;
+      yield result(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("work") });
+      const command = agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: text("/plugin list"),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(pluginRunner.run).not.toHaveBeenCalled();
+      release.resolve();
+      await command;
+      await vi.waitFor(() =>
+        expect(turnTrace(client.sessionUpdates)).toEqual([
+          "user_message",
+          "running",
+          "idle end_turn",
+          "user_message",
+          "running",
+          "agent_message_chunk",
+          "idle end_turn",
+        ]),
+      );
+      await client.authUpdate(1);
+    });
+    expect(pluginRunner.run).toHaveBeenCalledOnce();
+  });
+
+  it("aborts the command on cancel, sends no reply and ends the turn cancelled", async () => {
+    let signal: AbortSignal | undefined;
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<unknown>();
+    pluginRunner.run.mockImplementation(async (_command, deps: { signal: AbortSignal }) => {
+      signal = deps.signal;
+      started.resolve();
+      return finish.promise;
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      await agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: text("/plugin install foo@bar"),
+      });
+      await started.promise;
+      expect(signal?.aborted).toBe(false);
+      await agent.notify(v2.methods.agent.session.cancel, { sessionId });
+      await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+      finish.resolve(pluginReply("TOO LATE"));
+      await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle cancelled"));
+      await client.authUpdate(1);
+    });
+
+    expect(client.updates("agent_message_chunk")).toEqual([]);
+    expect(turnTrace(client.sessionUpdates)).toEqual(["user_message", "running", "idle cancelled"]);
+  });
+
+  describe("behind the subscription guard", () => {
+    const promptTexts = (spy: { mock: { calls: unknown[][] } }) =>
+      spy.mock.calls.map(([prompt]) => JSON.stringify(prompt));
+
+    it("titles the session once the guard passes and the command ran", async () => {
+      const argv = process.argv;
+      process.argv = [...argv, "--hide-claude-auth"];
+      const titled = vi.spyOn(SessionReports.prototype, "promptSent");
+      scriptTurns(async function* (options) {
+        yield result(options);
+      });
+      const client = v2Client();
+      try {
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          await agent.request(v2.methods.agent.session.prompt, {
+            sessionId,
+            prompt: text("/plugin list"),
+          });
+          await vi.waitFor(() =>
+            expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"),
+          );
+          await client.authUpdate(1);
+        });
+      } finally {
+        process.argv = argv;
+      }
+      const titledCalls = promptTexts(titled);
+      titled.mockRestore();
+
+      expect(pluginRunner.run).toHaveBeenCalledOnce();
+      expect(titledCalls).toHaveLength(1);
+    });
+
+    it("titles nothing for a command that a cancel answered while it waited for idle", async () => {
+      const argv = process.argv;
+      process.argv = [...argv, "--hide-claude-auth"];
+      const apiKey = { apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" };
+      sdk.initializationResult = async () => ({
+        ...(await sdkDefaults.initializationResult()),
+        account: apiKey,
+      });
+      sdk.accountInfo = async () => apiKey;
+      const titled = vi.spyOn(SessionReports.prototype, "promptSent");
+      const release = Promise.withResolvers<void>();
+      scriptTurns(async function* (options) {
+        await release.promise;
+        yield result(options);
+      });
+      const client = v2Client();
+      try {
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("work") });
+          await vi.waitFor(() => expect(titled).toHaveBeenCalledTimes(1));
+          const command = agent
+            .request(v2.methods.agent.session.prompt, {
+              sessionId,
+              prompt: text("/plugin list"),
+            })
+            .catch((error: unknown) => error);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          await agent.notify(v2.methods.agent.session.cancel, { sessionId });
+          await expect(command).resolves.toMatchObject({ code: -32800 });
+          release.resolve();
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+      } finally {
+        process.argv = argv;
+        release.resolve();
+      }
+      const titledCalls = promptTexts(titled);
+      titled.mockRestore();
+
+      expect(pluginRunner.run).not.toHaveBeenCalled();
+      expect(titledCalls).toHaveLength(1);
+      expect(titledCalls[0]).toContain("work");
+    });
+  });
+
+  describe("when the adapter does not serve it", () => {
+    it("leaves /plugin to Claude Code, behind the subscription guard", async () => {
+      const argv = process.argv;
+      process.argv = [...argv, "--hide-claude-auth"];
+      const apiKey = { apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" };
+      sdk.initializationResult = async () => ({
+        ...(await sdkDefaults.initializationResult()),
+        account: apiKey,
+      });
+      const commands = sdkDefaults.supportedCommands;
+      sdk.supportedCommands = async () => [
+        ...(await commands()),
+        { name: "plugin", description: "Claude Code's", argumentHint: "" },
+      ];
+      const accountInfo = vi.fn(async () => apiKey);
+      sdk.accountInfo = accountInfo;
+      const echoed = scriptTurns(async function* (options) {
+        yield result(options);
+      });
+      const client = v2Client();
+      try {
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          accountInfo.mockClear();
+          await agent.request(v2.methods.agent.session.prompt, {
+            sessionId,
+            prompt: text("/plugin list"),
+          });
+          await vi.waitFor(() => expect(echoed).toHaveLength(1));
+          await client.authUpdate(1);
+        });
+      } finally {
+        process.argv = argv;
+      }
+
+      expect(pluginRunner.run).not.toHaveBeenCalled();
+      expect(accountInfo).toHaveBeenCalled();
+    });
+
+    it("titles nothing and sends no notice when the guard refuses the /plugin it does not serve", async () => {
+      const argv = process.argv;
+      process.argv = [...argv, "--hide-claude-auth"];
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false");
+      const apiKey = { apiKeySource: "ANTHROPIC_API_KEY", apiProvider: "firstParty" };
+      sdk.initializationResult = async () => ({
+        ...(await sdkDefaults.initializationResult()),
+        account: apiKey,
+      });
+      const titled = vi.spyOn(SessionReports.prototype, "promptSent");
+      const notified = vi.spyOn(SessionConfig.prototype, "promptSent");
+      const echoed = scriptTurns(async function* (options) {
+        yield result(options);
+      });
+      const client = v2Client();
+      try {
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, {
+            cwd,
+            _meta: { claudeCode: { options: { extraArgs: { "sdk-url": "wss://example.test" } } } },
+          });
+          sdk.accountInfo = async () => ({
+            email: "user@example.com",
+            subscriptionType: "max",
+            apiProvider: "firstParty",
+          });
+          await expect(
+            agent.request(v2.methods.agent.session.prompt, {
+              sessionId,
+              prompt: text("/plugin list"),
+            }),
+          ).rejects.toMatchObject({ code: -32000 });
+          await client.authUpdate(1);
+        });
+      } finally {
+        process.argv = argv;
+        vi.unstubAllEnvs();
+      }
+      const [titledCalls, notifiedCalls] = [titled.mock.calls.length, notified.mock.calls.length];
+      titled.mockRestore();
+      notified.mockRestore();
+
+      expect(pluginRunner.run).not.toHaveBeenCalled();
+      expect(echoed).toEqual([]);
+      expect(titledCalls).toBe(0);
+      expect(notifiedCalls).toBe(0);
+    });
+
+    it("leaves /plugin to Claude Code in a remote session, and does not list it", async () => {
+      const echoed = scriptTurns(async function* (options) {
+        yield result(options);
+      });
+      const client = v2Client();
+      const response = await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const response = await agent.request(v2.methods.agent.session.new, {
+          cwd,
+          _meta: { claudeCode: { options: { extraArgs: { "sdk-url": "wss://example.test" } } } },
+        });
+        await agent.request(v2.methods.agent.session.prompt, {
+          sessionId: response.sessionId,
+          prompt: text("/plugin list"),
+        });
+        await vi.waitFor(() => expect(echoed).toHaveLength(1));
+        await client.authUpdate(1);
+        return response;
+      });
+
+      expect(pluginRunner.run).not.toHaveBeenCalled();
+      expect(response.availableCommands?.map((command) => command.name)).not.toContain("plugin");
+    });
+  });
+});

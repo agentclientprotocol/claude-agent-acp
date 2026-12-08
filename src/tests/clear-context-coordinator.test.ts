@@ -61,7 +61,6 @@ function testHost(
       },
       session_id: sessionId,
       parent_tool_use_id: null,
-      origin: { kind: "human" as const },
       uuid: promptUuid as `${string}-${string}-${string}-${string}-${string}`,
     })),
     ensureConsumer: vi.fn(),
@@ -141,14 +140,12 @@ describe("continuePlanInFreshContext", () => {
     expect(freshSession.input.push).toHaveBeenCalledWith(
       expect.objectContaining({
         uuid: turn.promptUuid,
-        origin: { kind: "human" },
         message: expect.objectContaining({
           content: [{ type: "text", text: "Implement the following plan:\n\nShip it" }],
         }),
       }),
     );
-    // Its echo carries the same human origin as a message typed in another
-    // client, so the fresh session must know the uuid is its own.
+    // The fresh session knows the uuid of the message as one of its own.
     expect(freshSession.sentUserUuids).toEqual(new Set([turn.promptUuid]));
     expect(host.ensureConsumer).toHaveBeenCalledWith(freshSession, "public-session");
   });
