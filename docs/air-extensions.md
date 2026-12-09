@@ -1099,7 +1099,9 @@ When the header is lower than the revision, the adapter lists once more after 50
 Claude Code reads the env of the route once, when its process starts, but it takes the picker through `applyFlagSettings`.
 So a running session can take a new model list in its query when the env of the route stays the same: the protocol, the base URL, the headers, and what the listing adds to the env, such as the Bedrock region prefix.
 The adapter refreshes the sessions in place when a `providers/set` keeps that env and gives another revision, or another model list.
-The model list also differs after a failed probe of Claude Code: the same `providers/set` probes again, and the sessions then take the probed list in place.
+After a failed probe of Claude Code, the same `providers/set` probes again.
+When that probe succeeds, the sessions take the probed list in place.
+When it fails again, they restart.
 A refresh in place goes as follows:
 
 - Each running session gets the picker of the new model list through `applyFlagSettings`.
@@ -1115,6 +1117,7 @@ These sessions restart under the new route instead:
 
 - On ACP v2, a session in a turn: it restarts with the new model list at its turn boundary, and `providers/set` does not wait for it.
 - On ACP v2, a session whose restart or model list refresh still runs: it restarts after that one.
+- On ACP v2, a session whose setup (`session/new`, `session/resume`, `session/fork`) has not answered yet: it restarts once its setup response went out.
 - A session whose refresh fails, and the adapter logs a warning.
   Claude Code can refuse the new settings or the model switch.
   The new route can also have no compatible model: that session then fails to start again, as below.

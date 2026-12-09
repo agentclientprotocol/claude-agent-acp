@@ -348,8 +348,9 @@ export async function applyProviderRoute(
  * `bedrock` sets the region prefix of the env. Without `current` or `next`, the
  * route changes. The same configuration again, with the same revision and the
  * same model list, restarts the sessions, as before. A probe of Claude Code
- * that failed for the current model list runs again (`listProviderModels`):
- * the probed list then differs, and the sessions take it in place.
+ * that failed for the current model list runs again (`listProviderModels`).
+ * When it succeeds, the probed list differs, and the sessions take it in
+ * place. When it fails again, the list is the same, and the sessions restart.
  */
 export function refreshesModelsInPlace(
   current: ProviderConfig | null | undefined,
