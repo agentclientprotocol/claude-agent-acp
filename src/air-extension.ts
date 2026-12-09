@@ -17,6 +17,13 @@ export const AIR_RAW_INPUT_RENDERING_CAPABILITY = "rawInputRendering";
  */
 export const AIR_PLAN_FILE_CAPABILITY = "planFile";
 /**
+ * The client shows the text of a read or a search that names a path, where
+ * AIR shows the list of viewed files instead. The tool call report then keeps
+ * the text in `content`. The client declares it; the agent advertises it only
+ * to such a client.
+ */
+export const AIR_VIEWED_FILE_TEXT_CAPABILITY = "viewedFileText";
+/**
  * The session index: a bounded, ordered `session/list` with row metadata, and
  * `_session/rename`, `_session/archive`, `_session/unarchive` and the list
  * subscription. Advertised only to a client that declares it.

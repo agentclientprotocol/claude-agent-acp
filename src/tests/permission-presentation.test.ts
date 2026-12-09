@@ -13,6 +13,7 @@ function airCapabilities(terminalOutput = false, terminalOutputDelta = false, di
     client: true,
     rawInputRendering: false,
     planFile: false,
+    viewedFileText: false,
   });
 }
 describe("Claude permission suggestion normalization", () => {

@@ -15841,6 +15841,22 @@ describe("logout", () => {
     });
   });
 
+  it.each([
+    ["an AIR client that declares viewedFileText", ["viewedFileText"], true],
+    ["an AIR client that does not", [], false],
+  ])("advertises viewedFileText to %s: %s", async (_, declared, advertised) => {
+    const agent = createMockAgent();
+    const response = await agent.initialize({
+      protocolVersion: 1,
+      clientCapabilities: {
+        _meta: { jetbrains: { air: { version: 1, capabilities: declared } } },
+      },
+    });
+
+    const listed: string[] = (response._meta as any)?.jetbrains?.air?.capabilities ?? [];
+    expect(listed.includes("viewedFileText")).toBe(advertised);
+  });
+
   it("advertises AIR sessionFailure support even before client negotiation", async () => {
     const agent = createMockAgent();
     const response = await agent.initialize({

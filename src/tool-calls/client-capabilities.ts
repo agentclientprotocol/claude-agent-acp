@@ -3,6 +3,7 @@ import {
   AIR_DIFF_PATCH_CAPABILITY,
   AIR_PLAN_FILE_CAPABILITY,
   AIR_RAW_INPUT_RENDERING_CAPABILITY,
+  AIR_VIEWED_FILE_TEXT_CAPABILITY,
   clientSupportsAirCapability,
   isAirClient,
 } from "../air-extension.js";
@@ -52,6 +53,7 @@ export class ClientCapabilities {
           AIR_RAW_INPUT_RENDERING_CAPABILITY,
         ),
         planFile: clientSupportsAirCapability(capabilities, AIR_PLAN_FILE_CAPABILITY),
+        viewedFileText: clientSupportsAirCapability(capabilities, AIR_VIEWED_FILE_TEXT_CAPABILITY),
       },
       v2,
     );
@@ -78,10 +80,17 @@ export interface AirCapabilities {
    * plan text, when the plan file exists.
    */
   readonly planFile: boolean;
+  /**
+   * The client shows the text of a read or a search that names a path. A
+   * report then keeps that text in `content`, where AIR gets only the list
+   * of viewed files.
+   */
+  readonly viewedFileText: boolean;
 }
 
 const NO_AIR: AirCapabilities = {
   client: false,
   rawInputRendering: false,
   planFile: false,
+  viewedFileText: false,
 };
