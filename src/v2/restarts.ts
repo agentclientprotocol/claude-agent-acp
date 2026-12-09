@@ -105,6 +105,12 @@ export class SessionRestarts {
    * setup answered ({@link setupAnswered}).
    */
   private readonly staleRoutes = new Set<string>();
+  /**
+   * The sessions whose setup response did not go out yet, from {@link track}
+   * to {@link setupAnswered}: the client does not know them, so a model list
+   * refresh sends them no update ({@link refreshModels}).
+   */
+  private readonly unanswered = new Set<string>();
   /** The prompts that wait for a restart, each with what rejects it. */
   private readonly held = new Map<string, Set<(error: unknown) => void>>();
 
@@ -118,6 +124,8 @@ export class SessionRestarts {
   track(sessionId: string, params: SetupParams, { staleRoute = false } = {}): void {
     if (this.closingSessions.has(sessionId)) return;
     this.setups.set(sessionId, params);
+    // A restart's start has no setup response.
+    if (!this.swaps.has(sessionId)) this.unanswered.add(sessionId);
     // A restart's start: the change found the session it replaces live, and
     // its reroute runs again after this restart.
     if (staleRoute && !this.swaps.has(sessionId)) this.staleRoutes.add(sessionId);
@@ -129,6 +137,7 @@ export class SessionRestarts {
    * Not before: the restart's updates must not precede the response.
    */
   setupAnswered(sessionId: string): void {
+    this.unanswered.delete(sessionId);
     if (!this.staleRoutes.delete(sessionId)) return;
     // The handler returns the response right after this call, and the SDK
     // writes it before a timer runs. Nothing else orders the two.
@@ -155,6 +164,7 @@ export class SessionRestarts {
     this.setups.delete(sessionId);
     this.accountChanged.delete(sessionId);
     this.staleRoutes.delete(sessionId);
+    this.unanswered.delete(sessionId);
   }
 
   /**
@@ -175,13 +185,18 @@ export class SessionRestarts {
    * prompts wait meanwhile ({@link refreshSession}). A busy session, one
    * whose restart or refresh runs, or one whose refresh fails restarts as for
    * a new route ({@link reroute}): the `config_option_update` of a refresh
-   * must not land in a turn. Resolves
-   * once each session took the model list, or once its restart ran or
-   * became due.
+   * must not land in a turn. A session whose setup response did not go out
+   * yet restarts once it did ({@link setupAnswered}): the update must not
+   * precede the response. Resolves once each session took the model list, or
+   * once its restart ran or became due.
    */
   async refreshModels(refresh: (session: V2Session) => Promise<void>): Promise<void> {
     await Promise.all(
       [...this.setups.keys()].map((sessionId) => {
+        if (this.unanswered.has(sessionId)) {
+          this.staleRoutes.add(sessionId);
+          return undefined;
+        }
         const session = this.host.active(sessionId);
         return session &&
           !this.swaps.has(sessionId) &&

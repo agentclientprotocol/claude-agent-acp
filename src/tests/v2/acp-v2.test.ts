@@ -13187,6 +13187,46 @@ describe("ACP v2 providers", () => {
       expect(session?.settings).toMatchObject({ availableModels: [SONNET.value, OPUS.value] });
     });
 
+    it("restarts a session whose setup has not answered yet, after its response", async () => {
+      stubModelLists([SONNET.value], [SONNET.value, OPUS.value]);
+      const values = (configOptions: v2.SessionConfigOption[] | undefined) =>
+        modelOption(configOptions)?.options.map((entry) => entry.value);
+      const commands = Promise.withResolvers<void>();
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        await setModelList(agent, 1);
+        let asked = 0;
+        sdk.supportedCommands = async () => {
+          asked++;
+          await commands.promise;
+          return [];
+        };
+        // The session is live, and its response waits for its commands.
+        const setup = agent.request(v2.methods.agent.session.new, { cwd });
+        await vi.waitFor(() => expect(asked).toBe(1));
+        const sessions = () =>
+          sdk.queryOptions.filter((options) => options.persistSession !== false);
+        expect(sessions()).toHaveLength(1);
+
+        await setModelList(agent, 2);
+        expect(client.updates("config_option_update")).toHaveLength(0);
+        expect(sdk.flagSettings.some((settings) => "modelPicker" in settings)).toBe(false);
+        commands.resolve();
+        const { configOptions } = await setup;
+
+        expect(values(configOptions)).toEqual([SONNET.value]);
+        await vi.waitFor(() =>
+          expect(values(client.updates("config_option_update").at(-1)?.configOptions)).toEqual([
+            SONNET.value,
+            OPUS.value,
+          ]),
+        );
+        expect(sessions()).toHaveLength(2);
+        await client.authUpdate(1);
+      });
+    });
+
     it("holds a prompt that comes while the session takes the new model list", async () => {
       stubModelLists([SONNET.value, OPUS.value], [OPUS.value]);
       const trace: string[] = [];
