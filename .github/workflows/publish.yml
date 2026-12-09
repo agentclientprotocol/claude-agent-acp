@@ -66,6 +66,8 @@ jobs:
     # !cancelled(): on a manual run release-please is skipped, which would skip
     # this job too by default.
     if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.channel == 'stable' && inputs.publish_npm) || needs.release-please.outputs.release_created == 'true') }}
+    permissions:
+      contents: read
     uses: ./.github/workflows/npm-build.yml
     with:
       # The exact pushed commit, or the explicitly requested manual ref.
@@ -287,6 +289,8 @@ jobs:
     concurrency:
       group: build-npm-preview
       cancel-in-progress: false
+    permissions:
+      contents: read
     uses: ./.github/workflows/npm-build.yml
     with:
       # The exact pushed commit, or the explicitly requested manual ref.
