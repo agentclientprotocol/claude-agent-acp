@@ -15,8 +15,10 @@
  * its next turn boundary (see `restarts.ts`). The request answers once the
  * sessions at a turn boundary restarted, and does not wait for the busy ones.
  * A `providers/set` that keeps the env of the route and changes only the model
- * list restarts only a busy session and one whose refresh fails: each other
- * running query takes the new model list (`SessionRestarts.refreshModels`).
+ * list restarts no session at a turn boundary: its running query takes the new
+ * model list (`SessionRestarts.refreshModels`). These sessions restart
+ * instead: a busy one, one whose restart or model list refresh still runs,
+ * one whose refresh fails, and one whose setup has not answered yet.
  */
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
@@ -87,7 +89,8 @@ export interface AuthEvents {
   routeChanged(): Promise<void>;
   /**
    * The provider kept its route and got another model list: resolves once
-   * the live sessions took it (see `SessionRestarts.refreshModels`).
+   * each live session took it, or once its restart ran or became due (see
+   * `SessionRestarts.refreshModels`).
    */
   modelListChanged(): Promise<void>;
   /** An auth status probe read the identity `kind`. */

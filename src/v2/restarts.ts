@@ -23,8 +23,10 @@
  *   A session that cannot start again stops: its requests then fail with
  *   what happened, until a resume starts it again.
  *   A `providers/set` that keeps the env and changes only the model list
- *   restarts only a busy session and one whose refresh fails (see
- *   {@link SessionRestarts.refreshModels}).
+ *   restarts no session at a turn boundary, which takes the model list in
+ *   its running query. A busy session, one whose restart or model list
+ *   refresh still runs, one whose refresh fails, and one whose setup has not
+ *   answered yet restart instead (see {@link SessionRestarts.refreshModels}).
  * - The additional directories: a resume can replace them only at a work
  *   boundary. It waits for the restart before reporting success. Claude Code
  *   reads workspace roots at process start; flag settings cannot replace them.
