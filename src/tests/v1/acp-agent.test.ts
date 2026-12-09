@@ -5314,6 +5314,25 @@ describe("escape markdown", () => {
     escaped = markdownEscape(text);
     expect(escaped).toEqual("````\nfor example:\n```markdown\nHello *world*!\n```\n````");
   });
+
+  it.each([
+    ["adds the info string", "a.ts", "console", "```console\na.ts\n```"],
+    [
+      "lengthens a fence with an info string",
+      "```tasks\nnot done\n```",
+      "console",
+      "````console\n```tasks\nnot done\n```\n````",
+    ],
+    [
+      "counts a fence indented by up to three spaces",
+      "a\n   ````\nb",
+      "",
+      "`````\na\n   ````\nb\n`````",
+    ],
+    ["ignores a fence indented by four spaces", "a\n    ````\nb", "", "```\na\n    ````\nb\n```"],
+  ])("%s", (_name, text, info, expected) => {
+    expect(markdownEscape(text, info)).toEqual(expected);
+  });
 });
 
 describe("request validation", () => {
