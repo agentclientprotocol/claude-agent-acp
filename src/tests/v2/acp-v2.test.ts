@@ -13227,6 +13227,37 @@ describe("ACP v2 providers", () => {
       });
     });
 
+    it("ends a session/close only after a model list refresh that runs", async () => {
+      stubModelLists([SONNET.value, OPUS.value], [OPUS.value]);
+      const answer = Promise.withResolvers<void>();
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        await setModelList(agent, 1);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        let asked = false;
+        sdk.flagSettingsAnswer = async (settings) => {
+          if (!("modelPicker" in settings)) return;
+          asked = true;
+          await answer.promise;
+        };
+
+        const set = setModelList(agent, 2);
+        await vi.waitFor(() => expect(asked).toBe(true));
+        let closed = false;
+        const close = agent.request(v2.methods.agent.session.close, { sessionId }).then(() => {
+          closed = true;
+        });
+        // Time for the close to reach the session; nothing signals that it waits.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(closed).toBe(false);
+        answer.resolve();
+        await set;
+        await close;
+        await client.authUpdate(1);
+      });
+    });
+
     it("holds a prompt that comes while the session takes the new model list", async () => {
       stubModelLists([SONNET.value, OPUS.value], [OPUS.value]);
       const trace: string[] = [];
