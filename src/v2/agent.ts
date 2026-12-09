@@ -27,6 +27,7 @@ import {
   query,
   type Options,
   type Query,
+  type SDKRateLimitInfo,
   type SDKUserMessage,
   type SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -65,6 +66,7 @@ import {
   type PromptSuggestionForms,
 } from "../prompt-suggestions.js";
 import { applyProviderRoute, sessionSettings } from "../providers.js";
+import { QUOTA_CAPABILITY, QuotaStatusReporter } from "../quota-status.js";
 import {
   readHistoryAcrossCompactions,
   readResumedTail,
@@ -149,6 +151,7 @@ export function v2AgentApp(
       .onRequest(v2.methods.agent.auth.login, ({ params }) => agent.auth.login(params))
       .onRequest(v2.methods.agent.auth.logout, () => agent.auth.logout())
       .onRequest(v2.methods.agent.auth.status, () => agent.auth.authStatus())
+      .onRequest(v2.methods.agent.quota.status, () => agent.quotaStatus())
       .onRequest(v2.methods.agent.providers.list, () => agent.auth.listProviders())
       .onRequest(v2.methods.agent.providers.set, ({ params }) => agent.auth.setProvider(params))
       .onRequest(v2.methods.agent.providers.disable, ({ params }) =>
@@ -232,6 +235,7 @@ class V2Agent implements AgentHandle, SessionConnection {
   private readonly children = new AnnouncedChildren();
   readonly translator = new V2UpdateTranslator();
   readonly auth: V2Auth;
+  private readonly quota: QuotaStatusReporter;
   /** The `--hide-claude-auth` subscription guard (see `subscription-guard.ts`). */
   private readonly guard: SubscriptionGuard;
   /** The restarts of the sessions' queries, for a new route or account (see `restarts.ts`). */
@@ -260,7 +264,12 @@ class V2Agent implements AgentHandle, SessionConnection {
         if (!provider) return this.restarts.reroute();
         return this.restarts.refreshModels((session) => session.refreshModels(provider));
       },
+      accountChanged: () => this.quota.reset(),
       probed: (kind) => this.guard.probed(kind),
+    });
+    this.quota = new QuotaStatusReporter({
+      push: (status) => ctx.notify(v2.methods.client.quota.statusUpdate, status),
+      logger,
     });
     this.guard = new SubscriptionGuard(this.auth, logger, (sessionId) =>
       this.restarts.accountMayHaveChanged(sessionId),
@@ -394,6 +403,14 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.guard.signedOut(sessionId);
   }
 
+  rateLimit(info: SDKRateLimitInfo): void {
+    this.quota.noteRateLimit(info);
+  }
+
+  quotaStatus(): v2.QuotaStatusResponse {
+    return this.quota.status();
+  }
+
   // --- Requests --------------------------------------------------------------
 
   /**
@@ -422,6 +439,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         // `providers/list`, `set`, and `disable`, served for every client.
         providers: {},
         auth,
+        quota: QUOTA_CAPABILITY,
         _meta,
       },
       authMethods,

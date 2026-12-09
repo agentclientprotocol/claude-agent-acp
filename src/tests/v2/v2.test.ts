@@ -4121,6 +4121,7 @@ describe("ACP v2 core", () => {
       { code: -32000, message: "Authentication required: Failed to authenticate. API Error: 401" },
     ],
     [
+      // No rate_limit_event rejected the request, so not Quota exceeded (-32003).
       "another failure with its error kind",
       "rate_limit",
       "API Error: 429",
@@ -4162,8 +4163,85 @@ describe("ACP v2 core", () => {
 
     expect(client.sessionUpdates.at(-1)).toMatchObject({
       stopReason: "error",
-      error: { data: { errorKind: "rate_limit", rateLimit } },
+      error: {
+        code: -32003,
+        data: {
+          poolId: "plan",
+          meterId: "five_hour",
+          resetsAt: "2023-11-14T22:13:20.000Z",
+          errorKind: "rate_limit",
+          rateLimit,
+        },
+      },
     });
+  });
+
+  it("advertises quota capability, answers quota/status on v2, and clears it on a provider change", async () => {
+    const rateLimit = {
+      status: "allowed_warning" as const,
+      resetsAt: 1700000000,
+      rateLimitType: "seven_day" as const,
+      utilization: 0.75,
+    };
+    const client = v2Client();
+    let quotaCap: unknown;
+    let initialQuota: unknown;
+    let updatedQuota: unknown;
+    let afterProviderChange: unknown;
+    await client.connect(async (agent) => {
+      const init = await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+        capabilities: {},
+      });
+      quotaCap = init.capabilities?.quota;
+      initialQuota = await agent.request(v2.methods.agent.quota.status, {});
+      await agent.request(v2.methods.agent.session.new, { cwd });
+      const claude = sdk.processes.at(-1)!;
+      claude.send(cycleStart());
+      claude.send({
+        type: "rate_limit_event",
+        rate_limit_info: rateLimit,
+        uuid: "00000000-0000-4000-8000-00000000e003",
+        session_id: "session",
+      });
+      claude.send(result());
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+      updatedQuota = await agent.request(v2.methods.agent.quota.status, {});
+      // Another provider bills another account: the snapshot starts over.
+      vi.mocked(fetch).mockResolvedValueOnce(
+        Response.json({ data: [{ id: "claude-sonnet-5-5" }] }),
+      );
+      await agent.request(v2.methods.agent.providers.set, {
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gateway.example.com",
+      });
+      afterProviderChange = await agent.request(v2.methods.agent.quota.status, {});
+    });
+
+    expect(quotaCap).toEqual({});
+    expect(initialQuota).toEqual({ pools: [] });
+    expect(updatedQuota).toEqual({
+      pools: [
+        {
+          poolId: "plan",
+          label: "Plan usage",
+          state: "available",
+          meters: [
+            {
+              meterId: "seven_day",
+              label: "Weekly limit",
+              usedPercent: 75,
+              window: "P7D",
+              resetsAt: "2023-11-14T22:13:20.000Z",
+              status: "warning",
+            },
+          ],
+        },
+      ],
+    });
+    expect(afterProviderChange).toEqual({ pools: [] });
   });
 
   it.each([

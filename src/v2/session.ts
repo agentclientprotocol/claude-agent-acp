@@ -50,6 +50,7 @@ import type {
   PermissionResult,
   Query,
   SDKMessage,
+  SDKRateLimitInfo,
   SDKResultMessage,
   SDKUserMessage,
   SessionMessage,
@@ -129,6 +130,8 @@ export interface SessionConnection {
   ended(session: V2Session): void;
   /** A turn of the session failed for a missing login (`authRequired`). */
   signedOut(sessionId: string): void;
+  /** Account rate-limit info arrived on a session's SDK stream. */
+  rateLimit(info: SDKRateLimitInfo): void;
 }
 
 type PendingPrompt = {
@@ -1309,7 +1312,10 @@ export class V2Session implements RequestTarget {
    * output (see {@link SessionReports}).
    */
   private report(message: SDKMessage): void {
-    if (message.type === "rate_limit_event") this.turnReport.rateLimit = message.rate_limit_info;
+    if (message.type === "rate_limit_event") {
+      this.turnReport.rateLimit = message.rate_limit_info;
+      this.connection.rateLimit(message.rate_limit_info);
+    }
     if (message.type === "tool_progress") {
       this.output.toolProgress(message);
       return;

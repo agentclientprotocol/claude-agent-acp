@@ -93,6 +93,11 @@ export interface AuthEvents {
    * `SessionRestarts.refreshModels`).
    */
   modelListChanged(): Promise<void>;
+  /**
+   * The account may have changed: an `auth/login`, an `auth/logout`, or a
+   * route change. Account-scoped state such as the quota snapshot is stale.
+   */
+  accountChanged(): void;
   /** An auth status probe read the identity `kind`. */
   probed(kind: AuthStatusKind): void;
 }
@@ -181,6 +186,7 @@ export class V2Auth {
     // The gateway holds the credentials from here on. A probe that started
     // before this login is stale.
     this.status.changed();
+    this.events.accountChanged();
     this.status.set(gatewayAuthStatus(gatewayRequestToProviderConfig(this.gatewayLogin)?.baseUrl));
     return {};
   }
@@ -195,6 +201,7 @@ export class V2Auth {
     const routed = this.overridesRoute() || this.providerUpdates > 0;
     this.gatewayLogin = undefined;
     this.status.changed();
+    this.events.accountChanged();
     await this.updateProvider(async () => {
       this.provider = undefined;
     });
@@ -265,6 +272,7 @@ export class V2Auth {
     // In the same call as the reroute's look at the live sessions: a session
     // either is among them or sees the new count when it is tracked.
     this.routeChanges++;
+    this.events.accountChanged();
     return this.events.routeChanged();
   }
 

@@ -14227,6 +14227,8 @@ describe("stop reason propagation", () => {
       );
 
     expect(err).not.toBeNull();
+    // No rate_limit_event rejected the request, so not Quota exceeded (-32003).
+    expect((err as { code: unknown }).code).toBe(-32603);
     expect((err as { data: unknown }).data).toEqual({ errorKind: "rate_limit" });
   });
 
@@ -14251,7 +14253,16 @@ describe("stop reason propagation", () => {
 
     await expect(
       agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
-    ).rejects.toMatchObject({ data: { errorKind: "rate_limit", rateLimit } });
+    ).rejects.toMatchObject({
+      code: -32003,
+      data: {
+        poolId: "plan",
+        meterId: "five_hour",
+        resetsAt: "2023-11-14T22:13:20.000Z",
+        errorKind: "rate_limit",
+        rateLimit,
+      },
+    });
   });
 
   it.each(
@@ -32022,6 +32033,77 @@ describe("rate_limit_event", () => {
       .map((update) => update._meta?.["_claude/rateLimit"]);
     expect(usageMetas[0]).toEqual(rateLimit);
     expect(usageMetas.slice(1)).toEqual(usageMetas.slice(1).map(() => undefined));
+  });
+
+  it("advertises quota capability, pushes quota/status_update, serves quota/status, and clears it on a provider change", async () => {
+    const quotaUpdates: unknown[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async () => {},
+        quotaStatusUpdate: async (notification: unknown) => {
+          quotaUpdates.push(notification);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+
+    const init = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+    expect(init.agentCapabilities?.quota).toEqual({});
+    expect(agent.quotaStatusResponse()).toEqual({ pools: [] });
+
+    const rateLimit = {
+      status: "allowed_warning" as const,
+      resetsAt: 1700000000,
+      rateLimitType: "five_hour" as const,
+      utilization: 0.9,
+    };
+    injectGeneratorSession(agent, async function* (input) {
+      const { value } = await input[Symbol.asyncIterator]().next();
+      yield userEcho(value);
+      yield {
+        type: "rate_limit_event",
+        rate_limit_info: rateLimit,
+        uuid: randomUUID(),
+        session_id: "test-session",
+      };
+      yield successfulResultMessage({});
+      yield { type: "system", subtype: "session_state_changed", state: "idle" };
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+    const expected = {
+      pools: [
+        {
+          poolId: "plan",
+          label: "Plan usage",
+          state: "available",
+          meters: [
+            {
+              meterId: "five_hour",
+              label: "5-hour limit",
+              usedPercent: 90,
+              window: "PT5H",
+              resetsAt: "2023-11-14T22:13:20.000Z",
+              status: "warning",
+            },
+          ],
+        },
+      ],
+    };
+    await vi.waitFor(() => expect(quotaUpdates).toEqual([expected]));
+    expect(agent.quotaStatusResponse()).toEqual(expected);
+
+    // Another provider bills another account: the snapshot starts over.
+    delete (agent.sessions as Record<string, unknown>)["test-session"];
+    await agent.unstable_setProvider({
+      providerId: "main",
+      apiType: "anthropic",
+      baseUrl: "https://client-gateway.example/v1",
+      headers: {},
+    });
+    expect(agent.quotaStatusResponse()).toEqual({ pools: [] });
+    await vi.waitFor(() => expect(quotaUpdates.at(-1)).toEqual({ pools: [] }));
   });
 });
 
