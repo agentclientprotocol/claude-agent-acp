@@ -11822,7 +11822,8 @@ export class ClaudeAcpAgent {
    * all submitted turns to settle, close every query, then resume each Claude
    * session with the same ID so subsequent turns inherit the new environment.
    * A `providers/set` that keeps the env and changes only the model list
-   * closes no query (`refreshesModelsInPlace`, `refreshSessionModelList`).
+   * closes no query (`refreshesModelsInPlace`, `refreshSessionModelList`),
+   * except that of a session whose refresh fails, which restarts.
    * Its `config_option_update` must not land in a turn or in a cycle that
    * Claude Code started on its own. After the same wait, a session where
    * Claude still works (`claudeIsWorking`) takes the model list once that work
