@@ -1365,13 +1365,14 @@ describe("providers", () => {
         expect(agent.sessions[session.sessionId].contextWindowSize).not.toBe(1);
       });
 
-      it("refreshes a session only after a cycle that Claude Code started on its own", async () => {
+      it("refreshes a session in a cycle that Claude Code started on its own after the cycle, and holds only its prompts", async () => {
         const [agent, sessionUpdate] = await createAgentWithUpdates();
         mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
-        const fetchMock = stubModelLists(["claude-sonnet-5"], ["claude-sonnet-5", "claude-opus-5"]);
+        stubModelLists(["claude-sonnet-5"], ["claude-sonnet-5", "claude-opus-5"]);
         await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
         await setModelList(agent, 1);
         const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        const idle = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
         const [{ query }] = sessionQueries();
         // A background task ended, and Claude Code streams its follow-up.
         (agent as any).startForeground(session.sessionId, "autonomous-cycle");
@@ -1379,27 +1380,30 @@ describe("providers", () => {
           query.applyFlagSettings.mock.calls.filter(
             ([settings]: [object]) => "modelPicker" in settings,
           );
+        const listed = (sessionId: string) =>
+          lastModelOption(sessionUpdate, sessionId)?.options.map((entry: any) => entry.value);
+        const turns = () => agent.sessions[session.sessionId]!.turnQueue ?? [];
 
-        let answered = false;
-        const set = setModelList(agent, 2).then(() => {
-          answered = true;
-        });
-        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-        // Time for the listing and the probe to end; nothing signals the wait.
-        await vi.advanceTimersByTimeAsync(50);
+        // providers/set answers during the cycle, and the other sessions go on.
+        await setModelList(agent, 2);
+        expect(listed(idle.sessionId)).toEqual(["claude-sonnet-5", "claude-opus-5"]);
+        await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
         expect(pickerUpdates()).toHaveLength(0);
-        expect(lastModelOption(sessionUpdate, session.sessionId)).toBeUndefined();
-        expect(answered).toBe(false);
+        expect(listed(session.sessionId)).toBeUndefined();
+
+        // The turn never ends: the query of the double answers nothing.
+        void agent
+          .prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "hi" }] })
+          .catch(() => {});
+        // Time for the prompt to start its turn; nothing signals that it waits.
+        await vi.advanceTimersByTimeAsync(50);
+        expect(turns()).toHaveLength(0);
 
         (agent as any).endAutonomousCycle(session.sessionId);
-        await set;
+        await vi.waitFor(() => expect(turns()).toHaveLength(1));
 
         expect(pickerUpdates()).toHaveLength(1);
-        expect(
-          lastModelOption(sessionUpdate, session.sessionId).options.map(
-            (entry: any) => entry.value,
-          ),
-        ).toEqual(["claude-sonnet-5", "claude-opus-5"]);
+        expect(listed(session.sessionId)).toEqual(["claude-sonnet-5", "claude-opus-5"]);
       });
 
       it("restarts only the session whose query refuses the new model list", async () => {

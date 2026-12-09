@@ -28,11 +28,6 @@ export type RefreshSession = {
 export type RefreshAgent = {
   /** The session of `sessionId` now: a restart or a close replaces or drops it. */
   current(): RefreshSession | undefined;
-  /**
-   * Resolves once Claude is not working in the session: no turn and no cycle
-   * that Claude Code started on its own (`claudeIsWorking`).
-   */
-  idle(): Promise<void>;
   /** Sets the `model` option to `modelId`, as a client choice does (`applyConfigOptionValue`). */
   applyModel(modelId: string): Promise<void>;
   /** Starts a new query for the session under the new provider (`restartSessionForProvider`). */
@@ -45,16 +40,16 @@ export type RefreshAgent = {
 /**
  * Gives the running query of the session `sessionId` the models of `config`,
  * which has the route of the query (`refreshedSessionModels`), and sends the
- * new options. It waits until Claude is not working in the session first, so
- * that the `config_option_update` and a model switch do not land in its
- * work. When the refresh fails, the session restarts, as for another route.
+ * new options. The caller runs it when Claude is not working in the session,
+ * so that the `config_option_update` and a model switch do not land in its
+ * work (see {@link DeferredModelListRefreshes}). When the refresh fails, the
+ * session restarts, as for another route.
  */
 export async function refreshSessionModelList(
   sessionId: string,
   config: ProviderConfig,
   agent: RefreshAgent,
 ): Promise<void> {
-  await agent.idle();
   const session = agent.current();
   if (!session || session.queryClosed || session.tornDown) return;
   const replaced = () => agent.current() !== session || session.tornDown;
@@ -97,4 +92,36 @@ export async function refreshSessionModelList(
       error,
     );
   });
+}
+
+/**
+ * The model list refreshes of the sessions where Claude was working when the
+ * model list came, such as in a cycle that Claude Code started on its own.
+ * Each one waits for that work alone, so the provider update that deferred it
+ * ends without it and holds no other session. The prompts of its session wait
+ * for it ({@link of}).
+ */
+export class DeferredModelListRefreshes {
+  private readonly waiting = new Map<string, Promise<void>>();
+
+  constructor(private readonly failed: (sessionId: string, error: unknown) => void) {}
+
+  /**
+   * Runs `refresh` for the session `sessionId`, after the refreshes of the
+   * session that wait already. `refresh` waits for the work of Claude itself.
+   */
+  defer(sessionId: string, refresh: () => Promise<void>): void {
+    const run: Promise<void> = (this.waiting.get(sessionId) ?? Promise.resolve())
+      .then(refresh)
+      .catch((error: unknown) => this.failed(sessionId, error))
+      .finally(() => {
+        if (this.waiting.get(sessionId) === run) this.waiting.delete(sessionId);
+      });
+    this.waiting.set(sessionId, run);
+  }
+
+  /** The refreshes of the session `sessionId` that wait or run: resolves once they are done. */
+  of(sessionId: string): Promise<void> | undefined {
+    return this.waiting.get(sessionId);
+  }
 }

@@ -1107,7 +1107,8 @@ A refresh in place goes as follows:
 - A session keeps its model when the new list has it.
   Otherwise, the session switches to the first row that the [body flags](#body-flags) give.
 - The change does not land in a turn.
-  On ACP v1, it waits for the active turns and for a cycle that Claude Code started on its own, as a restart for another route waits for the turns.
+  On ACP v1, it waits for the active turns, as a restart for another route does.
+  A session in a cycle that Claude Code started on its own takes the model list when the cycle ends: `providers/set` does not wait for it, and only the prompts of that session wait.
   On ACP v2, a prompt that comes during the refresh waits for it.
 
 These sessions restart under the new route instead:

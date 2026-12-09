@@ -446,7 +446,7 @@ import {
   withListedModels,
 } from "../providers.js";
 import { AIR_MODEL_LIST_CAPABILITY, routedModels } from "../model-list.js";
-import { refreshSessionModelList } from "./model-list-refresh.js";
+import { DeferredModelListRefreshes, refreshSessionModelList } from "./model-list-refresh.js";
 import {
   AIR_KNOWN_MODELS_CAPABILITY,
   parseProviderModelsRequest,
@@ -1842,6 +1842,10 @@ export class ClaudeAcpAgent {
   private readonly foregroundWork = new Map<string, ForegroundOwner>();
   /** What waits for the end of the foreground work of each session (see {@link whenClaudeIdle}). */
   private readonly foregroundEndWaiters = new Map<string, Array<() => void>>();
+  /** The model list refreshes that wait for the work of Claude in their session (see `enqueueProviderUpdate`). */
+  private readonly deferredModelListRefreshes = new DeferredModelListRefreshes((sessionId, error) =>
+    this.logger.error(`Session ${sessionId}: could not take the new model list:`, error),
+  );
   /** The session index (docs/air-extensions.md, "Session index"). */
   private readonly sessionIndex = new sessionIndex.SessionIndexConnection({
     agent: this,
@@ -2818,7 +2822,13 @@ export class ClaudeAcpAgent {
     // own turn comes from that timer, which is already cleared.
     if (origin === "client") this.sessions[params.sessionId]?.idleCompaction?.disarm("prompt");
     const received = ++this.promptsReceived;
-    while (this.providerUpdate) await this.providerUpdate;
+    // Also a model list refresh that waits for a cycle of Claude Code in this
+    // session: its `config_option_update` must not land in this prompt's turn.
+    for (;;) {
+      const update = this.providerUpdate ?? this.deferredModelListRefreshes.of(params.sessionId);
+      if (!update) break;
+      await update;
+    }
     // A rewind closes the session's query and resumes a new one.
     const rewinding = this.sessionRewinds.get(params.sessionId);
     if (rewinding) await rewinding;
@@ -11812,9 +11822,12 @@ export class ClaudeAcpAgent {
    * session with the same ID so subsequent turns inherit the new environment.
    * A `providers/set` that keeps the env and changes only the model list
    * closes no query (`refreshesModelsInPlace`, `refreshSessionModelList`).
-   * Its `config_option_update` must not land in a turn: after the same wait,
-   * each session also waits until Claude Code's own cycle ends
-   * (`whenClaudeIdle`). The prompts wait for this update meanwhile.
+   * Its `config_option_update` must not land in a turn or in a cycle that
+   * Claude Code started on its own. After the same wait, a session where
+   * Claude still works (`claudeIsWorking`) takes the model list once that work
+   * ends (`whenClaudeIdle`). This update does not wait for it, so the cycle of
+   * one session holds no other session: only the prompts of that session wait
+   * for its refresh (`startTurn`).
    */
   private async enqueueProviderUpdate(config: ProviderConfig | undefined): Promise<void> {
     const previous = this.providerUpdate?.catch(() => undefined) ?? Promise.resolve();
@@ -11838,31 +11851,24 @@ export class ClaudeAcpAgent {
       }
 
       this.providerConfig = config;
-      for (const [sessionId] of sessions) {
+      for (const [sessionId, session] of sessions) {
+        if (inPlace && this.claudeIsWorking(sessionId, session)) {
+          this.deferredModelListRefreshes.defer(sessionId, async () => {
+            await this.whenClaudeIdle(sessionId, session);
+            await this.serializeConfigurationChange(sessionId, async () => {
+              // A restart since then started the session under the provider in
+              // force. Else the session takes the model list in force now.
+              const provider = this.providerConfig;
+              if (this.sessions[sessionId] !== session || !provider) return;
+              await this.refreshModelList(sessionId, provider);
+            });
+          });
+          continue;
+        }
         await this.serializeConfigurationChange(sessionId, () =>
           // The same route with another model list: the session keeps its query.
           inPlace
-            ? refreshSessionModelList(sessionId, config, {
-                current: () => this.sessions[sessionId],
-                idle: async () => {
-                  const session = this.sessions[sessionId];
-                  if (session) await this.whenClaudeIdle(sessionId, session);
-                },
-                applyModel: (modelId) =>
-                  this.applyConfigOptionValue(
-                    sessionId,
-                    this.sessions[sessionId],
-                    MODEL_CONFIG_ID,
-                    modelId,
-                  ),
-                restart: () => this.restartSessionForProvider(sessionId),
-                sendOptions: (configOptions) =>
-                  this.client.sessionUpdate({
-                    sessionId,
-                    update: { sessionUpdate: "config_option_update", configOptions },
-                  }),
-                logger: this.logger,
-              })
+            ? this.refreshModelList(sessionId, config)
             : this.restartSessionForProvider(sessionId),
         );
       }
@@ -11882,6 +11888,22 @@ export class ClaudeAcpAgent {
         this.providerUpdate = null;
       }
     }
+  }
+
+  /** Gives the running query of the session the model list of `config` (`refreshSessionModelList`). */
+  private refreshModelList(sessionId: string, config: ProviderConfig): Promise<void> {
+    return refreshSessionModelList(sessionId, config, {
+      current: () => this.sessions[sessionId],
+      applyModel: (modelId) =>
+        this.applyConfigOptionValue(sessionId, this.sessions[sessionId], MODEL_CONFIG_ID, modelId),
+      restart: () => this.restartSessionForProvider(sessionId),
+      sendOptions: (configOptions) =>
+        this.client.sessionUpdate({
+          sessionId,
+          update: { sessionUpdate: "config_option_update", configOptions },
+        }),
+      logger: this.logger,
+    });
   }
 
   /** Starts a new query for the session under the new provider and restores its choices. */
