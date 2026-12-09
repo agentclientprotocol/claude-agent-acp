@@ -937,31 +937,36 @@ export function hasAllowlist(
 }
 
 /**
- * The rows of a session: `sdkModels` narrowed by the `availableModels`
+ * The rows of a session: `sdkModels`, with the row of `resumedModel`, the
+ * model of a resumed session, under its family alias
+ * ({@link aliasResumedModelRow}), narrowed by the `availableModels`
  * allowlist of `querySettings`, the settings that the query got, and then by
  * the route (`narrow`, which is `routedModels`). `narrow` also gets
  * `sdkModels`: a model list finds the targets of its entries in the rows
  * before the allowlist (`resolveModelList`). The allowlist rebuilds the
  * rows from the user's exact spellings and `modelOverrides` targets, and drops
  * the managed `deniedModels`. Session setup on v1 and v2 and the refresh of a
- * running session's model list all pick their rows here.
+ * running session's model list all pick their rows here. The result has the
+ * rows as `models`, and the SDK rows with the alias as `sdkModels`.
  */
 export async function sessionModelRows(
   sdkModels: ModelInfo[],
   settings: ModelSelectionSettings,
   querySettings: Settings | undefined,
   narrow: (models: ModelInfo[], sdkModels: ModelInfo[]) => ModelInfo[],
-): Promise<ModelInfo[]> {
+  resumedModel?: string,
+): Promise<{ models: ModelInfo[]; sdkModels: ModelInfo[] }> {
+  const listed = aliasResumedModelRow(sdkModels, resumedModel);
   const { availableModels, modelOverrides } = settings.getModelSelectionSettings(querySettings);
   const allowed = Array.isArray(availableModels)
     ? await applyAvailableModelsAllowlist(
-        sdkModels,
+        listed,
         availableModels,
         modelOverrides,
         settings.getManagedDeniedModels(),
       )
-    : sdkModels;
-  return narrow(allowed, sdkModels);
+    : listed;
+  return { models: narrow(allowed, listed), sdkModels: listed };
 }
 
 /** The display name of the model id `model` in `modelInfos`, if it is there. */

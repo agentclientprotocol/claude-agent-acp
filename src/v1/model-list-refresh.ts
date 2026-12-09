@@ -18,6 +18,7 @@ export type RefreshSession = {
   effortSettingsOverride?: Settings;
   models: SessionModelState;
   modelInfos: ModelInfo[];
+  resumedModel?: string;
   modelsNarrowedByGateway?: boolean;
   configOptions: SessionConfigOption[];
   queryClosed?: boolean;
@@ -61,6 +62,7 @@ export async function refreshSessionModelList(
         config,
         settings: session.settingsManager,
         configured: session.effortSettingsOverride,
+        resumedModel: session.resumedModel,
         sessionId,
         logger: agent.logger,
       },

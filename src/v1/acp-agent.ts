@@ -417,7 +417,6 @@ import {
   startModeUnderPolicy,
 } from "../session-mode.js";
 import {
-  aliasResumedModelRow,
   getAvailableModels,
   MODEL_CONFIG_ID,
   modelDisplayName,
@@ -1121,6 +1120,9 @@ export type Session = {
   prePlanMode?: string;
   models: SessionModelState;
   modelInfos: ModelInfo[];
+  /** The model of the transcript that the session resumed: a model list refresh
+   *  lists its row as the setup did (`sessionModelRows`). */
+  resumedModel?: string;
   /** Prevents the model-specific Auto fallback from spamming the transcript. */
   autoModeFallbackWarningShown?: boolean;
   /** Initial mode fallback is reported after session/new, on the first prompt. */
@@ -11545,15 +11547,13 @@ export class ClaudeAcpAgent {
       const resumedModel = await resumedModelHint;
       // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new
       // session does (see `aliasResumedModelRow`).
-      const sdkModels = aliasResumedModelRow(
+      const resumedRowModel = creationOpts.resume !== undefined ? resumedModel : undefined;
+      const { models: allowedModels, sdkModels } = await sessionModelRows(
         initializationResult.models,
-        creationOpts.resume !== undefined ? resumedModel : undefined,
-      );
-      const allowedModels = await sessionModelRows(
-        sdkModels,
         settingsManager,
         settings,
         (models, targets) => routedModels(resolvedProvider, models, this.logger, targets),
+        resumedRowModel,
       );
 
       const models = await getAvailableModels(
@@ -11721,6 +11721,7 @@ export class ClaudeAcpAgent {
         modes,
         models,
         modelInfos,
+        resumedModel: resumedRowModel,
         autoModeFallbackWarningShown: false,
         autoModeFallbackWarningPending,
         configOptions,

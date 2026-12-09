@@ -633,7 +633,7 @@ describe("sessionModelRows with a model list", () => {
     };
 
     // The allowlist of the user, with the one listed id that joined it.
-    const rows = await sessionModelRows(
+    const { models: rows } = await sessionModelRows(
       MODELS,
       settings,
       { availableModels: ["openai/gpt-6", "opus"] },

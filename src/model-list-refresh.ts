@@ -31,6 +31,8 @@ export type ModelRefresh = {
   settings: ModelSelectionSettings;
   /** The settings of the client and the environment that the session started with. */
   configured: Settings | undefined;
+  /** The model of the transcript that the session resumed, if it resumed one. */
+  resumedModel?: string;
   sessionId: string;
   logger: Pick<Logger, "log" | "error" | "warn">;
 };
@@ -40,7 +42,8 @@ export type ModelRefresh = {
  * a new session picks them. The flag settings layer of the query takes the
  * model keys of the new route first (`modelListFlagSettings`). Then the rows
  * come from the SDK models of the session, narrowed by the allowlist of the
- * new settings and by the new route (`sessionModelRows`).
+ * new settings and by the new route (`sessionModelRows`). A resumed Fable 5.2
+ * session keeps its `fable` row there, as at its setup.
  *
  * The SDK models are those of the first `initialize` answer: they have the
  * built-in rows, which do not change, but no row of a model that is not built
@@ -63,16 +66,19 @@ export async function refreshedSessionModels(
   modelInfos: ModelInfo[];
   currentModelInfo: ModelInfo | undefined;
 }> {
-  const { query, config, settings, configured, logger, sessionId } = refresh;
+  const { query, config, settings, configured, resumedModel, logger, sessionId } = refresh;
   const querySettings = sessionSettings(
     configured,
     providerRouteSettings(createEnvForProvider(config), config),
     settings,
   );
   await query.applyFlagSettings(modelListFlagSettings(querySettings));
-  const sdkModels = (await query.initializationResult()).models;
-  const models = await sessionModelRows(sdkModels, settings, querySettings, (allowed, targets) =>
-    routedModels(config, allowed, logger, targets),
+  const { models, sdkModels } = await sessionModelRows(
+    (await query.initializationResult()).models,
+    settings,
+    querySettings,
+    (allowed, targets) => routedModels(config, allowed, logger, targets),
+    resumedModel,
   );
   let current = currentModelId;
   const first = models[0];

@@ -139,7 +139,12 @@ export interface ConfigSetup {
 }
 
 /** The settings of a session that its model selection reads. */
-type ModelSelection = { settings: SettingsManager; configured: Settings | undefined };
+type ModelSelection = {
+  settings: SettingsManager;
+  configured: Settings | undefined;
+  /** The model of the transcript that the session resumed, if it resumed one. */
+  resumedModel?: string;
+};
 
 export class SessionConfig {
   private readonly session: ConfigSession;
@@ -466,13 +471,14 @@ export class SessionConfig {
    */
   refreshModels(provider: ProviderConfig): Promise<void> {
     return this.serialized(async () => {
-      const { settings, configured } = this.modelSelection;
+      const { settings, configured, resumedModel } = this.modelSelection;
       const refreshed = await refreshedSessionModels(
         {
           query: this.session.query,
           config: provider,
           settings,
           configured,
+          resumedModel,
           sessionId: this.sessionId,
           logger: this.logger,
         },

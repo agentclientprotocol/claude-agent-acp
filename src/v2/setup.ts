@@ -22,7 +22,6 @@ import {
   withAirMeta,
 } from "../air-extension.js";
 import {
-  aliasResumedModelRow,
   getAvailableModels,
   type SessionModelState,
   sessionModelRows,
@@ -80,8 +79,13 @@ export async function sessionModels(
   allowlistedModelInfo: ModelInfo | undefined;
 }> {
   // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new session does.
-  const listed = aliasResumedModelRow(sdkModels, resumed?.model);
-  const narrowed = await sessionModelRows(listed, settings, configuredSettings, narrow);
+  const { models: narrowed, sdkModels: listed } = await sessionModelRows(
+    sdkModels,
+    settings,
+    configuredSettings,
+    narrow,
+    resumed?.model,
+  );
   const models = await getAvailableModels(
     query,
     narrowed,

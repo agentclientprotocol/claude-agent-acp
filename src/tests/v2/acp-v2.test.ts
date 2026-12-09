@@ -13106,6 +13106,63 @@ describe("ACP v2 providers", () => {
       });
     });
 
+    it("keeps the `fable` row of a resumed Fable 5.2 session", async () => {
+      // On resume, the CLI lists the transcript's Fable row under its id, with no `fable` row.
+      const fable = {
+        resolvedModel: "claude-fable-5-2",
+        displayName: "Fable 5.2",
+        description: "",
+      };
+      sdk.initializationResult = async () => ({
+        models: [
+          { value: "default", resolvedModel: OPUS.value, displayName: "Default", description: "" },
+          { value: "claude-fable-5-2", ...fable },
+        ],
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({ data: [{ id: "claude-fable-5-2" }, { id: OPUS.value }] }),
+            ),
+        ),
+      );
+      const setModel = vi.fn(sdkDefaults.setModel);
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        await setModelList(agent, 1);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await agent.request(v2.methods.agent.session.close, { sessionId });
+        vi.mocked(getSessionMessages).mockResolvedValueOnce([
+          transcriptEntry("assistant", randomUUID(), {
+            id: "msg_fable",
+            role: "assistant",
+            model: "claude-fable-5-2",
+            content: [{ type: "text", text: "ok" }],
+          }),
+        ] as unknown as Awaited<ReturnType<typeof getSessionMessages>>);
+        const resumed = await agent.request(v2.methods.agent.session.resume, {
+          sessionId,
+          cwd,
+          replayFrom: { type: "start" },
+        });
+        expect(modelOption(resumed.configOptions)?.currentValue).toBe("fable");
+        sdk.setModel = setModel;
+
+        await setModelList(agent, 2);
+
+        expect(setModel).not.toHaveBeenCalled();
+        const update = client.updates("config_option_update").at(-1);
+        expect(modelOption(update?.configOptions)).toMatchObject({
+          currentValue: "fable",
+          options: [{ value: "default" }, { value: "fable" }],
+        });
+        await client.authUpdate(1);
+      });
+    });
+
     it("adds the listed ids to the allowlist of the user's settings.json", async () => {
       await mkdir(path.join(tempDir, "claude"), { recursive: true });
       await writeFile(
