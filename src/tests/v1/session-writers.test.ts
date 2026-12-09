@@ -100,7 +100,7 @@ describe("the writer guard", () => {
     const started = new Error("the session starts");
     return [
       vi.spyOn(agent as any, "createSessionWhileReplaying").mockRejectedValue(started),
-      vi.spyOn(agent as any, "getOrCreateSession").mockRejectedValue(started),
+      vi.spyOn(agent as any, "getOrCreateSessionLocked").mockRejectedValue(started),
     ];
   };
   const refusal = {
