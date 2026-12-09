@@ -58,11 +58,28 @@ jobs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
 
+  # Stable: compiles `dist/` for publish-npm. npm-build.yml says why the build
+  # is a job of its own.
+  build-npm:
+    name: Build the npm package
+    needs: [release-please]
+    # !cancelled(): on a manual run release-please is skipped, which would skip
+    # this job too by default.
+    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.channel == 'stable' && inputs.publish_npm) || needs.release-please.outputs.release_created == 'true') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/npm-build.yml
+    with:
+      manual_ref: ${{ inputs.ref }}
+      artifact: npm-dist
+
   publish-npm:
     name: Publish to npm
     runs-on: ubuntu-latest
-    needs: [release-please]
-    if: ${{ always() && ((github.event_name == 'workflow_dispatch' && inputs.channel == 'stable' && inputs.publish_npm) || needs.release-please.outputs.release_created == 'true') }}
+    needs: [build-npm]
+    # !cancelled(), as on build-npm: the skipped release-please is up this
+    # job's chain too.
+    if: ${{ !cancelled() && needs.build-npm.result == 'success' }}
     environment: release # Optional: for enhanced security
     permissions:
       contents: read
@@ -72,20 +89,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
+          # The commit build-npm compiled. The fallback names no ref: without
+          # that output the checkout fails instead of taking the run's commit.
+          ref: ${{ needs.build-npm.outputs.sha || 'build-npm-gave-no-commit' }}
       # Setup .npmrc file to publish to npm
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "lts/*"
           check-latest: true
           registry-url: "https://registry.npmjs.org"
-      - run: npm ci
-      - run: npm run build
+      # No `npm ci` here: this job can publish, so it installs no dependencies.
+      # `dist/` is build-npm's own upload, fetched by id, whatever else in the
+      # run is named `npm-dist`. The fallback is no id: without that output the
+      # download fails instead of fetching every artifact of the run.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-npm.outputs.artifact-id || 'build-npm-gave-no-artifact' }}
+          path: dist
       - name: Publish
         id: publish
+        # --ignore-scripts: `prepublishOnly` would run the compiler, which this
+        # job does not install.
         run: |
           version="$(node -p "require('./package.json').version")"
-          npm publish
+          npm publish --ignore-scripts
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   # A manual stable run has no release-please output to say which release it
@@ -184,8 +211,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       # Archives from every attempt of this run that are still within the
       # 7-day retention. With none (every build failed) it downloads nothing.
+      # The pattern leaves out the `npm-dist` artifacts of the npm builds.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: claude-agent-acp-*
           path: artifacts
           merge-multiple: true
       - name: Attach the archives the release lacks
@@ -236,11 +265,9 @@ jobs:
             exit 1
           fi
 
-  # Same shape as publish-npm. Tagging is a separate job, so nothing here needs
-  # write access to the repository.
-  publish-npm-preview:
-    name: Publish preview to npm
-    runs-on: ubuntu-latest
+  # Preview: compiles `dist/` for publish-npm-preview.
+  build-npm-preview:
+    name: Build the npm preview
     # Every push to main gets a preview without waiting for CI or release-please,
     # except release-please's own release merge, which publishes a stable version.
     # Check the commit author and the generated release subject to avoid publishing
@@ -252,6 +279,29 @@ jobs:
           && github.event.head_commit.author.name != 'acp-release-bot[bot]'
           && !startsWith(github.event.head_commit.message, 'chore(main): release '))
       }}
+    # One build at a time: a publish job joins its group only when its build
+    # ends, so without this a later push whose build ended first would publish
+    # first and leave the `preview` dist-tag on the earlier commit. Nothing
+    # enforces that order beyond a build taking longer than GitHub takes to
+    # start the previous build's publish job. A third push drops the build that
+    # waits, as in the publish group below.
+    concurrency:
+      group: build-npm-preview
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    uses: ./.github/workflows/npm-build.yml
+    with:
+      manual_ref: ${{ inputs.ref }}
+      artifact: npm-dist-preview
+
+  # Same shape as publish-npm. Tagging is a separate job, so nothing here needs
+  # write access to the repository.
+  publish-npm-preview:
+    name: Publish preview to npm
+    runs-on: ubuntu-latest
+    # The condition for a preview is on build-npm-preview.
+    needs: [build-npm-preview]
     # Same environment as the stable job, so the npm trusted-publisher binding holds.
     # It carries no required reviewers, so previews never wait for an approval.
     environment: release
@@ -272,8 +322,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          # Publish the exact pushed commit, or the explicitly requested manual ref.
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          # The commit build-npm-preview compiled; the fallback as in publish-npm.
+          ref: ${{ needs.build-npm-preview.outputs.sha || 'build-npm-preview-gave-no-commit' }}
           # Brings the tags the version calculation reads as its floor. The repo is a
           # few megabytes packed, so a full fetch is cheap and sidesteps every
           # shallow-clone tag caveat.
@@ -283,8 +333,11 @@ jobs:
           node-version: "lts/*"
           check-latest: true
           registry-url: "https://registry.npmjs.org"
-      # Ahead of the version bump, so this still validates the committed lockfile.
-      - run: npm ci
+      # No `npm ci` here, and `dist/` by id, as in publish-npm.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-npm-preview.outputs.artifact-id || 'build-npm-preview-gave-no-artifact' }}
+          path: dist
       - name: Compute the preview version
         id: preview
         run: |
@@ -298,14 +351,17 @@ jobs:
         # release-please's to own, and this only changes what goes into the tarball.
         # `npm version` keeps package-lock.json's version fields in step, and
         # --no-git-tag-version skips every git operation.
+        # build-npm-preview compiled before this bump, which works only while
+        # `dist/` imports `package.json` at run time instead of embedding the
+        # version.
         run: npm version "${{ steps.preview.outputs.version }}" --no-git-tag-version
-      - run: npm run build
       - name: Publish
         id: publish
         # --tag is mandatory: npm publish defaults to `latest` even for a semver
         # prerelease, which would point every plain `npm install` at a preview.
+        # --ignore-scripts: as in publish-npm.
         run: |
-          npm publish --tag preview
+          npm publish --tag preview --ignore-scripts
           echo "published=true" >> "$GITHUB_OUTPUT"
     outputs:
       published: ${{ steps.publish.outputs.published }}
