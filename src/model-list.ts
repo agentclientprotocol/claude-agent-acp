@@ -315,8 +315,14 @@ export function modelListSettings(modelList: ModelList): ModelListSettings {
  *
  * The target of an entry is the Claude Code row of exactly its `behavesAs`,
  * else of exactly its own match (`knownId`). That row is the first row other
- * than `default` whose `resolvedModel` is the id, else whose value is the id,
- * else the probe row of the id in `targetRows`. The rows of a running session
+ * than `default` of `targets` whose `resolvedModel` is the id, else whose
+ * value is the id, else the probe row of the id in `targetRows`. `targets` are
+ * the rows of Claude Code before an `availableModels` allowlist, and `models`
+ * the rows after it (`sessionModelRows`): an allowlist of `["opus"]` leaves no
+ * Sonnet row in `models`, and an entry with the `behavesAs` of Sonnet still
+ * takes the settings of Sonnet. With an allowlist, the session drops an entry
+ * whose listed id has no row in `models`: the allowlist or the managed
+ * `deniedModels` keeps Claude Code from running it. The rows of a running session
  * come from its first `initialize` answer, so a model that is not built in
  * and that a later model list added has only its probe row. The row of the
  * entry takes the settings of its target, such as its effort levels, and its
@@ -328,7 +334,7 @@ export function modelListSettings(modelList: ModelList): ModelListSettings {
  * Without `onlyCompatible`, the rows keep the listed order, one for each
  * entry. With `onlyCompatible`, the session drops each entry without a
  * target. Without `keepOrder`, the rows then follow the picker order of
- * Claude Code: the place of the target among the rows of Claude Code, and
+ * Claude Code: the place of the target among `targets`, and
  * after them for a probe row. The sort is stable, so the rows of one target
  * keep the listed order. When no row is left, the result is that of
  * `noCompatibleModels`. A model list without entries gives no row, whatever
@@ -339,9 +345,14 @@ export function resolveModelList(
   models: ModelInfo[],
   modelList: ModelList,
   logger: ModelListLogger,
+  targets: ModelInfo[] = models,
 ): ModelInfo[] {
   if (modelList.entries.length === 0) return [];
-  const known = models.filter((model) => model.value !== "default");
+  const known = targets.filter((model) => model.value !== "default");
+  const entries =
+    targets === models
+      ? modelList.entries
+      : modelList.entries.filter((entry) => models.some((model) => model.value === entry.id));
   // A row of the session, else the probe row of a target that is not built
   // in: it sorts after the rows of Claude Code.
   const rowOf = (id: string | undefined): { base: ModelInfo; place: number } | undefined => {
@@ -352,7 +363,7 @@ export function resolveModelList(
     const probed = modelList.targetRows?.[id];
     return probed !== undefined ? { base: probed, place: known.length } : undefined;
   };
-  const rows = modelList.entries.map((entry) => {
+  const rows = entries.map((entry) => {
     let target = rowOf(entry.behavesAs);
     if (entry.behavesAs !== undefined && target === undefined) {
       warn(
@@ -377,7 +388,7 @@ export function resolveModelList(
   if (!modelList.onlyCompatible) return rows.map(({ row }) => row);
   const compatible = rows.filter(({ place }) => place >= 0);
   if (!modelList.keepOrder) compatible.sort((a, b) => a.place - b.place);
-  return compatible.length > 0 ? compatible.map(({ row }) => row) : noCompatibleModels(models);
+  return compatible.length > 0 ? compatible.map(({ row }) => row) : noCompatibleModels(targets);
 }
 
 /** What {@link routedModels} reads of a provider configuration. */
@@ -389,15 +400,16 @@ export type ModelRoute = {
 
 /**
  * The models a session of `route` offers: those of its model list
- * ({@link resolveModelList}), else those its gateway listed
- * (`narrowToGatewayModels`), else all of `models`.
+ * ({@link resolveModelList}, which finds the targets in `targets`), else
+ * those its gateway listed (`narrowToGatewayModels`), else all of `models`.
  */
 export function routedModels(
   route: ModelRoute | null | undefined,
   models: ModelInfo[],
   logger: ModelListLogger,
+  targets: ModelInfo[] = models,
 ) {
-  if (route?.modelList) return resolveModelList(models, route.modelList, logger);
+  if (route?.modelList) return resolveModelList(models, route.modelList, logger, targets);
   if (route?.listedModels) {
     return narrowToGatewayModels(models, route.listedModels, route.bedrockRegionPrefix);
   }

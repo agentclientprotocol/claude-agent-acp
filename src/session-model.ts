@@ -939,7 +939,9 @@ export function hasAllowlist(
 /**
  * The rows of a session: `sdkModels` narrowed by the `availableModels`
  * allowlist of `querySettings`, the settings that the query got, and then by
- * the route (`narrow`, which is `routedModels`). The allowlist rebuilds the
+ * the route (`narrow`, which is `routedModels`). `narrow` also gets
+ * `sdkModels`: a model list finds the targets of its entries in the rows
+ * before the allowlist (`resolveModelList`). The allowlist rebuilds the
  * rows from the user's exact spellings and `modelOverrides` targets, and drops
  * the managed `deniedModels`. Session setup on v1 and v2 and the refresh of a
  * running session's model list all pick their rows here.
@@ -948,7 +950,7 @@ export async function sessionModelRows(
   sdkModels: ModelInfo[],
   settings: ModelSelectionSettings,
   querySettings: Settings | undefined,
-  narrow: (models: ModelInfo[]) => ModelInfo[],
+  narrow: (models: ModelInfo[], sdkModels: ModelInfo[]) => ModelInfo[],
 ): Promise<ModelInfo[]> {
   const { availableModels, modelOverrides } = settings.getModelSelectionSettings(querySettings);
   const allowed = Array.isArray(availableModels)
@@ -959,7 +961,7 @@ export async function sessionModelRows(
         settings.getManagedDeniedModels(),
       )
     : sdkModels;
-  return narrow(allowed);
+  return narrow(allowed, sdkModels);
 }
 
 /** The display name of the model id `model` in `modelInfos`, if it is there. */

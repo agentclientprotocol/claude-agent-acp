@@ -65,7 +65,7 @@ export async function sessionModels(
   query: Query,
   sdkModels: ModelInfo[],
   settings: SettingsManager,
-  narrow: (models: ModelInfo[]) => ModelInfo[],
+  narrow: (models: ModelInfo[], targets: ModelInfo[]) => ModelInfo[],
   narrowedByProvider: boolean,
   resumed: { model?: string } | undefined,
   sessionId: string,

@@ -71,8 +71,8 @@ export async function refreshedSessionModels(
   );
   await query.applyFlagSettings(modelListFlagSettings(querySettings));
   const sdkModels = (await query.initializationResult()).models;
-  const models = await sessionModelRows(sdkModels, settings, querySettings, (allowed) =>
-    routedModels(config, allowed, logger),
+  const models = await sessionModelRows(sdkModels, settings, querySettings, (allowed, targets) =>
+    routedModels(config, allowed, logger, targets),
   );
   let current = currentModelId;
   const first = models[0];

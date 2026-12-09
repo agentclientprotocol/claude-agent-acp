@@ -62,8 +62,12 @@ export interface SessionRouting {
    * Absent without a gateway login or a provider.
    */
   settings?: ProviderRouteSettings;
-  /** The models the session offers: those of the provider's model list or listing. */
-  models(models: ModelInfo[]): ModelInfo[];
+  /**
+   * The models the session offers: those of the provider's model list or
+   * listing among `models`. `targets` are the rows before the allowlist
+   * (`sessionModelRows`).
+   */
+  models(models: ModelInfo[], targets: ModelInfo[]): ModelInfo[];
   /** Whether {@link models} narrows the models to a gateway's list. */
   narrowsModels: boolean;
   /**
@@ -277,7 +281,7 @@ export class V2Auth {
       env: providerEnv,
       ...(config ? { settings: providerRouteSettings(providerEnv, config) } : {}),
       ...(this.provider ? { provider: this.provider } : {}),
-      models: (models) => routedModels(config, models, this.logger),
+      models: (models, targets) => routedModels(config, models, this.logger, targets),
       narrowsModels: config?.listedModels !== undefined,
     };
   }

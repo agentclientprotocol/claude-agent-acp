@@ -11539,8 +11539,11 @@ export class ClaudeAcpAgent {
         initializationResult.models,
         creationOpts.resume !== undefined ? resumedModel : undefined,
       );
-      const allowedModels = await sessionModelRows(sdkModels, settingsManager, settings, (models) =>
-        routedModels(resolvedProvider, models, this.logger),
+      const allowedModels = await sessionModelRows(
+        sdkModels,
+        settingsManager,
+        settings,
+        (models, targets) => routedModels(resolvedProvider, models, this.logger, targets),
       );
 
       const models = await getAvailableModels(

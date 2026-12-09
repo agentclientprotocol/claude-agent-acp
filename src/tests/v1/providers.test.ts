@@ -1259,11 +1259,11 @@ describe("providers", () => {
 
           const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
 
-          // The rows of the allowlist come in the order that the allowlist rebuilds them.
+          // In the picker order of Claude Code, as without an allowlist.
           expect(modelOptionValues(session)).toEqual([
             "claude-opus-5",
-            "claude-opus-4-6[1m]",
             "claude-sonnet-5",
+            "claude-opus-4-6[1m]",
           ]);
         });
 
@@ -1285,8 +1285,8 @@ describe("providers", () => {
           const option = lastModelOption(sessionUpdate, session.sessionId);
           expect(option.options.map((entry: any) => entry.value)).toEqual([
             "claude-opus-5",
-            "claude-opus-4-6[1m]",
             "claude-sonnet-5",
+            "claude-opus-4-6[1m]",
           ]);
         });
       });

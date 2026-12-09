@@ -17,7 +17,7 @@ import {
   routedSettings,
   withListedModels,
 } from "../providers.js";
-import { narrowToGatewayModels } from "../session-model.js";
+import { narrowToGatewayModels, sessionModelRows } from "../session-model.js";
 import { forgetKnownModels, type QueryFunction } from "../known-models.js";
 import { catalogRows, makeMockQuery, pickerModels } from "./helpers.js";
 
@@ -613,6 +613,37 @@ describe("routedModels", () => {
       narrowToGatewayModels(MODELS, listedModels),
     );
     expect(routedModels(null, MODELS, logger)).toBe(MODELS);
+  });
+});
+
+describe("sessionModelRows with a model list", () => {
+  it("finds the target of an entry among the rows that the allowlist removed, and drops an entry outside the allowlist", async () => {
+    const warnings = testLogger();
+    const modelList = listWith(
+      { onlyCompatible: true },
+      entry("openai/gpt-6", { behavesAs: "claude-sonnet-5" }),
+      entry("openai/gpt-7", { behavesAs: "claude-opus-5-5" }),
+    );
+    const settings = {
+      getModelSelectionSettings: (querySettings?: Settings) => ({
+        availableModels: querySettings?.availableModels,
+        modelOverrides: undefined,
+      }),
+      getManagedDeniedModels: () => [],
+    };
+
+    // The allowlist of the user, with the one listed id that joined it.
+    const rows = await sessionModelRows(
+      MODELS,
+      settings,
+      { availableModels: ["openai/gpt-6", "opus"] },
+      (allowed, targets) => routedModels({ modelList }, allowed, warnings, targets),
+    );
+
+    expect(rows).toEqual([
+      expect.objectContaining({ value: "openai/gpt-6", supportedEffortLevels: ["low", "high"] }),
+    ]);
+    expect(warnings.warn).not.toHaveBeenCalled();
   });
 });
 
