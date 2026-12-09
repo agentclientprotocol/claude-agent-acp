@@ -134,7 +134,11 @@ export interface ConfigSetup {
   airClient: boolean;
   /** A `providers/set` gateway listed the models, so only those can run. */
   narrowsModels: boolean;
-  /** The settings that the query started with: a model list refresh reads the allowlist of the user in them. */
+  /**
+   * The settings manager, and the client's and the environment's settings
+   * without the route: a model list refresh merges the new route into them
+   * and reads the user's allowlist.
+   */
   modelSelection: ModelSelection;
 }
 
