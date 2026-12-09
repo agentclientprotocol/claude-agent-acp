@@ -1473,6 +1473,44 @@ describe("providers", () => {
         expect(agent.sessions[first.sessionId]?.query).toBe(firstQuery);
       });
 
+      it("restarts a session whose options cannot follow the model switch", async () => {
+        const [agent] = await createAgentWithUpdates();
+        mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
+        stubModelLists(["claude-sonnet-5"], ["claude-opus-5"]);
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+        await setModelList(agent, 1);
+        const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        vi.spyOn((agent as any).sessionModes, "reconcileForModel").mockRejectedValueOnce(
+          new Error("setPermissionMode failed"),
+        );
+
+        await setModelList(agent, 2);
+
+        const [{ query }, restarted] = sessionQueries();
+        expect(query.close).toHaveBeenCalled();
+        expect(restarted.options.resume).toBe(session.sessionId);
+      });
+
+      it("sends no options for a session that was closed during the model switch", async () => {
+        const [agent, sessionUpdate] = await createAgentWithUpdates();
+        mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
+        stubModelLists(["claude-sonnet-5"], ["claude-opus-5"]);
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+        await setModelList(agent, 1);
+        const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        const reconcile = vi.spyOn((agent as any).sessionModes, "reconcileForModel");
+        reconcile.mockImplementationOnce(async () => {
+          await agent.closeSession({ sessionId: session.sessionId });
+          return false;
+        });
+
+        await setModelList(agent, 2);
+
+        expect(reconcile).toHaveBeenCalled();
+        expect(lastModelOption(sessionUpdate, session.sessionId)).toBeUndefined();
+        expect(sessionQueries()).toHaveLength(1);
+      });
+
       it("takes the new model list only after the active turn of a session ends", async () => {
         const [agent, sessionUpdate] = await createAgentWithUpdates();
         mockQueryWithModels(mockQuery, BUILT_IN_MODELS);

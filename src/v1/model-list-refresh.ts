@@ -44,7 +44,9 @@ export type RefreshAgent = {
  * new options. The caller runs it when Claude is not working in the session,
  * so that the `config_option_update` and a model switch do not land in its
  * work (see {@link DeferredModelListRefreshes}). When the refresh fails, the
- * session restarts, as for another route.
+ * session restarts, as for another route: also when Claude Code took the new
+ * model and the options of the session could not follow it. A session that
+ * was closed or replaced meanwhile gets no update.
  */
 export async function refreshSessionModelList(
   sessionId: string,
@@ -54,6 +56,15 @@ export async function refreshSessionModelList(
   const session = agent.current();
   if (!session || session.queryClosed || session.tornDown) return;
   const replaced = () => agent.current() !== session || session.tornDown;
+  const restart = async (error: unknown) => {
+    if (replaced()) return;
+    (agent.logger.warn ?? agent.logger.error).call(
+      agent.logger,
+      `Session ${sessionId}: could not take the new model list; restarting the session:`,
+      error,
+    );
+    await agent.restart();
+  };
   let refreshed;
   try {
     refreshed = await refreshedSessionModels(
@@ -69,14 +80,7 @@ export async function refreshSessionModelList(
       session.models.currentModelId,
     );
   } catch (error) {
-    if (replaced()) return;
-    (agent.logger.warn ?? agent.logger.error).call(
-      agent.logger,
-      `Session ${sessionId}: could not take the new model list; restarting the session:`,
-      error,
-    );
-    await agent.restart();
-    return;
+    return restart(error);
   }
   if (replaced()) return;
   session.modelInfos = refreshed.modelInfos;
@@ -86,8 +90,11 @@ export async function refreshSessionModelList(
   try {
     await agent.applyModel(refreshed.models.currentModelId);
   } catch (error) {
-    agent.logger.error(`Session ${sessionId}: could not rebuild the options of the model:`, error);
+    // The options still have the rows of the previous model list.
+    return restart(error);
   }
+  // `session/close` does not wait for this refresh.
+  if (replaced()) return;
   await agent.sendOptions(session.configOptions).catch((error: unknown) => {
     agent.logger.error(
       `Session ${sessionId}: could not publish the options of the new model list:`,
