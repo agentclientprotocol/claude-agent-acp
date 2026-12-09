@@ -149,6 +149,7 @@ import {
   AIR_LOAD_REPLAY_END_KEY,
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
   AIR_SESSION_WRITER_GUARD_CAPABILITY,
+  AIR_VIEWED_FILE_TEXT_CAPABILITY,
   clientSupportsAirCapability,
   withAirMeta,
 } from "../air-extension.js";
@@ -2085,6 +2086,9 @@ export class ClaudeAcpAgent {
                   AIR_SESSION_REWIND_CAPABILITY,
                 )
                   ? [AIR_SESSION_REWIND_CAPABILITY]
+                  : []),
+                ...(this.toolCallCapabilities.air.viewedFileText
+                  ? [AIR_VIEWED_FILE_TEXT_CAPABILITY]
                   : []),
               ),
               AIR_GOAL_KEY,

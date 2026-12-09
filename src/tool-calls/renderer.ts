@@ -481,9 +481,13 @@ export class AcpToolCallRenderer {
     const facts = this.resultFacts(toolUse, result, options.structured);
     const { _meta: resultMeta, ...fields } = this.fieldsOfResult(toolUse, result, facts);
     // AIR shows a read or a search that names a path as the list of viewed
-    // files. That view does not show the text of the result, so it stays out.
+    // files. That view does not show the text of the result, so it stays out,
+    // unless the client declared that it shows the text (viewedFileText).
     const viewedFiles =
-      this.capabilities.air.client && result.is_error !== true && this.namesViewedFile(toolUse);
+      this.capabilities.air.client &&
+      !this.capabilities.air.viewedFileText &&
+      result.is_error !== true &&
+      this.namesViewedFile(toolUse);
     if (viewedFiles) {
       const content = fields.content?.filter(
         (item) => !(item.type === "content" && item.content.type === "text"),

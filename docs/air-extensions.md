@@ -17,6 +17,7 @@ It describes only this adapter.
 - [Claude tools and ACP fields](#claude-tools-and-acp-fields)
 - [Diff patch](#diff-patch)
 - [Plan file](#plan-file)
+- [Viewed file text](#viewed-file-text)
 - [Session hooks](#session-hooks)
 - [Permission presentation](#permission-presentation)
 - [Goal](#goal)
@@ -147,7 +148,11 @@ The `initialize` response of an AIR client carries the agent side of the extensi
 }
 ```
 
-The agent list does not depend on the capabilities that AIR declares, except `sessionIndex`: the agent lists it, together with `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees`, only for a client that declared `sessionIndex`.
+The agent list does not depend on the capabilities that AIR declares, with these exceptions:
+
+- The agent lists `sessionIndex`, together with `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees`, only for a client that declared `sessionIndex`.
+- The agent lists `sessionRewind` and `viewedFileText` only for a client that declared them.
+
 An extension is active only when the client declared its capability. The client does not declare `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees`.
 The response to a client that is not AIR has no `_meta.jetbrains` key.
 
@@ -186,6 +191,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                      | [List subscription](#list-subscription)                 |
 | `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made. | [List response](#list-response)                         |
 | `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                      | [Session rewind](#session-rewind)                       |
+| `viewedFileText`         | on request          | Keeps the text of a read or a search that names a path in `content`.                                            | [Viewed file text](#viewed-file-text)                   |
 | `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.     | [Session writers](#session-writers)                     |
 | `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                             | [Load replay end](#load-replay-end)                     |
 | `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                            | [Tool call contract](#tool-call-contract)               |
@@ -350,11 +356,11 @@ For every tool, a client that is not AIR also gets these upstream fields:
 | Claude tool                                                    | Shape for every client                                                                                                        | AIR                                                                                                                                                                                            | A client that is not AIR                                                                         |
 | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `Bash`, `PowerShell`                                           | `kind: execute`, `title` is the command. Terminal channel or a `console` code block, see [Zed conventions](#zed-conventions). | `_meta.jetbrains.air.commandTitle` holds the description. With `rawInputRendering`, no copy of the description in `content`. With `asyncTasks`, `_meta.jetbrains.air.asyncTasks.backgrounded`. | The final update repeats `content: [{type: "terminal"}]`.                                        |
-| `Read`                                                         | `kind: read`, `title: "Read <path>"` with the line range, `locations` with the line. The file text goes to `content`.         | none                                                                                                                                                                                           | none                                                                                             |
+| `Read`                                                         | `kind: read`, `title: "Read <path>"` with the line range, `locations` with the line. The file text goes to `content`.         | No file text in `content`, unless the client declares `viewedFileText` (see [Viewed file text](#viewed-file-text)).                                                                            | none                                                                                             |
 | `Write`                                                        | `kind: edit`, `title: "Write <path>"`, a `diff` block with the new content. The PostToolUse hook sends the final diff.        | `rawInput` has no `content`. With `diffPatch`, a creation patch in the tool call for a missing file, and an exact patch after the write.                                                       | `rawInput` keeps `content`.                                                                      |
 | `Edit`                                                         | `kind: edit`, `title: "Edit <path>"`, a `diff` block of the snippet. The PostToolUse hook sends the final diff.               | `rawInput` has no `old_string` or `new_string`. With `diffPatch`, an exact preview patch in the permission request and an exact patch after the edit.                                          | `rawInput` keeps `old_string` and `new_string`.                                                  |
 | `NotebookEdit`                                                 | The result text goes to `content`, unless AIR shows the cell source.                                                          | `kind: edit`, a title such as `Edit cell <id> in <path>`, the cell source in `rawInput` and, without `rawInputRendering`, once in `content`.                                                   | `title: "NotebookEdit"`, `kind: other`, no content before the result.                            |
-| `Glob`, `Grep`                                                 | `kind: search`, a title that names the pattern. `Grep` uses the equivalent grep command line. The result goes to `content`.   | none                                                                                                                                                                                           | none                                                                                             |
+| `Glob`, `Grep`                                                 | `kind: search`, a title that names the pattern. `Grep` uses the equivalent grep command line. The result goes to `content`.   | With a path, no result text in `content`, unless the client declares `viewedFileText`.                                                                                                         | none                                                                                             |
 | `WebFetch`                                                     | `kind: fetch`, `title: "Fetch <url>"`. The answer goes to `content`.                                                          | With `rawInputRendering`, no copy of the prompt in `content`.                                                                                                                                  | none                                                                                             |
 | `WebSearch`                                                    | `kind: fetch`, `title: "Search \"<query>\""`. The hits go to `content`.                                                       | none                                                                                                                                                                                           | none                                                                                             |
 | `Agent`, `Task`                                                | `kind: think`, `title` is the description. The report goes to `content` without the model-directed trailer.                   | `_meta.jetbrains.air.subagent: true`. With `rawInputRendering`, no copy of the prompt in `content`. With native subagent sessions, the subagent is a child session.                            | none                                                                                             |
@@ -567,6 +573,29 @@ The plan text goes out as before in these cases:
 `rawInput` then is the SDK input with `plan`, and the input `planFilePath` when it is present.
 AIR then shows the in-memory `plan` text.
 A client that is not AIR always gets the whole SDK input, like upstream.
+
+## Viewed file text
+
+AIR shows a read or a search that names a path as a list of viewed files.
+That view does not show the text of the result, so the adapter leaves the text out of `content` for an AIR client and sends no `rawOutput` for it.
+This covers `Read`, and `Glob` or `Grep` with a path in its locations or in its input (`path`, or `file_path` for `Grep`).
+A failed result keeps its text.
+
+A client that shows the text of these results declares `viewedFileText`:
+
+```json
+{
+  "clientCapabilities": {
+    "_meta": {
+      "jetbrains": { "air": { "version": 1, "capabilities": ["viewedFileText"] } }
+    }
+  }
+}
+```
+
+The agent then lists `viewedFileText` in its `initialize` response, and the result text goes to `content` as for a client that is not AIR.
+An AIR client that does not declare it gets the list of viewed files as before.
+This is ACP v1 only: the v2 core does not serve the [tool call contract](#tool-call-contract) yet and sends the text to every client.
 
 ## Session hooks
 

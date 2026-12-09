@@ -351,6 +351,7 @@ describe("approval patch previews", () => {
         client: true,
         rawInputRendering: false,
         planFile: false,
+        viewedFileText: false,
       }),
       previewContent: await previewPatchContent("Edit", input),
     });
@@ -613,6 +614,7 @@ describe("Write tool calls for an existing file", () => {
     client: true,
     rawInputRendering: false,
     planFile: false,
+    viewedFileText: false,
   });
 
   it("does not read the file at tool use", async () => {

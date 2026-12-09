@@ -43,6 +43,14 @@ const air: ClientCapabilities = {
   },
 };
 
+/** An AIR client that shows the text of a read or a search that names a path. */
+const viewedTextAir: ClientCapabilities = {
+  _meta: {
+    terminal_output: true,
+    jetbrains: { air: { version: 1, capabilities: ["viewedFileText"] } },
+  },
+};
+
 /** An AIR client with neither a terminal nor AIR capabilities. */
 const plainAir: ClientCapabilities = {
   _meta: { jetbrains: { air: { version: 1, capabilities: [] } } },
@@ -92,6 +100,7 @@ describe("ClientCapabilities", () => {
       client: false,
       rawInputRendering: false,
       planFile: false,
+      viewedFileText: false,
     });
   });
 });
@@ -170,6 +179,33 @@ describe("the ACP tool call contract", () => {
     expect(withoutPath.updates[0].content).toEqual([
       { type: "content", content: { type: "text", text: "a.ts" } },
     ]);
+  });
+
+  it("keeps the Read and Grep text for an AIR client that declares viewedFileText", () => {
+    const read = report(viewedTextAir, "Read", { file_path: "/work/a.ts" }, { content: "x" });
+    expect(read.call).toMatchObject({ title: "Read a.ts", kind: "read" });
+    expect(read.updates[0].content).toEqual([
+      { type: "content", content: { type: "text", text: "```\nx\n```" } },
+    ]);
+    expect(read.updates[0]).not.toHaveProperty("rawOutput");
+
+    const grep = report(
+      viewedTextAir,
+      "Grep",
+      { pattern: "a", path: "/work/src" },
+      { content: "a.ts" },
+    );
+    expect(grep.updates[0].content).toEqual([
+      { type: "content", content: { type: "text", text: "a.ts" } },
+    ]);
+    expect(grep.updates[0]).not.toHaveProperty("rawOutput");
+  });
+
+  it("leaves a failed Read the same with or without viewedFileText", () => {
+    const failed = { content: "File does not exist.", is_error: true };
+    const plain = report(terminalAir, "Read", { file_path: "/work/a.ts" }, failed);
+    const viewed = report(viewedTextAir, "Read", { file_path: "/work/a.ts" }, failed);
+    expect(viewed.updates).toEqual(plain.updates);
   });
 
   it("reads the Grep file_path alias like path", () => {
