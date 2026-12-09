@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.116.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.115.1...v0.116.0) (2026-12-08)
+
+
+### Features
+
+* announce a session cursor for the end of the conversation ([#1792](https://github.com/agentclientprotocol/claude-agent-acp/issues/1792)) ([c94ba9e](https://github.com/agentclientprotocol/claude-agent-acp/commit/c94ba9e31134568551781f197c2348e887fd397c))
+* refuse a second writer of a held session, and end a background subagent at its task notification ([#1759](https://github.com/agentclientprotocol/claude-agent-acp/issues/1759)) ([ccd6c6c](https://github.com/agentclientprotocol/claude-agent-acp/commit/ccd6c6cf98e745bc5ced4506b71ae44a42d25e70))
+
+
+### Bug Fixes
+
+* report a sign-out when the auth status read after a logout times out ([#1788](https://github.com/agentclientprotocol/claude-agent-acp/issues/1788)) ([529d952](https://github.com/agentclientprotocol/claude-agent-acp/commit/529d952eca5290ecd8852be45326d578dc3127d3))
+* update to @agentclientprotocol/sdk 2.13.2 ([#1790](https://github.com/agentclientprotocol/claude-agent-acp/issues/1790)) ([92b3392](https://github.com/agentclientprotocol/claude-agent-acp/commit/92b3392c385acf9218786b810e33a8e69933c474))
+
 ## [0.115.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.115.0...v0.115.1) (2026-12-07)
 
 
