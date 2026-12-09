@@ -23,6 +23,7 @@ import type { AuthStatusUpdateNotification } from "../../auth-status.js";
 import { validateV2Notification } from "../acp-scenarios/schema.js";
 import { clearContextWindowCache } from "../../context-window.js";
 import { v2DiffContent } from "../../diff.js";
+import { forgetKnownModels } from "../../known-models.js";
 import { type AcpProtocols, acpProtocolRouter, acpProtocolsFromEnv } from "../../serve.js";
 import { v1PermissionResponse, v2PermissionRequest } from "../../v2/permissions.js";
 import { v1PromptRequest } from "../../v2/prompt.js";
@@ -12715,6 +12716,9 @@ describe("ACP v2 session translation", () => {
 });
 
 describe("ACP v2 providers", () => {
+  // Each test probes its own fake Claude Code.
+  afterEach(() => forgetKnownModels());
+
   it("lists, sets, and disables the provider", async () => {
     const { app, authUpdate } = v2Client();
     await app.connectWith(connectRouter(), async (agent) => {
@@ -13038,6 +13042,10 @@ describe("ACP v2 providers", () => {
       configOptions?.find((option) => option.configId === "model") as
         { currentValue: string; options: { value: string }[] } | undefined;
 
+    /** The options of the queries of the sessions: a probe of the known models keeps no session file. */
+    const sessionQueries = () =>
+      sdk.queryOptions.filter((options) => options.persistSession !== false);
+
     beforeEach(() => {
       sdk.initializationResult = async () => ({
         models: [{ value: "default", displayName: "Default", description: "" }, SONNET, OPUS],
@@ -13059,10 +13067,7 @@ describe("ACP v2 providers", () => {
 
         await setModelList(agent, 2);
 
-        // A probe of the listing keeps no session file.
-        expect(sdk.queryOptions.filter((options) => options.persistSession !== false)).toHaveLength(
-          1,
-        );
+        expect(sessionQueries()).toHaveLength(1);
         expect(sdk.flagSettings).toContainEqual({
           modelPicker: { options: [{ model: OPUS.value }] },
         });
@@ -13183,7 +13188,7 @@ describe("ACP v2 providers", () => {
       });
 
       // Claude Code unions it with the allowlist of the file.
-      const [session] = sdk.queryOptions.filter((options) => options.persistSession !== false);
+      const [session] = sessionQueries();
       expect(session?.settings).toMatchObject({ availableModels: [SONNET.value, OPUS.value] });
     });
 
@@ -13205,9 +13210,7 @@ describe("ACP v2 providers", () => {
         // The session is live, and its response waits for its commands.
         const setup = agent.request(v2.methods.agent.session.new, { cwd });
         await vi.waitFor(() => expect(asked).toBe(1));
-        const sessions = () =>
-          sdk.queryOptions.filter((options) => options.persistSession !== false);
-        expect(sessions()).toHaveLength(1);
+        expect(sessionQueries()).toHaveLength(1);
 
         await setModelList(agent, 2);
         expect(client.updates("config_option_update")).toHaveLength(0);
@@ -13222,7 +13225,7 @@ describe("ACP v2 providers", () => {
             OPUS.value,
           ]),
         );
-        expect(sessions()).toHaveLength(2);
+        expect(sessionQueries()).toHaveLength(2);
         await client.authUpdate(1);
       });
     });
@@ -13362,8 +13365,8 @@ describe("ACP v2 providers", () => {
         );
         expect(client.updates("config_option_update")).toHaveLength(updates);
         release.resolve();
-        await vi.waitFor(() => expect(sdk.queryOptions).toHaveLength(2));
-        expect(sdk.queryOptions[1]).toMatchObject({
+        await vi.waitFor(() => expect(sessionQueries()).toHaveLength(2));
+        expect(sessionQueries()[1]).toMatchObject({
           resume: sessionId,
           settings: { modelPicker: { options: [{ model: OPUS.value }] } },
         });
@@ -13384,11 +13387,11 @@ describe("ACP v2 providers", () => {
 
         await setModelList(agent, 2);
 
-        await vi.waitFor(() => expect(sdk.queryOptions).toHaveLength(3));
-        expect(sdk.queryOptions[2]).toMatchObject({ resume: second.sessionId });
-        expect(sdk.queryOptions.map((options) => options.resume)).not.toContain(first.sessionId);
+        await vi.waitFor(() => expect(sessionQueries()).toHaveLength(3));
+        expect(sessionQueries()[2]).toMatchObject({ resume: second.sessionId });
+        expect(sessionQueries().map((options) => options.resume)).not.toContain(first.sessionId);
         // The restarted query starts with the new model list.
-        expect(sdk.queryOptions[2]?.settings).toMatchObject({
+        expect(sessionQueries()[2]?.settings).toMatchObject({
           modelPicker: { options: [{ model: OPUS.value }, { model: SONNET.value }] },
         });
         await client.authUpdate(1);
@@ -13405,8 +13408,8 @@ describe("ACP v2 providers", () => {
 
         await setModelList(agent, 1, "https://other-gateway.example.com");
 
-        expect(sdk.queryOptions).toHaveLength(2);
-        expect(sdk.queryOptions[1]).toMatchObject({
+        expect(sessionQueries()).toHaveLength(2);
+        expect(sessionQueries()[1]).toMatchObject({
           resume: sessionId,
           env: { ANTHROPIC_BASE_URL: "https://other-gateway.example.com" },
         });

@@ -5,6 +5,7 @@ import { describe, expect, it, Mock, vi, afterEach, beforeEach } from "vitest";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import { AcpClient } from "../../acp-client.js";
 import type { ModelInfo, Options, Settings } from "@anthropic-ai/claude-agent-sdk";
+import { forgetKnownModels } from "../../known-models.js";
 import { loggableBaseUrl } from "../../providers.js";
 import { catalogRows } from "../helpers.js";
 
@@ -64,6 +65,8 @@ describe("providers", () => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.resetAllMocks();
+    // Each test probes its own fake Claude Code.
+    forgetKnownModels();
   });
 
   async function createAgentMock(): Promise<[ClaudeAcpAgent, Mock]> {
