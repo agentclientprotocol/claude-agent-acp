@@ -88,6 +88,13 @@ export type NativeSubagentSession = {
   nativeSubagentsByTaskId?: Map<string, NativeSubagent>;
   nativeSubagentTaskIdByToolUseId?: Map<string, string>;
   nativeSubagentParentByToolUseId?: Map<string, string>;
+  /**
+   * The session's live background tasks, by task id, with the subagent task
+   * that launched each one (`task_started.parent_task_id`). An entry with
+   * `endedPerLevel` is kept only for attribution: Claude Code no longer lists
+   * the task. See {@link NativeSubagentRuntime.finishTask}.
+   */
+  liveBackgroundTasks?: ReadonlyMap<string, { parentTaskId?: string; endedPerLevel?: unknown }>;
 };
 
 type Publish = (notification: AcpSessionNotification) => Promise<void>;
@@ -794,7 +801,7 @@ export class NativeSubagentRuntime {
     return (async () => {
       for (const [taskId, held] of ended) {
         this.heldEnds.delete(taskId);
-        await this.finishTask(taskId, held.status, deliver, undefined, held.end);
+        await this.endTask(taskId, held.status, deliver, undefined, held.end);
       }
     })();
   }
@@ -1043,8 +1050,45 @@ export class NativeSubagentRuntime {
    * about it: its text for a failure, and its reason for an unusual end.
    * The end of a child whose messages Claude Code holds until after it (see
    * {@link endWaitsForMessages}) is reported once they came.
+   *
+   * AIR's draft: a `completed` child that still has a live background task
+   * of its own, such as a background Bash it started, is not ended. Claude
+   * Code reports `completed` when such a child ends its turn, and runs it
+   * again under the same task id when that task ends, so the child keeps its
+   * session. Each of its states is terminal, so an end there would show a
+   * child that still runs as finished, and its next run as a new child. The
+   * RFD form reports the turn's end as the reusable `idle`.
    */
   async finishTask(
+    taskId: string,
+    status: unknown,
+    deliver: Publish,
+    toolUseId?: string | null,
+    end?: TaskEnd,
+  ): Promise<void> {
+    if (this.waitsOnOwnTask(taskId, status)) return;
+    await this.endTask(taskId, status, deliver, toolUseId, end);
+  }
+
+  /**
+   * AIR's draft: whether the `status` end of the child `taskId` is a pause
+   * while a background task that the child launched runs (see
+   * {@link finishTask}). Claude Code calls such an end "waiting on its own
+   * background work" and wakes the child when the task ends; the last end of
+   * the child comes with no live task of its own. Relies on Claude Code
+   * sending a task's `task_started` before the end of the child that
+   * launched it, as the child's tool call starts the task within its turn.
+   */
+  private waitsOnOwnTask(taskId: string, status: unknown): boolean {
+    if (this.form !== "air" || nativeSubagentState(status) !== "completed") return false;
+    for (const task of this.session.liveBackgroundTasks?.values() ?? []) {
+      if (task.parentTaskId === taskId && !task.endedPerLevel) return true;
+    }
+    return false;
+  }
+
+  /** Ends the task's work, as {@link finishTask} does without its pause check. */
+  private async endTask(
     taskId: string,
     status: unknown,
     deliver: Publish,
@@ -1161,7 +1205,7 @@ export class NativeSubagentRuntime {
     try {
       for (const taskId of [...this.children.keys()].reverse()) {
         try {
-          await this.finishTask(taskId, state, deliver, undefined, end);
+          await this.endTask(taskId, state, deliver, undefined, end);
         } catch (error) {
           errors.push(error);
         }

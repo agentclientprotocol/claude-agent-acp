@@ -10220,6 +10220,145 @@ describe("subagent permission attribution (issue #851)", () => {
     });
   });
 
+  /**
+   * The frames that Claude Code 2.1.337 sends when a background child ends
+   * its turn while its own background Bash runs, and wakes when the Bash
+   * ends: that first end is a plain `completed` end.
+   */
+  it("keeps a child that waits on its own background command live in one session", async () => {
+    const frame = (subtype: string, fields: Record<string, unknown>) => ({
+      type: "system",
+      subtype,
+      ...fields,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    });
+    const agentTask = (runId: string) => ({
+      task_id: "agent-42",
+      run_id: runId,
+      task_type: "local_agent",
+      subagent_type: "general-purpose",
+      description: "Run slow background command",
+    });
+    const shellTask = {
+      task_id: "bash-1",
+      run_id: "run-bash",
+      task_type: "local_bash",
+      description: "slow child command",
+      parent_task_id: "agent-42",
+    };
+    const childText = (text: string) => ({
+      type: "assistant",
+      parent_tool_use_id: "toolu_parent",
+      uuid: randomUUID(),
+      session_id: "test-session",
+      message: {
+        id: randomUUID(),
+        role: "assistant",
+        model: "claude-opus-5",
+        content: [{ type: "text", text }],
+      },
+    });
+    const ends = (runId: string, extra: Record<string, unknown>) => [
+      frame("task_updated", { task_id: "agent-42", run_id: runId, patch: { status: "completed" } }),
+      frame("task_notification", {
+        task_id: "agent-42",
+        run_id: runId,
+        tool_use_id: "toolu_parent",
+        status: "completed",
+        output_file: "/tmp/agent-42.output",
+        ...extra,
+      }),
+    ];
+    const updates: AcpSessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: AcpSessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await agent.initialize({ protocolVersion: 1, clientCapabilities: AIR_NATIVE_SUBAGENTS });
+    injectGeneratorSession(
+      agent,
+      makeGenerator([
+        rootToolUse("toolu_parent", "Agent", {
+          description: "Run slow background command",
+          prompt: "Run the slow command",
+          subagent_type: "general-purpose",
+          run_in_background: true,
+        }),
+        frame("background_tasks_changed", { tasks: [agentTask("run-1")] }),
+        frame("task_started", {
+          ...agentTask("run-1"),
+          tool_use_id: "toolu_parent",
+          is_backgrounded: true,
+          prompt: "Run the slow command",
+        }),
+        childText("Started the slow command; waiting for it."),
+        frame("background_tasks_changed", { tasks: [agentTask("run-1"), shellTask] }),
+        frame("task_started", {
+          ...shellTask,
+          owned_by_subagent: true,
+          tool_use_id: "toolu_child_bash",
+          is_backgrounded: true,
+        }),
+        ...ends("run-1", { summary: "Started the slow command; waiting for it." }),
+        frame("background_tasks_changed", { tasks: [shellTask] }),
+        // The Bash ends; Claude Code runs the child again under its agent id.
+        frame("task_updated", {
+          task_id: "bash-1",
+          run_id: "run-bash",
+          patch: { status: "completed" },
+        }),
+        frame("task_notification", {
+          task_id: "bash-1",
+          run_id: "run-bash",
+          owned_by_subagent: true,
+          tool_use_id: "toolu_child_bash",
+          status: "completed",
+          output_file: "/tmp/bash-1.output",
+          summary: 'Background command "slow child command" completed (exit code 0)',
+        }),
+        frame("background_tasks_changed", { tasks: [] }),
+        frame("background_tasks_changed", { tasks: [agentTask("run-2")] }),
+        frame("task_started", {
+          ...agentTask("run-2"),
+          tool_use_id: "toolu_parent",
+          is_backgrounded: true,
+        }),
+        childText("FINAL REPORT"),
+        ...ends("run-2", { summary: "FINAL REPORT", summary_is_report: true }),
+        frame("background_tasks_changed", { tasks: [] }),
+        successResult(),
+      ]),
+    );
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+    expect(
+      updates.flatMap(({ sessionId, update }) =>
+        update.sessionUpdate === "subagent_spawned" ||
+        update.sessionUpdate === "subagent_state_update" ||
+        update.sessionUpdate === "agent_message_chunk"
+          ? [
+              [
+                sessionId,
+                update.sessionUpdate,
+                "subagentSessionId" in update ? update.subagentSessionId : undefined,
+              ],
+            ]
+          : [],
+      ),
+    ).toEqual([
+      ["test-session", "subagent_spawned", "agent-42"],
+      ["agent-42", "agent_message_chunk", undefined],
+      ["agent-42", "agent_message_chunk", undefined],
+      ["test-session", "subagent_state_update", "agent-42"],
+    ]);
+  });
+
   /** After an adapter restart the child's messages carry the old launch id; SendMessage resumes it. */
   describe("an agent from before an adapter restart, in the AIR form", () => {
     /**

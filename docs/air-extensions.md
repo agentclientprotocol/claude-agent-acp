@@ -1442,6 +1442,9 @@ This section covers only the AIR bridge.
 - A client that is not AIR and declares `clientCapabilities.subagents` gets the revised RFD instead (`subagent_update`, `session_message`), see the README.
 - With native sessions, the adapter sends `subagent_spawned` and `subagent_state_update`.
   The child output goes to the child session. The Agent or Task tool call is not the subagent card.
+- A child that ends its turn while a background task that it launched still runs, such as its background Bash, gets no `subagent_state_update` for that end.
+  Claude Code runs the child again when that task ends, and the run goes to the same child session, not to a new generation.
+  The child gets its `subagent_state_update` when it completes with no live background task of its own, fails or is stopped, or when the parent turn is cancelled or the stream ends.
 - `subagent_spawned` can carry an optional `prompt`: the exact prompt of the child session.
   The source is the `task_started` prompt, else the Agent or Task input `prompt`.
   A resumed generation gets the SendMessage `message` text.
