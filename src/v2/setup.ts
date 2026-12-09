@@ -25,6 +25,7 @@ import {
   aliasResumedModelRow,
   applyAvailableModelsAllowlist,
   getAvailableModels,
+  pinnedModelId,
   type SessionModelState,
   withCurrentModelInfo,
 } from "../session-model.js";
@@ -81,7 +82,11 @@ export async function sessionModels(
   const { availableModels, modelOverrides } =
     settings.getModelSelectionSettings(configuredSettings);
   // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new session does.
-  const listed = aliasResumedModelRow(sdkModels, resumed?.model);
+  const listed = aliasResumedModelRow(
+    sdkModels,
+    resumed?.model,
+    pinnedModelId(settings, cliSettings),
+  );
   const allowed = Array.isArray(availableModels)
     ? await applyAvailableModelsAllowlist(
         listed,

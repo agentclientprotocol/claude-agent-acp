@@ -424,6 +424,7 @@ import {
   modelDisplayName,
   modelEntryFor,
   narrowToGatewayModels,
+  pinnedModelId,
   resolveModelPreference,
   type SessionModelState,
   withCurrentModelInfo,
@@ -11509,6 +11510,7 @@ export class ClaudeAcpAgent {
       const sdkModels = aliasResumedModelRow(
         initializationResult.models,
         creationOpts.resume !== undefined ? resumedModel : undefined,
+        pinnedModelId(settingsManager, cliSettings),
       );
       const settingsAllowedModels = Array.isArray(settingsAvailableModels)
         ? await applyAvailableModelsAllowlist(
