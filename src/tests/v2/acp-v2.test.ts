@@ -866,6 +866,7 @@ describe("ACP v2 sessions", () => {
             expect(capabilities).toEqual([
               "agentFileChangeReport",
               "recommendedValue",
+              "modelList",
               "knownModels",
               "sessionIndex",
               "sessionBatchGet",
@@ -1501,6 +1502,9 @@ describe("ACP v2 sessions", () => {
               await agent.request(v2.methods.agent.session.status, { sessionId }),
             ).toMatchObject({ status: "open", state: { state: "idle" } }),
           );
+          const during = (await agent.request(v2.methods.agent.session.list, { cwd: row.cwd }))
+            .sessions[0];
+          expect(fields(during).state).toBe("running");
         } finally {
           initialized.resolve();
           starts.resolve();
@@ -1673,50 +1677,64 @@ describe("ACP v2 sessions", () => {
       });
     });
 
-    it("keeps a prompt waiting for restart when a rename arrives", async () => {
-      const initializing = Promise.withResolvers<void>();
-      const initialized = Promise.withResolvers<void>();
-      const finish = Promise.withResolvers<void>();
-      scriptTurns(async function* (options) {
-        await finish.promise;
-        yield result(options);
-      });
-      const client = v2Client();
-      await client.app.connectWith(connectRouter(), async (agent) => {
-        await initializeV2(agent, indexClient);
-        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
-        await stored("active", Date.now(), sessionId);
-        const initialize = sdk.initializationResult;
-        sdk.initializationResult = async () => {
-          initializing.resolve();
-          await initialized.promise;
-          return initialize();
-        };
-        const rerouted = agent.request(v2.methods.agent.providers.set, {
-          providerId: "main",
-          apiType: "anthropic",
-          baseUrl: "https://gateway.example.com",
+    it.each([v2.methods.agent.session.setTitle, "_session/unarchive"])(
+      "keeps a prompt waiting for restart when %s arrives",
+      async (method) => {
+        const initializing = Promise.withResolvers<void>();
+        const initialized = Promise.withResolvers<void>();
+        const finish = Promise.withResolvers<void>();
+        scriptTurns(async function* (options) {
+          await finish.promise;
+          yield result(options);
         });
-        await initializing.promise;
-        const prompt = agent.request(v2.methods.agent.session.prompt, {
-          sessionId,
-          prompt: text("first"),
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent, indexClient);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          await stored("active", Date.now(), sessionId);
+          const initialize = sdk.initializationResult;
+          sdk.initializationResult = async () => {
+            initializing.resolve();
+            await initialized.promise;
+            return initialize();
+          };
+          const rerouted = agent.request(v2.methods.agent.providers.set, {
+            providerId: "main",
+            apiType: "anthropic",
+            baseUrl: "https://gateway.example.com",
+          });
+          await initializing.promise;
+          const prompt = agent.request(v2.methods.agent.session.prompt, {
+            sessionId,
+            prompt: text("first"),
+          });
+          const renamed = agent.request(method, {
+            sessionId,
+            title: "Name",
+          });
+          let mutationFinished = false;
+          void renamed.then(
+            () => {
+              mutationFinished = true;
+            },
+            () => {},
+          );
+          try {
+            // The restart remains blocked while the mutation has time to reach its handler.
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            expect(mutationFinished).toBe(false);
+            initialized.resolve();
+            await Promise.all([rerouted, prompt, renamed]);
+            expect(client.updates("user_message").map((u) => u.content)).toEqual([text("first")]);
+          } finally {
+            initialized.resolve();
+            finish.resolve();
+            await Promise.allSettled([rerouted, prompt, renamed]);
+          }
+          await client.authUpdate(1);
         });
-        const renamed = agent.request(v2.methods.agent.session.setTitle, {
-          sessionId,
-          title: "Name",
-        });
-        try {
-          initialized.resolve();
-          await Promise.all([rerouted, prompt, renamed]);
-          expect(client.updates("user_message").map((u) => u.content)).toEqual([text("first")]);
-        } finally {
-          initialized.resolve();
-          finish.resolve();
-        }
-        await client.authUpdate(1);
-      });
-    });
+      },
+    );
 
     it("keeps the query failure after a restart rejects a waiting prompt", async () => {
       const initializing = Promise.withResolvers<void>();
@@ -5025,103 +5043,6 @@ describe("ACP v2 prompts", () => {
       "idle end_turn",
     ]);
   });
-
-  it.each([false, true])(
-    "preserves copied model and mode when forking into another cwd, live=%s",
-    async (live) => {
-      const sourceId = randomUUID();
-      const sourceCwd = await realpath(cwd);
-      const directory = path.join(tempDir, "claude", "projects", encodeProjectPath(sourceCwd));
-      await writeTranscript(directory, sourceId, [
-        { cwd: sourceCwd, permissionMode: "acceptEdits", ...transcriptUser("u1", "first") },
-        {
-          ...transcriptAssistant("a1", "answer"),
-          message: {
-            role: "assistant",
-            model: "claude-haiku-4-5",
-            content: [{ type: "text", text: "answer" }],
-          },
-        },
-      ]);
-      const destination = await mkdtemp(path.join(tempDir, "fork-destination-"));
-      sdk.initializationResult = async () => ({
-        models: [
-          {
-            value: "sonnet",
-            resolvedModel: "claude-sonnet-4-6",
-            displayName: "Sonnet",
-            description: "",
-          },
-          {
-            value: "haiku",
-            resolvedModel: "claude-haiku-4-5",
-            displayName: "Haiku",
-            description: "",
-          },
-        ],
-      });
-      const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
-        "@anthropic-ai/claude-agent-sdk",
-      );
-      await vi.mocked(forkSession).withImplementation(actual.forkSession, async () => {
-        const client = v2Client();
-        await client.app.connectWith(connectRouter(), async (agent) => {
-          await initializeV2(agent);
-          if (live)
-            await agent.request(v2.methods.agent.session.resume, {
-              sessionId: sourceId,
-              cwd: sourceCwd,
-            });
-          const fork = await agent.request(v2.methods.agent.session.fork, {
-            sessionId: sourceId,
-            cwd: destination,
-          });
-          expect(sdk.queryOptions.at(-1)?.permissionMode).toBe("acceptEdits");
-          expect(fork.configOptions).toContainEqual(
-            expect.objectContaining({ configId: "model", currentValue: "haiku" }),
-          );
-          expect(fork.configOptions).toContainEqual(
-            expect.objectContaining({ configId: "mode", currentValue: "acceptEdits" }),
-          );
-          await expect(
-            readFile(path.join(directory, `${fork.sessionId}.jsonl`)),
-          ).resolves.toBeDefined();
-          await expect(
-            readFile(
-              path.join(
-                tempDir,
-                "claude",
-                "projects",
-                encodeProjectPath(await realpath(destination)),
-                `${fork.sessionId}.jsonl`,
-              ),
-            ),
-          ).rejects.toMatchObject({ code: "ENOENT" });
-          const expectedMessages = (await actual.getSessionMessages(fork.sessionId)).map(
-            (entry) => entry.message,
-          );
-          for (const warm of [true, false]) {
-            if (!warm)
-              await agent.request(v2.methods.agent.session.close, { sessionId: fork.sessionId });
-            const repeated = await agent.request(v2.methods.agent.session.fork, {
-              sessionId: fork.sessionId,
-              cwd: destination,
-            });
-            expect(repeated.configOptions).toContainEqual(
-              expect.objectContaining({ configId: "mode", currentValue: "acceptEdits" }),
-            );
-            expect(repeated.configOptions).toContainEqual(
-              expect.objectContaining({ configId: "model", currentValue: "haiku" }),
-            );
-            expect(
-              (await actual.getSessionMessages(repeated.sessionId)).map((entry) => entry.message),
-            ).toEqual(expectedMessages);
-          }
-          await client.authUpdate(1);
-        });
-      });
-    },
-  );
 
   it.each(["same", "different"])("forks a promptable session in the %s cwd", async (dir) => {
     const forkId = "99999999-8888-4777-8666-555555555555";
@@ -9359,56 +9280,59 @@ describe("ACP v2 requests that subagents make", () => {
       ]);
     });
 
-    it("refuses session/status of a subagent's session, which does not advertise it", async () => {
-      let finish!: () => void;
-      const finished = new Promise<void>((resolve) => {
-        finish = resolve;
-      });
-      scriptTurns(async function* (options) {
-        yield toolUseMessage(options, "toolu_agent-1", "Agent", {
-          description: "Explore the project",
-          prompt: "Look around",
-          subagent_type: "Explore",
+    it.each([v2.methods.agent.session.status, "_session/unarchive"])(
+      "refuses %s of a subagent's session",
+      async (method) => {
+        let finish!: () => void;
+        const finished = new Promise<void>((resolve) => {
+          finish = resolve;
         });
-        yield taskStarted(options, "agent-1", { prompt: "Look around" });
-        await finished;
-        yield taskNotification(options, "agent-1", {});
-        yield result(options);
-        yield idleState(options);
-      });
-      const client = v2Client();
-      await client.app.connectWith(connectRouter(), async (agent) => {
-        await initializeV2(agent);
-        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
-        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
-        await vi.waitFor(() =>
-          expect(
-            client.sessionUpdates.some(
-              (notification) =>
-                notification.sessionId === "agent-1" &&
-                notification.update.sessionUpdate === "state_update",
-            ),
-          ).toBe(true),
-        );
-
-        await expect(
-          agent.request(v2.methods.agent.session.status, { sessionId: "agent-1" }),
-        ).rejects.toMatchObject({
-          code: -32602,
-          message: expect.stringContaining("agent-1 is a subagent session"),
+        scriptTurns(async function* (options) {
+          yield toolUseMessage(options, "toolu_agent-1", "Agent", {
+            description: "Explore the project",
+            prompt: "Look around",
+            subagent_type: "Explore",
+          });
+          yield taskStarted(options, "agent-1", { prompt: "Look around" });
+          await finished;
+          yield taskNotification(options, "agent-1", {});
+          yield result(options);
+          yield idleState(options);
         });
+        const client = v2Client();
+        await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent, {
+            _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionIndex"] } } },
+          });
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+          await vi.waitFor(() =>
+            expect(
+              client.sessionUpdates.some(
+                (notification) =>
+                  notification.sessionId === "agent-1" &&
+                  notification.update.sessionUpdate === "state_update",
+              ),
+            ).toBe(true),
+          );
 
-        finish();
-        await vi.waitFor(() =>
-          expect(
-            client
-              .updates("state_update")
-              .some((update) => (update as { state: string }).state === "idle"),
-          ).toBe(true),
-        );
-        await client.authUpdate(1);
-      });
-    });
+          await expect(agent.request(method, { sessionId: "agent-1" })).rejects.toMatchObject({
+            code: -32602,
+            message: expect.stringContaining("agent-1 is a subagent session"),
+          });
+
+          finish();
+          await vi.waitFor(() =>
+            expect(
+              client
+                .updates("state_update")
+                .some((update) => (update as { state: string }).state === "idle"),
+            ).toBe(true),
+          );
+          await client.authUpdate(1);
+        });
+      },
+    );
 
     it("sends a live child's configuration after a replay, not the model of its stored response", async () => {
       scriptTurns(async function* (options) {

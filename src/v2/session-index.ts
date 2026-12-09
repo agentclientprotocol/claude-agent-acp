@@ -2,20 +2,17 @@
 import { deleteSession } from "@anthropic-ai/claude-agent-sdk";
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { Logger } from "../logger.js";
-import { withAirMeta } from "../air-extension.js";
 import type { RetitledSession } from "../session-index/rename.js";
 import { archiveSession } from "../session-index/archive.js";
-import { retitleSession } from "../session-index/rename.js";
 import { SessionIndexConnection } from "../session-index/connection.js";
 import { isSessionId } from "../paths.js";
 import { visibleTitle } from "../session-index/archive-title.js";
 import type { ListChanges } from "../session-index/list-subscriptions.js";
 import {
-  archiveTo,
   deleteSessionIfStored,
   SESSION_ARCHIVE_METHOD,
-  SESSION_UNARCHIVE_METHOD,
   SESSION_RENAME_METHOD,
+  SESSION_UNARCHIVE_METHOD,
   type RenameSessionRequest,
   type SessionIdRequest,
 } from "../session-index/service.js";
@@ -40,20 +37,24 @@ export class V2SessionIndex extends SessionIndexConnection {
   constructor(private readonly host: IndexHost) {
     super({
       liveSessionState: (sessionId) => host.liveSessionState(sessionId),
+      loaded: (id) => host.loaded(id),
+      retained: (id) => host.retained(id),
+      isUnwritten: (id) => host.isUnwritten(id),
+      send: (notification) => host.send(notification),
       notifyListChanges: (changes) => host.notify(changes),
       logError: (message, error) => host.logger.error(`[session-index] ${message}:`, error),
     });
   }
 
   clientTitle(title: string): string {
-    return this.service ? visibleTitle(title) : title;
+    return this.sessionIndexService ? visibleTitle(title) : title;
   }
 
   /** Deletes stored history after the agent closed the session. Missing sessions succeed on v2. */
   async delete(sessionId: string, cwd?: string): Promise<void> {
     if (!isSessionId(sessionId)) return;
-    if (this.service) {
-      await this.service.delete(sessionId, true);
+    if (this.sessionIndexService) {
+      await this.sessionIndexService.delete(sessionId, true);
       return;
     }
     await this.writer().exclusive(sessionId, () =>
@@ -69,6 +70,13 @@ export class V2SessionIndex extends SessionIndexConnection {
     return {};
   }
 
+  override async unarchive(params: SessionIdRequest): Promise<Record<string, never>> {
+    this.requireService(SESSION_UNARCHIVE_METHOD);
+    this.host.assertRoot(params.sessionId, "unarchive");
+    await this.host.settled(params.sessionId);
+    return super.unarchive(params);
+  }
+
   async archive({ sessionId }: SessionIdRequest): Promise<Record<string, never>> {
     const service = this.requireService(SESSION_ARCHIVE_METHOD);
     this.host.assertRoot(sessionId, "archive");
@@ -81,31 +89,7 @@ export class V2SessionIndex extends SessionIndexConnection {
       close: () => this.host.close(sessionId),
       logError: (message, error) => this.host.logger.error(`[session-index] ${message}:`, error),
     });
-    this.reportArchived(sessionId, true, loaded);
+    await this.reportArchived(sessionId, true, loaded);
     return {};
-  }
-
-  async unarchive({ sessionId }: SessionIdRequest): Promise<Record<string, never>> {
-    const service = this.requireService(SESSION_UNARCHIVE_METHOD);
-    this.host.assertRoot(sessionId, "unarchive");
-    await this.host.settled(sessionId);
-    const loaded = this.host.loaded(sessionId);
-    await retitleSession(service, sessionId, archiveTo(false), undefined, loaded, {
-      mayBeUnwritten: this.host.isUnwritten(sessionId),
-      sidecar: "existing",
-    });
-    this.reportArchived(sessionId, false, this.host.retained(sessionId));
-    return {};
-  }
-
-  private reportArchived(sessionId: string, archived: boolean, loaded: boolean): void {
-    if (!loaded) return;
-    this.host.send({
-      sessionId,
-      update: {
-        sessionUpdate: "session_info_update",
-        _meta: withAirMeta(undefined, "archived", archived),
-      },
-    });
   }
 }

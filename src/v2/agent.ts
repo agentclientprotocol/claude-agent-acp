@@ -302,7 +302,7 @@ class V2Agent implements AgentHandle, SessionConnection {
   ) {
     this.sessionIndex = new V2SessionIndex({
       logger,
-      liveSessionState: (id) => this.sessions.get(id)?.indexState(),
+      liveSessionState: (id) => this.restarts.indexSession(id)?.indexState(),
       loaded: (id) => this.sessions.get(id)?.reports.retitled(),
       settled: async (id) => {
         await this.setupSettled(id);

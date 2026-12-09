@@ -57,7 +57,11 @@ import type {
 import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
 import { promptToClaude } from "../prompt-to-claude.js";
 import type { Logger } from "../logger.js";
-import type { OwnSessionState } from "../session-index/activity.js";
+import {
+  isUnwrittenSession,
+  noteSessionState,
+  type OwnSessionState,
+} from "../session-index/activity.js";
 import type { McpCommand } from "../mcp-command.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { Pushable } from "../utils.js";
@@ -162,8 +166,8 @@ type McpServers = Parameters<Query["setMcpServers"]>[0];
 type CommandLifecycleFrame = { type: "command_lifecycle"; command_uuid: string; state: string };
 
 export class V2Session implements RequestTarget {
-  private lastTurnEndedAt?: number;
-  private lastTurnFailed = false;
+  lastTurnEndedAt?: number;
+  lastTurnFailed = false;
   private lastTotalCostUsd?: number;
   /** The prompts not inserted yet, by uuid. */
   private readonly pending = new Map<string, PendingPrompt>();
@@ -214,7 +218,7 @@ export class V2Session implements RequestTarget {
    */
   private hasHistory = false;
   /** Whether this query started from a stored conversation. */
-  private resumedFromHistory = false;
+  resumedFromHistory = false;
   /** The last entity of the session that the client holds: the end cursor is placed after it. */
   private readonly entities = new LastReportedEntity();
   /**
@@ -521,16 +525,17 @@ export class V2Session implements RequestTarget {
 
   /** A new session may lack its transcript until its first turn ends. */
   isUnwritten(): boolean {
-    return !this.closed && !this.resumedFromHistory && this.lastTurnEndedAt === undefined;
+    return isUnwrittenSession(this, this.closed);
   }
 
   /** The old query can finish a turn while its replacement starts. Copy after it retires. */
   indexRestartedFrom(previous: V2Session): void {
     // Claude Code can finish an autonomous turn on the new query during its start.
-    if (this.lastTurnEndedAt !== undefined) return;
-    this.lastTurnEndedAt = previous.lastTurnEndedAt;
-    this.lastTurnFailed = previous.lastTurnFailed;
-    this.lastTotalCostUsd = previous.lastTotalCostUsd;
+    if (this.lastTurnEndedAt === undefined) {
+      this.lastTurnEndedAt = previous.lastTurnEndedAt;
+      this.lastTurnFailed = previous.lastTurnFailed;
+      this.lastTotalCostUsd = previous.lastTotalCostUsd;
+    }
     this.connection.sessionIndexChanged(this.sessionId);
   }
 
@@ -1685,7 +1690,7 @@ export class V2Session implements RequestTarget {
     if (this.foreground) return;
     this.foreground = true;
     this.connection.sessionTurnStarted(this.sessionId);
-    this.lastTurnFailed = false;
+    noteSessionState(this, "idle", "running");
     this.lastEnd = undefined;
     this.reportState();
   }
@@ -1716,7 +1721,7 @@ export class V2Session implements RequestTarget {
     this.elicitations.turnEnded();
     this.fileChanges?.turnClosed(cancelled);
     this.foreground = false;
-    this.lastTurnEndedAt = Date.now();
+    noteSessionState(this, "running", "idle");
     this.lastTurnFailed =
       idleOutcome(this.lastEnd, this.cancelledWork, this.turnReport, this.turnCommand !== undefined)
         .stopReason === "error";

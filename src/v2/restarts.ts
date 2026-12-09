@@ -272,6 +272,11 @@ export class SessionRestarts {
     return this.swaps.has(sessionId);
   }
 
+  /** Index updates follow the retiring query until its fields are handed over. */
+  indexSession(sessionId: string): V2Session | undefined {
+    return this.retiring.get(sessionId) ?? this.host.active(sessionId);
+  }
+
   /** What a request other than a prompt waits for: a restart or a model list refresh that runs. */
   settled(sessionId: string): Promise<void> | undefined {
     return this.running(sessionId)?.catch(() => {});
@@ -422,6 +427,7 @@ export class SessionRestarts {
       // prompts wait for this restart meanwhile (`beforePrompt`).
       await previous.turnBoundary(true);
       await previous.retire();
+      this.retiring.delete(sessionId);
       session.indexRestartedFrom(previous);
       // A close during the restart closes the new session next.
       if (this.closingSessions.has(sessionId)) return;

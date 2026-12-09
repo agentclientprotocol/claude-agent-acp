@@ -1,6 +1,5 @@
-import { encodeProjectPath } from "../../session-index/project-dirs.js";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -144,7 +143,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
   }
 
   beforeEach(async () => {
-    dir = await realpath(await mkdtemp(path.join(tmpdir(), "v1-session-rewind-")));
+    dir = await mkdtemp(path.join(tmpdir(), "v1-session-rewind-"));
     vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
     updates = [];
     queries = [];
@@ -192,7 +191,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
     });
     const { sessionId } = await agent.newSession({ cwd: dir, mcpServers: [] });
     // The transcript that the rewind point is recorded beside.
-    await writeTranscript(path.join(dir, "projects", encodeProjectPath(dir)), sessionId, [
+    await writeTranscript(path.join(dir, "projects", "project"), sessionId, [
       transcriptUser("u1", "one"),
       transcriptAssistant("a1", "one"),
     ]);
@@ -242,7 +241,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
 
     it("is fork alone for a cursor before the newest compaction, in a replay", async () => {
       const sessionId = await start();
-      await writeTranscript(path.join(dir, "projects", encodeProjectPath(dir)), sessionId, [
+      await writeTranscript(path.join(dir, "projects", "project"), sessionId, [
         transcriptUser("u1", "one"),
         transcriptAssistant("a1", "one"),
         transcriptUser("ux", "earlier"),
@@ -286,75 +285,6 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
   });
 
   describe("rewinding", () => {
-    it.each(["fork", "stored"])(
-      "loads and rewinds a cross-directory %s beside its actual transcript",
-      async (kind) => {
-        await start();
-        const sourceId = randomUUID();
-        const project = path.join(dir, "projects", encodeProjectPath(dir));
-        await writeTranscript(project, sourceId, [
-          { cwd: dir, ...transcriptUser("u1", "one") },
-          transcriptAssistant("a1", "answer one"),
-          transcriptUser("u2", "two"),
-          transcriptAssistant("a2", "answer two"),
-          transcriptUser("u3", "three"),
-        ]);
-        const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
-          "@anthropic-ai/claude-agent-sdk",
-        );
-        sdk.getSessionMessages.mockImplementation(actual.getSessionMessages);
-        const destination = path.join(dir, "destination");
-        await mkdir(destination);
-        const sessionId =
-          kind === "fork"
-            ? (
-                await agent.unstable_forkSession({
-                  sessionId: sourceId,
-                  cwd: destination,
-                  mcpServers: [],
-                })
-              ).sessionId
-            : sourceId;
-        updates.length = 0;
-        await agent.loadSession({ sessionId, cwd: destination, mcpServers: [] });
-        const userText = () =>
-          updates.flatMap(({ update }) =>
-            update.sessionUpdate === "user_message_chunk" ? [update.content.text] : [],
-          );
-        expect(userText()).toEqual(["one", "two", "three"]);
-        const cursor = updates.map(({ update }) => update).findLast(isCursorBeforeMessage);
-        expect(await agent.rewindSession({ sessionId, cursorId: cursor.cursorId })).toEqual({
-          rewound: true,
-        });
-        expect(
-          JSON.parse(await readFile(path.join(project, sessionId, "rewind.json"), "utf8")),
-        ).toMatchObject({
-          resumeSessionAt: expect.any(String),
-          droppedPromptUuid: expect.any(String),
-        });
-        // A cold load from the destination must prepare the source file's pending cut.
-        await agent.closeSession({ sessionId });
-        updates.length = 0;
-        await agent.loadSession({ sessionId, cwd: destination, mcpServers: [] });
-        expect(userText()).toEqual(["one", "two"]);
-        const leaf = queries.at(-1)!.request.options.resumeSessionAt;
-        expect(leaf).toBeDefined();
-        const records = (await readFile(path.join(project, `${sessionId}.jsonl`), "utf8"))
-          .trim()
-          .split("\n")
-          .map((line) => JSON.parse(line));
-        expect(records.findLast((record) => record.type === "last-prompt")).toMatchObject({
-          leafUuid: leaf,
-          explicit: true,
-        });
-        await expect(
-          readFile(
-            path.join(dir, "projects", encodeProjectPath(destination), sessionId, "rewind.json"),
-          ),
-        ).rejects.toMatchObject({ code: "ENOENT" });
-      },
-    );
-
     it("recreates the same session at the cut, with the user's choices", async () => {
       const sessionId = await start();
       await agent.setSessionConfigOption({ sessionId, configId: "model", value: "opus" });
@@ -949,7 +879,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
   describe("a pending rewind point", () => {
     /** The transcript that a rewind of `u3` leaves: `u3` stays as the dropped branch. */
     async function rewound(sessionId: string) {
-      const directory = path.join(dir, "projects", encodeProjectPath(dir));
+      const directory = path.join(dir, "projects", "project");
       await writeTranscript(directory, sessionId, [
         transcriptUser("u1", "one"),
         transcriptAssistant("a1", "one"),

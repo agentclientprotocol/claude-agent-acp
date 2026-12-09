@@ -17,11 +17,11 @@ import {
   listSessions,
 } from "@anthropic-ai/claude-agent-sdk";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { ClaudeAcpAgent, v1AgentApp } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
 import {
   client as acpClient,
+  RequestError,
   type InitializeResponse,
   type SessionInfo,
 } from "@agentclientprotocol/sdk/unstable";
@@ -43,6 +43,8 @@ import {
   parseListUnsubscribeRequest,
   type ListChanges,
 } from "../../session-index/list-subscriptions.js";
+import { fileVersion } from "../../session-read.js";
+import { readTranscriptText } from "../../session-index/transcript-text.js";
 import { findTranscript } from "../../resumed-session.js";
 import { SessionTitles } from "../../session-titles.js";
 import { writeRewindPoint } from "../../session-rewind.js";
@@ -64,7 +66,7 @@ import { Pushable } from "../../utils.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof fs>();
-  return { ...actual, readdir: vi.fn(actual.readdir) };
+  return { ...actual, readdir: vi.fn(actual.readdir), open: vi.fn(actual.open) };
 });
 
 vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => {
@@ -200,7 +202,7 @@ async function indexAgent() {
 
 /** The transcripts the session index of `agent` has read so far. */
 const transcriptsRead = (agent: ClaudeAcpAgent): number =>
-  (agent as any).sessionIndex.service.index.transcriptsRead;
+  (agent as any).sessionIndex.sessionIndexService.index.transcriptsRead;
 
 /** The `custom-title` and `agent-name` records that title a session. */
 const titleRecords = (sessionId: string, title: string) => [
@@ -634,7 +636,74 @@ describe("_session/batch_get", () => {
     },
   );
 
-  it.each(["after-stat", "in-flight"])(
+  it("returns only the compacted suffix when recovery cannot reach its active branch", async () => {
+    const sessionId = randomUUID();
+    const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
+    await writeLinkedTranscript(directory, sessionId, [
+      { cwd: workspace, ...transcriptUser("u1", "old") },
+      transcriptAssistant("a1", "old answer"),
+      transcriptCompactBoundary("b1", "a1"),
+      transcriptCompactSummary("s1", "summary"),
+      transcriptUser("u2", "after compaction"),
+    ]);
+    const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+      "@anthropic-ai/claude-agent-sdk",
+    );
+    vi.mocked(getSessionMessages)
+      .mockImplementationOnce(actual.getSessionMessages)
+      // Recovery could not link the earlier history to this snapshot's leaf.
+      .mockResolvedValueOnce([]);
+    const logError = vi.fn();
+    const service = new SessionIndexService({ logError });
+    try {
+      const response = await service.batchGet(
+        {
+          sessionIds: [sessionId],
+          transcriptText: { mode: "transcriptTextSnapshot", cwd: workspace },
+        },
+        () => undefined,
+      );
+      expect(
+        (response.sessions[0]?._meta as any).jetbrains.air.transcriptTextSnapshot,
+      ).toMatchObject({
+        messages: [
+          { role: "compact_summary", text: "summary" },
+          { role: "user", text: "after compaction" },
+        ],
+        truncated: true,
+      });
+      expect(logError).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("does not reuse a file-only revision after projection semantics change", async () => {
+    const session = await writeTranscript({});
+    const service = new SessionIndexService({ logError: () => {} });
+    try {
+      const response = await service.batchGet(
+        {
+          sessionIds: [session.id],
+          transcriptText: { mode: "transcriptRevision", cwd: workspace },
+        },
+        () => undefined,
+      );
+      // Simulate a cache key made without a projection version; treat the result as opaque.
+      const fileOnly = JSON.stringify([
+        fileVersion(await fs.stat(session.file, { bigint: true })),
+        null,
+        null,
+      ]);
+      expect(
+        (response.sessions[0]?._meta as any).jetbrains.air.transcriptTextSnapshot.revision,
+      ).not.toBe(fileOnly);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it.each(["before-stream", "in-flight"])(
     "survives transcript cancellation %s and closes its file",
     async (timing) => {
       const sessionId = randomUUID();
@@ -642,65 +711,76 @@ describe("_session/batch_get", () => {
       await writeLinkedTranscript(directory, sessionId, [
         { cwd: workspace, ...transcriptUser("u1", "surviving read") },
       ]);
-      const loader = new URL("../fixtures/typescript-loader.mjs", import.meta.url).href;
-      const fixture = fileURLToPath(
-        new URL("../fixtures/transcript-text-abort.mjs", import.meta.url),
-      );
-      // registerHooks needs Node >=22.15; register also supports earlier Node 22 releases.
-      const child = spawn(
-        process.execPath,
-        [
-          "--disable-warning=DEP0205",
-          "--import",
-          `data:text/javascript,${encodeURIComponent(`import { register } from "node:module"; register(${JSON.stringify(loader)});`)}`,
-          fixture,
-          path.join(directory, `${sessionId}.jsonl`),
-          sessionId,
-          timing,
-        ],
-        { timeout: 4000 },
-      );
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (chunk) => (stdout += chunk));
-      child.stderr.on("data", (chunk) => (stderr += chunk));
-      try {
-        const code = await new Promise((resolve, reject) => {
-          child.once("error", reject);
-          child.once("close", resolve);
+      const service = new SessionIndexService({ logError: () => {} });
+      const [row] = await service.index.getSessions([sessionId], workspace);
+      const controller = new AbortController();
+      const reason = RequestError.requestCancelled();
+      const actual = await vi.importActual<typeof fs>("node:fs/promises");
+      let opened: Awaited<ReturnType<typeof fs.open>> | undefined;
+      let stream: ReturnType<NonNullable<typeof opened>["createReadStream"]> | undefined;
+      vi.mocked(fs.open).mockImplementationOnce(async (...args) => {
+        const handle = await actual.open(...args);
+        opened = handle;
+        if (timing === "before-stream") controller.abort(reason);
+        const create = handle.createReadStream.bind(handle);
+        vi.spyOn(handle, "createReadStream").mockImplementation((options) => {
+          stream = create(options);
+          if (timing === "in-flight") stream.once("data", () => controller.abort(reason));
+          return stream;
         });
-        expect({ code, stderr, stdout }).toEqual({ code: 0, stderr: "", stdout: "survived\n" });
+        return handle;
+      });
+      const logError = vi.fn();
+      try {
+        await expect(
+          readTranscriptText(row!, "transcriptTextSnapshot", controller.signal, logError),
+        ).rejects.toBe(reason);
+        expect(opened?.fd).toBe(-1);
+        expect(logError).not.toHaveBeenCalled();
+        // Let real stream errors reach Vitest; no uncaughtException handler hides them.
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        if (timing === "in-flight") expect(stream?.closed).toBe(true);
+        expect((await readTranscriptText(row!, "transcriptTextSnapshot"))?.messages).toEqual([
+          { role: "user", text: "surviving read" },
+        ]);
       } finally {
-        child.kill();
+        service.dispose();
       }
     },
   );
 
-  it("logs the original failure when transcript projection fails", async () => {
-    const sessionId = randomUUID();
-    const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
-    await writeLinkedTranscript(directory, sessionId, [
-      { cwd: workspace, ...transcriptUser("u1", "first") },
-    ]);
-    const failure = new Error("transcript projection failed");
-    vi.mocked(getSessionMessages).mockRejectedValueOnce(failure);
-    const logError = vi.fn();
-    const service = new SessionIndexService({ logError });
-    try {
-      await expect(
-        service.batchGet(
-          {
-            sessionIds: [sessionId],
-            transcriptText: { mode: "transcriptTextSnapshot", cwd: workspace },
-          },
-          () => undefined,
-        ),
-      ).rejects.toMatchObject({ code: -32603 });
-      expect(logError).toHaveBeenCalledWith(expect.stringContaining(sessionId), failure);
-    } finally {
-      service.dispose();
-    }
-  });
+  it.each(["projection", "transcript read"])(
+    "logs the original %s failure without rewind repair advice",
+    async (operation) => {
+      const sessionId = randomUUID();
+      const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
+      await writeLinkedTranscript(directory, sessionId, [
+        { cwd: workspace, ...transcriptUser("u1", "first") },
+      ]);
+      const failure = Object.assign(new Error(`${operation} failed`), {
+        ...(operation === "transcript read" && {
+          code: "EACCES",
+          path: path.join(directory, `${sessionId}.jsonl`),
+        }),
+      });
+      const logError = vi.fn();
+      const service = new SessionIndexService({ logError });
+      try {
+        const [row] = await service.index.getSessions([sessionId], workspace);
+        if (operation === "transcript read") vi.mocked(fs.open).mockRejectedValueOnce(failure);
+        else vi.mocked(getSessionMessages).mockRejectedValueOnce(failure);
+        await expect(
+          readTranscriptText(row!, "transcriptTextSnapshot", undefined, logError),
+        ).rejects.toMatchObject({
+          code: -32603,
+          message: expect.stringContaining("Could not read the session transcript text"),
+        });
+        expect(logError).toHaveBeenCalledWith(expect.stringContaining(sessionId), failure);
+      } finally {
+        service.dispose();
+      }
+    },
+  );
 
   it.each(["transcriptRevision", "transcriptTextSnapshot"] as const)(
     "asks for a damaged rewind point to be repaired in %s",
@@ -730,36 +810,43 @@ describe("_session/batch_get", () => {
     },
   );
 
-  it("rejects a snapshot if its rewind point changes during the read", async () => {
-    const sessionId = randomUUID();
-    const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
-    await writeLinkedTranscript(directory, sessionId, [
-      { cwd: workspace, ...transcriptUser("u1", "first") },
-      transcriptAssistant("a1", "answer"),
-      transcriptUser("u2", "drop"),
-    ]);
-    const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
-      "@anthropic-ai/claude-agent-sdk",
-    );
-    vi.mocked(getSessionMessages).mockImplementationOnce(async (...args) => {
-      await writeRewindPoint(sessionId, { resumeSessionAt: "a1", droppedPromptUuid: "u2" });
-      return actual.getSessionMessages(...args);
-    });
-    const service = new SessionIndexService({ logError: () => {} });
-    try {
-      await expect(
-        service.batchGet(
-          {
-            sessionIds: [sessionId],
-            transcriptText: { mode: "transcriptTextSnapshot", cwd: workspace },
-          },
-          () => undefined,
-        ),
-      ).rejects.toMatchObject({ code: -32603 });
-    } finally {
-      service.dispose();
-    }
-  });
+  it.each(["transcript", "rewind point"])(
+    "reports transcriptChanged if its %s changes during the read",
+    async (changed) => {
+      const sessionId = randomUUID();
+      const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
+      await writeLinkedTranscript(directory, sessionId, [
+        { cwd: workspace, ...transcriptUser("u1", "first") },
+        transcriptAssistant("a1", "answer"),
+        transcriptUser("u2", "drop"),
+      ]);
+      const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+        "@anthropic-ai/claude-agent-sdk",
+      );
+      vi.mocked(getSessionMessages).mockImplementationOnce(async (...args) => {
+        if (changed === "transcript")
+          await fs.appendFile(path.join(directory, `${sessionId}.jsonl`), "\n");
+        else await writeRewindPoint(sessionId, { resumeSessionAt: "a1", droppedPromptUuid: "u2" });
+        return actual.getSessionMessages(...args);
+      });
+      const logError = vi.fn();
+      const service = new SessionIndexService({ logError });
+      try {
+        await expect(
+          service.batchGet(
+            {
+              sessionIds: [sessionId],
+              transcriptText: { mode: "transcriptTextSnapshot", cwd: workspace },
+            },
+            () => undefined,
+          ),
+        ).rejects.toMatchObject({ code: -32603, data: { reason: "transcriptChanged" } });
+        expect(logError).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    },
+  );
 
   it("keeps searchable messages around a malformed transcript record", async () => {
     const sessionId = randomUUID();
@@ -887,7 +974,7 @@ describe("_session/batch_get", () => {
 
   it("returns empty results without touching the store", async () => {
     const { agent } = await indexAgent();
-    const index = (agent as any).sessionIndex.service.index;
+    const index = (agent as any).sessionIndex.sessionIndexService.index;
     const lookup = vi.spyOn(index, "getSessions").mockRejectedValue(new Error("store down"));
     expect(await agent.batchGetSessions({ sessionIds: [] })).toEqual({
       sessions: [],
@@ -924,7 +1011,7 @@ describe("_session/batch_get", () => {
     expect(page.sessions.map((s) => s.sessionId)).not.toContain(ids[54]);
     await recent.agent.dispose();
     const { agent } = await indexAgent();
-    const index = (agent as any).sessionIndex.service.index;
+    const index = (agent as any).sessionIndex.sessionIndexService.index;
     const list = vi.spyOn(index, "list").mockRejectedValue(new Error("must not list"));
     const names = vi.spyOn(index.listings, "namesOfAll").mockRejectedValue(new Error("history"));
     const wanted = [ids[54]!, ids[53]!, ids[0]!];
@@ -987,7 +1074,7 @@ describe("_session/batch_get", () => {
     // This sibling is older than the transcripts needed to fill the page.
     await writeTranscript({ cwd: other, lastMessageAt: base - 3600_000 });
     const { agent } = await indexAgent();
-    const index = (agent as any).sessionIndex.service.index;
+    const index = (agent as any).sessionIndex.sessionIndexService.index;
     const names = vi.spyOn(index.listings, "namesOfAll");
     const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
     try {
@@ -1023,7 +1110,7 @@ describe("_session/batch_get", () => {
     }
     await writeTranscript({ lastMessageAt: base });
     const { agent } = await indexAgent();
-    const index = (agent as any).sessionIndex.service.index;
+    const index = (agent as any).sessionIndex.sessionIndexService.index;
     const names = vi.spyOn(index.listings, "namesOfAll");
     const at = Date.now();
     const now = vi.spyOn(Date, "now").mockReturnValue(at);
@@ -1848,6 +1935,37 @@ describe("_session/rename", () => {
 });
 
 describe("session/set_title", () => {
+  it("orders native title/delete on the same writer across initialize", async () => {
+    const session = await writeTranscript({});
+    const { agent } = createAgent();
+    await initializeClient(agent, {});
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const actual = await vi.importActual<typeof fs>("node:fs/promises");
+    const append = vi.spyOn(fs, "appendFile").mockImplementation(async (...args) => {
+      if (args[0] === session.file) {
+        entered.resolve();
+        await release.promise;
+      }
+      return actual.appendFile(...args);
+    });
+    const renamed = agent.setSessionTitle({ sessionId: session.id, title: "Name" });
+    let deleted: ReturnType<typeof agent.deleteSession> | undefined;
+    try {
+      await entered.promise;
+      await initializeClient(agent, {});
+      deleted = agent.deleteSession({ sessionId: session.id });
+      // Let the new delete reach exclusive() while the old title write still holds it.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(deleteSession).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await Promise.all([renamed, deleted]);
+      append.mockRestore();
+      await agent.dispose();
+    }
+  });
+
   it("titles a stored session for a client without the session index", async () => {
     const session = await writeTranscript({});
     const { agent } = createAgent();
@@ -2172,7 +2290,7 @@ describe("_session/list/subscribe", () => {
   }
 
   const handlesOf = (agent: ClaudeAcpAgent) =>
-    (agent as any).sessionIndex.service.subscriptions as ListSubscriptions | undefined;
+    (agent as any).sessionIndex.sessionIndexService.subscriptions as ListSubscriptions | undefined;
 
   it("takes an absolute cwd and ignores other parameters", () => {
     for (const params of [{}, { cwd: 1 }, { cwd: "relative/dir" }, { cwd: "" }, null]) {
@@ -2377,6 +2495,7 @@ describe("_session/list/subscribe", () => {
     );
     await new Promise((resolve) => setTimeout(resolve, 1500));
     expect(airRow(last()!).state).toBe("error");
+    await initializeClient(agent, air("sessionIndex"));
     const listed = await agent.listSessions({ cwd: workspace });
     expect(airRow(listed.sessions[0]!).state).toBe("error");
     // Loaded again: still the failure until a turn starts.
@@ -4598,10 +4717,12 @@ describe("archive of a loaded session without its transcript", () => {
     const fresh = randomUUID();
     const rename = vi.fn(async () => {});
     agent.sessions[fresh] = runningSession({ query: { renameSession: rename } }, agent, fresh);
+    await agent.unarchiveSession({ sessionId: fresh });
+    expect(agent.sessions[fresh]).toBeDefined();
     await agent.archiveSession({ sessionId: fresh });
     const name = `Session ${fresh.slice(0, 8)}`;
     expect(rename.mock.calls).toEqual([[`[archived] ${name}`, fresh]]);
-    expect(updates).toHaveLength(1);
+    expect(updates).toHaveLength(2);
     // The archive closed it: without its CLI, it needs a transcript.
     expect(agent.sessions[fresh]).toBeUndefined();
     await expect(agent.archiveSession({ sessionId: fresh })).rejects.toMatchObject({
@@ -5438,7 +5559,7 @@ describe("the pages of one list", () => {
   }
 
   const enumerations = (agent: ClaudeAcpAgent) =>
-    vi.spyOn((agent as any).sessionIndex.service.index, "enumerate");
+    vi.spyOn((agent as any).sessionIndex.sessionIndexService.index, "enumerate");
 
   it("enumerates the transcripts once for all its pages", async () => {
     const sessions = await project(45);

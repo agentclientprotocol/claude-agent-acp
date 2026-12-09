@@ -164,7 +164,7 @@ async function rootGrew(
   }
 }
 
-function fileVersion(stats: BigIntStats): string {
+export function fileVersion(stats: BigIntStats): string {
   const { dev, ino, mode, size, mtimeNs, ctimeNs } = stats;
   return [dev, ino, mode, size, mtimeNs, ctimeNs].join(":");
 }
@@ -501,7 +501,6 @@ export async function readSessionTranscript(
     if (observeStorage) version = fileVersion(stat);
     const size = Number(stat.size);
     headTail = await readHeadTailOf(handle, size);
-    // Before the entries: their read closes the handle.
     if (observeStorage) bytes = { size, digest: await prefixDigest(handle, size) };
     records = await readTranscriptEntriesOf(transcript, handle, size);
   } finally {
@@ -535,7 +534,7 @@ export async function readSessionTranscript(
     retained,
     undefined,
     effectiveCwd,
-    records,
+    { records, strict: true },
   );
   const rootLaunches = new Set(
     messages.flatMap((message) => subagentLaunchIds(contentOf(message))),

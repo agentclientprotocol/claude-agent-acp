@@ -51,6 +51,41 @@ export type OwnSessionState = {
   queryFailedAt?: number;
 };
 
+/** State retained by either protocol's session for the index. */
+export type SessionIndexFields = {
+  /** Epoch ms when the last turn ended. */
+  lastTurnEndedAt?: number;
+  /** The last turn failed with an error, not a cancellation; a new turn clears it. */
+  lastTurnFailed?: boolean;
+  /** `total_cost_usd` of the last result. */
+  lastTotalCostUsd?: number;
+  /** Resumed stored history, so a transcript is required even before the first turn. */
+  resumedFromHistory?: boolean;
+};
+
+/** Records turn transitions independently of protocol notification shapes. */
+export function noteSessionState(
+  session: Pick<SessionIndexFields, "lastTurnEndedAt" | "lastTurnFailed">,
+  previous: string | undefined,
+  state: string | undefined,
+): void {
+  if (state === "idle" && previous !== "idle") session.lastTurnEndedAt = Date.now();
+  if (state === "running" && previous !== "running") session.lastTurnFailed = false;
+}
+
+/** A live new query may lack its transcript until its first turn ends. */
+export function isUnwrittenSession(
+  session: Pick<SessionIndexFields, "lastTurnEndedAt" | "resumedFromHistory"> | undefined,
+  closed: boolean,
+): boolean {
+  return (
+    session !== undefined &&
+    !closed &&
+    !session.resumedFromHistory &&
+    session.lastTurnEndedAt === undefined
+  );
+}
+
 const RECENT_UNFINISHED_TURN_MS = 10 * 60 * 1000;
 
 function registryState(status: string | undefined): ActivityState | undefined {

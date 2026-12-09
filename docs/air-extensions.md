@@ -162,7 +162,8 @@ On ACP v1, an ordinary `session/prompt` queues behind the current turn.
 The separate `_session/steering` request steers that turn.
 
 The v2 core (`src/v2/`) serves an AIR client only the extensions that ACP v2 does not cover.
-Its `initialize` response lists `agentFileChangeReport`, `recommendedValue`, `modelList` and `knownModels`.
+Its `initialize` response lists `agentFileChangeReport`, `recommendedValue`, `modelList` and `knownModels`
+and, for a client that declared `sessionIndex`, the session index capabilities.
 It also serves the [session index](#session-index).
 It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
@@ -1773,7 +1774,7 @@ ACP's `session/set_title` renames the same way for every client, on v1 and v2, w
 
 `_session/archive { "sessionId": "…" }` and `_session/unarchive { "sessionId": "…" }` return `{}`.
 Both are idempotent and work for a session that is not loaded.
-Archiving a running session stops its turn and closes the session. The response does not wait for the turn to end.
+Archiving a running session cancels its turn and closes the session. The response does not wait for Claude Code to acknowledge the interrupt.
 
 The archive state lives in the session title, in the format of AIR's own Claude integration, so AIR's native Claude path and this adapter read and write the same state:
 
@@ -1799,8 +1800,6 @@ The archive state lives in the session title, in the format of AIR's own Claude 
   2. it retitles the session through its CLI (`rename_session`), as for [Rename](#rename): the CLI keeps the title in memory and writes it again, so only its own write cannot be overtaken. A title generation in flight finishes first, and no generated title replaces the archived one. The CLI writes the custom title before it answers and the agent name only later, so when the CLI's transcript has another agent name, the adapter appends the `agent-name` record of the new title to it at once. Its copies in other project directories get the records from the adapter as a best effort;
   3. it closes the session as `session/close` does: the cancelled prompt ends with `cancelled`, and the session is no longer loaded. A later `session/prompt` fails as for a closed session; to work in it again, the client unarchives it and loads it.
   4. it archives each transcript that the closed CLI left unarchived once more, with the title records.
-
-  Archive sends the interrupt without waiting for its acknowledgement before retitling and closing the session.
 
   If the retitle fails, the archive fails and the session stays loaded, with its turn cancelled.
   A new session archived before the CLI wrote its transcript may have none once it is closed: it is then unknown (`-32002`) and not listed.
@@ -1920,7 +1919,7 @@ replay's visibility rules: messages from other agents, sessions or channels
 (`is_meta` with origin `peer`, `channel`, `observer`, `observer-activity`,
 `slack-ping` or `voice-call`) are hidden. The snapshot also leaves out subagent messages
 (`parent_tool_use_id` set), synthetic assistant messages (model `<synthetic>`),
-local command metadata and injected `system-reminder` / `task-notification` tags
+local command tags and output (a slash command shows as `/name args`) and injected `system-reminder` / `task-notification` tags
 in user text, and non-text blocks (tool calls, tool results, thinking).
 
 Search excludes messages discarded by the session's rewind point, using the
@@ -1929,19 +1928,23 @@ non-empty transcript file found across projects. The text still comes from the
 copy selected for `cwd`. Copies with different contents can therefore return
 different histories; this does not isolate rewind points per copy.
 The same revision means the same `messages`. The revision changes when the
-selected transcript or the applied rewind point's message UUIDs change,
+selected transcript, the applied rewind point's message UUIDs or the adapter's
+text projection version change,
 including before another prompt or resume.
 
 - A missing session or a session without a transcript copy for `cwd` is omitted
   (`sessions: []`). Ordinary batch and list requests return metadata only.
 - A change to the transcript copy or the applied rewind point's message UUIDs
   during a snapshot read returns
-  `-32603`: retry the request. Both paths stay fixed for that request; a later
+  `-32603` with `data.reason: "transcriptChanged"`: the client can retry immediately.
+  Both paths stay fixed for that request; a later
   request selects them again. A damaged or unreadable `rewind.json` also returns
   `-32603`, with a message asking to repair the file or its permissions.
 - A transcript over 64 MiB returns `messages: []` with `truncated: true`.
   Messages are capped at about 4 MiB of JSON, ending before the first message
   that exceeds the cap. Skipped malformed JSON records also set `truncated: true`.
+  If history before a compaction cannot be linked to the active branch, only the
+  messages after the last compaction are returned, with `truncated: true`.
   An empty snapshot with `truncated: false` is a complete read with no searchable text.
 - Zero or multiple IDs, a missing, non-string or relative `cwd`, or another
   `include` value returns `-32602`. Using either selector without declaring

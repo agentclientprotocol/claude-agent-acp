@@ -66,6 +66,32 @@ describe("resumedModelFromTranscript", () => {
 });
 
 describe("readTranscriptEntriesOf", () => {
+  it("preserves Unicode separators and records spanning UTF-8 chunks without a final LF", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-history-"));
+    try {
+      const file = path.join(directory, "session.jsonl");
+      const records = [
+        { type: "user", text: "before" },
+        { type: "assistant", text: "line\u2028paragraph\u2029" + "🙂".repeat(20_000) },
+      ];
+      await writeFile(file, records.map((record) => JSON.stringify(record)).join("\n"));
+      const handle = await open(file, "r");
+      const onMalformedLine = vi.fn();
+      try {
+        expect(
+          await readTranscriptEntriesOf(file, handle, (await handle.stat()).size, {
+            onMalformedLine,
+          }),
+        ).toEqual(records);
+        expect(onMalformedLine).not.toHaveBeenCalled();
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("defers records appended after the captured size", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-history-"));
     try {

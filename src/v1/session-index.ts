@@ -18,11 +18,10 @@ import {
 import type { Session } from "./acp-agent.js";
 import type { AcpClient } from "../acp-client.js";
 import type { Logger } from "../logger.js";
-import { withAirMeta } from "../air-extension.js";
 import { SessionIndexConnection } from "../session-index/connection.js";
 import { archiveSession } from "../session-index/archive.js";
 import { isArchivedTitle, visibleTitle } from "../session-index/archive-title.js";
-import { renameSession, retitleSession, type RetitledSession } from "../session-index/rename.js";
+import { renameSession, type RetitledSession } from "../session-index/rename.js";
 import {
   LIST_CHANGES_METHOD,
   LIST_SUBSCRIBE_METHOD,
@@ -36,14 +35,13 @@ import {
 import {
   archiveInsteadOfDelete,
   deleteSessionIfStored,
-  archiveTo,
   parseRenameSessionRequest,
   parseSessionIdRequest,
   parseBatchGetSessionsRequest,
   SESSION_BATCH_GET_METHOD,
   SESSION_ARCHIVE_METHOD,
-  SESSION_RENAME_METHOD,
   SESSION_UNARCHIVE_METHOD,
+  SESSION_RENAME_METHOD,
   SessionIndexService,
   type RenameSessionRequest,
   type SessionIdRequest,
@@ -51,31 +49,8 @@ import {
   type BatchGetSessionsResponse,
 } from "../session-index/service.js";
 
-/** What the session index keeps on each `Session`. */
-export type SessionIndexFields = {
-  /** When the last turn ended (the last `session_state_changed: idle`), epoch
-   *  ms. Reported as `lastTurnEndedAt` in the session index. */
-  lastTurnEndedAt?: number;
-  /** The last turn failed with an error, not a cancel; a new turn clears
-   *  it. Reported as the `error` state in the session index. */
-  lastTurnFailed?: boolean;
-  /** `total_cost_usd` of the last result, reported as the cost of the session
-   *  in the session index. */
-  lastTotalCostUsd?: number;
-  /** The query resumed a stored conversation (load, resume, fork): the
-   *  session has a transcript, unlike a new one before its first turn. */
-  resumedFromHistory?: boolean;
-};
-
-/** Records the end of a turn at `session_state_changed`. */
-export function noteSessionState(
-  session: Session,
-  previous: Session["lastSessionState"],
-  state: Session["lastSessionState"],
-): void {
-  if (state === "idle" && previous !== "idle") session.lastTurnEndedAt = Date.now();
-  if (state === "running" && previous !== "running") session.lastTurnFailed = false;
-}
+export { noteSessionState, type SessionIndexFields } from "../session-index/activity.js";
+import { isUnwrittenSession } from "../session-index/activity.js";
 
 /** What the connection needs from the agent. */
 export type SessionIndexHost = {
@@ -99,6 +74,10 @@ type EmptyResponse = Record<string, never>;
 export class V1SessionIndex extends SessionIndexConnection {
   constructor(private readonly host: SessionIndexHost) {
     super({
+      loaded: (id) => this.loaded(id),
+      isUnwritten: (id) => this.isUnwrittenSession(id),
+      retained: (id) => host.agent.sessions[id] !== undefined,
+      send: (notification) => host.agent.client.sessionUpdate(notification),
       liveSessionState: (sessionId) => {
         const session = host.agent.sessions[sessionId];
         return session && !session.queryClosed
@@ -179,18 +158,6 @@ export class V1SessionIndex extends SessionIndexConnection {
     return {};
   }
 
-  /** `_session/unarchive`. Idempotent; it does not load the session. */
-  async unarchive(params: SessionIdRequest): Promise<EmptyResponse> {
-    const index = this.requireService(SESSION_UNARCHIVE_METHOD);
-    const { sessionId } = params;
-    await retitleSession(index, sessionId, archiveTo(false), undefined, this.loaded(sessionId), {
-      mayBeUnwritten: this.isUnwrittenSession(sessionId),
-      sidecar: "existing",
-    });
-    await this.reportArchived(sessionId, false, this.host.agent.sessions[sessionId] !== undefined);
-    return {};
-  }
-
   /**
    * `session/delete`:
    * - A `sessionIndex` client deletes for real: every transcript, whoever
@@ -208,8 +175,8 @@ export class V1SessionIndex extends SessionIndexConnection {
     if (loaded) {
       await this.host.teardownSession(params.sessionId);
     }
-    if (this.service) {
-      await this.service.delete(params.sessionId, loaded);
+    if (this.sessionIndexService) {
+      await this.sessionIndexService.delete(params.sessionId, loaded);
     } else if (this.host.isAirClient()) {
       await archiveInsteadOfDelete(params.sessionId, this.writer());
     } else {
@@ -226,31 +193,7 @@ export class V1SessionIndex extends SessionIndexConnection {
    *  whose query ended, or that has history, needs its transcript. */
   private isUnwrittenSession(sessionId: string): boolean {
     const session = this.host.agent.sessions[sessionId];
-    return (
-      session !== undefined &&
-      !session.queryClosed &&
-      !session.resumedFromHistory &&
-      session.lastTurnEndedAt === undefined
-    );
-  }
-
-  /** Tells the client the archive state of a session that was loaded on
-   *  this connection (`session_info_update` with
-   *  `_meta.jetbrains.air.archived`, RFD #2161's `archived` field), also
-   *  once the archive closed it. */
-  private async reportArchived(
-    sessionId: string,
-    archived: boolean,
-    loaded: boolean,
-  ): Promise<void> {
-    if (!loaded) return;
-    await this.host.agent.client.sessionUpdate({
-      sessionId,
-      update: {
-        sessionUpdate: "session_info_update",
-        _meta: withAirMeta(undefined, "archived", archived),
-      },
-    });
+    return isUnwrittenSession(session, session?.queryClosed === true);
   }
 }
 

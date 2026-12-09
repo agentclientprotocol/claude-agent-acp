@@ -13,12 +13,17 @@ import {
   AIR_SESSION_BATCH_GET_CAPABILITY,
   AIR_SESSION_TRANSCRIPT_TEXT_CAPABILITY,
   clientSupportsAirCapability,
+  withAirMeta,
   isAirClient,
 } from "../air-extension.js";
+import { retitleSession, type RetitledSession } from "./rename.js";
 import type { OwnSessionState } from "./activity.js";
 import {
   SESSION_BATCH_GET_METHOD,
   SessionIndexService,
+  SESSION_UNARCHIVE_METHOD,
+  archiveTo,
+  type SessionIdRequest,
   type SessionIndexDeps,
   type BatchGetSessionsRequest,
   type BatchGetSessionsResponse,
@@ -34,12 +39,21 @@ import {
 type IndexConnectionDeps = Pick<SessionIndexDeps, "logError" | "notifyListChanges"> & {
   /** Reads the v1/v2 session; ownSessionState adds failures recorded by this connection. */
   liveSessionState(sessionId: string): OwnSessionState | undefined;
+  loaded(sessionId: string): RetitledSession | undefined;
+  isUnwritten(sessionId: string): boolean;
+  retained(sessionId: string): boolean;
+  send(notification: {
+    sessionId: string;
+    update: { sessionUpdate: "session_info_update"; _meta: Record<string, unknown> };
+  }): Promise<void> | void;
 };
 type EmptyResponse = Record<string, never>;
 
 export class SessionIndexConnection {
-  service?: SessionIndexService;
-  private transcripts?: SessionIndexService;
+  /** The service negotiated through the sessionIndex capability. */
+  sessionIndexService?: SessionIndexService;
+  /** Created lazily for mutations without the sessionIndex capability. */
+  private fallbackService?: SessionIndexService;
   private clientAdvertisedTranscriptText = false;
   private readonly failedQueries = new Map<string, number>();
 
@@ -50,16 +64,13 @@ export class SessionIndexConnection {
       capabilities,
       AIR_SESSION_TRANSCRIPT_TEXT_CAPABILITY,
     );
-    this.failedQueries.clear();
-    this.service?.dispose();
-    this.service = undefined;
-    this.transcripts?.dispose();
-    this.transcripts = undefined;
+    this.sessionIndexService?.dispose();
+    this.sessionIndexService = undefined;
     if (
       isAirClient(capabilities) &&
       clientSupportsAirCapability(capabilities, AIR_SESSION_INDEX_CAPABILITY)
     ) {
-      this.service = new SessionIndexService({
+      this.sessionIndexService = new SessionIndexService({
         logError: this.deps.logError,
         notifyListChanges: this.deps.notifyListChanges,
         ownSessionState: (sessionId) => this.ownSessionState(sessionId),
@@ -68,7 +79,7 @@ export class SessionIndexConnection {
   }
 
   capabilities(): string[] {
-    return this.service
+    return this.sessionIndexService
       ? [
           AIR_SESSION_INDEX_CAPABILITY,
           AIR_SESSION_BATCH_GET_CAPABILITY,
@@ -82,16 +93,50 @@ export class SessionIndexConnection {
   }
 
   dispose(): void {
-    this.service?.dispose();
-    this.transcripts?.dispose();
+    this.sessionIndexService?.dispose();
+    this.fallbackService?.dispose();
   }
 
   /** The index writer, also for clients that did not declare sessionIndex. */
   writer(): SessionIndexService {
     return (
-      this.service ??
-      (this.transcripts ??= new SessionIndexService({ logError: this.deps.logError }))
+      this.sessionIndexService ??
+      (this.fallbackService ??= new SessionIndexService({ logError: this.deps.logError }))
     );
+  }
+
+  /** `_session/unarchive`. Idempotent; it does not load the session. */
+  async unarchive({ sessionId }: SessionIdRequest): Promise<EmptyResponse> {
+    const service = this.requireService(SESSION_UNARCHIVE_METHOD);
+    await retitleSession(
+      service,
+      sessionId,
+      archiveTo(false),
+      undefined,
+      this.deps.loaded(sessionId),
+      {
+        mayBeUnwritten: this.deps.isUnwritten(sessionId),
+        sidecar: "existing",
+      },
+    );
+    await this.reportArchived(sessionId, false, this.deps.retained(sessionId));
+    return {};
+  }
+
+  /** Reports archive state for a session retained on this connection, also after close. */
+  protected async reportArchived(
+    sessionId: string,
+    archived: boolean,
+    retained: boolean,
+  ): Promise<void> {
+    if (!retained) return;
+    await this.deps.send({
+      sessionId,
+      update: {
+        sessionUpdate: "session_info_update",
+        _meta: withAirMeta(undefined, "archived", archived),
+      },
+    });
   }
 
   batchGet(
@@ -115,7 +160,7 @@ export class SessionIndexConnection {
     if (this.failedQueries.size > 1024) {
       this.failedQueries.delete(this.failedQueries.keys().next().value as string);
     }
-    this.service?.ownSessionChanged(sessionId);
+    this.sessionIndexService?.ownSessionChanged(sessionId);
   }
 
   /** A turn of a session started here: an earlier failed query of it no
@@ -126,13 +171,13 @@ export class SessionIndexConnection {
 
   onTeardown(sessionId: string): void {
     // Its row now shows what the registry and the transcript tell.
-    this.service?.ownSessionChanged(sessionId);
+    this.sessionIndexService?.ownSessionChanged(sessionId);
   }
 
   /** A session this connection runs changed its state, turn end or cost:
    *  the list subscriptions send it at once. */
   onOwnSessionChanged(sessionId: string): void {
-    this.service?.ownSessionChanged(sessionId);
+    this.sessionIndexService?.ownSessionChanged(sessionId);
   }
 
   /**
@@ -144,7 +189,7 @@ export class SessionIndexConnection {
   async forking<T>(sourceId: string, fork: () => Promise<T>): Promise<T> {
     // The forks of this connection: the request handler reads the service
     // once, so a later `initialize` does not split the start and the answer.
-    const service = this.service;
+    const service = this.sessionIndexService;
     service?.forkStarted(sourceId);
     try {
       return await fork();
@@ -157,7 +202,7 @@ export class SessionIndexConnection {
 
   /** The `session/fork` of `sourceId` copied the transcript into `forkId`. */
   onForkCreated(sourceId: string, forkId: string): void {
-    this.service?.forkCreated(sourceId, forkId);
+    this.sessionIndexService?.forkCreated(sourceId, forkId);
   }
 
   /** `_session/list/subscribe`. */
@@ -173,12 +218,12 @@ export class SessionIndexConnection {
 
   /** `session/list` of a `sessionIndex` client; undefined for another one. */
   list(params: ListSessionsRequest): Promise<ListSessionsResponse> | undefined {
-    return this.service?.list(params, (sessionId) => this.ownSessionState(sessionId));
+    return this.sessionIndexService?.list(params, (sessionId) => this.ownSessionState(sessionId));
   }
 
   protected requireService(method: string): SessionIndexService {
-    if (!this.service) throw RequestError.methodNotFound(method);
-    return this.service;
+    if (!this.sessionIndexService) throw RequestError.methodNotFound(method);
+    return this.sessionIndexService;
   }
 
   /** The live session state plus any query failure recorded on this connection. */

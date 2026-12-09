@@ -20,6 +20,7 @@
  */
 
 import * as fs from "node:fs/promises";
+import { isStoredTranscript } from "../resumed-session.js";
 import * as path from "node:path";
 import { sanitizeTitle } from "../session-titles.js";
 import { effectiveTitle, visibleTitle } from "./archive-title.js";
@@ -111,7 +112,7 @@ async function transcriptCandidates(
   const stats = await statFiles(files.map(({ filePath }) => filePath));
   return files.flatMap((file, i) => {
     const current = stats[i];
-    return current?.isFile() && current.size > 0
+    return current && isStoredTranscript(current)
       ? [{ ...file, mtimeMs: current.mtimeMs, size: current.size, ino: current.ino }]
       : [];
   });
@@ -213,7 +214,7 @@ async function restat(candidates: readonly TranscriptCandidate[]): Promise<Trans
   const stats = await statFiles(candidates.map(({ filePath }) => filePath));
   return candidates.flatMap((candidate, i) => {
     const now = stats[i];
-    if (!now?.isFile() || now.size === 0) return [];
+    if (!now || !isStoredTranscript(now)) return [];
     if (
       now.mtimeMs === candidate.mtimeMs &&
       now.size === candidate.size &&
@@ -581,7 +582,8 @@ export class SessionIndex {
     };
   }
 
-  /** Known ids in request order, using the same rows as the list.
+  /** Known ids in request order. With `requestedCwd`, selects the newest copy
+   *  with that cwd, which may be older than the copy shown by the list.
    *  Addresses exact filenames; only rows without a cwd need sibling discovery. */
   async getSessions(
     sessionIds: readonly string[],
@@ -630,7 +632,8 @@ export class SessionIndex {
         })),
       ),
     );
-    // Match global findTranscript before row eligibility or in-place mtime sorting.
+    // The first candidate per id in project-directory order is the copy whose
+    // rewind.json findTranscript reads, before case filtering and mtime sorting.
     const rewindTranscripts = new Map<string, string>();
     for (const candidate of candidates) {
       if (!rewindTranscripts.has(candidate.sessionId))
@@ -674,15 +677,10 @@ export class SessionIndex {
         return (await transcriptCandidates(siblings)).sort(byMtimeDescending);
       },
     });
-    return rows.map((row) => {
-      const rewindTranscriptPath = rewindTranscripts.get(row.sessionId);
-      if (rewindTranscriptPath === undefined) {
-        throw new SessionStoreUnavailableError(
-          "Session transcript source could not be resolved. Retry the request.",
-        );
-      }
-      return { ...row, rewindTranscriptPath };
-    });
+    return rows.map((row) => ({
+      ...row,
+      rewindTranscriptPath: rewindTranscripts.get(row.sessionId)!,
+    }));
   }
 
   /** Every transcript file of `sessionId` (see {@link scanSession}). Empty
@@ -890,6 +888,7 @@ export class SessionIndex {
         dirNames: ReadonlySet<string>,
       ) => readonly TranscriptCandidate[] | Promise<readonly TranscriptCandidate[]>;
       restat?: boolean;
+      /** Select the newest copy with this cwd, before deduplicating ids. */
       requestedCwd?: string;
     },
   ): Promise<IndexRow[]> {
@@ -903,9 +902,9 @@ export class SessionIndex {
     // directory may supply it, whichever batch it is read in.
     let pending: Resolved[] = [];
     const accept = async (resolved: Resolved, cwd: string) => {
+      if (options.requestedCwd !== undefined && cwd !== options.requestedCwd) return;
       // The SDK leaves out another path that encodes to the same project
       // directory (see scopeOf).
-      if (options.requestedCwd !== undefined && cwd !== options.requestedCwd) return;
       if (!(await inScope(resolved.candidate, resolved.metadata))) return;
       const { sessionId, mtimeMs } = resolved.candidate;
       const previous = bySession.get(sessionId);

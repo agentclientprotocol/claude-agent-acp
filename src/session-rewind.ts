@@ -393,21 +393,17 @@ export async function writeRewindPoint(sessionId: string, point: RewindPoint): P
  * `rewind.json`, ENOENT). A record that cannot be read (EACCES, EISDIR) or
  * parsed fails with an internal error: reading it as "no rewind" would show or
  * resume the dropped turns. The file stays, so the client can retry.
- * An explicit transcript path skips discovery: a string reports a repair
- * RequestError; `{ transcript }` preserves a raw Error with the failing `.path`.
+ * `{ transcript }` skips discovery and preserves a raw Error with the failing
+ * `.path`; its caller maps the error for its request.
  */
 export async function readRewindPoint(
   sessionId: string,
   logger?: Logger,
-  options?: { transcript: string } | string,
+  options?: { transcript: string },
 ): Promise<RewindPoint | undefined> {
   try {
     const file = options
-      ? path.join(
-          path.dirname(typeof options === "string" ? options : options.transcript),
-          sessionId,
-          "rewind.json",
-        )
+      ? path.join(path.dirname(options.transcript), sessionId, "rewind.json")
       : await rewindPointFile(sessionId);
     if (!file) return undefined;
     let point: Partial<RewindPoint>;

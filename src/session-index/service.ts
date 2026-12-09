@@ -700,13 +700,13 @@ export class SessionIndexService {
   }
 
   /** Deletes every transcript of the session, whoever else has it open, as
-   *  the CLI does. `known`: the session was loaded here (and is torn down
-   *  already), so a missing transcript is no error.
+   *  the CLI does. `missingOk` allows an absent session: v1 uses it for a
+   *  session loaded here and already torn down; v2 requires it for any id.
    *
    *  The SDK deletes the first non-empty transcript it finds and its
    *  `<sessionId>/` directory, one copy per call; empty transcripts, which it
    *  skips, are removed here. */
-  async delete(sessionId: string, known: boolean): Promise<void> {
+  async delete(sessionId: string, missingOk: boolean): Promise<void> {
     if (!isSessionId(sessionId)) throw sessionNotFound(sessionId);
     await this.exclusive(sessionId, async () => {
       // A session directory can outlive its transcript: a delete that removed
@@ -714,8 +714,8 @@ export class SessionIndexService {
       const found = await this.index.scanSession(sessionId);
       const all = found.transcripts.map(({ filePath }) => filePath);
       if (all.length === 0 && found.sessionDirs.length === 0) {
-        // Unknown, unless it was loaded here.
-        if (known) return;
+        // The protocol or a previously loaded session permits absence.
+        if (missingOk) return;
         throw sessionNotFound(sessionId);
       }
       try {
