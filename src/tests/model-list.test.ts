@@ -456,22 +456,23 @@ describe("resolveModelList with the own match", () => {
     entry("opus-b", { behavesAs: "claude-opus-5-5" }),
   ];
 
-  it("sorts the rows in the picker order of Claude Code, stable, when keepOrder is false", () => {
+  it.each([
+    {
+      name: "sorts the rows in the picker order of Claude Code, stable, when keepOrder is false",
+      keepOrder: false,
+      order: ["opus-a", "opus-b", "sonnet-a", "sonnet-b", "gateway-opus"],
+    },
+    {
+      name: "keeps the listed order when keepOrder is true",
+      keepOrder: true,
+      order: ["sonnet-a", "gateway-opus", "opus-a", "sonnet-b", "opus-b"],
+    },
+  ])("$name", ({ keepOrder, order }) => {
     expect(
-      resolveModelList(MODELS, listWith({ onlyCompatible: true }, ...MIXED), logger).map(
+      resolveModelList(MODELS, listWith({ onlyCompatible: true, keepOrder }, ...MIXED), logger).map(
         (row) => row.value,
       ),
-    ).toEqual(["opus-a", "opus-b", "sonnet-a", "sonnet-b", "gateway-opus"]);
-  });
-
-  it("keeps the listed order when keepOrder is true", () => {
-    expect(
-      resolveModelList(
-        MODELS,
-        listWith({ onlyCompatible: true, keepOrder: true }, ...MIXED),
-        logger,
-      ).map((row) => row.value),
-    ).toEqual(["sonnet-a", "gateway-opus", "opus-a", "sonnet-b", "opus-b"]);
+    ).toEqual(order);
   });
 
   it("gives the result of noCompatibleModels when onlyCompatible leaves no row", () => {
