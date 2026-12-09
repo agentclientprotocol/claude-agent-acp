@@ -305,6 +305,17 @@ describe("aliasResumedModelRow", () => {
   });
 
   it.each([
+    ["the pin is the resumed model", "claude-fable-5-2", ["default", "claude-fable-5-2"]],
+    ["the pin is an unrelated model", "opus", ["default", "fable"]],
+  ])("keeps the pinned id when %s", (_case, pinned, expected) => {
+    expect(
+      aliasResumedModelRow(STARTED_ON_FABLE, "claude-fable-5-2", pinned)
+        .map((m) => m.value)
+        .slice(0, 2),
+    ).toEqual(expected);
+  });
+
+  it.each([
     [
       "the alias already has a row",
       [row("fable", "claude-fable-5-1"), row("claude-fable-5")],

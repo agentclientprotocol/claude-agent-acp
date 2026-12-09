@@ -403,10 +403,17 @@ function familyVersionOf(id: string): { family: string; major: number; minor: nu
  * pins `claude-fable-5-2`. Those rows keep the pinned id, so a client's choice
  * stays on that version after a newer Fable becomes `fable`. A resumed Fable
  * 5.1 session keeps `claude-fable-5-1` too, because Fable 5.2 is newer.
+ *
+ * When the pinned model (`ANTHROPIC_MODEL` or the effective settings' `model`)
+ * is the resumed model, the row is the pin's own row, not one the resume
+ * listed, so it keeps the pinned id (`pinnedModel`, from `pinnedModelId`).
+ * Without this, a session pinned to `claude-fable-5-2` would list it as
+ * `fable` on resume and reject the client's stored `claude-fable-5-2`.
  */
 export function aliasResumedModelRow(
   models: ModelInfo[],
   resumedModel: string | undefined,
+  pinnedModel?: string,
 ): ModelInfo[] {
   if (resumedModel === undefined) return models;
   const resumed = canonicalizeModelId(resumedModel);
@@ -424,6 +431,7 @@ export function aliasResumedModelRow(
       model.resolvedModel !== model.value ||
       contextHintOf(model.value) !== null ||
       canonicalizeModelId(model.value) !== resumed ||
+      (pinnedModel !== undefined && canonicalizeModelId(pinnedModel) === resumed) ||
       versions.some(
         (other) =>
           other.family === version.family &&
@@ -716,6 +724,18 @@ export function withCurrentModelInfo(
  *  falls back to the ordinary fail-loud path, no worse than before. */
 function isPreModelSwitchHookBlock(error: unknown): boolean {
   return error instanceof Error && error.message.includes("blocked by a PreModelSwitch hook");
+}
+
+/** The model `ANTHROPIC_MODEL` or the effective settings pin, the same
+ *  precedence `getAvailableModels` applies when it picks the current model.
+ *  The CLI's `get_settings` answer wins over this process's settings. */
+export function pinnedModelId(
+  settingsManager: ModelSettingsSource,
+  cliSettings?: QuerySettings,
+): string | undefined {
+  if (process.env.ANTHROPIC_MODEL) return process.env.ANTHROPIC_MODEL;
+  const model = (cliSettings?.effective ?? settingsManager.getSettings()).model;
+  return typeof model === "string" && model.trim() ? model : undefined;
 }
 
 export async function getAvailableModels(

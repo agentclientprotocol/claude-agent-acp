@@ -569,6 +569,37 @@ describe("ClaudeAcpAgent settings", () => {
       expect(setModelSpy).not.toHaveBeenCalled();
     });
 
+    it("keeps the pinned `claude-fable-5-1` when the CLI resumed on it", async () => {
+      vi.stubEnv("ANTHROPIC_MODEL", "claude-fable-5-1");
+      try {
+        const fable = (value: string, resolvedModel: string, displayName: string) => ({
+          value,
+          resolvedModel,
+          displayName,
+          description: "",
+        });
+        const { agent, projectDir } = await setup(
+          [user(), assistant("claude-fable-5-1")],
+          [
+            fable("default", "claude-opus-5-5", "Default (recommended)"),
+            fable("claude-fable-5-1", "claude-fable-5-1", "Fable 5.1"),
+          ],
+        );
+
+        const response = await (agent as any).createSession(
+          { cwd: projectDir, mcpServers: [], _meta: { disableBuiltInTools: true } },
+          { resume: sessionId },
+        );
+
+        expect(response.configOptions.find((option: any) => option.id === "model")).toMatchObject({
+          currentValue: "claude-fable-5-1",
+          options: [{ value: "default" }, { value: "claude-fable-5-1", name: "Fable 5.1" }],
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it("continues in the last permission mode on session/load", async () => {
       const { agent, projectDir, getCapturedOptions } = await setup([
         user("plan"),

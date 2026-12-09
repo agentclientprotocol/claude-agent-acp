@@ -1681,7 +1681,19 @@ describe("ACP v2 sessions", () => {
     });
   });
 
-  it("offers a resumed Fable 5.2 session's model as `fable`, as a new session lists it", async () => {
+  it.each([
+    [
+      "offers a resumed Fable 5.2 session's model as `fable`, as a new session lists it",
+      undefined,
+      "fable",
+    ],
+    [
+      "keeps the pinned `claude-fable-5-2` when a session resumes on it",
+      "claude-fable-5-2",
+      "claude-fable-5-2",
+    ],
+  ])("%s", async (_case, pinned, value) => {
+    if (pinned) vi.stubEnv("ANTHROPIC_MODEL", pinned);
     // On resume, the CLI lists the transcript's Fable row under its id, with no `fable` row.
     const row = (value: string, resolvedModel: string, displayName: string) => ({
       value,
@@ -1722,10 +1734,11 @@ describe("ACP v2 sessions", () => {
     });
 
     expect(model).toMatchObject({
-      currentValue: "fable",
-      options: [{ value: "default" }, { value: "fable", name: "Fable 5.2" }],
+      currentValue: value,
+      options: [{ value: "default" }, { value, name: "Fable 5.2" }],
     });
-    expect(setModel).not.toHaveBeenCalled();
+    // A pin is re-asserted on resume (see `getAvailableModels`); without one the SDK's model stands.
+    expect(setModel).toHaveBeenCalledTimes(pinned ? 1 : 0);
   });
 
   it("preserves a pending request when changed-root resume is refused, and accepts an MCP update", async () => {
