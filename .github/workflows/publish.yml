@@ -70,8 +70,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/npm-build.yml
     with:
-      # The exact pushed commit, or the explicitly requested manual ref.
-      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      manual_ref: ${{ inputs.ref }}
       artifact: npm-dist
 
   publish-npm:
@@ -293,8 +292,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/npm-build.yml
     with:
-      # The exact pushed commit, or the explicitly requested manual ref.
-      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      manual_ref: ${{ inputs.ref }}
       artifact: npm-dist-preview
 
   # Same shape as publish-npm. Tagging is a separate job, so nothing here needs

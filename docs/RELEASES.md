@@ -126,7 +126,7 @@ already-released code — `latest` is untouched. Previews start directly on push
 to `main`, without waiting for CI or the `release-please` job. The commit checks
 let previews run independently of release-please's outputs.
 
-To publish a preview by hand from any commit:
+To publish a preview by hand:
 
 ```sh
 gh workflow run publish.yml --ref main \
@@ -135,6 +135,10 @@ gh workflow run publish.yml --ref main \
 
 `--ref main` is required: the `release` environment only accepts protected
 branches, so a dispatch from anywhere else is rejected before the job starts.
+
+`ref` is a commit on `main`, or a branch of this repository, which is built at
+its tip. The npm build stops at any other commit, on a manual stable run too. To
+preview such a commit, push it to a branch here first.
 
 ## How the version is chosen
 

@@ -7,10 +7,9 @@ name: npm build
 on:
   workflow_call:
     inputs:
-      ref:
-        description: Branch, tag or commit to build.
+      manual_ref:
+        description: Branch, tag or commit to build on a manual run. A push builds its own commit.
         type: string
-        required: true
       artifact:
         description: Name of the workflow artifact that receives `dist/`.
         type: string
@@ -35,10 +34,28 @@ jobs:
       sha: ${{ steps.checkout.outputs.commit }}
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
+      # A manual run builds the ref it names only if that commit is in this
+      # repository: on `main`, or the tip of one of its branches.
+      - name: Resolve the commit of a manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        id: manual
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ inputs.manual_ref }}
+        run: |
+          sha="$(gh api "repos/$GH_REPO/commits/$REF" --jq .sha)"
+          on_main="$(gh api "repos/$GH_REPO/compare/$sha...main" --jq '.status == "ahead" or .status == "identical"')"
+          branch_tip="$(gh api "repos/$GH_REPO/commits/$sha/branches-where-head" --jq 'length > 0')"
+          if [[ "$on_main" != true && "$branch_tip" != true ]]; then
+            echo "::error title=Not built::'$REF' ($sha) is neither on main nor the tip of a branch of $GH_REPO. Push it to a branch here and run again."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ steps.manual.outputs.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
