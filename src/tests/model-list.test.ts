@@ -14,9 +14,11 @@ import {
   type ProviderConfig,
   providerConfigFromSetRequest,
   providerRouteSettings,
+  refreshesModelsInPlace,
   routedSettings,
   withListedModels,
 } from "../providers.js";
+import { type ModelRefresh, refreshedSessionModels } from "../model-list-refresh.js";
 import { narrowToGatewayModels, sessionModelRows } from "../session-model.js";
 import { forgetKnownModels, type QueryFunction } from "../known-models.js";
 import { catalogRows, makeMockQuery, pickerModels } from "./helpers.js";
@@ -34,6 +36,21 @@ function testLogger() {
 }
 
 const logger = testLogger();
+
+/** A session without settings files: the allowlist is that of the settings of the query. */
+const NO_SETTINGS_FILES = {
+  getModelSelectionSettings: (querySettings?: Settings) => ({
+    availableModels: querySettings?.availableModels,
+    modelOverrides: undefined,
+  }),
+  getManagedDeniedModels: () => [],
+};
+
+const GATEWAY: ProviderConfig = {
+  apiType: "anthropic",
+  baseUrl: "https://gateway.example",
+  headers: {},
+};
 
 function entry(id: string, fields: Partial<ModelListEntry> = {}): ModelListEntry {
   return { id, key: id, ...fields };
@@ -624,18 +641,11 @@ describe("sessionModelRows with a model list", () => {
       entry("openai/gpt-6", { behavesAs: "claude-sonnet-5" }),
       entry("openai/gpt-7", { behavesAs: "claude-opus-5-5" }),
     );
-    const settings = {
-      getModelSelectionSettings: (querySettings?: Settings) => ({
-        availableModels: querySettings?.availableModels,
-        modelOverrides: undefined,
-      }),
-      getManagedDeniedModels: () => [],
-    };
 
     // The allowlist of the user, with the one listed id that joined it.
     const { models: rows } = await sessionModelRows(
       MODELS,
-      settings,
+      NO_SETTINGS_FILES,
       { availableModels: ["openai/gpt-6", "opus"] },
       (allowed, targets) => routedModels({ modelList }, allowed, warnings, targets),
     );
@@ -644,6 +654,73 @@ describe("sessionModelRows with a model list", () => {
       expect.objectContaining({ value: "openai/gpt-6", supportedEffortLevels: ["low", "high"] }),
     ]);
     expect(warnings.warn).not.toHaveBeenCalled();
+  });
+});
+
+describe("refreshedSessionModels", () => {
+  it("keeps the model of a session that has no row", async () => {
+    const setModel = vi.fn();
+
+    const refreshed = await refreshedSessionModels(
+      {
+        query: {
+          applyFlagSettings: async () => {},
+          initializationResult: async () => ({ models: MODELS }),
+          setModel,
+        } as unknown as ModelRefresh["query"],
+        config: { ...GATEWAY, modelList: list() },
+        settings: NO_SETTINGS_FILES,
+        configured: undefined,
+        sessionId: "session",
+        logger,
+      },
+      "opus",
+    );
+
+    expect(refreshed.models).toEqual({ availableModels: [], currentModelId: "opus" });
+    expect(setModel).not.toHaveBeenCalled();
+  });
+});
+
+describe("refreshesModelsInPlace", () => {
+  const sonnet = list(entry("claude-sonnet-5"));
+  const config = (fields: Partial<ProviderConfig> = {}): ProviderConfig => ({
+    ...GATEWAY,
+    modelListRevision: 1,
+    modelList: sonnet,
+    ...fields,
+  });
+
+  it.each<[string, ProviderConfig | undefined, ProviderConfig | undefined, boolean]>([
+    ["another revision", config(), config({ modelListRevision: 2 }), true],
+    [
+      "the same revision and another model list",
+      config(),
+      config({ modelList: list(entry("claude-opus-5")) }),
+      true,
+    ],
+    [
+      "the same revision after a failed probe",
+      config({ modelList: { ...sonnet, unprobed: true } }),
+      config(),
+      true,
+    ],
+    ["the same revision and the same model list", config(), config(), false],
+    [
+      "the same revision and a probe that failed again",
+      config({ modelList: { ...sonnet, unprobed: true } }),
+      config({ modelList: { ...sonnet, unprobed: true } }),
+      false,
+    ],
+    [
+      "another base URL",
+      config(),
+      config({ baseUrl: "https://other.example", modelListRevision: 2 }),
+      false,
+    ],
+    ["no provider before", undefined, config(), false],
+  ])("%s", (_name, current, next, inPlace) => {
+    expect(refreshesModelsInPlace(current, next)).toBe(inPlace);
   });
 });
 

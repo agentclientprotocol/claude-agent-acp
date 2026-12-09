@@ -16,8 +16,10 @@ import {
   getSessionInfo,
   getSessionMessages,
   type McpHttpServerConfig,
+  type ModelInfo,
   type Options,
   type SDKUserMessage,
+  type Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { AuthStatusUpdateNotification } from "../../auth-status.js";
 import { validateV2Notification } from "../acp-scenarios/schema.js";
@@ -13174,7 +13176,40 @@ describe("ACP v2 providers", () => {
         path.join(tempDir, "claude", "settings.json"),
         JSON.stringify({ availableModels: [OPUS.value] }),
       );
-      stubModelLists([SONNET.value, OPUS.value]);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                data: [SONNET, OPUS].map(({ value }) => ({
+                  id: value,
+                  x_air: { v: 1, key: value },
+                })),
+                has_more: false,
+                x_air: { v: 1, onlyCompatible: true },
+              }),
+            ),
+        ),
+      );
+      // As the real CLI, the query drops the rows outside its allowlist: that
+      // of the user's settings.json, when it reads it, and of its settings.
+      const rows = sdk.initializationResult;
+      sdk.initializationResult = async () => {
+        const options = sdk.queryOptions.at(-1)!;
+        const allowlists = [
+          (options.settingSources?.includes("user") ?? true) ? [OPUS.value] : undefined,
+          (options.settings as Settings | undefined)?.availableModels,
+        ].filter((allowlist) => allowlist !== undefined);
+        const { models } = (await rows()) as { models: ModelInfo[] };
+        const allowed = new Set(allowlists.flat());
+        return {
+          models: models.filter(
+            (model) =>
+              allowlists.length === 0 || model.value === "default" || allowed.has(model.value),
+          ),
+        };
+      };
       const client = v2Client();
       await client.app.connectWith(connectRouter(), async (agent) => {
         await initializeV2(agent);
@@ -13226,6 +13261,110 @@ describe("ACP v2 providers", () => {
           ]),
         );
         expect(sessionQueries()).toHaveLength(2);
+        await client.authUpdate(1);
+      });
+    });
+
+    it("holds a request other than a prompt while the session takes the new model list", async () => {
+      stubModelLists([SONNET.value, OPUS.value], [OPUS.value]);
+      const answer = Promise.withResolvers<void>();
+      const renameSession = vi.fn(sdkDefaults.renameSession);
+      sdk.renameSession = renameSession;
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        await setModelList(agent, 1);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        let asked = false;
+        sdk.flagSettingsAnswer = async (settings) => {
+          if (!("modelPicker" in settings)) return;
+          asked = true;
+          await answer.promise;
+        };
+
+        const set = setModelList(agent, 2);
+        await vi.waitFor(() => expect(asked).toBe(true));
+        const retitle = agent.request(v2.methods.agent.session.setTitle, {
+          sessionId,
+          title: "Model lists",
+        });
+        // Time for the request to reach the session; nothing signals that it waits.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(renameSession).not.toHaveBeenCalled();
+        answer.resolve();
+        await set;
+        await retitle;
+
+        expect(renameSession).toHaveBeenCalled();
+        await client.authUpdate(1);
+      });
+    });
+
+    it("restarts a session for a model list that comes while it takes the previous one", async () => {
+      const fetchMock = stubModelLists([SONNET.value, OPUS.value], [OPUS.value], [SONNET.value]);
+      const answer = Promise.withResolvers<void>();
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        await setModelList(agent, 1);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        let asked = false;
+        sdk.flagSettingsAnswer = async (settings) => {
+          if (asked || !("modelPicker" in settings)) return;
+          asked = true;
+          await answer.promise;
+        };
+
+        const second = setModelList(agent, 2);
+        await vi.waitFor(() => expect(asked).toBe(true));
+        const third = setModelList(agent, 3);
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+        // Time for the third model list to reach the session; nothing signals that it waits.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        answer.resolve();
+        await Promise.all([second, third]);
+
+        // The restart follows the refresh that ran.
+        await vi.waitFor(() => expect(sessionQueries()).toHaveLength(2));
+        expect(sessionQueries()[1]).toMatchObject({ resume: sessionId });
+        await vi.waitFor(() =>
+          expect(
+            modelOption(client.updates("config_option_update").at(-1)?.configOptions)?.options,
+          ).toEqual([expect.objectContaining({ value: SONNET.value })]),
+        );
+        await client.authUpdate(1);
+      });
+    });
+
+    it("restarts a session that was starting when the model list came, after its response", async () => {
+      stubModelLists([SONNET.value], [SONNET.value, OPUS.value]);
+      const rows = sdk.initializationResult;
+      const start = Promise.withResolvers<void>();
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        await setModelList(agent, 1);
+        let starting = false;
+        sdk.initializationResult = async () => {
+          // The start of the session's query, not a probe of the known models.
+          if (!starting && sdk.queryOptions.at(-1)?.persistSession !== false) {
+            starting = true;
+            await start.promise;
+          }
+          return rows();
+        };
+        const setup = agent.request(v2.methods.agent.session.new, { cwd });
+        await vi.waitFor(() => expect(starting).toBe(true));
+
+        await setModelList(agent, 2);
+        start.resolve();
+        const { sessionId, configOptions } = await setup;
+
+        expect(modelOption(configOptions)?.options).toEqual([
+          expect.objectContaining({ value: SONNET.value }),
+        ]);
+        await vi.waitFor(() => expect(sessionQueries()).toHaveLength(2));
+        expect(sessionQueries()[1]).toMatchObject({ resume: sessionId });
         await client.authUpdate(1);
       });
     });
