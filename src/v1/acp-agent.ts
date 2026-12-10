@@ -847,15 +847,15 @@ type Turn = {
   deferredSettle?: TurnOutcome;
   /** Uuids of `steer()`-injected messages the SDK has not replayed back yet.
    *
-   *  A steer is normally delivered at priority `now`. When it lands during
-   *  generation the CLI ABORTS the running cycle: it emits its own human-origin
-   *  `result` — indistinguishable from a turn's terminal one — and the steered
-   *  message runs as a SECOND cycle. When it lands during a foreground tool call
-   *  (CLI 2.1.286) the CLI moves the tool to the background instead and either
-   *  joins the steer into the running cycle (ONE result stamped with both
-   *  uuids) or still ends that cycle early and runs the steer as a second one.
-   *  Settling at an interrupted cycle's result would answer `session/prompt`
-   *  mid-work, so a steered turn's results only RECORD their outcome
+   *  A steer is normally delivered at priority `next` (see `steer()`). The
+   *  CLI either joins it into the running cycle at a tool boundary (ONE result
+   *  stamped with both uuids) or runs it as a SECOND cycle after that cycle's
+   *  human-origin `result` — indistinguishable from a turn's terminal one. A
+   *  `now` steer (the goal control) ABORTS the running cycle into the same
+   *  two-cycle shape, or, during a foreground tool call (CLI 2.1.286), moves
+   *  the tool to the background and takes either shape. Settling at the first
+   *  cycle's result would answer `session/prompt` mid-work, so a steered
+   *  turn's results only RECORD their outcome
    *  (`steeredSettle`) until one provably answers the steer.
    *
    *  Two signals prove it. Exact: a result whose `user_message_uuids` names
@@ -1195,8 +1195,9 @@ export type Session = {
    *  Enabled by either the ACP capability or the pre-existing SDK option. */
   forwardSubagentText: boolean;
   /** The ACP permission and elicitation requests that await user input.
-   *  Parallel subagents can ask concurrently. Steering stays non-interrupting
-   *  while any request is open, and the idle compaction waits until none is. */
+   *  Parallel subagents can ask concurrently. A steer waits for the running
+   *  cycle (`later`) while any request is open, and the idle compaction waits
+   *  until none is. */
   openUserInputs?: Set<OpenUserInput>;
   /** Context window size of the session's current model, carried across
    *  prompts so mid-stream usage_update notifications report a correct `size`
@@ -3461,11 +3462,16 @@ export class ClaudeAcpAgent {
   async goal(params: GoalRequest): Promise<GoalControlResponse> {
     const command = params.action === "set" ? `/goal ${params.objective}` : "/goal clear";
     const prompt = [{ type: "text" as const, text: command }];
-    const steering = await this.steer({
-      sessionId: params.sessionId,
-      prompt,
-      _meta: { steering: { idleBehavior: "promptRequired" } },
-    });
+    // At `now`: while a goal keeps the turn going, a `/goal` command at the
+    // default `next` could wait behind its Stop-hook workflow.
+    const steering = await this.steer(
+      {
+        sessionId: params.sessionId,
+        prompt,
+        _meta: { steering: { idleBehavior: "promptRequired" } },
+      },
+      { interrupt: true },
+    );
     if (steering.outcome === "promptRequired") {
       await this.prompt({ sessionId: params.sessionId, prompt });
     }
@@ -3556,27 +3562,25 @@ export class ClaudeAcpAgent {
    *  an `SDKUserMessage` onto the same streaming input, which the SDK routes
    *  into the in-flight turn. The injected message's echo carries a uuid that
    *  matches no queued turn, so the consumer drops it as an unrelated replay
-   *  without promoting/settling anything. It is normally delivered at priority
-   *  `now` so it pre-empts the current generation (interrupting a single-shot
-   *  response, or slotting in between a multi-step turn's tool calls). While a
-   *  permission or elicitation is awaiting user input it uses `later`, because
+   *  without promoting/settling anything. It is delivered at priority `next`:
+   *  Claude Code takes it in at a tool boundary of the running cycle, or runs
+   *  it as a cycle of its own after that cycle's `result`. While a permission
+   *  or elicitation is awaiting user input it uses `later`, because
    *  interrupting that SDK callback cancels the ACP request and can strand the
-   *  prompt (IJAI-1191). The steered message's own output streams via
-   *  `session/update`, not this response.
+   *  prompt (IJAI-1191). `interrupt` (the goal control) uses `now`, which
+   *  aborts the running generation, or moves a foreground tool call (Bash,
+   *  Agent, MCP) to the background (CLI 2.1.286). The steered message's own
+   *  output streams via `session/update`, not this response.
    *
-   *  Pre-empting generation means ABORTING: the interrupted cycle emits a
-   *  `result` of its own and the steered message runs as a second one. A steer
-   *  during a foreground tool call moves that tool (Bash, Agent, MCP) to the
-   *  background instead, and may join the running cycle (CLI 2.1.286). Either
-   *  way the turn is marked (`Turn.steeredEchoes`) to settle only once a result
-   *  answers the steer.
+   *  At every priority the turn is marked (`Turn.steeredEchoes`) to settle
+   *  only once a result answers the steer.
    *
    *  When the session is idle, the opt-in path returns `promptRequired` WITHOUT
    *  calling `prompt()`, pushing SDK input, or mutating `turnQueue`: the content
    *  stays Host-owned so the Host can submit it through a standard
    *  `session/prompt`. Without the opt-in, the existing detached `prompt()` and
    *  `startedNewTurn` result are preserved for compatibility. */
-  async steer(params: SteerRequest): Promise<SteerResponse> {
+  async steer(params: SteerRequest, options: { interrupt?: boolean } = {}): Promise<SteerResponse> {
     const sessionId = params.sessionId;
     let session = this.sessions[sessionId];
     if (!session) {
@@ -3674,7 +3678,10 @@ export class ClaudeAcpAgent {
     userMessage.uuid = steeredUuid;
     // Deliver into the running turn rather than queuing behind it as a fresh
     // prompt would.
-    userMessage.priority = steeringPriority((session.openUserInputs?.size ?? 0) > 0);
+    userMessage.priority = steeringPriority(
+      (session.openUserInputs?.size ?? 0) > 0,
+      options.interrupt,
+    );
     // Mark before the push and in the same synchronous section as the in-flight
     // check: the interrupt can have the CLI finalizing the aborted cycle by the
     // time the consumer next runs, and an unmarked result would settle the turn

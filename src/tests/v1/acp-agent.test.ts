@@ -28502,7 +28502,7 @@ describe("turn steering (_session/steering)", () => {
     await agent.sessions["test-session"]?.consumer;
   });
 
-  it("injects (outcome 'injected') a priority:'now' message into the running turn without spawning a new turn", async () => {
+  it("injects (outcome 'injected') a priority:'next' message into the running turn without spawning a new turn", async () => {
     const agent = createMockAgent();
     const captured: any[] = [];
     injectGeneratorSession(agent, (input) => {
@@ -28540,11 +28540,11 @@ describe("turn steering (_session/steering)", () => {
     await expect(turn).resolves.toEqual(expect.objectContaining({ stopReason: "end_turn" }));
     expect(agent.sessions["test-session"].turnQueue).toHaveLength(0);
 
-    // The pushed message carried priority:'now' and a fresh uuid (matching no
+    // The pushed message carried priority:'next' and a fresh uuid (matching no
     // queued turn, so its echo is dropped rather than settling anything).
     expect(captured).toHaveLength(1);
     const injected = captured[0];
-    expect(injected.priority).toBe("now");
+    expect(injected.priority).toBe("next");
     expect(typeof injected.uuid).toBe("string");
     expect(JSON.stringify(injected.message.content)).toContain("also handle X");
   });
@@ -28730,7 +28730,7 @@ describe("turn steering (_session/steering)", () => {
   );
 
   it.each(userInputRequests)(
-    "uses priority:'now' again once $name is withdrawn, though its client never settles it",
+    "uses priority:'next' again once $name is withdrawn, though its client never settles it",
     async ({ start }) => {
       // A client that ignores $/cancel_request: its request never settles.
       const userInputRequest = vi.fn(heldRequest<never>);
@@ -28771,7 +28771,7 @@ describe("turn steering (_session/steering)", () => {
         sessionId: "test-session",
         prompt: [{ type: "text", text: "also handle this" }],
       });
-      expect(inputPush.mock.calls[0][0].priority).toBe("now");
+      expect(inputPush.mock.calls[0][0].priority).toBe("next");
     },
   );
 
@@ -28863,10 +28863,10 @@ describe("turn steering (_session/steering)", () => {
     ).resolves.toEqual(expect.objectContaining({ stopReason: "end_turn" }));
   });
 
-  // A steer does not join the running cycle — it ABORTS it: the CLI interrupts
-  // the in-flight query as soon as a queued message carries priority 'now'. The
-  // interrupted cycle ends with an ordinary human-origin `result` and the
-  // steered message runs as a SECOND cycle. Treating that first result as
+  // A steer that the CLI does not join into the running cycle runs as a SECOND
+  // cycle: a 'now' steer aborts the cycle, and a 'next' steer that comes after
+  // its last tool call waits for it. The first cycle ends with an ordinary
+  // human-origin `result`. Treating that first result as
   // terminal answers session/prompt mid-work: the client is told `end_turn`,
   // then keeps receiving the turn's remaining tool calls and its actual answer
   // as updates belonging to no turn.
@@ -28886,11 +28886,10 @@ describe("turn steering (_session/steering)", () => {
           const u1 = await iter.next();
           yield userEcho(u1.value); // turn becomes active
           yield createAssistantText("working on it");
-          // The steered message is pushed at priority 'now'...
+          // The steered message is pushed...
           const steered = await iter.next();
-          // ...so the CLI aborts the query, ending the interrupted cycle with a
-          // result of its own. No idle follows it: one comes at the very end, for
-          // the whole interrupted + steered sequence.
+          // ...and the running cycle ends with a result of its own. No idle
+          // follows it: one comes at the very end, for the whole sequence.
           yield interruptedCycleResult();
           // Only now does the steered message run, as a second cycle. Its echo
           // matches no queued turn (dropped as an unrelated replay), its output is
@@ -29954,7 +29953,7 @@ describe("turn steering (_session/steering)", () => {
     },
   );
 
-  it("always injects at 'now' priority, ignoring any client-supplied priority", async () => {
+  it("always injects at 'next' priority, ignoring any client-supplied priority", async () => {
     const agent = createMockAgent();
     const captured: any[] = [];
     injectGeneratorSession(agent, (input) => {
@@ -29978,16 +29977,16 @@ describe("turn steering (_session/steering)", () => {
 
     // Delivery priority is an internal detail, not part of the wire contract.
     // Even if a client sneaks a `priority` field into the params, it's ignored
-    // and the message is always delivered at 'now'.
+    // and the message is always delivered at 'next'.
     const res = await agent.steer({
       sessionId: "test-session",
-      prompt: [{ type: "text", text: "queue this after" }],
-      priority: "next",
+      prompt: [{ type: "text", text: "interrupt for this" }],
+      priority: "now",
     } as any);
     await turn;
 
     expect(res.outcome).toBe("injected");
-    expect(captured[0]?.priority).toBe("now");
+    expect(captured[0]?.priority).toBe("next");
   });
 });
 

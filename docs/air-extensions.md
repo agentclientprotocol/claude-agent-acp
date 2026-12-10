@@ -156,7 +156,8 @@ The response to a client that is not AIR has no `_meta.jetbrains` key.
 ### ACP v2
 
 A busy `session/prompt` steers the current turn on ACP v2.
-It waits while a root or child permission request or elicitation is open.
+Claude Code takes it in at its next tool boundary, without interrupting the running generation or tool call.
+It waits for the running cycle to end while a root or child permission request or elicitation is open.
 The adapter does not advertise `claudeCode.promptQueueing` on v2.
 On ACP v1, an ordinary `session/prompt` queues behind the current turn.
 The separate `_session/steering` request steers that turn.
