@@ -717,8 +717,7 @@ export function isBackgroundLaunch(
   return (
     record?.background === true ||
     input?.run_in_background === true ||
-    (result.is_error !== true &&
-      /^\s*Async agent launched\b/.test(replayContentText(result.content)))
+    isBackgroundLaunchResult(result)
   );
 }
 
@@ -855,11 +854,22 @@ export class NativeReplayEnds {
    * The end of each announced child that is not ended, deepest first: its
    * last notification, else the end of its launch result, else `disconnected`.
    */
-  afterHistory(): AcpSessionNotification[] {
+  afterHistory(detached = false): AcpSessionNotification[] {
     return [...this.children.entries()]
       .reverse()
       .filter(([, child]) => child.announced && !child.ended)
-      .map(([id, child]) => this.end(child, this.endState(id, child)));
+      .flatMap(([id, child]) => {
+        const state = this.endState(id, child);
+        if (
+          detached &&
+          child.reconstructable &&
+          state === "disconnected" &&
+          isBackgroundLaunch(this.records.get(id), child.input, this.results.get(id) ?? {})
+        ) {
+          return [];
+        }
+        return [this.end(child, state)];
+      });
   }
 
   /** The registered notification states of the launch `toolUseId`, in order. */
@@ -912,6 +922,18 @@ export class NativeReplayEnds {
       },
     };
   }
+}
+
+/**
+ * Whether the tool result `block` only tells that a background launch
+ * started. Claude Code answers such a launch at once with "Async agent
+ * launched", so the result is not the end of the child. Its task
+ * notification tells the end.
+ */
+export function isBackgroundLaunchResult(block: Record<string, unknown>): boolean {
+  return (
+    block.is_error !== true && /^\s*Async agent launched\b/.test(replayContentText(block.content))
+  );
 }
 
 /**

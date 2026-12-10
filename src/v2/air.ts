@@ -17,6 +17,7 @@ import {
   supportsAgentFileChangeReport,
 } from "../file-change-audit.js";
 import { AIR_KNOWN_MODELS_CAPABILITY } from "../known-models.js";
+import { AIR_MODEL_LIST_CAPABILITY } from "../model-list.js";
 
 /** What the connection's client takes of the AIR extensions. */
 export interface AirSupport {
@@ -58,11 +59,16 @@ export function airSupport(capabilities: v2.ClientCapabilities | null | undefine
  * (see `setup.ts`) but not listed: the client declares it, and the agent does
  * not advertise it. Undefined for every other client.
  */
-export function airInitializeMeta(air: AirSupport): Record<string, unknown> | undefined {
+export function airInitializeMeta(
+  air: AirSupport,
+  ...capabilities: string[]
+): Record<string, unknown> | undefined {
   if (!air.client) return undefined;
   return airCapabilityMeta(
     AGENT_FILE_CHANGE_REPORT_CAPABILITY,
     AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
+    AIR_MODEL_LIST_CAPABILITY,
     AIR_KNOWN_MODELS_CAPABILITY,
+    ...capabilities,
   );
 }

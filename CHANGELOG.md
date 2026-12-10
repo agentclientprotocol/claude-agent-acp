@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.116.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.115.1...v0.116.0) (2026-12-08)
+
+
+### Features
+
+* announce a session cursor for the end of the conversation ([#1792](https://github.com/agentclientprotocol/claude-agent-acp/issues/1792)) ([c94ba9e](https://github.com/agentclientprotocol/claude-agent-acp/commit/c94ba9e31134568551781f197c2348e887fd397c))
+* refuse a second writer of a held session, and end a background subagent at its task notification ([#1759](https://github.com/agentclientprotocol/claude-agent-acp/issues/1759)) ([ccd6c6c](https://github.com/agentclientprotocol/claude-agent-acp/commit/ccd6c6cf98e745bc5ced4506b71ae44a42d25e70))
+
+
+### Bug Fixes
+
+* report a sign-out when the auth status read after a logout times out ([#1788](https://github.com/agentclientprotocol/claude-agent-acp/issues/1788)) ([529d952](https://github.com/agentclientprotocol/claude-agent-acp/commit/529d952eca5290ecd8852be45326d578dc3127d3))
+* update to @agentclientprotocol/sdk 2.13.2 ([#1790](https://github.com/agentclientprotocol/claude-agent-acp/issues/1790)) ([92b3392](https://github.com/agentclientprotocol/claude-agent-acp/commit/92b3392c385acf9218786b810e33a8e69933c474))
+
+## [0.115.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.115.0...v0.115.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* hide the Claude Code commands that do nothing over ACP, keep users' own ([#1786](https://github.com/agentclientprotocol/claude-agent-acp/issues/1786)) ([c701551](https://github.com/agentclientprotocol/claude-agent-acp/commit/c701551e60df12d4b16e3d23689b763a2cea9987))
+* mark only the client's prompts as typed by a person ([#1785](https://github.com/agentclientprotocol/claude-agent-acp/issues/1785)) ([169e09d](https://github.com/agentclientprotocol/claude-agent-acp/commit/169e09de3e82b313e26b2ac97bb2ef8ec5c14ba6))
+* update to @anthropic-ai/claude-agent-sdk 0.3.337 ([#1784](https://github.com/agentclientprotocol/claude-agent-acp/issues/1784)) ([c024cef](https://github.com/agentclientprotocol/claude-agent-acp/commit/c024cef83023329e6fc8aa1aa0a4e5f53e8d2519))
+
+
+### Performance Improvements
+
+* make a quiet `_session/read` poll cheap, and accept a root append during the read ([#1758](https://github.com/agentclientprotocol/claude-agent-acp/issues/1758)) ([3923b11](https://github.com/agentclientprotocol/claude-agent-acp/commit/3923b118316357ad4985a343f2f13413adf3045c))
+
 ## [0.115.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.114.0...v0.115.0) (2026-12-04)
 
 

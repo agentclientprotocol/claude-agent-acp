@@ -29,6 +29,7 @@ import {
   NewSessionResponse,
   PromptRequest,
   PromptResponse,
+  QuotaStatusResponse,
   ReadTextFileRequest,
   ReadTextFileResponse,
   RequestError,
@@ -98,6 +99,7 @@ import {
   toGoalSnapshot,
 } from "./goal-extension.js";
 import { checklistPlanUpdate, resetPlanUpdates, type SubagentChecklists } from "../plans.js";
+import { isQuotaExceeded, QuotaStatusReporter, quotaExceededError } from "../quota-status.js";
 import {
   clientTakesPromptSuggestions,
   promptSuggestionOptions,
@@ -109,7 +111,7 @@ import {
   initialConfigOptions,
   SESSION_OPTIONS_CAPABILITY,
 } from "../initial-config-options.js";
-import { sanitizeTitle, SessionTitles } from "../session-titles.js";
+import { sanitizeTitle, SessionTitles, titleChangedTo } from "../session-titles.js";
 import {
   AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY,
   AcpSessionNotification,
@@ -146,9 +148,11 @@ import {
   AIR_LOAD_REPLAY_END_CAPABILITY,
   AIR_LOAD_REPLAY_END_KEY,
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
+  AIR_SESSION_WRITER_GUARD_CAPABILITY,
   clientSupportsAirCapability,
   withAirMeta,
 } from "../air-extension.js";
+import { defaultSessionWriters } from "./session-writers.js";
 import * as sessionIndex from "./session-index.js";
 import type {
   BatchGetSessionsRequest,
@@ -225,10 +229,13 @@ import {
 import { forkSession } from "../fork-session.js";
 import {
   anchoredForkCursorUpdate,
+  endCursorUpdate,
+  endEntryAfter,
   type CursorEntity,
   forkCursorUpdate,
   hasForkCursor,
   LastReportedEntity,
+  lastEntryOf,
   promptGetsCursor,
   withRewindCapability,
 } from "../session-cursors.js";
@@ -289,7 +296,7 @@ import {
   activeUsageLimitMessage,
   apiRetryWarning,
   airSessionFailureCapabilityMeta,
-  assistantMessageText,
+  messageText,
   type ClaudeFailureKind,
   createSessionFailureState,
   isSyntheticUsageLimitMessage,
@@ -410,14 +417,12 @@ import {
   startModeUnderPolicy,
 } from "../session-mode.js";
 import {
-  aliasResumedModelRow,
-  applyAvailableModelsAllowlist,
   getAvailableModels,
   MODEL_CONFIG_ID,
   modelDisplayName,
   modelEntryFor,
-  narrowToGatewayModels,
   resolveModelPreference,
+  sessionModelRows,
   type SessionModelState,
   withCurrentModelInfo,
 } from "../session-model.js";
@@ -434,9 +439,13 @@ import {
   type ProviderConfig,
   providerConfigFromSetRequest,
   providerRouteSettings,
+  refreshesModelsInPlace,
+  sessionSettings,
   validatedGatewayAuthRequest,
   withListedModels,
 } from "../providers.js";
+import { AIR_MODEL_LIST_CAPABILITY, routedModels } from "../model-list.js";
+import { DeferredModelListRefreshes, refreshSessionModelList } from "./model-list-refresh.js";
 import {
   AIR_KNOWN_MODELS_CAPABILITY,
   parseProviderModelsRequest,
@@ -489,7 +498,7 @@ import {
   providerCacheKeyFor,
   readContextWindow,
 } from "../context-window.js";
-import { isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
+import { isFailedResult, isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
 import {
   STARTUP_FAILURE_RESULTS_ENV,
   rejectSkippedSettings,
@@ -1029,8 +1038,9 @@ export type Session = {
    *  these are filtered out of `available_commands_update` payloads. */
   terminalSlashCommands?: string[];
   /** The uuids of the user messages this adapter pushed whose echo has not come
-   *  back yet. Claude Code stamps the echo with the same human origin as a
-   *  message typed in another client, so the uuid is what tells the two apart. */
+   *  back yet. The echo of a client's prompt or steer has the same human origin
+   *  as a message typed in another client, so the uuid is what tells the two
+   *  apart. */
   sentUserUuids?: Set<string>;
   /** The adapter commands and their slot, created by `adapterCommandsOf`. */
   adapterCommands?: AdapterCommands;
@@ -1110,6 +1120,9 @@ export type Session = {
   prePlanMode?: string;
   models: SessionModelState;
   modelInfos: ModelInfo[];
+  /** The model of the transcript that the session resumed: a model list refresh
+   *  lists its row as the setup did (`sessionModelRows`). */
+  resumedModel?: string;
   /** Prevents the model-specific Auto fallback from spamming the transcript. */
   autoModeFallbackWarningShown?: boolean;
   /** Initial mode fallback is reported after session/new, on the first prompt. */
@@ -1481,6 +1494,10 @@ export type Session = {
    *  `unstable_forkSession` reads it to find the fork point without a read of
    *  the transcript. The map lives until the session closes. */
   messageIdToUuid: Map<string, string>;
+  /** The uuid of the newest entry of the conversation that Claude Code stored,
+   *  as far as the message loop saw it (see `endEntryAfter`): the end cursor
+   *  lies after it. Unset while it is not known, such as after a compaction. */
+  lastEntryUuid?: string;
   /** Durable-for-this-consumer failure state shared with session/load replay.
    *  Keeping it on the Session lets replay seed a failure that the persistent
    *  consumer can later clear with the same id and a higher revision. */
@@ -1765,6 +1782,14 @@ export class ClaudeAcpAgent {
     gatewayLogin: () => this.gatewayAuthRequest !== undefined,
     providerOverride: () => this.providerConfig !== undefined,
     onProbe: (kind) => this.markSessionsWhoseAccountKindChanged(kind),
+    onAccountChange: () => this.quotaStatus.reset(),
+  });
+  private readonly quotaStatus = new QuotaStatusReporter({
+    push: (status) => this.client.quotaStatusUpdate(status),
+    logger: { error: (...args) => this.logger.error(...args) },
+    liveQuery: () =>
+      Object.values(this.sessions).findLast((session) => !session.tornDown && !session.queryClosed)
+        ?.query,
   });
   /** Last auth identity reported to the client. Undefined means "not determined yet". */
   get currentAuthStatus(): AuthStatus | undefined {
@@ -1801,6 +1826,16 @@ export class ClaudeAcpAgent {
     string,
     Map<string, { model: string; sent: ModelEntry }>
   >();
+  /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
+  private readonly sessionWriters = defaultSessionWriters();
+  /**
+   * The last start of the query of each session that runs now: a load, a
+   * resume, or a replacement of the query. A writer check waits for it, so
+   * a prompt during a replacement checks after the new query started.
+   */
+  private readonly sessionStarts = new Map<string, Promise<void>>();
+  /** The last load or resume of each session that runs now (see {@link openingInTurn}). */
+  private readonly sessionOpens = new Map<string, Promise<void>>();
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -1815,8 +1850,14 @@ export class ClaudeAcpAgent {
    * {@link Session}.
    */
   private readonly foregroundWork = new Map<string, ForegroundOwner>();
+  /** What waits for the end of the foreground work of each session (see {@link whenClaudeIdle}). */
+  private readonly foregroundEndWaiters = new Map<string, Array<() => void>>();
+  /** The model list refreshes that wait for the work of Claude in their session (see `enqueueProviderUpdate`). */
+  private readonly deferredModelListRefreshes = new DeferredModelListRefreshes((sessionId, error) =>
+    this.logger.error(`Session ${sessionId}: could not take the new model list:`, error),
+  );
   /** The session index (docs/air-extensions.md, "Session index"). */
-  private readonly sessionIndex = new sessionIndex.SessionIndexConnection({
+  private readonly sessionIndex = new sessionIndex.V1SessionIndex({
     agent: this,
     isAirClient: () => this.toolCallCapabilities.air.client,
     interruptSession: (sessionId) => this.cancelTurns({ sessionId }, { awaitInterrupt: false }),
@@ -1980,7 +2021,7 @@ export class ClaudeAcpAgent {
       delete: {},
       fork: {},
       list: {},
-      // `session/options`, and `configOptions` on `session/new`, `load` and `resume`.
+      // `session/options`, and `configOptions` on `session/new`, `load`, `resume` and `fork`.
       options: SESSION_OPTIONS_CAPABILITY,
       resume: {},
       status: SESSION_STATUS_CAPABILITY,
@@ -2018,6 +2059,8 @@ export class ClaudeAcpAgent {
           // `auth/status` and `auth/status_update`.
           status: {},
         },
+        // `quota/status` and `quota/status_update`.
+        quota: {},
         // Client-managed LLM routing via `providers/list`, `providers/set`, and
         // `providers/disable`. Advertised unconditionally; there is no client
         // capability prerequisite for the provider methods.
@@ -2055,6 +2098,8 @@ export class ClaudeAcpAgent {
                 AIR_DIFF_PATCH_CAPABILITY,
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
+                AIR_SESSION_WRITER_GUARD_CAPABILITY,
+                AIR_MODEL_LIST_CAPABILITY,
                 AIR_KNOWN_MODELS_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
@@ -2248,7 +2293,7 @@ export class ClaudeAcpAgent {
 
   /** Runs `fork`, the handler of a `session/fork` request of `sourceId`,
    *  with its forks held back from the session list (see
-   *  {@link sessionIndex.SessionIndexConnection.forking}). */
+   *  {@link sessionIndex.V1SessionIndex.forking}). */
   forking<T>(sourceId: string, fork: () => Promise<T>): Promise<T> {
     return this.sessionIndex.forking(sourceId, fork);
   }
@@ -2337,26 +2382,55 @@ export class ClaudeAcpAgent {
   }
 
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-    return this.sessionReads.transition(params.sessionId, "open", async () => {
-      const initial = initialConfigOptions(params.configOptions);
-      while (this.providerUpdate) await this.providerUpdate;
-      const result = await this.withInitialConfigOptions(
-        await this.getOrCreateSession(params),
-        initial,
-      );
-      this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
-      return result;
+    return this.sessionReads.transition(params.sessionId, "open", () =>
+      this.openingInTurn(params.sessionId, () => this.resumeNow(params)),
+    );
+  }
+
+  private async resumeNow(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+    const initial = initialConfigOptions(params.configOptions);
+    while (this.providerUpdate) await this.providerUpdate;
+    await this.assertSoleWriter(params.sessionId);
+    const result = await this.withInitialConfigOptions(
+      await this.getOrCreateSession(params),
+      initial,
+    );
+    this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
+    return result;
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, runs `open`, a load or
+   * a resume of `sessionId`, after the last load or resume of the session
+   * ends. A second load then finds the session of the first, and starts no
+   * second Claude Code process. The mark is set before the first `await`.
+   */
+  private openingInTurn<T>(sessionId: string, open: () => Promise<T>): Promise<T> {
+    if (!this.guardsWriters()) return open();
+    const previous = this.sessionOpens.get(sessionId);
+    const run = previous ? previous.then(open) : open();
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionOpens.set(sessionId, settled);
+    void settled.then(() => {
+      if (this.sessionOpens.get(sessionId) === settled) this.sessionOpens.delete(sessionId);
     });
+    return run;
   }
 
   loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
-    return this.sessionReads.transition(params.sessionId, "open", () => this.loadAndReplay(params));
+    return this.sessionReads.transition(params.sessionId, "open", () =>
+      this.openingInTurn(params.sessionId, () => this.loadAndReplay(params)),
+    );
   }
 
   private async loadAndReplay(params: LoadSessionRequest): Promise<LoadSessionResponse> {
     const timing = new SessionTiming(this.logger, "load", params.sessionId);
     const initial = initialConfigOptions(params.configOptions);
     while (this.providerUpdate) await this.providerUpdate;
+    await this.assertSoleWriter(params.sessionId);
     let result: NewSessionResponse;
     if (this.sessions[params.sessionId]) {
       const resumedSession = await readResumedSession(params.sessionId, this.logger);
@@ -2387,6 +2461,65 @@ export class ClaudeAcpAgent {
       render: (sessionId, cwd, replay) =>
         this.replaySessionHistory(sessionId, undefined, this.pendingReplay(cwd), replay),
     });
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, refuses a second writer
+   * of the session: another live process holds it (see
+   * `SessionWriters.assertWritable`). A client that did not declare it loads
+   * and prompts such a session as before.
+   */
+  private async assertSoleWriter(sessionId: string): Promise<void> {
+    if (!this.guardsWriters()) return;
+    for (let start; (start = this.sessionStarts.get(sessionId));) await start;
+    await this.sessionWriters.assertWritable(sessionId, this.writtenClaudeSessionOf(sessionId));
+  }
+
+  /**
+   * The Claude Code session that the query of `sessionId` writes, by its id
+   * in the live registry. An open query writes its `claudeSessionId`. A
+   * closed query, or a session that is not here, starts again with a resume
+   * of `sessionId` itself (`recreateLiveSession`): a sign-out respawn and a
+   * load do not keep a cleared context.
+   */
+  private writtenClaudeSessionOf(sessionId: string): string {
+    if (!this.runsQueryOf(sessionId)) return sessionId;
+    return this.sessions[sessionId]?.claudeSessionId ?? sessionId;
+  }
+
+  /**
+   * Whether this agent runs a Claude Code process for `sessionId`: the
+   * session has a query that is not closed. A session whose query closed
+   * keeps its record here, but its process ends.
+   */
+  private runsQueryOf(sessionId: string): boolean {
+    const session = this.sessions[sessionId];
+    return session !== undefined && !session.queryClosed;
+  }
+
+  /**
+   * For a client that declared `sessionWriterGuard`, refuses a prompt of a
+   * session that another live process holds too. That process is the newer
+   * act of the user, and the agent cannot close it, so the agent closes its
+   * own session before it throws. A prompt and an idle steer both admit
+   * their turn here.
+   */
+  private async admitPromptWriter(sessionId: string): Promise<void> {
+    if (!this.guardsWriters()) return;
+    try {
+      await this.assertSoleWriter(sessionId);
+    } catch (error) {
+      await this.teardownSession(sessionId);
+      throw error;
+    }
+  }
+
+  /** Whether the client declared `sessionWriterGuard`. */
+  private guardsWriters(): boolean {
+    return clientSupportsAirCapability(
+      this.clientCapabilities,
+      AIR_SESSION_WRITER_GUARD_CAPABILITY,
+    );
   }
 
   /**
@@ -2430,7 +2563,7 @@ export class ClaudeAcpAgent {
   }
 
   /** A stored session title as this client shows it (see
-   *  {@link sessionIndex.SessionIndexConnection.clientTitle}). */
+   *  {@link sessionIndex.V1SessionIndex.clientTitle}). */
   clientTitle(title: string): string {
     return this.sessionIndex.clientTitle(title);
   }
@@ -2443,8 +2576,8 @@ export class ClaudeAcpAgent {
   async unsubscribeSessionList(params: ListUnsubscribeRequest) {
     return this.sessionIndex.unsubscribeList(params);
   }
-  async batchGetSessions(params: BatchGetSessionsRequest) {
-    return this.sessionIndex.batchGet(params);
+  async batchGetSessions(params: BatchGetSessionsRequest, signal?: AbortSignal) {
+    return this.sessionIndex.batchGet(params, signal);
   }
   renameSessionTitle(params: RenameSessionRequest) {
     return this.sessionIndex.rename(params);
@@ -2482,6 +2615,11 @@ export class ClaudeAcpAgent {
   /** `auth/status` (see {@link AuthStatusReporter.status}). */
   authStatusResponse(): Promise<AuthStatusResponse> {
     return this.authStatus.status();
+  }
+
+  /** `quota/status` (see {@link QuotaStatusReporter.status}). */
+  quotaStatusResponse(): Promise<QuotaStatusResponse> {
+    return this.quotaStatus.status();
   }
 
   /** Stores `next` and pushes it to the client when it changed (see {@link AuthStatusReporter.set}). */
@@ -2701,13 +2839,26 @@ export class ClaudeAcpAgent {
     // own turn comes from that timer, which is already cleared.
     if (origin === "client") this.sessions[params.sessionId]?.idleCompaction?.disarm("prompt");
     const received = ++this.promptsReceived;
-    while (this.providerUpdate) await this.providerUpdate;
+    // Also a model list refresh that waits for a cycle of Claude Code in this
+    // session: its `config_option_update` must not land in this prompt's turn.
+    for (;;) {
+      const update = this.providerUpdate ?? this.deferredModelListRefreshes.of(params.sessionId);
+      if (!update) break;
+      await update;
+    }
     // A rewind closes the session's query and resumes a new one.
     const rewinding = this.sessionRewinds.get(params.sessionId);
     if (rewinding) await rewinding;
     let session = this.sessions[params.sessionId];
     if (!session) {
       throw RequestError.sessionNotFound(params.sessionId);
+    }
+    // Only a client with the guard awaits here (see the remote control
+    // command below for why a prompt does not await without a reason).
+    if (this.guardsWriters()) {
+      await this.admitPromptWriter(params.sessionId);
+      session = this.sessions[params.sessionId];
+      if (!session) throw RequestError.sessionNotFound(params.sessionId);
     }
     // The one re-read per user prompt, fired here and never awaited: a prompt
     // must not wait on a CLI process, and its result is pushed on change
@@ -2772,7 +2923,7 @@ export class ClaudeAcpAgent {
       if (origin === "client") session.idleCompaction?.disarm("prompt");
     }
 
-    const userMessage = promptToClaude(params);
+    const userMessage = promptToClaude(params, origin === "client" ? "client" : "adapter");
     const promptUuid = randomUUID();
     userMessage.uuid = promptUuid;
 
@@ -2871,6 +3022,8 @@ export class ClaudeAcpAgent {
       }),
       resolve: (outcome) => {
         this.endForeground(params.sessionId, turn);
+        // Before the response: the client holds the end cursor when the turn has ended.
+        this.announceEndCursor(params.sessionId, session.lastEntryUuid);
         events.ended(outcome);
         completeTurn();
       },
@@ -2964,6 +3117,28 @@ export class ClaudeAcpAgent {
         update: rewindable ? withRewindCapability(update) : update,
       } as AcpSessionNotification)
       .catch((error) => this.logger.error(`Session ${sessionId}: cursor_update failed:`, error));
+  }
+
+  /**
+   * Announces the session cursor at the end of the conversation, which
+   * `session/fork` takes to copy all of it (see `endCursorUpdate`): after the
+   * stored entry `entryId`, placed after the last entity that the client
+   * holds. None while either is missing, such as in a session that was resumed
+   * without a replay and has reported nothing yet. `_session/rewind` takes
+   * the cursor before a prompt, not this one.
+   *
+   * A turn that stored nothing, such as a local command, ends where the turn
+   * before it did. That cursor stands: its anchor must not change, so it is
+   * not announced again after the command's output.
+   */
+  private announceEndCursor(sessionId: string, entryId: string | undefined): void {
+    const anchor = this.lastEntities.after(sessionId);
+    if (!entryId || !anchor) return;
+    const update = endCursorUpdate(entryId, anchor);
+    if (this.lastEntities.announced(sessionId, update.cursorId)) return;
+    this.announceCursor(sessionId, update, this.lastEntities.last(sessionId), {
+      rewindable: false,
+    });
   }
 
   /** Asks whether the prompt is an adapter command, following a rewind. The
@@ -3121,13 +3296,14 @@ export class ClaudeAcpAgent {
     sessionId: string,
     session: Session,
   ): Promise<Session> | undefined {
-    if (!session.needsSignOutRespawn) {
-      return undefined;
-    }
-    if (!session.queryClosed && (session.turnQueue ?? []).some((turn) => !turn.settled)) {
-      return undefined;
-    }
+    if (!this.signOutRespawnDue(session)) return undefined;
     return this.awaitSignOutRespawn(sessionId, session);
+  }
+
+  /** Whether {@link respawnSignedOutSession} recreates the query of `session` now. */
+  private signOutRespawnDue(session: Session): boolean {
+    if (!session.needsSignOutRespawn) return false;
+    return session.queryClosed || !(session.turnQueue ?? []).some((turn) => !turn.settled);
   }
 
   private async awaitSignOutRespawn(sessionId: string, session: Session): Promise<Session> {
@@ -3404,6 +3580,15 @@ export class ClaudeAcpAgent {
     if (!session) {
       throw RequestError.sessionNotFound(sessionId);
     }
+    // As in `startTurn`: the writer check comes before the respawn starts a
+    // new Claude Code process. A steer into a running turn respawns nothing,
+    // so it does no check here.
+    if (this.guardsWriters() && this.signOutRespawnDue(session)) {
+      await this.admitPromptWriter(sessionId);
+      const current = this.sessions[sessionId];
+      if (!current) throw RequestError.sessionNotFound(sessionId);
+      session = current;
+    }
     const signOutRespawn = this.respawnSignedOutSession(sessionId, session);
     if (signOutRespawn) session = await signOutRespawn;
     if (session.queryClosed) {
@@ -3468,6 +3653,9 @@ export class ClaudeAcpAgent {
       // "startedNewTurn" for a turn that never started.
       const subscriptionGuard = this.runClaudeSubscriptionGuard(sessionId, session);
       if (subscriptionGuard) await subscriptionGuard;
+      // The same for the writer guard: a refusal rejects `steer`, after the
+      // agent closed its session, and no turn starts.
+      if (this.guardsWriters()) await this.admitPromptWriter(sessionId);
 
       // Preserve the established default for Hosts that do not opt in. This is
       // intentionally detached for compatibility with the existing contract.
@@ -3925,6 +4113,18 @@ export class ClaudeAcpAgent {
         supportsAirSessionFailures(this.clientCapabilities) ? undefined : rawDetail,
       );
 
+    const turnFailureErrorForClient = (
+      errorKind: SDKAssistantMessageError | undefined,
+      rateLimit: SDKRateLimitInfo | undefined,
+      rawDetail?: string,
+    ) =>
+      isQuotaExceeded(errorKind, rateLimit)
+        ? quotaExceededError(
+            rateLimit,
+            supportsAirSessionFailures(this.clientCapabilities) ? undefined : rawDetail,
+          )
+        : internalErrorForClient(turnErrorData(errorKind, rateLimit), rawDetail);
+
     const ensureLocalCommandMarkdown = (
       turn: Turn,
       originalOutput = "",
@@ -4034,6 +4234,8 @@ export class ClaudeAcpAgent {
           this.lastEntities.last(params.sessionId),
         );
       }
+      // Claude Code stores a prompt that gets a cursor: it is the newest entry now.
+      if (turn.getsCursor) session.lastEntryUuid = turn.promptUuid;
     };
 
     /** Ensure there is an active turn before a user-turn result that carries no
@@ -5320,6 +5522,9 @@ export class ClaudeAcpAgent {
                 break;
               }
               case "compact_boundary": {
+                // The stream carries no uuid of what a compaction stores: the
+                // end of the conversation is unknown until the next message.
+                session.lastEntryUuid = endEntryAfter(message, session.lastEntryUuid);
                 // Refresh the displayed usage immediately so the client doesn't
                 // keep showing the stale pre-compaction size (e.g. "944k/1m")
                 // right after the user sees "Compacting completed", which is
@@ -6078,9 +6283,12 @@ export class ClaudeAcpAgent {
                 }
                 break;
               }
-              default:
-                unreachable(message, this.logger);
+              default: {
+                const title = titleChangedTo(message);
+                if (title !== undefined) await session.titles.onCliTitleChanged(title);
+                else unreachable(message, this.logger);
                 break;
+              }
             }
             break;
           case "result": {
@@ -6121,7 +6329,9 @@ export class ClaudeAcpAgent {
               asyncTasks.autonomousTurnOpen &&
               (message.num_turns > 0 || message.is_error)
             ) {
-              await asyncTasks.autonomousTurnEnded(message.is_error ? "failed" : "completed");
+              await asyncTasks.autonomousTurnEnded(
+                isFailedResult(message) ? "failed" : "completed",
+              );
             }
             const pendingExitPlanModeInterruption = session.pendingExitPlanModeInterruption;
             const pendingExitPlanContextReset = session.pendingExitPlanContextReset;
@@ -6195,7 +6405,7 @@ export class ClaudeAcpAgent {
                   const pendingGoalUpdate = session.pendingGoalUpdate;
                   session.pendingGoalUpdate = undefined;
                   const goalCommandFailed =
-                    message.is_error ||
+                    isFailedResult(message) ||
                     message.stop_reason === "refusal" ||
                     ("result" in message &&
                       message.is_error &&
@@ -6632,7 +6842,7 @@ export class ClaudeAcpAgent {
               // not the steered command's outcome: keep it on the steer lane
               // and let the cycle after the pending echo decide the turn.
               if (
-                message.is_error &&
+                isFailedResult(message) &&
                 isSteering(session.activeTurn) &&
                 session.activeTurn.steeredEchoes.size > 0
               ) {
@@ -6643,10 +6853,10 @@ export class ClaudeAcpAgent {
               // An error result ends the turn with an error, unless it was
               // cancelled: the session's list row shows `error` once idle.
               session.lastTurnFailed =
-                !session.cancelled && (message.is_error || message.subtype !== "success");
+                !session.cancelled && (isFailedResult(message) || message.subtype !== "success");
               this.sessionIndex.onOwnSessionChanged(params.sessionId);
 
-              if (!message.is_error && lastAssistantModel !== null) {
+              if (!isFailedResult(message) && lastAssistantModel !== null) {
                 const activeTurnId = session.activeTurn?.promptUuid;
                 await sessionFailures.clear(
                   (failure) =>
@@ -6677,10 +6887,7 @@ export class ClaudeAcpAgent {
                     }
                     await failActiveWithSessionFailure(
                       providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
-                      internalErrorForClient(
-                        turnErrorData(lastAssistantError, turnRateLimit),
-                        ended.error,
-                      ),
+                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
                       lastAssistantFailureTitle ?? ended.error,
                     );
                     break;
@@ -6740,10 +6947,7 @@ export class ClaudeAcpAgent {
                   if ("error" in ended) {
                     await failActiveWithSessionFailure(
                       providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
-                      internalErrorForClient(
-                        turnErrorData(lastAssistantError, turnRateLimit),
-                        ended.error,
-                      ),
+                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
                       lastAssistantFailureTitle ?? ended.error,
                     );
                     break;
@@ -6756,10 +6960,7 @@ export class ClaudeAcpAgent {
                   if ("error" in ended) {
                     await failActiveWithSessionFailure(
                       LIMIT_FAILURE_CATEGORY[message.subtype],
-                      internalErrorForClient(
-                        turnErrorData(lastAssistantError, turnRateLimit),
-                        ended.error,
-                      ),
+                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
                       ended.error,
                     );
                     break;
@@ -7042,6 +7243,7 @@ export class ClaudeAcpAgent {
             if (mappedMessageId && typeof message.uuid === "string" && message.uuid.length > 0) {
               session.messageIdToUuid.set(mappedMessageId, message.uuid);
             }
+            session.lastEntryUuid = endEntryAfter(message, session.lastEntryUuid);
 
             // A replayed user message echoes a queued turn back in submission
             // order. The first echo promotes that turn to active; if a different
@@ -7143,10 +7345,10 @@ export class ClaudeAcpAgent {
                   session.activeTurn.steeredAwaitingResult = true;
                 }
                 // A message typed in another client of the session (Remote
-                // Control from claude.ai or the mobile app). The adapter's own
-                // prompts and steers are stamped human too, so they are told
-                // apart by uuid: a steer matches no turn, and a turn can settle
-                // before its echo comes.
+                // Control from claude.ai or the mobile app). The prompts and
+                // steers of this adapter's client are stamped human too, so
+                // they are told apart by uuid: a steer matches no turn, and a
+                // turn can settle before its echo comes.
                 const remoteContent =
                   !sentByAdapter && isRemoteHumanMessage(message)
                     ? stripLocalCommandMetadata(message.message.content)
@@ -7218,7 +7420,7 @@ export class ClaudeAcpAgent {
             ) {
               if (isSyntheticUsageLimitMessage(message.message)) {
                 lastAssistantWasUsageLimit = true;
-                lastAssistantFailureTitle = assistantMessageText(message.message);
+                lastAssistantFailureTitle = messageText(message.message);
                 if (message.error) {
                   lastAssistantError = message.error;
                 }
@@ -7255,7 +7457,7 @@ export class ClaudeAcpAgent {
               }
               lastAssistantWasUsageLimit = isSyntheticUsageLimitMessage(message.message);
               if (message.error || lastAssistantWasUsageLimit) {
-                lastAssistantFailureTitle = assistantMessageText(message.message);
+                lastAssistantFailureTitle = messageText(message.message);
               }
               if (message.message.model && message.message.model !== "<synthetic>") {
                 lastAssistantModel = message.message.model;
@@ -7284,7 +7486,7 @@ export class ClaudeAcpAgent {
               message.message.model === "<synthetic>"
             ) {
               const commandMarkdown = await takeLocalCommandMarkdown(
-                assistantMessageText(message.message) ?? "",
+                messageText(message.message) ?? "",
               );
               if (session.cancelled) break;
               if (commandMarkdown !== undefined) {
@@ -7363,7 +7565,7 @@ export class ClaudeAcpAgent {
               await failActiveWithSessionFailure(
                 "auth_required",
                 RequestError.authRequired(),
-                assistantMessageText(message.message),
+                messageText(message.message),
               );
               break;
             }
@@ -7593,6 +7795,7 @@ export class ClaudeAcpAgent {
           }
           case "rate_limit_event": {
             session.idleCompaction?.noteRateLimit(message.rate_limit_info);
+            this.quotaStatus.noteRateLimit(message.rate_limit_info);
             turnRateLimit = message.rate_limit_info;
             // With partial messages on, the SDK sends this before the turn's
             // first assistant frame, while there is no usage yet to send it with.
@@ -8413,12 +8616,12 @@ export class ClaudeAcpAgent {
     return savedSessionStatus(sessionId);
   }
 
-  /** See {@link sessionIndex.SessionIndexConnection.setTitle}. */
+  /** See {@link sessionIndex.V1SessionIndex.setTitle}. */
   setSessionTitle(params: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
     return this.sessionIndex.setTitle(params);
   }
 
-  /** Per client: see {@link sessionIndex.SessionIndexConnection.deleteSession}. */
+  /** Per client: see {@link sessionIndex.V1SessionIndex.deleteSession}. */
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     return this.sessionReads.transition(params.sessionId, "close", () =>
       this.sessionIndex.deleteSession(params),
@@ -8868,7 +9071,7 @@ export class ClaudeAcpAgent {
         message.parent_tool_use_id === null &&
         isSyntheticUsageLimitMessage(message.message)
       ) {
-        const title = assistantMessageText(message.message);
+        const title = messageText(message.message);
         if (title) {
           await sessionFailures.restore(
             replayTurnId ? `${replayTurnId}:error` : `${sessionId}:history-error:${message.uuid}`,
@@ -9090,6 +9293,9 @@ export class ClaudeAcpAgent {
         }
       }
     }
+    // The end of the replayed history gets the end cursor. A detached read
+    // tracks no entities to place it after.
+    if (!detached && !pending?.stopped) this.announceEndCursor(sessionId, lastEntryOf(messages));
     detached?.endHistory();
     if (rfdReplay && !pending?.stopped) {
       detached?.subagentStatus?.report(rfdReplay.statusEntries(detached.subagentStatus, sessionId));
@@ -9133,7 +9339,7 @@ export class ClaudeAcpAgent {
       // live stream reports the child under its live session id, not its
       // replay id. So nothing corrects this replayed end.
       if (!status) {
-        for (const end of replayEnds.afterHistory()) {
+        for (const end of replayEnds.afterHistory(detached !== undefined)) {
           await publish(asSdkSessionNotification(end));
         }
       }
@@ -9242,7 +9448,35 @@ export class ClaudeAcpAgent {
   /** End the foreground work of the session `sessionId`, if `owner` is that
    *  work. */
   private endForeground(sessionId: string, owner: ForegroundOwner): void {
-    if (this.foregroundWork.get(sessionId) === owner) this.foregroundWork.delete(sessionId);
+    if (this.foregroundWork.get(sessionId) !== owner) return;
+    this.foregroundWork.delete(sessionId);
+    const waiters = this.foregroundEndWaiters.get(sessionId);
+    this.foregroundEndWaiters.delete(sessionId);
+    for (const wake of waiters ?? []) wake();
+  }
+
+  /** Resolves once Claude is not working in the session `sessionId`
+   *  ({@link claudeIsWorking}), or once the session is torn down. Each
+   *  removal of foreground work goes through {@link endForeground}, the
+   *  teardown too, so a wait for it ends. A cycle that Claude Code starts
+   *  after this resolved is not waited for. */
+  private async whenClaudeIdle(sessionId: string, session: Session): Promise<void> {
+    while (!session.tornDown && this.claudeIsWorking(sessionId, session)) {
+      if (this.foregroundWork.has(sessionId)) {
+        await new Promise<void>((wake) => {
+          const waiters = this.foregroundEndWaiters.get(sessionId) ?? [];
+          waiters.push(wake);
+          this.foregroundEndWaiters.set(sessionId, waiters);
+        });
+        continue;
+      }
+      const turns = (session.turnQueue ?? []).flatMap((turn) =>
+        !turn.settled && turn.completion ? [turn.completion] : [],
+      );
+      // An unsettled turn without a completion: nothing to wait for.
+      if (turns.length === 0) return;
+      await Promise.all(turns);
+    }
   }
 
   /** Start a model cycle that Claude Code started on its own as the foreground
@@ -10643,6 +10877,30 @@ export class ClaudeAcpAgent {
     params: NewSessionRequest,
     creationOpts: SessionCreation = {},
   ): Promise<NewSessionResponse> {
+    const start = this.startSessionAroundRefusedMcpServers(params, creationOpts);
+    // The query of a session with a known id: a load, a resume, a
+    // replacement. A probe and a fork register no session of that id.
+    const knownId =
+      creationOpts.optionsOnly || creationOpts.forkSession
+        ? undefined
+        : (creationOpts.publicSessionId ?? creationOpts.resume ?? creationOpts.reuseSessionId);
+    if (knownId) {
+      const settled = start.then(
+        () => undefined,
+        () => undefined,
+      );
+      this.sessionStarts.set(knownId, settled);
+      void settled.then(() => {
+        if (this.sessionStarts.get(knownId) === settled) this.sessionStarts.delete(knownId);
+      });
+    }
+    return start;
+  }
+
+  private startSessionAroundRefusedMcpServers(
+    params: NewSessionRequest,
+    creationOpts: SessionCreation,
+  ): Promise<NewSessionResponse> {
     const names = mcpServerNames(
       params.mcpServers,
       (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.mcpServers,
@@ -10855,14 +11113,10 @@ export class ClaudeAcpAgent {
     );
     // An active ACP route goes into the programmatic settings tier too (see
     // `providerRouteSettings`).
-    const route = resolvedProvider ? providerRouteSettings(providerEnv) : undefined;
-    const settings = route
-      ? {
-          ...configuredSettingsObject,
-          ...route,
-          env: { ...configuredSettingsObject?.env, ...route.env },
-        }
-      : configuredSettingsObject;
+    const route = resolvedProvider
+      ? providerRouteSettings(providerEnv, resolvedProvider)
+      : undefined;
+    const settings = sessionSettings(configuredSettingsObject, route, settingsManager);
     const env = {
       ...process.env,
       ...userProvidedOptions?.env,
@@ -11140,6 +11394,10 @@ export class ClaudeAcpAgent {
       options.sessionId = creationOpts.publicSessionId ? randomUUID() : sessionId;
     }
 
+    // Each Claude Code process of this agent, a `session/options` probe too,
+    // is never another writer of its session.
+    const tracked = this.guardsWriters() ? this.sessionWriters.trackProcesses(options) : undefined;
+
     // Handle abort controller from meta options
     if (abortController?.signal.aborted) {
       throw new Error("Cancelled");
@@ -11186,6 +11444,8 @@ export class ClaudeAcpAgent {
         }
         throw startupFailureError(error) ?? error;
       }
+      // A wrapper of Claude Code has another pid. `pid` is missing from the SDK typings.
+      tracked?.initialized((initializationResult as { pid?: unknown }).pid);
       // Before a request of the session reaches the provider.
       if (route) await applyProviderRoute(q, route);
       timing.phase("sdk-initialize");
@@ -11245,32 +11505,20 @@ export class ClaudeAcpAgent {
       // so the user's exact spellings (and `modelOverrides` targets) are the
       // values passed to `setModel`, keeping configOptions, the current-model
       // resolver, and the stored modelInfos consistent with what the user
-      // configured. Managed `deniedModels` drops entries the CLI would refuse.
-      const { availableModels: settingsAvailableModels, modelOverrides: settingsModelOverrides } =
-        settingsManager.getModelSelectionSettings(configuredSettingsObject);
+      // configured. Then keep only the models of the `providers/set` gateway:
+      // its model list, else the models it listed (`sessionModelRows`).
       const resumedModel = await resumedModelHint;
       // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new
       // session does (see `aliasResumedModelRow`).
-      const sdkModels = aliasResumedModelRow(
+      const resumedRowModel = creationOpts.resume !== undefined ? resumedModel : undefined;
+      const { models: allowedModels, sdkModels } = await sessionModelRows(
         initializationResult.models,
-        creationOpts.resume !== undefined ? resumedModel : undefined,
+        settingsManager,
+        settings,
+        (models, beforeAllowlist) =>
+          routedModels(resolvedProvider, models, this.logger, beforeAllowlist),
+        resumedRowModel,
       );
-      const settingsAllowedModels = Array.isArray(settingsAvailableModels)
-        ? await applyAvailableModelsAllowlist(
-            sdkModels,
-            settingsAvailableModels,
-            settingsModelOverrides,
-            settingsManager.getManagedDeniedModels(),
-          )
-        : sdkModels;
-      // Then keep only the models the `providers/set` gateway listed.
-      const allowedModels = resolvedProvider?.listedModels
-        ? narrowToGatewayModels(
-            settingsAllowedModels,
-            resolvedProvider.listedModels,
-            resolvedProvider.bedrockRegionPrefix,
-          )
-        : settingsAllowedModels;
 
       const models = await getAvailableModels(
         q,
@@ -11437,6 +11685,7 @@ export class ClaudeAcpAgent {
         modes,
         models,
         modelInfos,
+        resumedModel: resumedRowModel,
         autoModeFallbackWarningShown: false,
         autoModeFallbackWarningPending,
         configOptions,
@@ -11536,6 +11785,15 @@ export class ClaudeAcpAgent {
    * Provider routing is baked into the environment of each SDK Query. Wait for
    * all submitted turns to settle, close every query, then resume each Claude
    * session with the same ID so subsequent turns inherit the new environment.
+   * A `providers/set` that keeps the env and changes only the model list
+   * closes no query (`refreshesModelsInPlace`, `refreshSessionModelList`),
+   * except that of a session whose refresh fails, which restarts.
+   * Its `config_option_update` must not land in a turn or in a cycle that
+   * Claude Code started on its own. After the same wait, a session where
+   * Claude still works (`claudeIsWorking`) takes the model list once that work
+   * ends (`whenClaudeIdle`). This update does not wait for it, so the cycle of
+   * one session holds no other session: only the prompts of that session wait
+   * for its refresh (`startTurn`).
    */
   private async enqueueProviderUpdate(config: ProviderConfig | undefined): Promise<void> {
     const previous = this.providerUpdate?.catch(() => undefined) ?? Promise.resolve();
@@ -11546,6 +11804,7 @@ export class ClaudeAcpAgent {
       if (config) {
         await withListedModels(config, this.providerConfig, this.logger);
       }
+      const inPlace = config !== undefined && refreshesModelsInPlace(this.providerConfig, config);
       const sessions = Object.entries(this.sessions);
       const activeTurns = sessions.flatMap(([, session]) =>
         (session.turnQueue ?? []).flatMap((turn) => (turn.completion ? [turn.completion] : [])),
@@ -11558,9 +11817,28 @@ export class ClaudeAcpAgent {
       }
 
       this.providerConfig = config;
-      for (const [sessionId] of sessions) {
+      // Another route bills another account: drop the old snapshot. An in-place
+      // model list refresh keeps the route and its account.
+      if (!inPlace) this.quotaStatus.reset();
+      for (const [sessionId, session] of sessions) {
+        if (inPlace && this.claudeIsWorking(sessionId, session)) {
+          this.deferredModelListRefreshes.defer(sessionId, async () => {
+            await this.whenClaudeIdle(sessionId, session);
+            await this.serializeConfigurationChange(sessionId, async () => {
+              // A restart since then started the session under the provider in
+              // force. Else the session takes the model list in force now.
+              const provider = this.providerConfig;
+              if (this.sessions[sessionId] !== session || !provider) return;
+              await this.refreshModelList(sessionId, provider);
+            });
+          });
+          continue;
+        }
         await this.serializeConfigurationChange(sessionId, () =>
-          this.restartSessionForProvider(sessionId),
+          // The same route with another model list: the session keeps its query.
+          inPlace
+            ? this.refreshModelList(sessionId, config)
+            : this.restartSessionForProvider(sessionId),
         );
       }
     });
@@ -11579,6 +11857,22 @@ export class ClaudeAcpAgent {
         this.providerUpdate = null;
       }
     }
+  }
+
+  /** Gives the running query of the session the model list of `config` (`refreshSessionModelList`). */
+  private refreshModelList(sessionId: string, config: ProviderConfig): Promise<void> {
+    return refreshSessionModelList(sessionId, config, {
+      current: () => this.sessions[sessionId],
+      applyModel: (modelId) =>
+        this.applyConfigOptionValue(sessionId, this.sessions[sessionId], MODEL_CONFIG_ID, modelId),
+      restart: () => this.restartSessionForProvider(sessionId),
+      sendOptions: (configOptions) =>
+        this.client.sessionUpdate({
+          sessionId,
+          update: { sessionUpdate: "config_option_update", configOptions },
+        }),
+      logger: this.logger,
+    });
   }
 
   /** Starts a new query for the session under the new provider and restores its choices. */
@@ -12173,6 +12467,7 @@ export function v1AgentApp(
     )
     .onRequest(methods.agent.logout, (ctx) => agent.logout(ctx.params))
     .onRequest(methods.agent.auth.status, () => agent.authStatusResponse())
+    .onRequest(methods.agent.quota.status, () => agent.quotaStatusResponse())
     .onRequest<SessionRewindRequest, SessionRewindResponse>(
       SESSION_REWIND_METHOD,
       { parse: parseSessionRewindRequest },

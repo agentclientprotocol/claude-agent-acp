@@ -2,7 +2,7 @@ import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { getSessionMessages, type SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
 import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
-import { lstat, open, readFile } from "node:fs/promises";
+import { type FileHandle, lstat, open, readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import packageJson from "../package.json" with { type: "json" };
@@ -20,10 +20,10 @@ import {
   type HeadTail,
 } from "./session-index/transcript-scan.js";
 import { sanitizeTitle } from "./session-titles.js";
-import { activeSessionMessages, readRewindPoint } from "./session-rewind.js";
+import { activeSessionMessages, readRewindPoint, rewindPointReadError } from "./session-rewind.js";
 import { withReplyBranches } from "./transcript-branches.js";
 import { isNativeSubagentControlTool } from "./native-subagents.js";
-import { resolveSkillPath } from "./tool-calls/reporters/interaction.js";
+import { resolveSkillPath, type SkillScanCache } from "./tool-calls/reporters/interaction.js";
 import {
   isMissing,
   subagentHistory,
@@ -114,9 +114,57 @@ export type SessionReadStorage = {
   sidecarTitle?: string | null;
   /** The SKILL.md of each skill of the root's Skill calls (see {@link skillPaths}). */
   skills?: { cwd: string; paths: [name: string, path: string | null][] };
+  /** The bytes of the root that the replay read: their count and {@link prefixDigest}. */
+  read?: { size: number; digest: string };
 };
 
-function fileVersion(stats: BigIntStats): string {
+/** The bytes that {@link prefixDigest} reads at a time. */
+const DIGEST_CHUNK = 4 * 1024 * 1024;
+
+/** The digest of the first `size` bytes of the open file. */
+async function prefixDigest(handle: FileHandle, size: number): Promise<string> {
+  const hash = createHash("sha256");
+  const buffer = Buffer.alloc(Math.min(size, DIGEST_CHUNK));
+  let position = 0;
+  while (position < size) {
+    const length = Math.min(buffer.length, size - position);
+    const { bytesRead } = await handle.read(buffer, 0, length, position);
+    if (bytesRead === 0) break;
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return hash.digest("base64url");
+}
+
+/**
+ * Whether the root `transcript` is still the file of `version` and only grew:
+ * it has more bytes than `read` names, and the first of them are unchanged.
+ * A writer that appends to the root does this. Any other change of the file,
+ * in place too, fails the check.
+ */
+async function rootGrew(
+  transcript: string,
+  version: string,
+  read: SessionReadStorage["read"],
+): Promise<boolean> {
+  if (!read) return false;
+  const handle = await open(transcript, "r");
+  try {
+    const stats = await handle.stat({ bigint: true });
+    const [dev, ino] = version.split(":");
+    return (
+      stats.isFile() &&
+      String(stats.dev) === dev &&
+      String(stats.ino) === ino &&
+      Number(stats.size) > read.size &&
+      (await prefixDigest(handle, read.size)) === read.digest
+    );
+  } finally {
+    await handle.close();
+  }
+}
+
+export function fileVersion(stats: BigIntStats): string {
   const { dev, ino, mode, size, mtimeNs, ctimeNs } = stats;
   return [dev, ino, mode, size, mtimeNs, ctimeNs].join(":");
 }
@@ -158,24 +206,41 @@ function subagentRecords(history: SubagentHistory): string {
   return json([...history.agents].sort(([a], [b]) => a.localeCompare(b)));
 }
 
+/** What changed of the inputs that a replay read (see {@link storageChanges}). */
+type StorageChanges = {
+  /** The subagent transcripts of `files` that changed, with their current versions. */
+  files: [path: string, version: string | null][];
+  /** Whether the root only grew past the bytes that the replay read. */
+  grew: boolean;
+};
+
 /**
  * Checks the transcript's metadata and the sidecar inputs read by the
- * replay. Returns the subagent transcripts in `storage.files` that changed,
- * with their current versions: empty when nothing changed, undefined when
- * another input changed or a file is not a regular file.
+ * replay. Undefined when an input other than the subagent transcripts of
+ * `files` changed, or a file is not a regular file. With `growth`, a root
+ * that only grew past the bytes that the replay read is no such change.
  */
 async function storageChanges(
   sessionId: string,
   storage: SessionReadStorage,
-): Promise<[path: string, version: string | null][] | undefined> {
+  growth = false,
+): Promise<StorageChanges | undefined> {
   try {
     // A move or a different matching project must go through the ordinary lookup.
     const transcript = await findTranscript(sessionId, { strict: true });
     if (transcript !== storage.transcript) return undefined;
-    const transcriptChanges = async () => {
+    let grew = false;
+    const transcriptChanges = async (last: boolean) => {
       if (storage.version !== undefined) {
         const root = await lstat(transcript, { bigint: true });
-        if (!root.isFile() || fileVersion(root) !== storage.version) return undefined;
+        if (!root.isFile()) return undefined;
+        if (fileVersion(root) !== storage.version) {
+          // The digest of the read bytes only in the last check, which decides.
+          if (!growth || !storage.read || Number(root.size) <= storage.read.size) return undefined;
+          if (last && !(await rootGrew(transcript, storage.version, storage.read)))
+            return undefined;
+          grew = true;
+        }
       }
       const changed: [string, string | null][] = [];
       for (const [file, version] of storage.files ?? []) {
@@ -185,7 +250,7 @@ async function storageChanges(
       }
       return changed;
     };
-    if (!(await transcriptChanges())) return undefined;
+    if (!(await transcriptChanges(false))) return undefined;
     if (
       storage.subagents !== undefined &&
       subagentRecords(await subagentHistory(sessionId, { strict: true, transcript })) !==
@@ -208,7 +273,9 @@ async function storageChanges(
     )
       return undefined;
     // The versions of this second check: the caller reads the changed files after them.
-    return await transcriptChanges();
+    grew = false;
+    const files = await transcriptChanges(true);
+    return files && { files, grew };
   } catch {
     // An uncertain probe leaves validation and errors to the ordinary replay.
     return undefined;
@@ -280,7 +347,9 @@ function skillNames(messages: readonly { message?: unknown }[]): string[] {
  * resolves it again.
  */
 function skillPaths(names: string[], cwd: string): [string, string | null][] {
-  return names.map((name) => [name, resolveSkillPath(name, cwd) ?? null]);
+  // One listing of each skill folder for all names of this pass.
+  const scans: SkillScanCache = new Map();
+  return names.map((name) => [name, resolveSkillPath(name, cwd, scans) ?? null]);
 }
 
 function contentOf(message: { message?: unknown }): unknown {
@@ -426,11 +495,13 @@ export async function readSessionTranscript(
   let headTail: HeadTail;
   let records: SessionStoreEntry[];
   let version: string | undefined;
+  let bytes: SessionReadStorage["read"];
   try {
     const stat = await handle.stat({ bigint: true });
     if (observeStorage) version = fileVersion(stat);
     const size = Number(stat.size);
     headTail = await readHeadTailOf(handle, size);
+    if (observeStorage) bytes = { size, digest: await prefixDigest(handle, size) };
     records = await readTranscriptEntriesOf(transcript, handle, size);
   } finally {
     await handle.close();
@@ -463,7 +534,7 @@ export async function readSessionTranscript(
     retained,
     undefined,
     effectiveCwd,
-    records,
+    { records, strict: true },
   );
   const rootLaunches = new Set(
     messages.flatMap((message) => subagentLaunchIds(contentOf(message))),
@@ -507,6 +578,7 @@ export async function readSessionTranscript(
         ? {
             transcript,
             version,
+            read: bytes,
             sidecarTitle,
             ...(files && history ? { files, subagents: subagentRecords(history) } : {}),
             ...(skills.length > 0
@@ -700,6 +772,14 @@ type Checkpoint = {
   stream?: string;
 };
 
+/**
+ * The checks of a new cursor in one read. A check that renders again and
+ * differs starts the next check with that render. So a read renders at most
+ * once more than this, and a writer that changes the history in each render
+ * fails it.
+ */
+const READ_ATTEMPTS = 3;
+
 /** A read owns only a replay on this connection. Closing it invalidates the pending delivery. */
 export class SessionReads {
   /** Reads by root session, or by root, child and mode for the other scopes. */
@@ -844,6 +924,8 @@ export class SessionReads {
       } catch (error) {
         check();
         if (error instanceof RequestError) throw error;
+        const rewindError = rewindPointReadError(sessionId, undefined, error);
+        if (rewindError) throw rewindError;
         const file = (error as { path?: string } | null)?.path;
         throw RequestError.internalError(
           {
@@ -899,15 +981,15 @@ export class SessionReads {
           ? await storageChanges(sessionId, cached.storage)
           : undefined;
       if (cached && changes && cached.processCwd === currentDirectory()) {
-        if (changes.length === 0) {
+        if (changes.files.length === 0) {
           return await deliver(cached.boundaries, cached.cursorId, cached.title, cached.status);
         }
         // Only child transcripts changed. When the render does not depend on
         // them, only the status changes, and it is outside the cursor.
-        const status = await cached.status?.afterAppend(changes.map(([file]) => file));
+        const status = await cached.status?.afterAppend(changes.files.map(([file]) => file));
         if (status) {
           const result = await deliver(cached.boundaries, cached.cursorId, cached.title, status);
-          const versions = new Map(changes);
+          const versions = new Map(changes.files);
           this.checkpoints.set(key, {
             ...cached,
             storage: {
@@ -924,79 +1006,94 @@ export class SessionReads {
       }
       check();
       if (useCursor) this.checkpoints.delete(key);
-      const view = await replay();
-      const { frames, cwd: effectiveCwd, historyEnd, title, storage, stream } = view;
-      let current = view.status;
-      const streamId = stream ?? sessionId;
-      check();
-      if (!useCursor) return await deliver(frames, undefined, title, current);
-      const scope = scopeFor(effectiveCwd, stream);
-      const { outgoing, cursorId, anchor } = snapshot(
-        frames,
-        streamId,
-        options.protocol,
-        scope,
-        tag,
-        cursor,
-        historyEnd,
-        stream !== undefined,
-      );
-      let verifiedStorage = storage;
-      const isStreamBoundary = (frame: SessionReadFrame) =>
-        frame.sessionId === streamId && frame.update.sessionUpdate === "replay_complete";
-      if (cursorId && cursorId !== cursor) {
-        // A terminal can append or rewind between the reads of the root and a child.
-        const again = await replay();
+      let view = await replay();
+      for (let attempt = 1; ; attempt++) {
+        const { frames, cwd: effectiveCwd, historyEnd, title, storage, stream } = view;
+        let current = view.status;
+        const streamId = stream ?? sessionId;
         check();
-        if (
-          again.cwd !== effectiveCwd ||
-          again.historyEnd !== historyEnd ||
-          frames.length !== again.frames.length ||
-          frames.some((frame, i) => json(frame) !== json(again.frames[i]))
-        ) {
-          throw RequestError.internalError(
-            { sessionId, retryable: true },
-            "History changed during the read. Retry with the last successful cursor.",
-          );
-        }
-        // The later status, which a child's append can change without changing the frames.
-        current = again.status;
-        if (json(again.storage ?? null) !== json(storage ?? null)) {
-          verifiedStorage = undefined;
-        }
-        const end = outgoing.findIndex(isStreamBoundary);
-        outgoing.splice(end < 0 ? outgoing.length : end, 0, {
-          sessionId: streamId,
-          update: {
-            sessionUpdate: "cursor_update",
-            cursorId,
-            anchor,
-            capabilities: { read: {} },
-          },
-        });
-      }
-      // Pair the cursor only with the inputs read by its render, never a later append.
-      const result = await deliver(outgoing, cursorId, title, current);
-      check();
-      if (cursorId && verifiedStorage && processCwd && processCwd === currentDirectory()) {
-        this.checkpoints.set(key, {
-          root: sessionId,
-          ...(stream !== undefined ? { stream } : {}),
-          cursorId,
+        if (!useCursor) return await deliver(frames, undefined, title, current);
+        const scope = scopeFor(effectiveCwd, stream);
+        const { outgoing, cursorId, anchor } = snapshot(
+          frames,
+          streamId,
+          options.protocol,
           scope,
-          requestedCwd: cwd,
-          cwd: effectiveCwd,
-          processCwd,
-          storage: verifiedStorage,
-          boundaries: frames.filter(isStreamBoundary),
-          title,
-          ...(current ? { status: current } : {}),
-        });
-        if (this.checkpoints.size > 32) {
-          this.checkpoints.delete(this.checkpoints.keys().next().value!);
+          tag,
+          cursor,
+          historyEnd,
+          stream !== undefined,
+        );
+        let verifiedStorage = storage;
+        const isStreamBoundary = (frame: SessionReadFrame) =>
+          frame.sessionId === streamId && frame.update.sessionUpdate === "replay_complete";
+        if (cursorId && cursorId !== cursor) {
+          // A terminal can append or rewind between the reads of the root and a child.
+          // Inputs that did not change after the render read them give the same render again.
+          const changes = storage ? await storageChanges(sessionId, storage, true) : undefined;
+          check();
+          if (changes?.files.length === 0 && changes.grew) {
+            // The render holds the bytes of the root that it read. The next read renders the rest.
+            verifiedStorage = undefined;
+          } else if (changes?.files.length !== 0) {
+            const again = await replay();
+            check();
+            if (
+              again.cwd !== effectiveCwd ||
+              again.historyEnd !== historyEnd ||
+              frames.length !== again.frames.length ||
+              frames.some((frame, i) => json(frame) !== json(again.frames[i]))
+            ) {
+              // The later render is the first one of the next attempt.
+              if (attempt < READ_ATTEMPTS) {
+                view = again;
+                continue;
+              }
+              throw RequestError.internalError(
+                { sessionId, retryable: true },
+                "History changed during the read. Retry with the last successful cursor.",
+              );
+            }
+            // The later status, which a child's append can change without changing the frames.
+            current = again.status;
+            if (json(again.storage ?? null) !== json(storage ?? null)) {
+              verifiedStorage = undefined;
+            }
+          }
+          const end = outgoing.findIndex(isStreamBoundary);
+          outgoing.splice(end < 0 ? outgoing.length : end, 0, {
+            sessionId: streamId,
+            update: {
+              sessionUpdate: "cursor_update",
+              cursorId,
+              anchor,
+              capabilities: { read: {} },
+            },
+          });
         }
+        // Pair the cursor only with the inputs read by its render, never a later append.
+        const result = await deliver(outgoing, cursorId, title, current);
+        check();
+        if (cursorId && verifiedStorage && processCwd && processCwd === currentDirectory()) {
+          this.checkpoints.set(key, {
+            root: sessionId,
+            ...(stream !== undefined ? { stream } : {}),
+            cursorId,
+            scope,
+            requestedCwd: cwd,
+            cwd: effectiveCwd,
+            processCwd,
+            storage: verifiedStorage,
+            boundaries: frames.filter(isStreamBoundary),
+            title,
+            ...(current ? { status: current } : {}),
+          });
+          if (this.checkpoints.size > 32) {
+            this.checkpoints.delete(this.checkpoints.keys().next().value!);
+          }
+        }
+        return result;
       }
-      return result;
     } finally {
       this.active.delete(key);
     }

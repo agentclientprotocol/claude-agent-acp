@@ -477,17 +477,19 @@ describe("auth status mappers", () => {
     ).toBe(false);
   });
 
-  it.each<["cli" | "session", string, string, string | undefined, string]>([
-    ["session", "max", "user@example.com", undefined, "Claude Ultra"],
-    ["session", "Claude Max", "user@example.com", undefined, "Claude Ultra"],
-    ["session", "pro", "user@example.com", undefined, "Claude Pro"],
-    ["session", "max", "other@example.com", undefined, "Claude Max"],
-    ["cli", "max", "user@example.com", "max_5x", "Claude Max"],
-    ["cli", "max", "user@example.com", undefined, "Claude Max"],
-    ["cli", "max", "user@example.com", "future_tier", "Claude Max"],
+  it.each<["cli" | "session", string, string, string | undefined, string, string]>([
+    ["session", "max", "user@example.com", undefined, "Claude Ultra", "max"],
+    ["session", "Claude Max", "user@example.com", undefined, "Claude Ultra", "max"],
+    // What a session of Claude Code 2.1.337 reports for this login.
+    ["session", "Claude Ultra", "user@example.com", undefined, "Claude Ultra", "max"],
+    ["session", "pro", "user@example.com", undefined, "Claude Pro", "pro"],
+    ["session", "max", "other@example.com", undefined, "Claude Max", "max"],
+    ["cli", "max", "user@example.com", "max_5x", "Claude Max", "max"],
+    ["cli", "max", "user@example.com", undefined, "Claude Max", "max"],
+    ["cli", "max", "user@example.com", "future_tier", "Claude Max", "max"],
   ])(
-    "merges a %s read of %s for %s with tier %s as %s",
-    (source, subscriptionType, email, planTier, label) => {
+    "merges a %s read of %s for %s with tier %s as %s, plan %s",
+    (source, subscriptionType, email, planTier, label, plan) => {
       const previous = fromCliStatus(
         JSON.stringify({ ...JSON.parse(CLI_SUBSCRIPTION), planTier: "max_20x" }),
       );
@@ -496,7 +498,7 @@ describe("auth status mappers", () => {
         source === "session"
           ? fromAccountInfo(fields)
           : fromCliStatus(JSON.stringify({ ...fields, loggedIn: true, planTier }));
-      expect(mergeAuthStatus(previous, next!, source).label).toBe(label);
+      expect(mergeAuthStatus(previous, next!, source)).toMatchObject({ label, account: { plan } });
     },
   );
 });
@@ -1402,6 +1404,16 @@ describe("auth status over ACP", () => {
       expect(logger.error).toHaveBeenCalledWith(
         "claude auth status did not answer within 5 s; the identity is not refreshed",
       );
+    });
+
+    it("drops the identity when the post-logout probe times out", async () => {
+      agent.setAuthStatus({ kind: "account", label: "Claude Max", account: { plan: "max" } });
+
+      const logout = agent.logout({});
+      await vi.advanceTimersByTimeAsync(5000);
+      await logout;
+
+      expect(lastPush()).toEqual({ kind: "none", label: "Not logged in" });
     });
 
     it("answers auth/status with unknown when the first probe times out", async () => {

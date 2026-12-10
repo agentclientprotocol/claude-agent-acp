@@ -20,6 +20,7 @@ import {
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
+  isCursorBeforeMessage,
   writeTranscript,
 } from "../helpers.js";
 import { writeRewindPoint } from "../../session-rewind.js";
@@ -225,7 +226,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
       await (agent as any).replaySessionHistory("s");
       const cursors = updates
         .map((notification) => notification.update)
-        .filter((update) => update.sessionUpdate === "cursor_update");
+        .filter(isCursorBeforeMessage);
       expect(cursors.map((cursor) => cursor.cursorId)).toEqual(["before:u2", "before:u3"]);
       for (const cursor of cursors) expect(cursor.capabilities).toEqual(expected);
     });
@@ -235,7 +236,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
     const cursorsOf = () =>
       updates
         .map((notification) => notification.update)
-        .filter((update) => update.sessionUpdate === "cursor_update")
+        .filter(isCursorBeforeMessage)
         .map((update) => [update.cursorId, Object.keys(update.capabilities).sort()]);
 
     it("is fork alone for a cursor before the newest compaction, in a replay", async () => {
@@ -315,7 +316,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
 
       const cursors = updates
         .map((notification) => notification.update)
-        .filter((update) => update.sessionUpdate === "cursor_update");
+        .filter(isCursorBeforeMessage);
       expect(cursors).toEqual([
         {
           sessionUpdate: "cursor_update",
@@ -344,7 +345,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
         updates
           .slice(from)
           .map((notification) => notification.update)
-          .filter((update) => update.sessionUpdate === "cursor_update");
+          .filter(isCursorBeforeMessage);
       /** Prompts `texts`, and returns the cursor of each. */
       async function promptAll(sessionId: string, texts: string[]) {
         const from = updates.length;
@@ -895,7 +896,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
     const cursors = () =>
       updates
         .map((notification) => notification.update)
-        .filter((update) => update.sessionUpdate === "cursor_update")
+        .filter(isCursorBeforeMessage)
         .map((update) => update.cursorId);
 
     it("is left out of the replay, with its cursor", async () => {

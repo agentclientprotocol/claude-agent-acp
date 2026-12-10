@@ -7,6 +7,7 @@ import {
   type ClearContextTurn,
   continuePlanInFreshContext,
 } from "./clear-context-coordinator.js";
+import { promptToClaude } from "./prompt-to-claude.js";
 import { parseToolResultMeta } from "./tool-result-meta.js";
 
 export function acceptedPlanToolResult(
@@ -241,15 +242,15 @@ export class ExitPlanCoordinator<
             });
           }
         },
+        // The adapter's own text, with a plan that Claude wrote.
         continuationMessage: (id, plan, promptUuid) => ({
-          type: "user",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: `Implement the following plan:\n\n${plan}` }],
-          },
-          session_id: id,
-          parent_tool_use_id: null,
-          origin: { kind: "human" },
+          ...promptToClaude(
+            {
+              sessionId: id,
+              prompt: [{ type: "text", text: `Implement the following plan:\n\n${plan}` }],
+            },
+            "adapter",
+          ),
           uuid: promptUuid as `${string}-${string}-${string}-${string}-${string}`,
         }),
       };

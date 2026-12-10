@@ -50,12 +50,20 @@ import type {
   PermissionResult,
   Query,
   SDKMessage,
+  SDKRateLimitInfo,
   SDKResultMessage,
   SDKUserMessage,
+  SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
 import { promptToClaude } from "../prompt-to-claude.js";
 import type { Logger } from "../logger.js";
+import {
+  isUnwrittenSession,
+  turnStarted,
+  turnEnded,
+  type OwnSessionState,
+} from "../session-index/activity.js";
 import type { McpCommand } from "../mcp-command.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { Pushable } from "../utils.js";
@@ -66,11 +74,19 @@ import type { V2UpdateTranslator } from "./update-translator.js";
 import { isLocalCommandOutput } from "../message-filters.js";
 import { MODEL_CONFIG_ID } from "../session-model.js";
 import type { UnservedMcpServer } from "../mcp-servers.js";
+import type { ProviderConfig } from "../providers.js";
 import { modelRefusalFallback, noticeUpdate } from "../session-notices.js";
 import { planModeUpdate } from "../exit-plan.js";
 import { resetPlanUpdates } from "../plans.js";
 import type { PromptSuggestionForms } from "../prompt-suggestions.js";
-import { forkCursorUpdate, promptGetsCursor } from "../session-cursors.js";
+import {
+  endCursorUpdate,
+  endEntryAfter,
+  forkCursorUpdate,
+  LastReportedEntity,
+  lastEntryOf,
+  promptGetsCursor,
+} from "../session-cursors.js";
 import type { ClearContextReset } from "../clear-context-coordinator.js";
 import { agentFileChangeReportMeta } from "../file-change-audit.js";
 import type { AirSupport } from "./air.js";
@@ -97,6 +113,9 @@ import { SessionTasks, type RequestTarget, type RequestContext } from "./tasks.j
 
 /** What a session needs of its connection. */
 export interface SessionConnection {
+  sessionTurnStarted(sessionId: string): void;
+  sessionIndexChanged(sessionId: string): void;
+  clientTitle(title: string): string;
   readonly logger: Logger;
   readonly translator: V2UpdateTranslator;
   /** The AIR extensions that the client takes, read at `initialize` (see `air.ts`). */
@@ -116,10 +135,12 @@ export interface SessionConnection {
     signal: AbortSignal,
   ): Promise<CreateElicitationResponse>;
   completeElicitation(params: CompleteElicitationNotification): Promise<void>;
-  /** The query of `session` ended on its own: the session cannot go on. */
-  ended(session: V2Session): void;
+  /** The query ended on its own; `cancelled` distinguishes a stopped turn from a failure. */
+  ended(session: V2Session, cancelled: boolean): void;
   /** A turn of the session failed for a missing login (`authRequired`). */
   signedOut(sessionId: string): void;
+  /** Account rate-limit info arrived on a session's SDK stream. */
+  rateLimit(info: SDKRateLimitInfo): void;
 }
 
 type PendingPrompt = {
@@ -149,6 +170,9 @@ type McpServers = Parameters<Query["setMcpServers"]>[0];
 type CommandLifecycleFrame = { type: "command_lifecycle"; command_uuid: string; state: string };
 
 export class V2Session implements RequestTarget {
+  lastTurnEndedAt?: number;
+  lastTurnFailed = false;
+  private lastTotalCostUsd?: number;
   /** The prompts not inserted yet, by uuid. */
   private readonly pending = new Map<string, PendingPrompt>();
   /** Priority prompts whose reply still belongs to the open foreground work. */
@@ -197,11 +221,27 @@ export class V2Session implements RequestTarget {
    * a session cursor (see {@link inserted}).
    */
   private hasHistory = false;
+  /** Whether this query started from a stored conversation. */
+  resumedFromHistory = false;
+  /** The last entity of the session that the client holds: the end cursor is placed after it. */
+  private readonly entities = new LastReportedEntity();
+  /**
+   * The uuid of the newest entry of the conversation that Claude Code stored,
+   * as far as the session saw it (see `endEntryAfter`): the end cursor lies
+   * after it. Undefined while it is not known, such as after a compaction.
+   */
+  private lastEntry: string | undefined;
+  /** The entry that the end cursor which the client holds lies after, if it holds one. */
+  private endCursorEntry: string | undefined;
   /** Set by `session/close`, or when the query ends: nothing more goes out. */
   private closed = false;
   private closing: Promise<void> | undefined;
   /** Set by {@link start}. */
   private query: Query | undefined;
+  /** The query to read account data such as the usage through, while the session is open. */
+  get liveQuery(): Query | undefined {
+    return this.closed ? undefined : this.query;
+  }
   readonly output: SessionOutput;
   /** Usage, quota, notices, compactions and the title (see {@link SessionReports}). */
   readonly reports: SessionReports;
@@ -288,6 +328,7 @@ export class V2Session implements RequestTarget {
       isBusy: () => this.foreground || this.pending.size > 0 || this.requests.size > 0,
       compact: () => this.compact(),
       titledSession: () => (this.query && !this.closed ? titled : undefined),
+      clientTitle: (title) => connection.clientTitle(title),
     });
     this.output.onAgentText = (content) => this.reports.agentText(content);
     this.fileChanges = TurnFileChanges.create(connection.air.fileChangeReport, {
@@ -405,6 +446,7 @@ export class V2Session implements RequestTarget {
     this.keys = keys;
     this.usage = new ResultUsage(resumed);
     this.hasHistory = resumed;
+    this.resumedFromHistory = resumed;
     this.mcpServers = JSON.stringify(mcpServers);
     this.mcpServersRefused = mcpServersRefused;
     this.commands = new SessionCommands(query, this.adapter.remoteSession);
@@ -478,6 +520,31 @@ export class V2Session implements RequestTarget {
    */
   statusState(): v2.StateUpdate {
     return this.background.snapshot(this.sessionId, this.foregroundState());
+  }
+
+  indexState(): OwnSessionState {
+    return {
+      state: this.foregroundState(),
+      lastTurnEndedAt: this.lastTurnEndedAt,
+      lastTurnFailed: this.lastTurnFailed,
+      costUsd: this.lastTotalCostUsd,
+    };
+  }
+
+  /** A new session may lack its transcript until its first turn ends. */
+  isUnwritten(): boolean {
+    return isUnwrittenSession(this, this.closed);
+  }
+
+  /** The old query can finish a turn while its replacement starts. Copy after it retires. */
+  indexRestartedFrom(previous: V2Session): void {
+    // Claude Code can finish an autonomous turn on the new query during its start.
+    if (this.lastTurnEndedAt === undefined) {
+      this.lastTurnEndedAt = previous.lastTurnEndedAt;
+      this.lastTurnFailed = previous.lastTurnFailed;
+      this.lastTotalCostUsd = previous.lastTotalCostUsd;
+    }
+    this.connection.sessionIndexChanged(this.sessionId);
   }
 
   /**
@@ -718,10 +785,10 @@ export class V2Session implements RequestTarget {
       this.ownCommandDone?.();
       this.ownCommandDone = resolve;
       const message = {
-        ...promptToClaude({
-          sessionId: this.sessionId,
-          prompt: [{ type: "text", text: "/compact" }],
-        }),
+        ...promptToClaude(
+          { sessionId: this.sessionId, prompt: [{ type: "text", text: "/compact" }] },
+          "adapter",
+        ),
         uuid: randomUUID(),
       };
       this.pushes = this.pushes
@@ -740,8 +807,7 @@ export class V2Session implements RequestTarget {
   /**
    * Sends Claude Code the adapter's own prompt `text`, after the interrupt of
    * an earlier `session/cancel`, as {@link prompt} does. It is no prompt of
-   * the client's: it gets no `user_message`, also when its echo carries the
-   * human `origin` that `promptToClaude` stamps.
+   * the client's: it gets no `user_message`, and no `human` origin.
    *
    * These prompts continue the open turn (`clear-context.ts`), so they do not
    * wait on {@link pushes}: an adapter command (`/remote-control`) there waits for the turn to
@@ -750,7 +816,7 @@ export class V2Session implements RequestTarget {
    */
   private pushOwnPrompt(text: string, uuid: ReturnType<typeof randomUUID>): void {
     const message = {
-      ...promptToClaude({ sessionId: this.sessionId, prompt: [{ type: "text", text }] }),
+      ...promptToClaude({ sessionId: this.sessionId, prompt: [{ type: "text", text }] }, "adapter"),
       uuid,
     };
     this.ownPushes = this.ownPushes
@@ -769,7 +835,7 @@ export class V2Session implements RequestTarget {
    * The interrupt goes out also while the session is idle:
    * Claude Code may run a cycle that this session has not read yet.
    */
-  async cancel(): Promise<void> {
+  async cancel({ awaitInterrupt = true } = {}): Promise<void> {
     if (this.closed || !this.query) return;
     this.reports.disarmIdleCompaction("cancel");
     this.stopForeground();
@@ -782,9 +848,16 @@ export class V2Session implements RequestTarget {
     const done = interrupt.call(this.query, { cancelQueued: true }).then(
       () => undefined,
       (error: unknown) => {
-        // `session/cancel` is a notification: no one can be answered. Nothing
-        // stopped, so the work's idle reports how it really ends.
         this.connection.logger.error(`Session ${this.sessionId}: the interrupt failed`, error);
+        // The SDK can reject the interrupt on transport close before the reader
+        // sees the query end. Only a CLI refusal means the work was not cancelled.
+        if (
+          this.closed ||
+          !(error instanceof Error) ||
+          !("errorClass" in error) ||
+          error.errorClass !== "control_request_failed"
+        )
+          return;
         this.cancelledWork = false;
         this.output.cancelled = false;
         this.stopped.interruptFailed();
@@ -794,8 +867,10 @@ export class V2Session implements RequestTarget {
       },
     );
     this.interrupting = done;
-    await done;
-    if (this.interrupting === done) this.interrupting = undefined;
+    void done.then(() => {
+      if (this.interrupting === done) this.interrupting = undefined;
+    });
+    if (awaitInterrupt) await done;
   }
 
   /**
@@ -844,6 +919,18 @@ export class V2Session implements RequestTarget {
     await this.config.setInitial(entries);
     // Nothing changes for the same model.
     this.modelChangedReports();
+  }
+
+  /**
+   * The route got another model list and kept its env
+   * (`SessionConfig.refreshModels`). The reports then follow the current
+   * model, and the options go out, as after a model change of the client.
+   * Rejects, and sends nothing, when the refresh fails.
+   */
+  async refreshModels(provider: ProviderConfig): Promise<void> {
+    await this.config.refreshModels(provider);
+    this.modelChangedReports();
+    this.send({ sessionUpdate: "config_option_update", configOptions: this.config.options() });
   }
 
   async setConfigOption(
@@ -1154,6 +1241,7 @@ export class V2Session implements RequestTarget {
     // Task events, and a subagent's messages, which go to its session.
     // A subagent that a task restores from the history is read before the next message.
     if (this.tasks.handle(message)) return this.tasks.restored();
+    this.lastEntry = endEntryAfter(message, this.lastEntry);
     switch (message.type) {
       case "conversation_reset":
         this.conversationReset();
@@ -1278,7 +1366,10 @@ export class V2Session implements RequestTarget {
    * output (see {@link SessionReports}).
    */
   private report(message: SDKMessage): void {
-    if (message.type === "rate_limit_event") this.turnReport.rateLimit = message.rate_limit_info;
+    if (message.type === "rate_limit_event") {
+      this.turnReport.rateLimit = message.rate_limit_info;
+      this.connection.rateLimit(message.rate_limit_info);
+    }
     if (message.type === "tool_progress") {
       this.output.toolProgress(message);
       return;
@@ -1368,7 +1459,11 @@ export class V2Session implements RequestTarget {
     if (!prompt) return;
     this.fileChanges?.promptStarted(uuid);
     this.send({ sessionUpdate: "user_message", messageId: uuid, content: prompt.prompt });
-    if (this.hasHistory && promptGetsCursor(prompt.prompt)) this.send(forkCursorUpdate(uuid));
+    // Claude Code stores a prompt that gets a cursor: it is the newest entry now.
+    if (promptGetsCursor(prompt.prompt)) {
+      if (this.hasHistory) this.send(forkCursorUpdate(uuid));
+      this.lastEntry = uuid;
+    }
     this.hasHistory = true;
     prompt.resolve({ messageId: uuid });
   }
@@ -1423,6 +1518,8 @@ export class V2Session implements RequestTarget {
       this.fastModeReported(message, "result");
     }
     this.reports.result(message);
+    this.lastTotalCostUsd = message.total_cost_usd;
+    this.connection.sessionIndexChanged(this.sessionId);
     // Before the result's text below, which can repeat the failed request's.
     this.reportApiError(end);
     // The turn goes on in a fresh context (see `ClearContext`).
@@ -1572,7 +1669,7 @@ export class V2Session implements RequestTarget {
     }
     this.closed = true;
     this.checkBoundary();
-    this.connection.ended(this);
+    this.connection.ended(this, this.cancelledWork);
   }
 
   /** The session ends: its idle compaction is off, and its own `/compact` settles. */
@@ -1603,6 +1700,8 @@ export class V2Session implements RequestTarget {
     }
     if (this.foreground) return;
     this.foreground = true;
+    this.connection.sessionTurnStarted(this.sessionId);
+    turnStarted(this);
     this.lastEnd = undefined;
     this.reportState();
   }
@@ -1633,6 +1732,10 @@ export class V2Session implements RequestTarget {
     this.elicitations.turnEnded();
     this.fileChanges?.turnClosed(cancelled);
     this.foreground = false;
+    turnEnded(this);
+    this.lastTurnFailed =
+      idleOutcome(this.lastEnd, this.cancelledWork, this.turnReport, this.turnCommand !== undefined)
+        .stopReason === "error";
     this.reportState();
     this.cancelledWork = false;
     this.output.cancelled = false;
@@ -1678,7 +1781,10 @@ export class V2Session implements RequestTarget {
     // if the work goes on after all, such as when the interrupt fails.
     if (withdrawnByCancel && state === "running") return;
     this.reportedState = state;
+    this.connection.sessionIndexChanged(this.sessionId);
     const update = this.stateUpdate(state);
+    // Before the idle: the client holds the end cursor when the work has ended.
+    if (state === "idle") this.announceEnd();
     this.send(update);
     const error = (update as { error?: { code?: unknown } }).error;
     if (state === "idle" && error?.code === RequestError.authRequired().code) {
@@ -1707,7 +1813,38 @@ export class V2Session implements RequestTarget {
   }
 
   private send(update: v2.SessionUpdate): void {
-    this.sendNotification({ sessionId: this.sessionId, update });
+    const notification = { sessionId: this.sessionId, update };
+    this.entities.sending(notification as Parameters<LastReportedEntity["sending"]>[0], 2);
+    this.sendNotification(notification);
+  }
+
+  /**
+   * Announces the session cursor at the end of the conversation, which
+   * `session/fork` takes to copy all of it (see `endCursorUpdate`): after the
+   * newest stored entry, placed after the last entity that the client holds.
+   * None while either is missing, such as in a session that was resumed
+   * without a replay and has reported nothing yet.
+   *
+   * Work that stored nothing, such as a local command, ends where the work
+   * before it did. That cursor stands: its anchor must not change, so it is
+   * not announced again after the command's output.
+   */
+  private announceEnd(): void {
+    const anchor = this.entities.after(this.sessionId);
+    if (!this.lastEntry || !anchor || this.lastEntry === this.endCursorEntry) return;
+    this.endCursorEntry = this.lastEntry;
+    this.send(endCursorUpdate(this.lastEntry, anchor) as v2.SessionUpdate);
+  }
+
+  /**
+   * The replay of the stored history `messages` went out: its end gets the
+   * end cursor, again if the client held it, as a replay rebuilds the
+   * client's cursors.
+   */
+  replayed(messages: readonly SessionMessage[]): void {
+    this.lastEntry = lastEntryOf(messages) ?? this.lastEntry;
+    this.endCursorEntry = undefined;
+    this.announceEnd();
   }
 
   /** Sends an update of the session or of a child, with its `background` list. */

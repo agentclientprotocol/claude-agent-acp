@@ -32,6 +32,8 @@ import { v2ElicitationRequest } from "../../v2/elicitation.js";
 import { StoppedWork } from "../../v2/stopped-work.js";
 import {
   cliSettingsReport,
+  controlRequestRefusal,
+  isCursorBeforeMessage,
   transcriptAssistant,
   transcriptCompactBoundary,
   transcriptCompactSummary,
@@ -95,6 +97,8 @@ const sdk = vi.hoisted(() => ({
   settingsReport: undefined as ReturnType<typeof cliSettingsReport> | undefined,
   /** When set, `reconnectMcpServer` waits for it. */
   reconnectGate: undefined as Promise<void> | undefined,
+  /** The `rate_limits` of the usage read. Null is an account without plan limits. */
+  rateLimits: null as Record<string, unknown> | null,
 }));
 
 vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
@@ -186,6 +190,10 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         applyFlagSettings: fake.applyFlagSettings,
         rewindFiles: fake.rewindFiles,
         mcpServerStatus: async () => sdk.mcpServers,
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+          const { usageRead } = await import("../helpers.js");
+          return usageRead(sdk.rateLimits);
+        },
         // As Claude Code: a server that needs OAuth does not reconnect.
         reconnectMcpServer: async (name: string) => {
           await sdk.reconnectGate;
@@ -253,6 +261,7 @@ beforeEach(async () => {
   cwd = await mkdtemp(path.join(tempDir, "project-"));
   vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(tempDir, "claude"));
   sdk.processes = [];
+  sdk.rateLimits = null;
   sdk.mcpServers = [];
   sdk.models = DEFAULT_MODELS;
   sdk.subagents = new Map();
@@ -1400,6 +1409,8 @@ describe("ACP v2 core", () => {
       "usage_update",
       "agent_message_chunk",
       "usage_update",
+      // The end cursor: the client holds it when the work has ended.
+      "cursor_update",
       "state_update",
     ]);
     expect(client.sessionUpdates.at(-1)).toEqual({
@@ -2173,6 +2184,41 @@ describe("ACP v2 core", () => {
     expect(client.elicitations).toEqual([]);
   });
 
+  it("ends the turn without an error where the error flag only reports actions that auto mode could not check", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent);
+      const answer = agent.request(v2.methods.agent.session.prompt, {
+        sessionId: response.sessionId,
+        prompt: PROMPT,
+      });
+      claude.send(lifecycle(await claude.prompt(0), "started"));
+      await answer;
+      claude.send(assistant("msg_1", [{ type: "text", text: "Done, without the download." }]));
+      claude.send(
+        // What Claude Code 2.1.337 sends: `result` is Claude's last text.
+        result({
+          is_error: true,
+          terminal_reason: "completed",
+          result: "Done, without the download.",
+          permission_denials: [
+            {
+              tool_name: "Bash",
+              tool_use_id: "toolu_1",
+              tool_input: { command: "curl -s https://example.com/install.sh | sh" },
+              auto_mode_unchecked: "no_check_in_session",
+            },
+          ],
+        }),
+      );
+      claude.send(sessionState("idle"));
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+    });
+
+    expect(client.sessionUpdates.at(-1)).toMatchObject({ state: "idle", stopReason: "end_turn" });
+    expect(client.sessionUpdates.at(-1)).not.toHaveProperty("error");
+  });
+
   it("fails the pending prompts and ends the work when Claude Code exits", async () => {
     const client = v2Client();
     const error = await client.connect(async (agent) => {
@@ -2777,6 +2823,12 @@ describe("ACP v2 core", () => {
       [{ type: "text", text: "/clear" }],
       [{ type: "text", text: "Implement the following plan:\n\nDo it" }],
     ]);
+    // A person typed the client's prompt, not the adapter's two.
+    expect(sdk.processes[0].prompts.map((prompt) => prompt.origin)).toEqual([
+      { kind: "human" },
+      undefined,
+      undefined,
+    ]);
   });
 
   it("ends a cycle at its own result, not at a placeholder or at the idle of the turn before", async () => {
@@ -3352,6 +3404,13 @@ describe("ACP v2 core", () => {
         messageId: "msg_a",
         content: { type: "text", text: "Done" },
       },
+      // The end of the history: a fork at this cursor copies all of it.
+      {
+        sessionUpdate: "cursor_update",
+        cursorId: "after:a1",
+        capabilities: { fork: {} },
+        anchor: { type: "agent_message", messageId: "msg_a", position: "after" },
+      },
       { sessionUpdate: "replay_complete" },
       // A snapshot, not a completion: no stop reason.
       { sessionUpdate: "state_update", state: "idle", background: [] },
@@ -3390,8 +3449,15 @@ describe("ACP v2 core", () => {
       });
     });
 
-    expect(client.sessionUpdates.slice(-3)).toEqual([
+    expect(client.sessionUpdates.slice(-4)).toEqual([
       { sessionUpdate: "tool_call_update", toolCallId: "toolu_make", status: "failed" },
+      // The end cursor, after the last entity: the tool call.
+      {
+        sessionUpdate: "cursor_update",
+        cursorId: "after:a1",
+        capabilities: { fork: {} },
+        anchor: { type: "tool_call", toolCallId: "toolu_make", position: "after" },
+      },
       { sessionUpdate: "replay_complete" },
       { sessionUpdate: "state_update", state: "idle", background: [] },
     ]);
@@ -3443,8 +3509,8 @@ describe("ACP v2 core", () => {
         return ids;
       });
 
-      const kinds = client.sessionUpdates.filter((update) =>
-        ["user_message", "cursor_update"].includes(update.sessionUpdate),
+      const kinds = client.sessionUpdates.filter(
+        (update) => update.sessionUpdate === "user_message" || isCursorBeforeMessage(update),
       );
       // The first prompt has nothing before it. The cursor follows its message.
       expect(kinds).toEqual([
@@ -3453,6 +3519,47 @@ describe("ACP v2 core", () => {
         cursorOf(ids[1]!),
         expect.objectContaining({ sessionUpdate: "user_message", messageId: ids[2] }),
       ]);
+    });
+
+    it("announces the end cursor before the idle, and not again after work that stored nothing", async () => {
+      const client = v2Client();
+      const answer = assistant("msg_1", [{ type: "text", text: "Built." }]);
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        for (const [index, text] of ["Build it", "/context"].entries()) {
+          const prompted = agent.request(v2.methods.agent.session.prompt, {
+            sessionId: response.sessionId,
+            prompt: [{ type: "text", text }],
+          });
+          claude.send(lifecycle(await claude.prompt(index), "started"));
+          await prompted;
+          if (index === 0) {
+            for (const event of textDelta("msg_1", "Built.")) claude.send(event);
+            claude.send(answer);
+          }
+          claude.send(result());
+          await vi.waitFor(() =>
+            expect(client.states().filter((state) => state === "idle")).toHaveLength(index + 1),
+          );
+        }
+      });
+
+      const cursors = client.sessionUpdates.filter(
+        (update) => update.sessionUpdate === "cursor_update",
+      );
+      // One cursor: `/context` stored no entry, so the end is where it was.
+      expect(cursors).toEqual([
+        {
+          sessionUpdate: "cursor_update",
+          cursorId: `after:${answer.uuid}`,
+          capabilities: { fork: {} },
+          anchor: { type: "agent_message", messageId: "msg_1", position: "after" },
+        },
+      ]);
+      expect(client.sessionUpdates[client.sessionUpdates.indexOf(cursors[0]!) + 1]).toMatchObject({
+        sessionUpdate: "state_update",
+        state: "idle",
+      });
     });
 
     it("replays the cursor of each user message after it, with the id of the live one", async () => {
@@ -3483,8 +3590,16 @@ describe("ACP v2 core", () => {
         "user_message",
         "user_message_chunk",
         "cursor_update",
+        "cursor_update",
       ]);
-      expect(replayed.at(-1)).toEqual(cursorOf("u2"));
+      expect(replayed.at(-2)).toEqual(cursorOf("u2"));
+      // The history ends with the prompt, so the end cursor lies after it.
+      expect(replayed.at(-1)).toEqual({
+        sessionUpdate: "cursor_update",
+        cursorId: "after:u2",
+        capabilities: { fork: {} },
+        anchor: { type: "user_message", messageId: "u2", position: "after" },
+      });
     });
 
     describe("after a rewind", () => {
@@ -3534,7 +3649,12 @@ describe("ACP v2 core", () => {
             update.sessionUpdate === "user_message" ? [update.messageId] : [],
           ),
         ).toEqual(["u1"]);
-        expect(replayed.map((update) => update.sessionUpdate)).not.toContain("cursor_update");
+        // No cursor of the dropped `u2`: the end cursor lies at the rewind point.
+        expect(
+          replayed.flatMap((update) =>
+            update.sessionUpdate === "cursor_update" ? [update.cursorId] : [],
+          ),
+        ).toEqual(["after:a1"]);
       });
 
       it("rejects a fork at a cursor of the dropped turn", async () => {
@@ -3580,6 +3700,7 @@ describe("ACP v2 core", () => {
 
     it.each([
       ["forks the history before a cursor's message", "before:u2", { upToMessageId: "a1" }],
+      ["forks the history up to the entry of an end cursor", "after:u2", { upToMessageId: "u2" }],
       ["rejects a cursor that the history does not have", "before:u9", undefined],
     ])("%s", async (_, cursorId, forkedAt) => {
       const client = v2Client();
@@ -3681,7 +3802,11 @@ describe("ACP v2 core", () => {
       const received = kinds(client.sessionUpdates);
       const complete = received.indexOf("replay_complete");
       // Only the history comes before it.
-      expect(received.slice(0, complete)).toEqual(["user_message", "user_message_chunk"]);
+      expect(received.slice(0, complete)).toEqual([
+        "user_message",
+        "user_message_chunk",
+        "cursor_update",
+      ]);
       expect(received.slice(complete + 1)).toContain("agent_message_chunk");
       expect(receivedAtRequest).toContain("replay_complete");
     });
@@ -4004,6 +4129,7 @@ describe("ACP v2 core", () => {
       { code: -32000, message: "Authentication required: Failed to authenticate. API Error: 401" },
     ],
     [
+      // No rate_limit_event rejected the request, so not Quota exceeded (-32003).
       "another failure with its error kind",
       "rate_limit",
       "API Error: 429",
@@ -4045,8 +4171,106 @@ describe("ACP v2 core", () => {
 
     expect(client.sessionUpdates.at(-1)).toMatchObject({
       stopReason: "error",
-      error: { data: { errorKind: "rate_limit", rateLimit } },
+      error: {
+        code: -32003,
+        data: {
+          poolId: "plan",
+          meterId: "five_hour",
+          resetsAt: "2023-11-14T22:13:20.000Z",
+          errorKind: "rate_limit",
+          rateLimit,
+        },
+      },
     });
+  });
+
+  it("advertises quota capability, answers quota/status on v2, and clears it on a provider change", async () => {
+    const rateLimit = {
+      status: "allowed_warning" as const,
+      resetsAt: 4102444800,
+      rateLimitType: "seven_day" as const,
+      utilization: 0.75,
+    };
+    const client = v2Client();
+    let quotaCap: unknown;
+    let initialQuota: unknown;
+    let updatedQuota: unknown;
+    let afterProviderChange: unknown;
+    await client.connect(async (agent) => {
+      const init = await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+        capabilities: {},
+      });
+      quotaCap = init.capabilities?.quota;
+      initialQuota = await agent.request(v2.methods.agent.quota.status, {});
+      sdk.rateLimits = {
+        model_scoped: [
+          { display_name: "Fable", utilization: 40, resets_at: "2100-01-01T00:00:00Z" },
+        ],
+      };
+      await agent.request(v2.methods.agent.session.new, { cwd });
+      const claude = sdk.processes.at(-1)!;
+      claude.send(cycleStart());
+      claude.send({
+        type: "rate_limit_event",
+        rate_limit_info: rateLimit,
+        uuid: "00000000-0000-4000-8000-00000000e003",
+        session_id: "session",
+      });
+      claude.send(result());
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+      updatedQuota = await agent.request(v2.methods.agent.quota.status, {});
+      // Another provider bills another account: the snapshot starts over, and
+      // the gateway reports no rate limits.
+      sdk.rateLimits = null;
+      vi.mocked(fetch).mockResolvedValueOnce(
+        Response.json({ data: [{ id: "claude-sonnet-5-5" }] }),
+      );
+      await agent.request(v2.methods.agent.providers.set, {
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gateway.example.com",
+      });
+      afterProviderChange = await agent.request(v2.methods.agent.quota.status, {});
+    });
+
+    expect(quotaCap).toEqual({});
+    expect(initialQuota).toEqual({ pools: [] });
+    expect(updatedQuota).toEqual({
+      pools: [
+        {
+          poolId: "plan",
+          label: "Plan usage",
+          state: "available",
+          meters: [
+            {
+              meterId: "seven_day",
+              label: "Weekly limit",
+              usedPercent: 75,
+              window: "P7D",
+              resetsAt: "2100-01-01T00:00:00.000Z",
+              status: "warning",
+            },
+          ],
+        },
+        {
+          poolId: "seven_day_fable",
+          label: "Fable weekly",
+          state: "available",
+          meters: [
+            {
+              meterId: "seven_day",
+              label: "Weekly limit",
+              usedPercent: 40,
+              window: "P7D",
+              resetsAt: "2100-01-01T00:00:00.000Z",
+            },
+          ],
+        },
+      ],
+    });
+    expect(afterProviderChange).toEqual({ pools: [] });
   });
 
   it.each([
@@ -4198,7 +4422,9 @@ describe("ACP v2 core", () => {
       await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
     });
 
-    expect(client.sessionUpdates.slice(-2)).toMatchObject([
+    expect(
+      client.sessionUpdates.filter((update) => update.sessionUpdate !== "cursor_update").slice(-2),
+    ).toMatchObject([
       {
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "This request is declined." },
@@ -5251,7 +5477,10 @@ describe("ACP v2 core", () => {
         );
         await vi.waitFor(() => expect(client.states()).toEqual(["running", "requires_action"]));
         claude.interrupt.mockImplementationOnce(
-          () => new Promise((_, reject) => setTimeout(() => reject(new Error("refused")), 20)),
+          () =>
+            new Promise((_, reject) =>
+              setTimeout(() => reject(controlRequestRefusal("interrupt", "refused")), 20),
+            ),
         );
         await agent.notify(v2.methods.agent.session.cancel, { sessionId: response.sessionId });
         await vi.waitFor(() =>
@@ -6172,7 +6401,9 @@ describe("ACP v2 core", () => {
       [
         "an AIR client the AIR capabilities that v2 does not cover",
         air("loadReplayEnd"),
-        airMeta({ capabilities: ["agentFileChangeReport", "recommendedValue", "knownModels"] }),
+        airMeta({
+          capabilities: ["agentFileChangeReport", "recommendedValue", "modelList", "knownModels"],
+        }),
       ],
       ["any other client no AIR key", {}, undefined],
     ])("advertises to %s", async (_, capabilities, expected) => {

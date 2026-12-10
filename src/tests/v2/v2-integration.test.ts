@@ -182,7 +182,10 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     const second = await prompt(sessionId, "Reply with exactly the single word: two");
     await until(() => idles() === 2);
     // The first prompt has nothing before it: only the second has a cursor.
-    const [cursor, ...others] = kinds(sessionId, "cursor_update") as v2.CursorUpdate[];
+    // The others are the end cursors of the two turns, anchored `after`.
+    const [cursor, ...others] = (kinds(sessionId, "cursor_update") as v2.CursorUpdate[]).filter(
+      (update) => update.anchor?.position === "before",
+    );
     expect(others).toEqual([]);
     expect(cursor).toMatchObject({
       capabilities: { fork: {} },

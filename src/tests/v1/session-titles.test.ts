@@ -568,4 +568,39 @@ describe("session titles", () => {
     );
     expect(titles()).toEqual(["Investigate Kafka lag alert on prod-3"]);
   });
+
+  it("publishes the name Claude Code reports, without updatedAt", async () => {
+    const updates: any[] = [];
+    const agent = newAgent({
+      sessionUpdate: async (u: any) => {
+        if (u.update?.sessionUpdate === "session_info_update") updates.push(u.update);
+      },
+    } as unknown as AcpClient);
+    // The turn end finds no title: the name comes from its frame.
+    vi.mocked(getSessionInfo).mockResolvedValue(undefined);
+
+    // `/rename` as Claude Code runs it: the name before the result, no echo.
+    const input = new Pushable<any>();
+    async function* rename() {
+      await input[Symbol.asyncIterator]().next();
+      yield {
+        type: "system",
+        subtype: "session_title_changed",
+        title: "aaa",
+        uuid: randomUUID(),
+        session_id: "test-session",
+        written_at: new Date().toISOString(),
+      };
+      yield successfulResultMessage();
+      yield { type: "system", subtype: "session_state_changed", state: "idle" };
+    }
+    agent.sessions["test-session"] = mockSessionState({ query: wrapQuery(rename()), input }, agent);
+
+    await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "/rename aaa" }],
+    });
+
+    expect(updates).toEqual([{ sessionUpdate: "session_info_update", title: "aaa" }]);
+  });
 });
