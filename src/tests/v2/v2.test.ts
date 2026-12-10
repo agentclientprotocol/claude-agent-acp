@@ -6291,7 +6291,9 @@ describe("ACP v2 core", () => {
       [
         "an AIR client the AIR capabilities that v2 does not cover",
         air("loadReplayEnd"),
-        airMeta({ capabilities: ["agentFileChangeReport", "recommendedValue", "knownModels"] }),
+        airMeta({
+          capabilities: ["agentFileChangeReport", "recommendedValue", "modelList", "knownModels"],
+        }),
       ],
       ["any other client no AIR key", {}, undefined],
     ])("advertises to %s", async (_, capabilities, expected) => {

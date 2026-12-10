@@ -417,14 +417,12 @@ import {
   startModeUnderPolicy,
 } from "../session-mode.js";
 import {
-  aliasResumedModelRow,
-  applyAvailableModelsAllowlist,
   getAvailableModels,
   MODEL_CONFIG_ID,
   modelDisplayName,
   modelEntryFor,
-  narrowToGatewayModels,
   resolveModelPreference,
+  sessionModelRows,
   type SessionModelState,
   withCurrentModelInfo,
 } from "../session-model.js";
@@ -441,9 +439,13 @@ import {
   type ProviderConfig,
   providerConfigFromSetRequest,
   providerRouteSettings,
+  refreshesModelsInPlace,
+  sessionSettings,
   validatedGatewayAuthRequest,
   withListedModels,
 } from "../providers.js";
+import { AIR_MODEL_LIST_CAPABILITY, routedModels } from "../model-list.js";
+import { DeferredModelListRefreshes, refreshSessionModelList } from "./model-list-refresh.js";
 import {
   AIR_KNOWN_MODELS_CAPABILITY,
   parseProviderModelsRequest,
@@ -1118,6 +1120,9 @@ export type Session = {
   prePlanMode?: string;
   models: SessionModelState;
   modelInfos: ModelInfo[];
+  /** The model of the transcript that the session resumed: a model list refresh
+   *  lists its row as the setup did (`sessionModelRows`). */
+  resumedModel?: string;
   /** Prevents the model-specific Auto fallback from spamming the transcript. */
   autoModeFallbackWarningShown?: boolean;
   /** Initial mode fallback is reported after session/new, on the first prompt. */
@@ -1837,6 +1842,12 @@ export class ClaudeAcpAgent {
    * {@link Session}.
    */
   private readonly foregroundWork = new Map<string, ForegroundOwner>();
+  /** What waits for the end of the foreground work of each session (see {@link whenClaudeIdle}). */
+  private readonly foregroundEndWaiters = new Map<string, Array<() => void>>();
+  /** The model list refreshes that wait for the work of Claude in their session (see `enqueueProviderUpdate`). */
+  private readonly deferredModelListRefreshes = new DeferredModelListRefreshes((sessionId, error) =>
+    this.logger.error(`Session ${sessionId}: could not take the new model list:`, error),
+  );
   /** The session index (docs/air-extensions.md, "Session index"). */
   private readonly sessionIndex = new sessionIndex.SessionIndexConnection({
     agent: this,
@@ -2078,6 +2089,7 @@ export class ClaudeAcpAgent {
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
                 AIR_SESSION_WRITER_GUARD_CAPABILITY,
+                AIR_MODEL_LIST_CAPABILITY,
                 AIR_KNOWN_MODELS_CAPABILITY,
                 ...this.sessionIndex.capabilities(),
                 ...(clientSupportsAirCapability(
@@ -2812,7 +2824,13 @@ export class ClaudeAcpAgent {
     // own turn comes from that timer, which is already cleared.
     if (origin === "client") this.sessions[params.sessionId]?.idleCompaction?.disarm("prompt");
     const received = ++this.promptsReceived;
-    while (this.providerUpdate) await this.providerUpdate;
+    // Also a model list refresh that waits for a cycle of Claude Code in this
+    // session: its `config_option_update` must not land in this prompt's turn.
+    for (;;) {
+      const update = this.providerUpdate ?? this.deferredModelListRefreshes.of(params.sessionId);
+      if (!update) break;
+      await update;
+    }
     // A rewind closes the session's query and resumes a new one.
     const rewinding = this.sessionRewinds.get(params.sessionId);
     if (rewinding) await rewinding;
@@ -9467,7 +9485,35 @@ export class ClaudeAcpAgent {
   /** End the foreground work of the session `sessionId`, if `owner` is that
    *  work. */
   private endForeground(sessionId: string, owner: ForegroundOwner): void {
-    if (this.foregroundWork.get(sessionId) === owner) this.foregroundWork.delete(sessionId);
+    if (this.foregroundWork.get(sessionId) !== owner) return;
+    this.foregroundWork.delete(sessionId);
+    const waiters = this.foregroundEndWaiters.get(sessionId);
+    this.foregroundEndWaiters.delete(sessionId);
+    for (const wake of waiters ?? []) wake();
+  }
+
+  /** Resolves once Claude is not working in the session `sessionId`
+   *  ({@link claudeIsWorking}), or once the session is torn down. Each
+   *  removal of foreground work goes through {@link endForeground}, the
+   *  teardown too, so a wait for it ends. A cycle that Claude Code starts
+   *  after this resolved is not waited for. */
+  private async whenClaudeIdle(sessionId: string, session: Session): Promise<void> {
+    while (!session.tornDown && this.claudeIsWorking(sessionId, session)) {
+      if (this.foregroundWork.has(sessionId)) {
+        await new Promise<void>((wake) => {
+          const waiters = this.foregroundEndWaiters.get(sessionId) ?? [];
+          waiters.push(wake);
+          this.foregroundEndWaiters.set(sessionId, waiters);
+        });
+        continue;
+      }
+      const turns = (session.turnQueue ?? []).flatMap((turn) =>
+        !turn.settled && turn.completion ? [turn.completion] : [],
+      );
+      // An unsettled turn without a completion: nothing to wait for.
+      if (turns.length === 0) return;
+      await Promise.all(turns);
+    }
   }
 
   /** Start a model cycle that Claude Code started on its own as the foreground
@@ -11104,14 +11150,10 @@ export class ClaudeAcpAgent {
     );
     // An active ACP route goes into the programmatic settings tier too (see
     // `providerRouteSettings`).
-    const route = resolvedProvider ? providerRouteSettings(providerEnv) : undefined;
-    const settings = route
-      ? {
-          ...configuredSettingsObject,
-          ...route,
-          env: { ...configuredSettingsObject?.env, ...route.env },
-        }
-      : configuredSettingsObject;
+    const route = resolvedProvider
+      ? providerRouteSettings(providerEnv, resolvedProvider)
+      : undefined;
+    const settings = sessionSettings(configuredSettingsObject, route, settingsManager);
     const env = {
       ...process.env,
       ...userProvidedOptions?.env,
@@ -11500,32 +11542,20 @@ export class ClaudeAcpAgent {
       // so the user's exact spellings (and `modelOverrides` targets) are the
       // values passed to `setModel`, keeping configOptions, the current-model
       // resolver, and the stored modelInfos consistent with what the user
-      // configured. Managed `deniedModels` drops entries the CLI would refuse.
-      const { availableModels: settingsAvailableModels, modelOverrides: settingsModelOverrides } =
-        settingsManager.getModelSelectionSettings(configuredSettingsObject);
+      // configured. Then keep only the models of the `providers/set` gateway:
+      // its model list, else the models it listed (`sessionModelRows`).
       const resumedModel = await resumedModelHint;
       // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new
       // session does (see `aliasResumedModelRow`).
-      const sdkModels = aliasResumedModelRow(
+      const resumedRowModel = creationOpts.resume !== undefined ? resumedModel : undefined;
+      const { models: allowedModels, sdkModels } = await sessionModelRows(
         initializationResult.models,
-        creationOpts.resume !== undefined ? resumedModel : undefined,
+        settingsManager,
+        settings,
+        (models, beforeAllowlist) =>
+          routedModels(resolvedProvider, models, this.logger, beforeAllowlist),
+        resumedRowModel,
       );
-      const settingsAllowedModels = Array.isArray(settingsAvailableModels)
-        ? await applyAvailableModelsAllowlist(
-            sdkModels,
-            settingsAvailableModels,
-            settingsModelOverrides,
-            settingsManager.getManagedDeniedModels(),
-          )
-        : sdkModels;
-      // Then keep only the models the `providers/set` gateway listed.
-      const allowedModels = resolvedProvider?.listedModels
-        ? narrowToGatewayModels(
-            settingsAllowedModels,
-            resolvedProvider.listedModels,
-            resolvedProvider.bedrockRegionPrefix,
-          )
-        : settingsAllowedModels;
 
       const models = await getAvailableModels(
         q,
@@ -11692,6 +11722,7 @@ export class ClaudeAcpAgent {
         modes,
         models,
         modelInfos,
+        resumedModel: resumedRowModel,
         autoModeFallbackWarningShown: false,
         autoModeFallbackWarningPending,
         configOptions,
@@ -11791,6 +11822,15 @@ export class ClaudeAcpAgent {
    * Provider routing is baked into the environment of each SDK Query. Wait for
    * all submitted turns to settle, close every query, then resume each Claude
    * session with the same ID so subsequent turns inherit the new environment.
+   * A `providers/set` that keeps the env and changes only the model list
+   * closes no query (`refreshesModelsInPlace`, `refreshSessionModelList`),
+   * except that of a session whose refresh fails, which restarts.
+   * Its `config_option_update` must not land in a turn or in a cycle that
+   * Claude Code started on its own. After the same wait, a session where
+   * Claude still works (`claudeIsWorking`) takes the model list once that work
+   * ends (`whenClaudeIdle`). This update does not wait for it, so the cycle of
+   * one session holds no other session: only the prompts of that session wait
+   * for its refresh (`startTurn`).
    */
   private async enqueueProviderUpdate(config: ProviderConfig | undefined): Promise<void> {
     const previous = this.providerUpdate?.catch(() => undefined) ?? Promise.resolve();
@@ -11801,6 +11841,7 @@ export class ClaudeAcpAgent {
       if (config) {
         await withListedModels(config, this.providerConfig, this.logger);
       }
+      const inPlace = config !== undefined && refreshesModelsInPlace(this.providerConfig, config);
       const sessions = Object.entries(this.sessions);
       const activeTurns = sessions.flatMap(([, session]) =>
         (session.turnQueue ?? []).flatMap((turn) => (turn.completion ? [turn.completion] : [])),
@@ -11813,9 +11854,25 @@ export class ClaudeAcpAgent {
       }
 
       this.providerConfig = config;
-      for (const [sessionId] of sessions) {
+      for (const [sessionId, session] of sessions) {
+        if (inPlace && this.claudeIsWorking(sessionId, session)) {
+          this.deferredModelListRefreshes.defer(sessionId, async () => {
+            await this.whenClaudeIdle(sessionId, session);
+            await this.serializeConfigurationChange(sessionId, async () => {
+              // A restart since then started the session under the provider in
+              // force. Else the session takes the model list in force now.
+              const provider = this.providerConfig;
+              if (this.sessions[sessionId] !== session || !provider) return;
+              await this.refreshModelList(sessionId, provider);
+            });
+          });
+          continue;
+        }
         await this.serializeConfigurationChange(sessionId, () =>
-          this.restartSessionForProvider(sessionId),
+          // The same route with another model list: the session keeps its query.
+          inPlace
+            ? this.refreshModelList(sessionId, config)
+            : this.restartSessionForProvider(sessionId),
         );
       }
     });
@@ -11834,6 +11891,22 @@ export class ClaudeAcpAgent {
         this.providerUpdate = null;
       }
     }
+  }
+
+  /** Gives the running query of the session the model list of `config` (`refreshSessionModelList`). */
+  private refreshModelList(sessionId: string, config: ProviderConfig): Promise<void> {
+    return refreshSessionModelList(sessionId, config, {
+      current: () => this.sessions[sessionId],
+      applyModel: (modelId) =>
+        this.applyConfigOptionValue(sessionId, this.sessions[sessionId], MODEL_CONFIG_ID, modelId),
+      restart: () => this.restartSessionForProvider(sessionId),
+      sendOptions: (configOptions) =>
+        this.client.sessionUpdate({
+          sessionId,
+          update: { sessionUpdate: "config_option_update", configOptions },
+        }),
+      logger: this.logger,
+    });
   }
 
   /** Starts a new query for the session under the new provider and restores its choices. */

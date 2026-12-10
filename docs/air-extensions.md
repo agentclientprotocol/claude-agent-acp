@@ -23,6 +23,7 @@ It describes only this adapter.
 - [Predicted follow-up prompt](#predicted-follow-up-prompt)
 - [Recommended config values](#recommended-config-values)
 - [Model reasoning efforts](#model-reasoning-efforts)
+- [Model list](#model-list)
 - [Known models](#known-models)
 - [Async tasks](#async-tasks)
 - [Agent file-change report](#agent-file-change-report)
@@ -133,6 +134,7 @@ The `initialize` response of an AIR client carries the agent side of the extensi
           "planFile",
           "backgroundSubagents",
           "sessionWriterGuard",
+          "modelList",
           "knownModels"
         ],
         "goal": {
@@ -160,7 +162,7 @@ On ACP v1, an ordinary `session/prompt` queues behind the current turn.
 The separate `_session/steering` request steers that turn.
 
 The v2 core (`src/v2/`) serves an AIR client only the extensions that ACP v2 does not cover.
-Its `initialize` response lists `agentFileChangeReport`, `recommendedValue` and `knownModels`.
+Its `initialize` response lists `agentFileChangeReport`, `recommendedValue`, `modelList` and `knownModels`.
 It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
 ACP v2 covers subagents, background work, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
@@ -178,6 +180,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `nativeSubagentSessions` | yes                 | Reports an Agent or Task subagent as a native ACP child session.                                                | [Native subagent sessions](#native-subagent-sessions)   |
 | `planFile`               | yes                 | Sends the path of the plan file in place of the plan text of an ExitPlanMode.                                   | [Plan file](#plan-file)                                 |
 | `backgroundSubagents`    | yes                 | Ends a prompt turn at its result while background subagents still run.                                          | [Background subagents](#background-subagents)           |
+| `modelList`              | yes                 | Nothing on its own: the agent lists it to tell that it reads the model list of a listing.                       | [Model list](#model-list)                               |
 | `knownModels`            | yes                 | Nothing on its own: the agent lists it to tell that it serves `_providers/models` without a session.            | [Known models](#known-models)                           |
 | `sessionIndex`           | on request          | Pages, orders and annotates `session/list`; adds rename, archive and a list subscription.                       | [Session index](#session-index)                         |
 | `sessionBatchGet`        | with `sessionIndex` | Supports `_session/batch_get` for metadata of known session IDs.                                                | [Batch get](#batch-get)                                 |
@@ -227,6 +230,7 @@ The adapter sends these keys only to an AIR client. "AIR" in the Gate column mea
 | `skillPath`                    | available command `_meta.jetbrains.air` of a skill                                    | absolute path of the skill's `SKILL.md`                                | AIR, together with `kind: "skill"`                                                     |
 | `loadReplayEnd`                | `session_info_update._meta.jetbrains.air`                                             | `true`                                                                 | `loadReplayEnd`                                                                        |
 | `fork`                         | `session/fork` request `_meta.jetbrains.air` (client to agent)                        | `{version: 1, messageId, messageFingerprint?, messageOccurrence?}`     | none                                                                                   |
+| `modelList`                    | `providers/set` request `_meta.jetbrains.air` (client to agent)                       | `{revision}`                                                           | none: the client sends it only to an agent that lists `modelList`                      |
 
 ## JetBrains shared keys
 
@@ -1052,6 +1056,189 @@ A model without effort support, or with no levels, gets no `reasoningEfforts`.
 The entries carry the metadata in each answer that carries config options, on ACP v1 and v2.
 These are `session/new`, `session/load` on v1, `session/resume`, `session/fork`, `session/set_config_option`, and `config_option_update`.
 The `model` option of a subagent's session has no `reasoningEfforts`.
+
+## Model list
+
+AIR keeps a model list for each API key source, and lets the agent offer every model of it, also the models that Claude Code does not know.
+The `providers/set` request carries no models. The models come from the listing that the adapter already reads for a gateway (see `docs/model-configuration.md`):
+
+1. AIR sends `providers/set` with the proxy URL and headers, plus the [revision](#revision) of the model list.
+2. The adapter sends `GET {baseUrl}/v1/models` to AIR's LLM proxy.
+   The proxy renders the model list into this listing: it adds `x_air` fields and the `X-Air-Model-List-Revision` header (see [Listing entries](#listing-entries)).
+   "The listing" below means this response.
+3. The adapter matches each entry to a Claude Code model (see [Targets](#targets)).
+4. The [body flags](#body-flags) select the entries and give their order, and each entry becomes a model row (see [Rows](#rows)).
+5. The sessions offer these rows in their `model` config option (`models` on ACP v1).
+   That option is "the picker" below.
+   It is in the responses of `session/new`, `session/load`, `session/resume` and `session/fork`, and in `config_option_update`.
+
+The agent lists `modelList` in its `initialize` response to an AIR client, on ACP v1 and v2.
+The client does not declare it.
+The capability only tells AIR to send the revision.
+The adapter applies a listing with `x_air` for every client, also one that is not AIR and sends no revision.
+
+### Revision
+
+AIR sends the revision of the model list in `providers/set`:
+
+```json
+{ "_meta": { "jetbrains": { "air": { "modelList": { "revision": 4 } } } } }
+```
+
+The revision only starts a new listing.
+A malformed `modelList` does not reject the request.
+A `providers/set` of the same route with another revision lists the gateway again.
+With the same revision, the adapter uses the listing that it has.
+Without a revision, a list edit in AIR with the same route does not make the adapter list again.
+
+The listing has the header `X-Air-Model-List-Revision`.
+When the header is lower than the revision, the adapter lists once more after 500 ms and uses that result.
+
+### Sessions after a new model list
+
+Claude Code reads the env of the route once, when its process starts, but it takes the picker through `applyFlagSettings`.
+So a running session can take a new model list in its query when the env of the route stays the same: the protocol, the base URL, the headers, and what the listing adds to the env, such as the Bedrock region prefix.
+The adapter refreshes the sessions in place when a `providers/set` keeps that env and gives another revision, or another model list.
+After a failed probe of Claude Code, the same `providers/set` probes again.
+When that probe succeeds, the sessions take the probed list in place.
+When it fails again, they restart.
+A refresh in place goes as follows:
+
+- Each running session gets the picker of the new model list through `applyFlagSettings`.
+- The session then sends a `config_option_update` with the new model rows.
+- A session keeps its model when the new list has it.
+  Otherwise, the session switches to the first row that the [body flags](#body-flags) give.
+- The change does not land in a turn.
+  On ACP v1, it waits for the active turns, as a restart for another route does.
+  A session in a cycle that Claude Code started on its own takes the model list when the cycle ends: `providers/set` does not wait for it, and only the prompts of that session wait.
+  On ACP v2, a prompt that comes during the refresh waits for it.
+
+These sessions restart under the new route instead:
+
+- On ACP v2, a session in a turn: it restarts with the new model list at its turn boundary, and `providers/set` does not wait for it.
+- On ACP v2, a session whose restart or model list refresh still runs: it restarts after that one.
+- On ACP v2, a session whose setup (`session/new`, `session/resume`, `session/fork`) has not answered yet: it restarts once its setup response went out.
+- A session whose refresh fails, and the adapter logs a warning.
+  Claude Code can refuse the new settings or the model switch.
+  The new route can also have no compatible model: that session then fails to start again, as below.
+
+Any other `providers/set`, a `providers/disable`, and a logout restart the sessions.
+The same `providers/set` again, with the same revision and a model list that did not change, also restarts them.
+A restart resumes each session under the same id.
+The session keeps the model that the client chose when the new route offers it, and falls back as a new session starts otherwise.
+A session without a prompt yet has no stored conversation, so it starts afresh under the same id.
+A session that cannot start again under the new route fails as described in `docs/model-configuration.md`.
+
+### Listing entries
+
+The body of the listing adds `x_air`, and each entry keeps the fields of the upstream record and adds `x_air`:
+
+```json
+{
+  "data": [
+    {
+      "id": "anthropic/claude-opus-5.5",
+      "type": "model",
+      "display_name": "Opus 5.5",
+      "x_air": { "v": 1, "key": "opus", "behavesAs": "claude-opus-5-5" }
+    },
+    {
+      "id": "openai/gpt-6",
+      "type": "model",
+      "display_name": "GPT-6",
+      "x_air": { "v": 1, "key": "gpt-6" }
+    }
+  ],
+  "has_more": false,
+  "first_id": "anthropic/claude-opus-5.5",
+  "last_id": "openai/gpt-6",
+  "x_air": { "v": 1, "onlyCompatible": true, "keepOrder": false }
+}
+```
+
+The `x_air` of the body is valid when `v` is `1`.
+The `x_air` of an entry is valid when `v` is `1` and `key` is a non-empty string.
+`behavesAs` is optional. It is the "Behaves as" value of the user, and Claude Code may not know it.
+A value that is not a non-empty string counts as absent.
+The adapter ignores `rank`, and keeps the array order.
+The body has two flags, `onlyCompatible` and `keepOrder` (see [Body flags](#body-flags)).
+
+The adapter ignores the other fields of `x_air`.
+The adapter leaves out an entry without a valid `x_air`.
+The model list applies when the body has a valid `x_air`, also when no entry has one.
+Else the listing gives the models of a gateway without a model list (see `docs/model-configuration.md`).
+So a listing without `x_air`, or with another version such as `2`, has no model list, whatever the revision.
+A model list without a valid entry offers no model (see [Rows](#rows)).
+Of the upstream fields of an entry, the adapter reads only `id` and `display_name`.
+The adapter reads a model list only from an `anthropic` listing.
+
+Each `key` and each `id` occurs once.
+When a `key` or an `id` occurs again, the adapter keeps the first entry and logs a warning.
+
+### Targets
+
+After the listing, the adapter probes Claude Code with the listed `id` and the `behavesAs` of each entry.
+The probe is the probe of `_providers/models` (see [Known models](#known-models)).
+The own match of an entry is the `knownId` of its listed `id`.
+An entry whose listed `id` Claude Code does not know has no own match.
+A `behavesAs` that Claude Code knows becomes the `knownId` of its candidate.
+So `opus` and `anthropic/claude-opus-5.5` both become `claude-opus-5-5`, in the picker row and in the target.
+When Claude Code does not know a `behavesAs`, the adapter logs a warning and drops the value.
+When the probe fails, the adapter logs an error, no entry has an own match, and each `behavesAs` stays as listed.
+The next `providers/set` probes again, also with the same revision.
+
+The target of an entry is the first Claude Code row of these ids:
+
+1. The `behavesAs` of the entry.
+2. The own match of the entry.
+
+The row of an id is the first row other than `default` whose `resolvedModel` is the id, else whose value is the id, else the probe row of the id.
+When no row has the `behavesAs`, the adapter logs a warning and uses the own match.
+An entry without a row for either id has no target.
+
+### Body flags
+
+The adapter reads a flag as `true` only when its value is `true`.
+A missing flag, `null`, or another value is `false`.
+
+The flags select the entries of the session and give their order:
+
+|                    | `onlyCompatible: true`                                             | `onlyCompatible: false`         |
+| ------------------ | ------------------------------------------------------------------ | ------------------------------- |
+| `keepOrder: false` | Only the entries with a target, in the picker order of Claude Code | Every entry, in the array order |
+| `keepOrder: true`  | Only the entries with a target, in the array order                 | Every entry, in the array order |
+
+The picker order of Claude Code is the order of the targets in the rows of Claude Code.
+It is also the order of `knownModels`.
+A target with only a probe row comes after the rows of Claude Code.
+The sort is stable, so the entries of one target keep the array order.
+
+### Rows
+
+`src/model-list.ts` makes the model rows of a session from the model list:
+
+1. The [body flags](#body-flags) select the entries and give the order of the rows.
+2. A new session starts on the first row.
+   When no row is left, the session has no compatible model, as for a gateway without a model list.
+   A model list without entries is different: whatever its flags, the session offers no model option and stays on the model that Claude Code runs, so the gateway refuses its requests.
+3. The value of a row is the listed `id`.
+   The session gives the value to Claude Code, so each row sends the listed `id` upstream.
+4. The name of a row is `display_name`, else the `id`.
+5. A row takes the settings of its target, such as its effort levels, and its description when the target is the listed `id`.
+6. An entry without a target gets the settings of an unknown model: no capabilities and an empty description.
+
+The session offers no other row.
+The `default` row, the alias rows such as `opus`, and the `[1m]` rows of Claude Code do not stay, because their value would send the model id of Claude Code.
+
+The session settings get a `modelPicker` with one row for each entry, in the listed order.
+A picker row has `display_name` as `label`.
+Its `behavesAs` is the `behavesAs` of the entry, else the own match, so Claude Code handles the listed `id` as that model.
+An own match that is the listed `id` gives no `behavesAs`.
+The settings have no `availableModels` and no `replaceBuiltInOptions`.
+So Claude Code keeps its own rows, and the adapter finds the target of an entry in them.
+Claude Code refuses a model outside an `availableModels` allowlist.
+So when the user or the project has an allowlist, the listed ids join it.
+The adapter merges these keys with the configured settings: the rows of the model list come first.
 
 ## Known models
 

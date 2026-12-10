@@ -67,6 +67,7 @@ import type { V2UpdateTranslator } from "./update-translator.js";
 import { isLocalCommandOutput } from "../message-filters.js";
 import { MODEL_CONFIG_ID } from "../session-model.js";
 import type { UnservedMcpServer } from "../mcp-servers.js";
+import type { ProviderConfig } from "../providers.js";
 import { modelRefusalFallback, noticeUpdate } from "../session-notices.js";
 import { planModeUpdate } from "../exit-plan.js";
 import { resetPlanUpdates } from "../plans.js";
@@ -861,6 +862,18 @@ export class V2Session implements RequestTarget {
     await this.config.setInitial(entries);
     // Nothing changes for the same model.
     this.modelChangedReports();
+  }
+
+  /**
+   * The route got another model list and kept its env
+   * (`SessionConfig.refreshModels`). The reports then follow the current
+   * model, and the options go out, as after a model change of the client.
+   * Rejects, and sends nothing, when the refresh fails.
+   */
+  async refreshModels(provider: ProviderConfig): Promise<void> {
+    await this.config.refreshModels(provider);
+    this.modelChangedReports();
+    this.send({ sessionUpdate: "config_option_update", configOptions: this.config.options() });
   }
 
   async setConfigOption(
