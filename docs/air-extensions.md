@@ -1570,7 +1570,8 @@ It does not decide the text or the client behavior.
 
 `warning` means that the operation can still succeed. It does not end the turn.
 An SDK `api_retry` reuses the id of the active turn failure. Its title is `Retrying Claude, attempt <n> of <max>.` or `Reconnecting to Claude, attempt <n> of <max>.`
-The adapter skips an `api_retry` for a sign-in failure, because the sign-in error follows.
+The adapter skips the first `api_retry` of a sign-in failure, because the sign-in error follows when Claude Code is signed in with an account.
+It sends the later ones, with category `access`: Claude Code retries a refused API key or auth token for minutes before the sign-in error.
 A later terminal failure updates that record with a higher revision.
 `error` means that the operation cannot continue without a user action or another request.
 

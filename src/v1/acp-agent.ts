@@ -6150,12 +6150,15 @@ export class ClaudeAcpAgent {
                   message.error_status === null
                     ? "transport_lost"
                     : providerFailureCategory(message.error);
-                // A 401 retry is the CLI's credential re-check: it gives up on
-                // the first attempt and reports the sign-out, which is the real
-                // signal and carries the `login` action. A "Retrying" warning
-                // here would outlive the `auth_required` rejection with no
-                // action to clear it (issue #1072).
-                if (kind === "auth_required") break;
+                // Signed in with an account, the CLI re-checks the credential
+                // after a 401, gives up on the first attempt and reports the
+                // sign-out, which is the real signal and carries the `login`
+                // action. A "Retrying" warning here would outlive the
+                // `auth_required` rejection with no action to clear it (issue
+                // #1072). Later attempts are not that re-check: the CLI sends a
+                // refused API key or auth token again up to `max_retries`
+                // times, which takes minutes.
+                if (kind === "auth_required" && message.attempt <= 1) break;
                 // The CLI holds the echo of a prompt back until the first
                 // assistant frame or stream event of the turn, so the retries
                 // of a request that gets no response come before the echo
