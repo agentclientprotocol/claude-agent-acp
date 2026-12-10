@@ -119,10 +119,8 @@ function promptText(prompt: PromptRequest["prompt"]): string {
 /** The name in Claude Code's `system/session_title_changed` frame, which the
  *  SDK's types (0.3.337) leave out; undefined for any other message. */
 export function titleChangedTo(message: SDKMessage): string | undefined {
-  const frame = message as { subtype?: unknown; title?: unknown };
-  return frame.subtype === "session_title_changed" && typeof frame.title === "string"
-    ? frame.title
-    : undefined;
+  const frame = message as { subtype?: unknown; title?: string };
+  return frame.subtype === "session_title_changed" ? frame.title : undefined;
 }
 
 /** Whether this SDK still offers on-demand title generation. */
