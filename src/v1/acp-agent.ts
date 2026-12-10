@@ -284,7 +284,7 @@ import {
   type ResumedSessionSnapshot,
 } from "../resumed-session.js";
 import { SessionTiming } from "../session-timing.js";
-import { ALLOW_BYPASS, autoModeDisabled } from "../permissions/modes.js";
+import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
 import { normalizeDurablePermissionChangeSet } from "../permissions/normalization.js";
 import { buildClaudePermissionOptions } from "../permissions/options.js";
 import {
@@ -11262,6 +11262,8 @@ export class ClaudeAcpAgent {
       // Before `userProvidedOptions`, so a client's own `mcpServersDelivery`
       // and `settingsDelivery` win.
       ...cliDelivery(userProvidedOptions?.extraArgs),
+      // Before `userProvidedOptions`, so a client's `false` wins.
+      ...AUTO_MODE_ASKS,
       ...userProvidedOptions,
       // Claude Code uses the same checkpoint store for /rewind. Enable it only
       // for clients that negotiated per-turn file-change reports; this avoids

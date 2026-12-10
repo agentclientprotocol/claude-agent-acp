@@ -1356,12 +1356,23 @@ describe("ACP v2 core", () => {
     expect(claude.options.env?.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS).toBe("1");
   });
 
-  it.each([
+  it.each<{ name: string; option: string; own?: unknown; byDefault?: unknown }>([
     { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
     { name: "lets the client choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },
     { name: "sends settings over stdin", option: "settingsDelivery" },
     { name: "lets the client choose settings delivery", option: "settingsDelivery", own: "argv" },
-  ])("$name", async ({ option, own }) => {
+    {
+      name: "asks where auto mode cannot check",
+      option: "askWhenAutoModeCannotCheck",
+      byDefault: true,
+    },
+    {
+      name: "lets the client keep such actions refused",
+      option: "askWhenAutoModeCannotCheck",
+      byDefault: true,
+      own: false,
+    },
+  ])("$name", async ({ option, own, byDefault = "initialize" }) => {
     const client = v2Client();
     await client.connect(async (agent) => {
       await agent.request(v2.methods.agent.initialize, {
@@ -1371,11 +1382,11 @@ describe("ACP v2 core", () => {
       });
       await agent.request(v2.methods.agent.session.new, {
         cwd,
-        ...(own && { _meta: { claudeCode: { options: { [option]: own } } } }),
+        ...(own !== undefined && { _meta: { claudeCode: { options: { [option]: own } } } }),
       });
     });
 
-    expect((sdk.processes[0].options as Record<string, unknown>)[option]).toBe(own ?? "initialize");
+    expect((sdk.processes[0].options as Record<string, unknown>)[option]).toBe(own ?? byDefault);
   });
 
   it("answers a prompt when Claude Code starts it, and reports the work until the turn's result", async () => {
