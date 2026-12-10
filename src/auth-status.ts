@@ -378,8 +378,11 @@ export function sameIdentity(a: AuthStatus, b: AuthStatus): boolean {
  * organization the CLI probe omits. So when the read describes the same
  * identity, its values win field by field but the fields it lacks are kept;
  * when it describes a different identity, it replaces the old one wholesale.
- * Session reads lack the CLI's plan tier, so keep the label for the same plan.
- * A CLI read always replaces the label, including when its tier is absent.
+ * A session names the plan without the CLI's tier ("max"), or by its label
+ * ("Claude Ultra") where the CLI reads "max" with the tier "max_20x". For the
+ * same plan, it keeps the label and the plan already known, so the two sources
+ * don't alternate. A CLI read always replaces both, including when its tier is
+ * absent.
  */
 export function mergeAuthStatus(
   previous: AuthStatus | undefined,
@@ -396,13 +399,16 @@ export function mergeAuthStatus(
   if (previous.account || next.account) {
     merged.account = { ...previous.account, ...next.account };
   }
+  const sessionPlan = source === "session" ? next.account?.plan : undefined;
+  const sessionLabel = sessionPlan && planLabel(sessionPlan).toLowerCase();
   if (
-    source === "session" &&
     previous.account?.plan &&
-    next.account?.plan &&
-    planLabel(previous.account.plan).toLowerCase() === planLabel(next.account.plan).toLowerCase()
+    sessionLabel &&
+    (previous.label.toLowerCase() === sessionLabel ||
+      planLabel(previous.account.plan).toLowerCase() === sessionLabel)
   ) {
     merged.label = previous.label;
+    merged.account = { ...merged.account, plan: previous.account.plan };
   }
   if (merged.vendor === undefined && previous.vendor !== undefined) {
     merged.vendor = previous.vendor;
