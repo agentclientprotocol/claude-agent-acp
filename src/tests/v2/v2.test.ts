@@ -1695,7 +1695,7 @@ describe("ACP v2 core", () => {
           )
           .catch((error: unknown) => error);
         const waiting = await claude.prompt(1);
-        expect(waiting.priority).toBe("now");
+        expect(waiting.priority).toBe("next");
         claude.send(result({ user_message_uuids: [running.uuid] }));
         await vi.waitFor(() =>
           expect(client.sessionUpdates).toContainEqual(
