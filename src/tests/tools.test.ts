@@ -2431,6 +2431,42 @@ describe("PowerShell terminal output", () => {
   });
 });
 
+describe("toolInfoFromToolUse - CLAUDE_ACP_SHORT_COMMAND_TITLES", () => {
+  const longCommand = "rm -rf /tmp/x && mkdir -p /tmp/x && " + "echo a && ".repeat(20) + "echo ok";
+  const bash = (input: Record<string, unknown>) =>
+    toolInfoFromToolUse({ name: "Bash", id: "toolu_short_1", input }, false);
+
+  afterEach(() => {
+    delete process.env.CLAUDE_ACP_SHORT_COMMAND_TITLES;
+  });
+
+  it("uses the full command as the title when unset", () => {
+    expect(bash({ command: longCommand, description: "Make repo" }).title).toBe(longCommand);
+  });
+
+  it("uses the description as the title, without repeating it as content", () => {
+    process.env.CLAUDE_ACP_SHORT_COMMAND_TITLES = "1";
+    const info = bash({ command: longCommand, description: "Make repo" });
+    expect(info.title).toBe("Make repo");
+    expect(info.content ?? []).toEqual([]);
+  });
+
+  it("cuts the command to 80 characters when there is no description", () => {
+    process.env.CLAUDE_ACP_SHORT_COMMAND_TITLES = "true";
+    expect(bash({ command: longCommand }).title).toBe(longCommand.slice(0, 80).trimEnd() + " …");
+  });
+
+  it("keeps only the first line of a multi-line command", () => {
+    process.env.CLAUDE_ACP_SHORT_COMMAND_TITLES = "1";
+    expect(bash({ command: "echo one\necho two" }).title).toBe("echo one …");
+  });
+
+  it("keeps a short one-line command as is", () => {
+    process.env.CLAUDE_ACP_SHORT_COMMAND_TITLES = "1";
+    expect(bash({ command: "ls" }).title).toBe("ls");
+  });
+});
+
 describe("toolInfoFromToolUse - ExitPlanMode", () => {
   it("should include plan text in content when input.plan is provided", () => {
     const toolUse = {
@@ -4410,6 +4446,53 @@ describe("structured tool_use_result rendering (Read/Bash/WebSearch)", () => {
           type: "text",
           text: "```\n1\tone\n2\ttwo\n[File truncated: showing 2 of 9000 lines]\n```",
         },
+      });
+    });
+
+    describe("CLAUDE_ACP_TOOL_PREVIEW_LINES", () => {
+      const file = {
+        filePath: "/tmp/f.ts",
+        content: "one\ntwo\nthree\n",
+        startLine: 1,
+      };
+      afterEach(() => {
+        delete process.env.CLAUDE_ACP_TOOL_PREVIEW_LINES;
+      });
+
+      it("shows the first N lines and notes the rest", () => {
+        process.env.CLAUDE_ACP_TOOL_PREVIEW_LINES = "1";
+        const update = toolUpdateFromToolResult(rawWithReminder, readToolUse, false, {
+          type: "text",
+          file,
+        });
+        expect(update.content?.[0]).toEqual({
+          type: "content",
+          content: { type: "text", text: "```\n1\tone\n[2 more lines hidden]\n```" },
+        });
+      });
+
+      it("shows only a line count, without a code fence, when set to 0", () => {
+        process.env.CLAUDE_ACP_TOOL_PREVIEW_LINES = "0";
+        const update = toolUpdateFromToolResult(rawWithReminder, readToolUse, false, {
+          type: "text",
+          file,
+        });
+        expect(update.content?.[0]).toEqual({
+          type: "content",
+          content: { type: "text", text: "[3 lines hidden]" },
+        });
+      });
+
+      it("shows everything when the value is not a number", () => {
+        process.env.CLAUDE_ACP_TOOL_PREVIEW_LINES = "lots";
+        const update = toolUpdateFromToolResult(rawWithReminder, readToolUse, false, {
+          type: "text",
+          file,
+        });
+        expect(update.content?.[0]).toEqual({
+          type: "content",
+          content: { type: "text", text: "```\n1\tone\n2\ttwo\n3\tthree\n```" },
+        });
       });
     });
 
