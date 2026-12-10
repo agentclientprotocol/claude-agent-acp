@@ -108,7 +108,10 @@ export class SessionIndexConnection {
     );
   }
 
-  /** Archives through the live CLI, closes it, then aligns stored titles and reports the state. */
+  /** `_session/archive`. Idempotent; the session need not be loaded. A loaded
+   *  session is interrupted and retitled through its CLI. A retained session
+   *  (on v2 also one whose query exited) is then closed and its stored titles
+   *  aligned again. Otherwise only the stored transcripts are retitled. */
   async archive({ sessionId }: SessionIdRequest): Promise<EmptyResponse> {
     const index = this.requireService(SESSION_ARCHIVE_METHOD);
     const retained = this.deps.retained(sessionId);
