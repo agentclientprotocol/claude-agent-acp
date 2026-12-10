@@ -93,6 +93,11 @@ export interface AuthEvents {
    * `SessionRestarts.refreshModels`).
    */
   modelListChanged(): Promise<void>;
+  /**
+   * The traffic bills another account: the reported identity changed, or the
+   * route changed. The quota snapshot is stale.
+   */
+  accountChanged(): void;
   /** An auth status probe read the identity `kind`. */
   probed(kind: AuthStatusKind): void;
 }
@@ -128,6 +133,7 @@ export class V2Auth {
       gatewayLogin: () => this.gatewayLogin !== undefined,
       providerOverride: () => this.provider !== undefined,
       onProbe: (kind) => events.probed(kind),
+      onAccountChange: () => events.accountChanged(),
     });
   }
 
@@ -265,6 +271,7 @@ export class V2Auth {
     // In the same call as the reroute's look at the live sessions: a session
     // either is among them or sees the new count when it is tracked.
     this.routeChanges++;
+    this.events.accountChanged();
     return this.events.routeChanged();
   }
 

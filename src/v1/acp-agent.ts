@@ -29,6 +29,7 @@ import {
   NewSessionResponse,
   PromptRequest,
   PromptResponse,
+  QuotaStatusResponse,
   ReadTextFileRequest,
   ReadTextFileResponse,
   RequestError,
@@ -98,6 +99,7 @@ import {
   toGoalSnapshot,
 } from "./goal-extension.js";
 import { checklistPlanUpdate, resetPlanUpdates, type SubagentChecklists } from "../plans.js";
+import { isQuotaExceeded, QuotaStatusReporter, quotaExceededError } from "../quota-status.js";
 import {
   clientTakesPromptSuggestions,
   promptSuggestionOptions,
@@ -1782,6 +1784,14 @@ export class ClaudeAcpAgent {
     gatewayLogin: () => this.gatewayAuthRequest !== undefined,
     providerOverride: () => this.providerConfig !== undefined,
     onProbe: (kind) => this.markSessionsWhoseAccountKindChanged(kind),
+    onAccountChange: () => this.quotaStatus.reset(),
+  });
+  private readonly quotaStatus = new QuotaStatusReporter({
+    push: (status) => this.client.quotaStatusUpdate(status),
+    logger: { error: (...args) => this.logger.error(...args) },
+    liveQuery: () =>
+      Object.values(this.sessions).findLast((session) => !session.tornDown && !session.queryClosed)
+        ?.query,
   });
   /** Last auth identity reported to the client. Undefined means "not determined yet". */
   get currentAuthStatus(): AuthStatus | undefined {
@@ -2051,6 +2061,8 @@ export class ClaudeAcpAgent {
           // `auth/status` and `auth/status_update`.
           status: {},
         },
+        // `quota/status` and `quota/status_update`.
+        quota: {},
         // Client-managed LLM routing via `providers/list`, `providers/set`, and
         // `providers/disable`. Advertised unconditionally; there is no client
         // capability prerequisite for the provider methods.
@@ -2605,6 +2617,11 @@ export class ClaudeAcpAgent {
   /** `auth/status` (see {@link AuthStatusReporter.status}). */
   authStatusResponse(): Promise<AuthStatusResponse> {
     return this.authStatus.status();
+  }
+
+  /** `quota/status` (see {@link QuotaStatusReporter.status}). */
+  quotaStatusResponse(): Promise<QuotaStatusResponse> {
+    return this.quotaStatus.status();
   }
 
   /** Stores `next` and pushes it to the client when it changed (see {@link AuthStatusReporter.set}). */
@@ -4097,6 +4114,18 @@ export class ClaudeAcpAgent {
         data,
         supportsAirSessionFailures(this.clientCapabilities) ? undefined : rawDetail,
       );
+
+    const turnFailureErrorForClient = (
+      errorKind: SDKAssistantMessageError | undefined,
+      rateLimit: SDKRateLimitInfo | undefined,
+      rawDetail?: string,
+    ) =>
+      isQuotaExceeded(errorKind, rateLimit)
+        ? quotaExceededError(
+            rateLimit,
+            supportsAirSessionFailures(this.clientCapabilities) ? undefined : rawDetail,
+          )
+        : internalErrorForClient(turnErrorData(errorKind, rateLimit), rawDetail);
 
     const ensureLocalCommandMarkdown = (
       turn: Turn,
@@ -6860,10 +6889,7 @@ export class ClaudeAcpAgent {
                     }
                     await failActiveWithSessionFailure(
                       providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
-                      internalErrorForClient(
-                        turnErrorData(lastAssistantError, turnRateLimit),
-                        ended.error,
-                      ),
+                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
                       lastAssistantFailureTitle ?? ended.error,
                     );
                     break;
@@ -6923,10 +6949,7 @@ export class ClaudeAcpAgent {
                   if ("error" in ended) {
                     await failActiveWithSessionFailure(
                       providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
-                      internalErrorForClient(
-                        turnErrorData(lastAssistantError, turnRateLimit),
-                        ended.error,
-                      ),
+                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
                       lastAssistantFailureTitle ?? ended.error,
                     );
                     break;
@@ -6939,10 +6962,7 @@ export class ClaudeAcpAgent {
                   if ("error" in ended) {
                     await failActiveWithSessionFailure(
                       LIMIT_FAILURE_CATEGORY[message.subtype],
-                      internalErrorForClient(
-                        turnErrorData(lastAssistantError, turnRateLimit),
-                        ended.error,
-                      ),
+                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
                       ended.error,
                     );
                     break;
@@ -7777,6 +7797,7 @@ export class ClaudeAcpAgent {
           }
           case "rate_limit_event": {
             session.idleCompaction?.noteRateLimit(message.rate_limit_info);
+            this.quotaStatus.noteRateLimit(message.rate_limit_info);
             turnRateLimit = message.rate_limit_info;
             // With partial messages on, the SDK sends this before the turn's
             // first assistant frame, while there is no usage yet to send it with.
@@ -11857,6 +11878,9 @@ export class ClaudeAcpAgent {
       }
 
       this.providerConfig = config;
+      // Another route bills another account: drop the old snapshot. An in-place
+      // model list refresh keeps the route and its account.
+      if (!inPlace) this.quotaStatus.reset();
       for (const [sessionId, session] of sessions) {
         if (inPlace && this.claudeIsWorking(sessionId, session)) {
           this.deferredModelListRefreshes.defer(sessionId, async () => {
@@ -12504,6 +12528,7 @@ export function v1AgentApp(
     )
     .onRequest(methods.agent.logout, (ctx) => agent.logout(ctx.params))
     .onRequest(methods.agent.auth.status, () => agent.authStatusResponse())
+    .onRequest(methods.agent.quota.status, () => agent.quotaStatusResponse())
     .onRequest<SessionRewindRequest, SessionRewindResponse>(
       SESSION_REWIND_METHOD,
       { parse: parseSessionRewindRequest },

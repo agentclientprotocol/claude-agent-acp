@@ -13,6 +13,7 @@ import type {
   HookCallbackMatcher,
   ModelInfo,
   Options,
+  SDKControlGetUsageResponse,
   Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -120,6 +121,28 @@ export function catalogRows(
         description: `Custom model (${model})`,
       })),
   ];
+}
+
+/**
+ * What the usage read (`usage_EXPERIMENTAL_…({ skipBehaviors: true })`)
+ * answers. `rateLimits` null is an account without plan limits, such as an
+ * API key.
+ */
+export function usageRead(rateLimits: Record<string, unknown> | null): SDKControlGetUsageResponse {
+  return {
+    session: {
+      total_cost_usd: 0,
+      total_api_duration_ms: 0,
+      total_duration_ms: 0,
+      total_lines_added: 0,
+      total_lines_removed: 0,
+      model_usage: {},
+    },
+    subscription_type: rateLimits ? "max" : null,
+    rate_limits_available: rateLimits !== null,
+    rate_limits: rateLimits,
+    behaviors: null,
+  } as SDKControlGetUsageResponse;
 }
 
 /**
