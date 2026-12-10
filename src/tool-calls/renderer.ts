@@ -24,6 +24,7 @@ import {
   toolResponseMarkers,
 } from "./content.js";
 import type { ToolResultContext, ToolResultFacts, ToolUse, ToolUseFacts } from "./facts.js";
+import { previewContent, previewText, toolPreviewLines } from "./preview.js";
 import { reporterFor } from "./reporters/index.js";
 import { mcpToolName, resolveSkillPath } from "./reporters/interaction.js";
 import { shellDescription } from "./reporters/bash.js";
@@ -405,9 +406,12 @@ export class AcpToolCallRenderer {
       (typeof content === "string" || Array.isArray(content)) &&
       content.length > 0;
     if (hasErrorText) {
+      // Error text stays whole: it says why the tool failed.
       return reporter.errorResult?.(context) ?? toAcpContentUpdate(content, true);
     }
-    return reporter.toolResult ? reporter.toolResult(context) : resultText(result);
+    const facts = reporter.toolResult ? reporter.toolResult(context) : resultText(result);
+    if (result.is_error === true || !facts.content) return facts;
+    return { ...facts, content: previewContent(facts.content) };
   }
 
   /** The result fields of a tool result, before the status and the tool name. */
@@ -465,7 +469,14 @@ export class AcpToolCallRenderer {
               type: "content",
               content: {
                 type: "text",
-                text: markdownEscape(command.output.trimEnd(), "console"),
+                // Cut before fencing, so the fence stays whole. Error
+                // output stays whole, like other error text.
+                text: markdownEscape(
+                  result.is_error === true
+                    ? command.output.trimEnd()
+                    : previewText(command.output.trimEnd(), toolPreviewLines()),
+                  "console",
+                ),
               },
             },
           ],
@@ -796,14 +807,17 @@ export class AcpToolCallRenderer {
   /**
    * The content of a tool use. A command shows the terminal marker. An edit
    * shows its change. A display copy of the input goes only to a client that
-   * does not render `rawInput` itself, and never next to a terminal.
+   * does not render `rawInput` itself, and never next to a terminal. The
+   * display copy is cut to `CLAUDE_ACP_TOOL_PREVIEW_LINES`.
    */
   toolUseContent(toolCallId: string, facts: ToolUseFacts): ToolCallContent[] {
     const terminal = this.hasTerminal(facts);
     return [
       ...(terminal ? [{ type: "terminal" as const, terminalId: toolCallId }] : []),
       ...(facts.change ?? []),
-      ...(!terminal && !this.capabilities.air.rawInputRendering ? (facts.display ?? []) : []),
+      ...(!terminal && !this.capabilities.air.rawInputRendering
+        ? previewContent(facts.display ?? [])
+        : []),
     ];
   }
 

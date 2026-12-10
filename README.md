@@ -59,6 +59,19 @@ npm run build:binary
 npm run smoke:binary            # add `-- --full` to drive a real session; needs a Claude login
 ```
 
+### Tool card output
+
+Tool cards can fill a client's chat with file text, command lines and tool
+output. Two opt-in env vars shrink what the client shows. The model still gets
+the full output, and unset keeps the default behavior.
+
+- `CLAUDE_ACP_TOOL_PREVIEW_LINES=N` cuts the text of each tool card to its first
+  `N` lines plus a `[X more lines hidden]` note. With `0`, a card shows only
+  `[X lines hidden]`. Error text, diffs, terminals and images are not cut.
+- `CLAUDE_ACP_SHORT_COMMAND_TITLES=1` uses a Bash or PowerShell command's
+  description as its card title. With no description, the title is the first
+  line of the command, cut to 80 characters.
+
 ### ACP v2 (Preview)
 
 The adapter also serves [ACP v2](https://agentclientprotocol.com/protocol/v2/overview), which is in
