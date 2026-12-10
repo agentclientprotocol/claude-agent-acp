@@ -7794,7 +7794,7 @@ export class ClaudeAcpAgent {
           }
           case "rate_limit_event": {
             session.idleCompaction?.noteRateLimit(message.rate_limit_info);
-            this.quotaStatus.noteRateLimit(message.rate_limit_info, session.query);
+            this.quotaStatus.noteRateLimit(message.rate_limit_info);
             turnRateLimit = message.rate_limit_info;
             // With partial messages on, the SDK sends this before the turn's
             // first assistant frame, while there is no usage yet to send it with.

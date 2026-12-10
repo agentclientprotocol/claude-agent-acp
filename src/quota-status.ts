@@ -32,17 +32,15 @@ import type {
   SDKControlGetUsageResponse,
   SDKRateLimitInfo,
 } from "@anthropic-ai/claude-agent-sdk";
-import { modelWeeklyWindows, parseUsageResponse, type UsageWindow } from "./usage-markdown.js";
+import { modelWeeklyWindows, parseUsageResponse } from "./usage-markdown.js";
 import { raceTimeoutAndAbort } from "./utils.js";
-
-/** The JSON-RPC code of ACP's Quota exceeded error. */
-export const QUOTA_EXCEEDED_ERROR_CODE = -32003;
 
 /** How long a usage read can take before the snapshot keeps the last one. */
 const USAGE_READ_TIMEOUT_MS = 5_000;
 
 type RateLimitType = NonNullable<SDKRateLimitInfo["rateLimitType"]>;
 type RateLimits = NonNullable<SDKControlGetUsageResponse["rate_limits"]>;
+type UsageWindow = NonNullable<RateLimits["five_hour"]>;
 type Pool = { poolId: string; label: string };
 type Meter = {
   pool: Pool;
@@ -140,10 +138,9 @@ function quotaMeter(
   // The usage read's reset times move by under a second between reads
   // (09:59:59.780, then 10:00:00.066). Whole seconds match the events and keep
   // a repeated read from pushing a new snapshot.
-  const resetsMs = usage?.resets_at ? Date.parse(usage.resets_at) : NaN;
   const resetsAt =
     isoTime(event?.resetsAt) ??
-    (Number.isFinite(resetsMs) ? isoTime(Math.round(resetsMs / 1000)) : undefined);
+    (usage?.resets_at ? isoTime(Math.round(Date.parse(usage.resets_at) / 1000)) : undefined);
   // Claude Code reads a usage of 100 as the limit reached.
   const status = event
     ? METER_STATUS[event.status]
@@ -182,7 +179,8 @@ export function isQuotaExceeded(
 export function quotaExceededError(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
   const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
   const resetsAt = isoTime(rateLimit.resetsAt);
-  return new RequestError(QUOTA_EXCEEDED_ERROR_CODE, message || "Quota exceeded", {
+  // ACP's Quota exceeded.
+  return new RequestError(-32003, message || "Quota exceeded", {
     ...(window ? { poolId: window.pool.poolId, meterId: window.meterId } : {}),
     ...(resetsAt ? { resetsAt } : {}),
     errorKind: "rate_limit",
@@ -218,15 +216,15 @@ export class QuotaStatusReporter {
 
   /** `quota/status`: the snapshot after a usage read through a live session. */
   async status(): Promise<QuotaStatusResponse> {
-    await this.readUsage(this.options.liveQuery());
+    await this.readUsage();
     return this.snapshot();
   }
 
   /**
-   * Takes in a `rate_limit_event` of `query`'s session, pushes the snapshot if
-   * it changed, and reads the usage that the limits moved to.
+   * Takes in a `rate_limit_event`, pushes the snapshot if it changed, and reads
+   * the usage that the limits moved to.
    */
-  noteRateLimit(info: SDKRateLimitInfo, query: Query | undefined): void {
+  noteRateLimit(info: SDKRateLimitInfo): void {
     // An event without a window only reports on extra usage.
     if (info.rateLimitType) this.windows.set(info.rateLimitType, info);
     if (
@@ -243,7 +241,7 @@ export class QuotaStatusReporter {
     // Before the read, so that the status reaches the client ahead of a
     // `-32003` for the same event.
     this.push();
-    void this.readUsage(query);
+    void this.readUsage();
   }
 
   /** The traffic bills another account: the snapshot starts over. */
@@ -256,7 +254,8 @@ export class QuotaStatusReporter {
     this.push();
   }
 
-  private async readUsage(query: Query | undefined): Promise<void> {
+  private async readUsage(): Promise<void> {
+    const query = this.options.liveQuery();
     if (!query) return;
     const run = ++this.reads;
     const { signal } = this.account;
@@ -298,12 +297,22 @@ export class QuotaStatusReporter {
     // A window that reset says nothing about the new one. Claude Code likewise
     // drops a rejected event once its window reset.
     for (const [type, info] of this.windows) {
-      if (type === "overage" || (info.resetsAt !== undefined && info.resetsAt * 1000 <= now)) {
-        continue;
-      }
-      row(WINDOWS[type]).event = info;
+      if (info.resetsAt !== undefined && info.resetsAt * 1000 <= now) this.windows.delete(type);
+      else if (type !== "overage") row(WINDOWS[type]).event = info;
     }
-    for (const [meter, window] of this.usageWindows()) {
+    const limits = this.usage;
+    const reads = limits
+      ? [
+          { meter: WINDOWS.five_hour, window: limits.five_hour },
+          { meter: WINDOWS.seven_day, window: limits.seven_day },
+          ...modelWeeklyWindows(limits).map(({ model, window }) => ({
+            meter: weekly(model),
+            window,
+          })),
+        ]
+      : [];
+    for (const { meter, window } of reads) {
+      if (window?.utilization == null) continue;
       if (window.resets_at && Date.parse(window.resets_at) <= now) continue;
       row(meter).usage = window;
     }
@@ -320,32 +329,17 @@ export class QuotaStatusReporter {
       pool.meters.push(quota);
       if (quota.status === "exceeded") pool.state = "exhausted";
     }
-    const extra = this.extraUsage(now);
+    const extra = this.extraUsage();
     return { pools: [...pools.values(), ...(extra ? [extra] : [])] };
   }
 
-  /** The meter of each window in the last usage read. */
-  private usageWindows(): [Meter, UsageWindow][] {
-    if (!this.usage) return [];
-    const windows: [Meter, UsageWindow | null | undefined][] = [
-      [WINDOWS.five_hour, this.usage.five_hour],
-      [WINDOWS.seven_day, this.usage.seven_day],
-      ...modelWeeklyWindows(this.usage).map(
-        ({ model, window }): [Meter, UsageWindow | null | undefined] => [weekly(model), window],
-      ),
-    ];
-    return windows.filter(
-      (entry): entry is [Meter, UsageWindow] => entry[1] != null && entry[1].utilization !== null,
-    );
-  }
-
   /** The extra usage pool, from the events' overage fields and the read's credits. */
-  private extraUsage(now: number): QuotaPool | undefined {
+  private extraUsage(): QuotaPool | undefined {
     const credits = this.usage?.extra_usage ?? undefined;
     const reason = this.overage?.overageDisabledReason;
     const unavailable = reason && OVERAGE_UNAVAILABLE[reason];
-    let event = this.windows.get("overage");
-    if (event?.resetsAt !== undefined && event.resetsAt * 1000 <= now) event = undefined;
+    // {@link snapshot} dropped it if its window reset.
+    const event = this.windows.get("overage");
     if (unavailable || credits?.is_enabled === false) {
       return {
         ...EXTRA_USAGE,
@@ -375,9 +369,7 @@ export class QuotaStatusReporter {
         ...meter,
         ...(used !== undefined ? { used } : {}),
         ...(limit !== undefined ? { limit } : {}),
-        ...(currency && (used !== undefined || limit !== undefined)
-          ? { unit: currency.toUpperCase() }
-          : {}),
+        ...(currency ? { unit: currency.toUpperCase() } : {}),
       });
     }
     const exhausted = reason === "out_of_credits" || meters[0]?.status === "exceeded";

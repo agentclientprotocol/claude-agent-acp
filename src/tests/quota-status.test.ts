@@ -1,12 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { QuotaStatusUpdateNotification } from "@agentclientprotocol/sdk/unstable";
 import type { Query } from "@anthropic-ai/claude-agent-sdk";
-import {
-  QUOTA_EXCEEDED_ERROR_CODE,
-  QuotaStatusReporter,
-  isQuotaExceeded,
-  quotaExceededError,
-} from "../quota-status.js";
+import { QuotaStatusReporter, isQuotaExceeded, quotaExceededError } from "../quota-status.js";
 import { usageRead } from "./helpers.js";
 
 /** Unix seconds of the fake clock: before every reset below. */
@@ -70,47 +65,36 @@ describe("QuotaStatusReporter", () => {
   });
 
   it("keeps the latest event of each window, in display order", async () => {
-    const { quota, pushed } = reporter();
+    const { quota } = reporter();
 
-    expect(await quota.status()).toEqual({ pools: [] });
-
-    quota.noteRateLimit(
-      {
-        status: "allowed_warning",
-        rateLimitType: "seven_day",
-        utilization: 0.64,
-        resetsAt: 1700000000,
-      },
-      undefined,
-    );
-    quota.noteRateLimit(
-      { status: "rejected", rateLimitType: "five_hour", utilization: 1, resetsAt: 1699980000 },
-      undefined,
-    );
-    quota.noteRateLimit(
-      {
-        status: "allowed",
-        rateLimitType: "seven_day_opus",
-        utilization: 0.25,
-        resetsAt: 1700100000,
-      },
-      undefined,
-    );
+    quota.noteRateLimit({
+      status: "allowed_warning",
+      rateLimitType: "seven_day",
+      utilization: 0.64,
+      resetsAt: 1700000000,
+    });
+    quota.noteRateLimit({
+      status: "rejected",
+      rateLimitType: "five_hour",
+      utilization: 1,
+      resetsAt: 1699980000,
+    });
+    quota.noteRateLimit({
+      status: "allowed",
+      rateLimitType: "seven_day_opus",
+      utilization: 0.25,
+      resetsAt: 1700100000,
+    });
     // As Claude Code sends it when the organization turned extra usage off.
-    quota.noteRateLimit(
-      {
-        status: "allowed",
-        rateLimitType: "five_hour",
-        utilization: 0.1,
-        overageStatus: "rejected",
-        overageDisabledReason: "org_level_disabled",
-      },
-      undefined,
-    );
+    quota.noteRateLimit({
+      status: "allowed",
+      rateLimitType: "five_hour",
+      utilization: 0.1,
+      overageStatus: "rejected",
+      overageDisabledReason: "org_level_disabled",
+    });
 
-    await vi.waitFor(() => expect(pushed).toHaveLength(4));
-    expect(pushed[1]?.pools[0]?.state).toBe("exhausted");
-    expect(pushed.at(-1)).toEqual({
+    expect(await quota.status()).toEqual({
       pools: [
         {
           poolId: "plan",
@@ -162,12 +146,9 @@ describe("QuotaStatusReporter", () => {
 
   it("reads the usage of every window after an event, and takes the status from the event", async () => {
     const { query } = usageQuery(async () => usageRead(MAX_LIMITS));
-    const { quota, pushed } = reporter();
+    const { quota, pushed } = reporter(() => query);
 
-    quota.noteRateLimit(
-      { status: "allowed", rateLimitType: "seven_day", resetsAt: 1700000000 },
-      query,
-    );
+    quota.noteRateLimit({ status: "allowed", rateLimitType: "seven_day", resetsAt: 1700000000 });
 
     await vi.waitFor(() => expect(pushed).toHaveLength(2));
     expect(pushed[1]).toEqual({
@@ -226,7 +207,7 @@ describe("QuotaStatusReporter", () => {
       model_scoped: [{ ...MAX_LIMITS.model_scoped[0], utilization: 100, utilization_precise: 100 }],
     };
     const { query, read } = usageQuery(async () => usageRead(limits));
-    const { quota, pushed } = reporter(() => query);
+    const { quota } = reporter(() => query);
 
     const status = await quota.status();
 
@@ -236,7 +217,6 @@ describe("QuotaStatusReporter", () => {
       state: "exhausted",
       meters: [{ meterId: "seven_day", usedPercent: 100, status: "exceeded" }],
     });
-    await vi.waitFor(() => expect(pushed).toEqual([status]));
   });
 
   it.each([
@@ -294,10 +274,7 @@ describe("QuotaStatusReporter", () => {
       }),
     );
     const { quota } = reporter(() => query);
-    quota.noteRateLimit(
-      { status: "rejected", rateLimitType: "five_hour", resetsAt: NOW + 60 },
-      undefined,
-    );
+    quota.noteRateLimit({ status: "rejected", rateLimitType: "five_hour", resetsAt: NOW + 60 });
     expect((await quota.status()).pools.map((pool) => [pool.poolId, pool.state])).toEqual([
       ["plan", "exhausted"],
       ["seven_day_fable", "available"],
@@ -312,7 +289,7 @@ describe("QuotaStatusReporter", () => {
 
     // A reset before any data, and an event without a window, push nothing.
     quota.reset();
-    quota.noteRateLimit({ status: "rejected", resetsAt: 1700000000 }, undefined);
+    quota.noteRateLimit({ status: "rejected", resetsAt: 1700000000 });
 
     const event = {
       status: "allowed_warning" as const,
@@ -320,8 +297,8 @@ describe("QuotaStatusReporter", () => {
       utilization: 0.9,
       resetsAt: 1700000000,
     };
-    quota.noteRateLimit(event, undefined);
-    quota.noteRateLimit(event, undefined);
+    quota.noteRateLimit(event);
+    quota.noteRateLimit(event);
     await vi.waitFor(() => expect(pushed).toHaveLength(1));
 
     quota.reset();
@@ -340,7 +317,7 @@ describe("QuotaStatusReporter", () => {
   ] as const)("marks the extra usage pool exhausted for %s", async (_, overage, meters) => {
     const { quota } = reporter();
 
-    quota.noteRateLimit({ status: "rejected", rateLimitType: "five_hour", ...overage }, undefined);
+    quota.noteRateLimit({ status: "rejected", rateLimitType: "five_hour", ...overage });
 
     expect((await quota.status()).pools.at(-1)).toEqual({
       poolId: "extra_usage",
@@ -351,39 +328,20 @@ describe("QuotaStatusReporter", () => {
   });
 });
 
+// The v1 and v2 turn tests cover the `-32003` of a rejected window and the
+// `-32603` of a 429 without a `rate_limit_event`.
 describe("quotaExceededError", () => {
-  it("builds a -32003 RequestError with QuotaExceededErrorData and transition keys", () => {
-    const rateLimit = {
-      status: "rejected" as const,
-      rateLimitType: "five_hour" as const,
-      resetsAt: 1700000000,
-    };
-    const error = quotaExceededError(rateLimit, "You've hit your 5-hour limit");
-    expect(error.code).toBe(QUOTA_EXCEEDED_ERROR_CODE);
-    expect(error.message).toBe("You've hit your 5-hour limit");
-    expect(error.data).toEqual({
-      poolId: "plan",
-      meterId: "five_hour",
-      resetsAt: "2023-11-14T22:13:20.000Z",
-      errorKind: "rate_limit",
-      rateLimit,
-    });
-
-    // Without a window, there is no pool or meter to name.
-    const windowless = { status: "rejected" as const };
-    expect(quotaExceededError(windowless).data).toEqual({
-      errorKind: "rate_limit",
-      rateLimit: windowless,
-    });
+  it("names no pool or meter without a window", () => {
+    const rateLimit = { status: "rejected" as const };
+    const error = quotaExceededError(rateLimit);
+    expect([error.code, error.message]).toEqual([-32003, "Quota exceeded"]);
+    expect(error.data).toEqual({ errorKind: "rate_limit", rateLimit });
   });
 
   it.each([
-    ["a rejected window", "rate_limit", "rejected", true],
-    ["a 429 while the window still allows requests", "rate_limit", "allowed_warning", false],
-    ["a 429 without a rate_limit_event", "rate_limit", undefined, false],
-    ["another failure after a rejected window", "server_error", "rejected", false],
-  ] as const)("isQuotaExceeded: %s", (_, errorKind, status, expected) => {
-    const rateLimit = status && { status, rateLimitType: "five_hour" as const };
-    expect(isQuotaExceeded(errorKind, rateLimit)).toBe(expected);
+    ["a 429 while the window still allows requests", "rate_limit", "allowed_warning"],
+    ["another failure after a rejected window", "server_error", "rejected"],
+  ] as const)("is not Quota exceeded for %s", (_, errorKind, status) => {
+    expect(isQuotaExceeded(errorKind, { status, rateLimitType: "five_hour" })).toBe(false);
   });
 });

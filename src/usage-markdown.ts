@@ -74,20 +74,11 @@ export function parseUsageResponse(value: unknown): SDKControlGetUsageResponse |
   return parsed.success ? (value as SDKControlGetUsageResponse) : null;
 }
 
-/** One limit window of a usage read. `utilization` is a percentage. */
-export type UsageWindow = {
-  utilization: number | null;
-  utilization_precise?: number | null;
-  resets_at: string | null;
-};
-
 /**
  * The weekly window of each model in a usage read: the `model_scoped` rows
  * when Claude Code lists any, else the Opus and Sonnet fields.
  */
-export function modelWeeklyWindows(
-  limits: NonNullable<SDKControlGetUsageResponse["rate_limits"]>,
-): { model: string; window: UsageWindow | null | undefined }[] {
+export function modelWeeklyWindows(limits: NonNullable<SDKControlGetUsageResponse["rate_limits"]>) {
   return limits.model_scoped?.length
     ? limits.model_scoped.map((row) => ({ model: row.display_name, window: row }))
     : [

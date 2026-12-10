@@ -170,8 +170,6 @@ export function makeMockQuery(overrides: Record<string, unknown> = {}) {
     // No ultracode fields: session creation falls back to settings and the
     // model's effort levels, as with a CLI that does not report them.
     getSettings: async () => ({ applied: {} }),
-    // As for an API key, which has no plan limits.
-    usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => usageRead(null),
     close: () => {},
     interrupt: async () => undefined,
     [Symbol.asyncIterator]: async function* () {},

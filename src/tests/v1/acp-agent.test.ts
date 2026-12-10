@@ -32093,7 +32093,7 @@ describe("rate_limit_event", () => {
         yield successfulResultMessage({});
         yield { type: "system", subtype: "session_state_changed", state: "idle" };
       });
-      // The usage read after the event, through the session's query.
+      // The usage read, through the live session's query.
       agent.sessions[
         "test-session"
       ]!.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>

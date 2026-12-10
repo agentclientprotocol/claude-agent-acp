@@ -14,7 +14,6 @@ import { SessionBackgroundWork } from "../../v1/background-work.js";
 import { clientTakesPromptSuggestions, PromptSuggestions } from "../../prompt-suggestions.js";
 import { SessionTitles } from "../../session-titles.js";
 import { DEFAULT_CONTEXT_WINDOW } from "../../session-usage.js";
-import { usageRead } from "../helpers.js";
 
 /**
  * A session's adapter commands with something running until `done` settles.
@@ -95,7 +94,6 @@ export function wrapQuery(generator: AsyncGenerator<any>) {
     stopTask: vi.fn(async () => {}),
     close: vi.fn(),
     setModel: vi.fn(async () => {}),
-    usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: vi.fn(async () => usageRead(null)),
   }) as any;
 }
 
