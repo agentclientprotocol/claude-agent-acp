@@ -7,6 +7,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { access, open, readdir, type FileHandle } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isCompactSummaryMessage } from "./context-compaction.js";
 import { projectsRoot } from "./paths.js";
 import { errorCode } from "./session-index/project-dirs.js";
@@ -111,10 +112,8 @@ export async function readHistoryAcrossCompactions(
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
     const records = snapshot ?? (await loadFullSessionHistory(sessionId, dir));
-    const positions = recordPositions(records);
-    const entries = records.map((entry) =>
-      linkCompactBoundary(entry, positions, sessionId, logger),
-    );
+    const links = transcriptLinks(records);
+    const entries = records.map((entry) => linkCompactBoundary(entry, links, sessionId, logger));
     const read = (records: SessionStoreEntry[]) =>
       getSessionMessages(sessionId, {
         dir,
@@ -163,42 +162,82 @@ export async function loadFullSessionHistory(
   return entries;
 }
 
-/** The position of each record of a transcript, by its uuid. */
-export function recordPositions(entries: readonly SessionStoreEntry[]): Map<unknown, number> {
-  return new Map(
-    entries.flatMap((entry, index) =>
-      typeof entry.uuid === "string" ? [[entry.uuid, index]] : [],
-    ),
+type IndexedRecord = {
+  entry: SessionStoreEntry;
+  index: number;
+  earliestMatch: number;
+};
+
+type TranscriptLinks = {
+  records: ReadonlyMap<string, IndexedRecord>;
+  recovered: ReadonlyMap<SessionStoreEntry, string>;
+};
+
+/** Index the last copy of each UUID for parent traversal, as the SDK does.
+ * An identical copy before a compaction establishes that the preserved tail was already there. */
+export function transcriptLinks(entries: readonly SessionStoreEntry[]): TranscriptLinks {
+  const records = new Map<string, IndexedRecord>();
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index]!;
+    if (typeof entry.uuid !== "string") continue;
+    const latest = records.get(entry.uuid);
+    if (!latest) records.set(entry.uuid, { entry, index, earliestMatch: index });
+    else if (isDeepStrictEqual(latest.entry, entry)) latest.earliestMatch = index;
+  }
+  const recovered = new Map<SessionStoreEntry, string>();
+  const links = { records, recovered };
+  for (const [uuid, { entry, index }] of records) {
+    if (!isCompactBoundary(entry) || records.has(entry.logicalParentUuid)) continue;
+    const tail = preservedTail(entry);
+    if (tail === undefined) continue;
+    const tailRecord = records.get(tail);
+    if (tailRecord && tailRecord.earliestMatch < index && !reachesBoundary(tail, uuid, links)) {
+      recovered.set(entry, tail);
+    }
+  }
+  return links;
+}
+
+/** Follow the effective parents. Even an unchanged tail can lead back to the
+ * boundary if a later record replaced one of its ancestors. */
+function reachesBoundary(tail: string, boundary: string, links: TranscriptLinks): boolean {
+  const ancestors = new Set([tail]);
+  for (const uuid of ancestors) {
+    if (uuid === boundary) return true;
+    const entry = links.records.get(uuid)?.entry;
+    if (!entry) continue;
+    const parent = recordParentUuid(entry, links);
+    if (parent) ancestors.add(parent);
+    // Replay replaces the boundary's parent even if the record sets one.
+    if (isCompactBoundary(entry))
+      ancestors.add(links.recovered.get(entry) ?? entry.logicalParentUuid);
+  }
+  return false;
+}
+
+/** The uuid of the record that `entry` follows, including the message before a
+ * compaction. When the logical parent is missing, a preserved tail can take its
+ * place if it was present before the boundary and the link does not loop. A
+ * fork can start at its boundary, with the preserved messages after it. */
+export function recordParentUuid(
+  entry: SessionStoreEntry,
+  links: TranscriptLinks,
+): string | undefined {
+  if (typeof entry.parentUuid === "string" && entry.parentUuid) return entry.parentUuid;
+  return (
+    links.recovered.get(entry) ??
+    (typeof entry.logicalParentUuid === "string" ? entry.logicalParentUuid : undefined)
   );
 }
 
-/**
- * The uuid of the record that `entry` follows, given the `positions` of the
- * records of its transcript: its `parentUuid`, or for a compaction boundary,
- * the message before the compaction.
- *
- * Claude Code can write a boundary whose `logicalParentUuid` is not in the
- * transcript: it lists the message in `compactMetadata.preservedMessages`, but
- * does not write it. Such a boundary follows
- * `compactMetadata.preservedSegment.tailUuid`, the `logicalParentUuid` of the
- * other boundaries, when that message comes before the boundary in the file.
- * In a fork, the boundary is the first record and the preserved messages come
- * after it: the boundary then keeps its `logicalParentUuid`.
- */
-export function recordParentUuid(
+function isCompactBoundary(
   entry: SessionStoreEntry,
-  positions: ReadonlyMap<unknown, number>,
-): string | undefined {
-  if (typeof entry.parentUuid === "string" && entry.parentUuid) return entry.parentUuid;
-  const logical = entry.logicalParentUuid;
-  if (typeof logical !== "string") return undefined;
-  if (positions.has(logical) || entry.type !== "system" || entry.subtype !== "compact_boundary") {
-    return logical;
-  }
-  const tail = preservedTail(entry);
-  const tailAt = tail === undefined ? undefined : positions.get(tail);
-  const at = positions.get(entry.uuid);
-  return tailAt !== undefined && at !== undefined && tailAt < at ? tail : logical;
+): entry is SessionStoreEntry & { logicalParentUuid: string } {
+  return (
+    entry.type === "system" &&
+    entry.subtype === "compact_boundary" &&
+    typeof entry.logicalParentUuid === "string"
+  );
 }
 
 function preservedTail(entry: SessionStoreEntry): string | undefined {
@@ -212,24 +251,19 @@ function preservedTail(entry: SessionStoreEntry): string | undefined {
  *  before it (see {@link recordParentUuid}). */
 function linkCompactBoundary(
   entry: SessionStoreEntry,
-  positions: ReadonlyMap<unknown, number>,
+  links: TranscriptLinks,
   sessionId: string,
   logger?: ResumeLogger,
 ): SessionStoreEntry {
-  if (
-    entry.type !== "system" ||
-    entry.subtype !== "compact_boundary" ||
-    typeof entry.logicalParentUuid !== "string"
-  ) {
-    return entry;
-  }
+  if (!isCompactBoundary(entry)) return entry;
   const logical = entry.logicalParentUuid;
-  const parentUuid = recordParentUuid({ ...entry, parentUuid: null }, positions) ?? logical;
+  const tail = preservedTail(entry);
+  const parentUuid = links.recovered.get(entry) ?? logical;
   if (parentUuid !== logical) {
     logger?.log(
       `The compaction ${entry.uuid} of session ${sessionId} follows message ${logical}, which is not in the transcript: linking it to the last preserved message ${parentUuid}`,
     );
-  } else if (!positions.has(logical) && !positions.has(preservedTail(entry))) {
+  } else if (!links.records.has(logical) && (tail === undefined || !links.records.has(tail))) {
     logger?.error(
       `The compaction ${entry.uuid} of session ${sessionId} follows message ${logical}, which is not in the transcript: leaving out the history before it`,
     );

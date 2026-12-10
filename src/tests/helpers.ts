@@ -316,6 +316,23 @@ export function transcriptCompactSummary(
   return transcriptUser(uuid, content, { isCompactSummary: true });
 }
 
+/** A compaction with an absent logical parent and an unchanged copy of its tail after the summary. */
+export function transcriptWithRepeatedCompactionTail(): Record<string, unknown>[] {
+  const tail = { ...transcriptAssistant("a1", "Hello"), parentUuid: "u1" };
+  return [
+    transcriptUser("u1", "hi"),
+    tail,
+    transcriptCompactBoundary("b1", "missing", {
+      preservedSegment: { headUuid: "a1", anchorUuid: "s1", tailUuid: "a1" },
+      preservedMessages: { anchorUuid: "s1", uuids: ["a1"], allUuids: ["a1", "missing"] },
+    }),
+    transcriptCompactSummary("s1"),
+    tail,
+    transcriptUser("u2", "identify yourself", { parentUuid: "s1" }),
+    transcriptAssistant("a2", "Claude"),
+  ];
+}
+
 /**
  * A prompt and one model reply with parallel Read calls, in the record order
  * of Claude Code 2.1.332. Each tool_use block is a record of its own whose
