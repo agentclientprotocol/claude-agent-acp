@@ -421,4 +421,87 @@ describe("the current model under Claude Code's settings report", () => {
     expect(current).toBe(scenario.current);
     expect(setModel.mock.calls).toEqual(scenario.sets);
   });
+
+  it("uses ANTHROPIC_MODEL from settings.env over settings.model when process.env is unset", async () => {
+    const setModel = vi.fn();
+    const gatewayModels: ModelInfo[] = [
+      { value: "opusplan", displayName: "Opus Plan", description: "" },
+      { value: "us.anthropic.claude-opus-5-5", displayName: "Opus 5.5", description: "" },
+      { value: "us.anthropic.claude-sonnet-5-5", displayName: "Sonnet 5.5", description: "" },
+    ];
+    const state = await getAvailableModels(
+      { setModel } as unknown as Query,
+      gatewayModels,
+      gatewayModels,
+      {
+        getSettings: () => ({
+          model: "opusplan",
+          env: { ANTHROPIC_MODEL: "claude-opus-5-5" },
+        }),
+      },
+      { log: vi.fn(), error: vi.fn() },
+      false,
+      "settings-env-model-test",
+    );
+
+    expect(state.currentModelId).toBe("us.anthropic.claude-opus-5-5");
+    expect(setModel.mock.calls).toEqual([["us.anthropic.claude-opus-5-5"]]);
+  });
+
+  it("prefers settings.env.ANTHROPIC_MODEL over launch process.env.ANTHROPIC_MODEL", async () => {
+    vi.stubEnv("ANTHROPIC_MODEL", "claude-sonnet-4-6");
+    const setModel = vi.fn();
+    const state = await getAvailableModels(
+      { setModel } as unknown as Query,
+      models,
+      models,
+      {
+        getSettings: () => ({
+          model: "sonnet",
+          env: { ANTHROPIC_MODEL: "fable" },
+        }),
+      },
+      { log: vi.fn(), error: vi.fn() },
+      false,
+      "settings-env-precedence-test",
+    );
+
+    expect(state.currentModelId).toBe("fable");
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("skips setModel when cliSettings.effective.env.ANTHROPIC_MODEL matches applied.model", async () => {
+    const { current, setModel } = await currentModel({
+      effective: {
+        model: "sonnet",
+        env: { ANTHROPIC_MODEL: "claude-fable-5-2" },
+      },
+      applied: { model: "claude-fable-5-2" },
+    });
+
+    expect(current).toBe("fable");
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("falls through to settings.model when settings.env.ANTHROPIC_MODEL is empty", async () => {
+    vi.stubEnv("ANTHROPIC_MODEL", "claude-sonnet-4-6");
+    const setModel = vi.fn();
+    const state = await getAvailableModels(
+      { setModel } as unknown as Query,
+      models,
+      models,
+      {
+        getSettings: () => ({
+          model: "sonnet",
+          env: { ANTHROPIC_MODEL: "" },
+        }),
+      },
+      { log: vi.fn(), error: vi.fn() },
+      false,
+      "settings-env-empty-test",
+    );
+
+    expect(state.currentModelId).toBe("sonnet");
+    expect(setModel).not.toHaveBeenCalled();
+  });
 });
