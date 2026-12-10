@@ -17378,6 +17378,50 @@ describe("usage_update computation", () => {
     }
   });
 
+  it("reports the estimate of the tokens the model thought while it thinks", async () => {
+    const { agent, updates } = createMockAgentWithCapture();
+    const thinking = (estimated_tokens: number) => ({
+      type: "system",
+      subtype: "thinking_tokens",
+      estimated_tokens,
+      estimated_tokens_delta: 50,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    });
+    injectSession(agent, [
+      // Before the first usage there is no context to add the estimate to.
+      thinking(50),
+      createStreamEvent("message_start", {
+        model: "claude-opus-4-20250514",
+        usage: {
+          input_tokens: 1000,
+          output_tokens: 0,
+          cache_read_input_tokens: 200,
+          cache_creation_input_tokens: 100,
+        },
+      }),
+      thinking(0),
+      thinking(150),
+      thinking(400),
+      createStreamEvent("message_delta", { usage: { output_tokens: 500 } }),
+      createResultMessageWithModel({ modelUsage: {} }),
+      { type: "system", subtype: "session_state_changed", state: "idle" },
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+
+    const usageUpdates = updates
+      .filter((u: any) => u.update?.sessionUpdate === "usage_update")
+      .map(({ update }: any) => [update.used, update._meta?.["_claude/thinkingTokens"]]);
+    expect(usageUpdates).toEqual([
+      [1300, undefined],
+      [1450, 150],
+      [1700, 400],
+      [1800, undefined],
+      [1800, undefined],
+    ]);
+  });
+
   it("stream_event message_delta patches previous snapshot", async () => {
     const { agent, updates } = createMockAgentWithCapture();
     injectSession(agent, [
