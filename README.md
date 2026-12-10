@@ -87,9 +87,19 @@ local command, keeps its key until `session/close` or the end of the connection.
 
 A client can [read and follow a stored session](docs/session-read.md) through `_session/read` while a terminal continues writing it.
 
-The adapter announces a session cursor (`cursor_update`) before each user message that follows
-another entry of the conversation, live and in a replay. `session/fork` with its `cursorId` copies
-the history before that message, and fails with `-32602` for any other `cursorId`. A v1 client gets
+The adapter announces two kinds of session cursor (`cursor_update`), both for `session/fork`, which
+fails with `-32602` for any other `cursorId`:
+
+- Before each user message that follows another entry of the conversation, live and in a replay.
+  A fork with its `cursorId` copies the history before that message.
+- At the end of the conversation, when a turn ends (on v2 before the `idle` state) and at the end
+  of a replay. It is anchored `after` the last entity that the client holds. A fork with its
+  `cursorId` copies the history up to that end, also after the session went on. The adapter
+  announces none after work that stored nothing, such as a slash command (the last such cursor
+  still names the end), after a compaction until the next reply, while the client holds no entity
+  of the session, and in a `_session/read`.
+
+A v1 client gets
 cursors only when it declares `clientCapabilities.session.cursors`. A v1 replay (`session/load`)
 anchors each cursor `before` its replayed user message. A live v1 prompt is not reported to the
 client that sent it, so its cursor is anchored `after` the last agent message, thought, tool call or

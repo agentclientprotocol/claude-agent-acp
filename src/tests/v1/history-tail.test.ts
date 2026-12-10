@@ -5,6 +5,7 @@ import {
   type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 import { execFileSync, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import {
   appendFile,
   chmod,
@@ -219,12 +220,17 @@ describe("_session/history_tail", () => {
     ]);
 
   /** The start time of `pid` as the CLI records it in the live registry. */
-  const processStart = (pid: number) =>
-    execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+  const processStart = (pid: number) => {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]!;
+    }
+    return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
       env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
     })
       .toString()
       .trim();
+  };
   /** Writes the live registry record of `pid` for `target`, as Claude Code writes it. */
   const register = (pid: number, extra: Record<string, unknown> = {}, target = sessionId) =>
     writeFile(
@@ -256,6 +262,10 @@ describe("_session/history_tail", () => {
     await initializeClient(agent, {
       _meta: { jetbrains: { air: { version: 1, capabilities } } },
     } as ClientCapabilities);
+  };
+  /** Marks a pid as a Claude Code process spawned by this agent. */
+  const trackProcess = (pid: number) => {
+    (agent as any).sessionWriters.trackProcesses({}).initialized(pid);
   };
   /** Pages with `limit` from `cursor` until the last one. */
   const pagesFrom = async (cursor: unknown, limit: number, between?: () => Promise<void>) => {
@@ -1013,7 +1023,7 @@ describe("_session/history_tail", () => {
           let lookups = 0;
           // The first lookup gives the state, the second the subagents folder.
           fsFault.at = (name, file) =>
-            name === "access" && file === transcript() && ++lookups > 1
+            name === "stat" && file === transcript() && ++lookups > 1
               ? Object.assign(new Error("EACCES: no access"), { code: "EACCES", path: file })
               : undefined;
 
@@ -1076,7 +1086,7 @@ describe("_session/history_tail", () => {
 
         it("fails on a failed first lookup with the read error, not as an unknown session", async () => {
           fsFault.at = (name, file) =>
-            name === "access" && file === transcript() ? noAccess(file) : undefined;
+            name === "stat" && file === transcript() ? noAccess(file) : undefined;
           await expect(tail()).rejects.toMatchObject(failure(transcript()));
           fsFault.at = undefined;
           expect((await tail()).status).toBe("ok");
@@ -1085,7 +1095,7 @@ describe("_session/history_tail", () => {
         it("drops the replay of an earlier read at a failed read of the state", async () => {
           await tail();
           fsFault.at = (name, file) =>
-            name === "access" && file === transcript() ? noAccess(file) : undefined;
+            name === "stat" && file === transcript() ? noAccess(file) : undefined;
           await expect(tail()).rejects.toMatchObject(failure(transcript()));
           fsFault.at = undefined;
           const replays = vi.spyOn(agent as any, "replaySessionHistory");
@@ -1104,7 +1114,7 @@ describe("_session/history_tail", () => {
         it("fails a child read on a failed lookup of the transcript, not as an unknown session", async () => {
           await newAgent(["nativeSubagentSessions", "historyTail", "lazySubagentHistory"]);
           fsFault.at = (name, file) =>
-            name === "access" && file === transcript() ? noAccess(file) : undefined;
+            name === "stat" && file === transcript() ? noAccess(file) : undefined;
           await expect(agent.historyTail({ sessionId, cwd, child })).rejects.toMatchObject(
             failure(transcript()),
           );
@@ -2497,6 +2507,7 @@ describe("_session/history_tail", () => {
 
     it("is absent for a session that this agent runs: the record is of its own Claude Code process", async () => {
       await register(process.pid, { entrypoint: "sdk-ts" });
+      trackProcess(process.pid);
       (agent as any).sessions[sessionId] = mockSessionState({}, agent, sessionId);
       try {
         const answer = await tail();
@@ -2608,6 +2619,7 @@ describe("_session/history_tail", () => {
       const exited = new Promise((resolve) => child.once("exit", resolve));
       let stopped: Promise<void> | undefined;
       return {
+        pid: child.pid!,
         stop: () =>
           (stopped ??= (async () => {
             child.kill();
@@ -2623,6 +2635,7 @@ describe("_session/history_tail", () => {
       sessions[sessionId] = openSession();
       // The record of the new Claude Code process of this agent.
       await register(process.pid, { entrypoint: "sdk-ts" });
+      trackProcess(process.pid);
       const { end, running } = startReplacement();
       try {
         expect(sessions[sessionId].queryClosed).toBe(true);
@@ -2642,23 +2655,15 @@ describe("_session/history_tail", () => {
       // The old process of this agent still ends, and the new one has started.
       const old = await liveProcess({ statusUpdatedAt: Date.now() - 1000 });
       const fresh = await liveProcess();
+      trackProcess(old.pid);
+      trackProcess(fresh.pid);
       const { end, running } = startReplacement();
       try {
-        let admitted = false;
-        const admission = ((agent as any).admitPromptWriter(sessionId) as Promise<void>).then(
-          () => (admitted = true),
-        );
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(admitted).toBe(false);
-
-        await old.stop();
-        end();
-        await running;
-        await admission;
-        expect(admitted).toBe(true);
+        await expect((agent as any).admitPromptWriter(sessionId)).resolves.toBeUndefined();
         expect(teardown).not.toHaveBeenCalled();
       } finally {
         end();
+        await running;
         await old.stop();
         await fresh.stop();
         delete sessions[sessionId];
@@ -2691,16 +2696,18 @@ describe("_session/history_tail", () => {
       sessions[sessionId] = openSession();
       const old = await liveProcess({ statusUpdatedAt: Date.now() - 1000 });
       const fresh = await liveProcess();
+      trackProcess(old.pid);
+      trackProcess(fresh.pid);
       const { end, running } = startReplacement();
       const starts = stubStart();
       try {
-        const resuming = resume();
+        const resuming = expect(resume()).rejects.toThrow("the session starts");
         await new Promise((resolve) => setTimeout(resolve, 50));
         await old.stop();
         end();
         await running;
         // The check sees the new query of this agent and one live record: the resume goes on.
-        await expect(resuming).rejects.toThrow("the session starts");
+        await resuming;
         expect(starts[1]).toHaveBeenCalled();
       } finally {
         end();
@@ -2720,6 +2727,7 @@ describe("_session/history_tail", () => {
       try {
         (agent as any).markSessionForSignOutRespawn(sessionId, session);
         expect(session.queryClosed).toBe(true);
+        trackProcess(process.pid);
 
         // No live record: the writer check of the prompt answers at once.
         const admitted = (agent as any).admitPromptWriter(sessionId) as Promise<void>;
@@ -2731,7 +2739,6 @@ describe("_session/history_tail", () => {
         expect((await tail()).held).toBeUndefined();
       } finally {
         process.argv.splice(process.argv.indexOf("--hide-claude-auth"), 1);
-        clearTimeout((agent as any).signOutHandovers?.get(sessionId)?.timer);
         delete sessions[sessionId];
       }
     });
@@ -2746,7 +2753,7 @@ describe("_session/history_tail", () => {
       }
     };
 
-    it("lets a prompt after a sign-out wait for the closed process of this agent to end", async () => {
+    it("admits a prompt after a sign-out while the closed process of this agent lives", async () => {
       await newAgent(["nativeSubagentSessions", "historyTail", "sessionWriterGuard"]);
       const sessions = (agent as any).sessions;
       const session = openSession();
@@ -2755,21 +2762,13 @@ describe("_session/history_tail", () => {
       const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
       // The process of this agent that the sign-out closes.
       const closed = await liveProcess();
+      trackProcess(closed.pid);
       try {
         signOut(session);
-        let admitted = false;
-        const admission = ((agent as any).admitPromptWriter(sessionId) as Promise<void>).then(
-          () => (admitted = true),
-        );
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        expect(admitted).toBe(false);
-
-        await closed.stop();
-        await admission;
+        await expect((agent as any).admitPromptWriter(sessionId)).resolves.toBeUndefined();
         expect(teardown).not.toHaveBeenCalled();
       } finally {
         await closed.stop();
-        clearTimeout((agent as any).signOutHandovers.get(sessionId)?.timer);
         delete sessions[sessionId];
       }
     });
@@ -2793,7 +2792,6 @@ describe("_session/history_tail", () => {
         expect(teardown).toHaveBeenCalledWith(sessionId);
       } finally {
         await terminal.stop();
-        clearTimeout((agent as any).signOutHandovers.get(sessionId)?.timer);
         delete sessions[sessionId];
       }
     });
@@ -2809,6 +2807,7 @@ describe("_session/history_tail", () => {
         });
       const prompt = vi.spyOn(agent, "prompt");
       await register(process.pid, { entrypoint: "sdk-ts", status: "idle" });
+      trackProcess(process.pid);
       const terminal = await mkdtemp(path.join(os.tmpdir(), "claude-acp-terminal-"));
       const child = (await import("node:child_process")).spawn("sleep", ["30"], { cwd: terminal });
       try {
@@ -2836,6 +2835,7 @@ describe("_session/history_tail", () => {
         });
       // The record of its own Claude Code process: the session is not held.
       await register(process.pid, { entrypoint: "sdk-ts", status: "idle" });
+      trackProcess(process.pid);
       await expect(
         (agent as any).assertSoleWriter(sessionId) as Promise<void>,
       ).resolves.toBeUndefined();

@@ -18,7 +18,8 @@ import type {
 import { AUTONOMOUS_RESULT_ORIGINS } from "../result-end.js";
 import { isSyntheticLoginMessage } from "../message-filters.js";
 import { resultEnd, turnErrorData } from "../result-end.js";
-import { assistantMessageText, providerFailureCategory } from "../session-failure-extension.js";
+import { isQuotaExceeded, quotaExceededError } from "../quota-status.js";
+import { messageText, providerFailureCategory } from "../session-failure-extension.js";
 import {
   getMatchingModelUsage,
   modelUsageIncrement,
@@ -97,7 +98,9 @@ export function idleOutcome(
         // authenticate: this login reached its time limit and cannot be
         // renewed."
         RequestError.authRequired(undefined, ended.loginRequired ? undefined : ended.error)
-      : RequestError.internalError(turnErrorData(kind, report?.rateLimit), ended.error),
+      : isQuotaExceeded(kind, report?.rateLimit)
+        ? quotaExceededError(report.rateLimit, ended.error)
+        : RequestError.internalError(turnErrorData(kind, report?.rateLimit), ended.error),
   );
 }
 
@@ -154,7 +157,7 @@ export class TurnReport {
       return true;
     }
     if (!message.error || message.message.model !== "<synthetic>") return false;
-    const text = assistantMessageText(message.message);
+    const text = messageText(message.message);
     if (!text) return false;
     this.apiError = text;
     return true;

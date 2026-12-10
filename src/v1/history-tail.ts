@@ -1118,9 +1118,10 @@ async function storedHistory(
   let incomplete = false;
   let history: SessionMessage[];
   try {
-    history = await readHistoryAcrossCompactions(sessionId, messages, logger, undefined, entries, {
+    history = await readHistoryAcrossCompactions(sessionId, messages, logger, undefined, {
+      records: entries,
       strict: true,
-      incomplete: () => (incomplete = true),
+      onIncomplete: () => (incomplete = true),
     });
   } catch (error) {
     throw new TranscriptReadError(file, error);

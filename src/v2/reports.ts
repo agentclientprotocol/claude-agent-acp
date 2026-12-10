@@ -53,7 +53,7 @@ import {
   ZERO_USAGE,
   type UsageSnapshot,
 } from "../session-usage.js";
-import { SessionTitles, type TitledSession } from "../session-titles.js";
+import { SessionTitles, titleChangedTo, type TitledSession } from "../session-titles.js";
 import type { RetitledSession } from "../session-index/rename.js";
 import type { SettingsManager } from "../settings.js";
 import { createTaskHook } from "../tools.js";
@@ -77,6 +77,7 @@ export interface ReportsHost {
   compact(): Promise<void>;
   /** The session as titles read it, the same object each time; undefined until it starts and once it ends. */
   titledSession(): TitledSession | undefined;
+  clientTitle(title: string): string;
 }
 
 /** What the session's query was started with (see {@link SessionReports.configure}). */
@@ -156,6 +157,7 @@ export class SessionReports {
       {
         client: { sessionUpdate: async (notification) => host.emit([notification]) },
         logger: host.logger,
+        clientTitle: (title) => host.clientTitle(title),
         get sessions() {
           const session = host.titledSession();
           return session ? { [host.sessionId]: session } : {};
@@ -485,7 +487,8 @@ export class SessionReports {
 
   /**
    * The messages that only report: Claude Code's notices, compaction states,
-   * rate limits and predicted prompts. Returns whether `message` was one.
+   * rate limits, predicted prompts and session names. Returns whether
+   * `message` was one.
    */
   handle(message: SDKMessage): boolean {
     switch (message.type) {
@@ -499,6 +502,10 @@ export class SessionReports {
       case "rate_limit_event":
         this.idleCompaction?.noteRateLimit(message.rate_limit_info);
         // Sent before the turn's first usage: it goes out with that usage.
+        // TODO: once v2 is stable, send it at once without `used` and `size`
+        // and drop `pendingRateLimit`. Both are patch fields since schema
+        // v2.0.0-beta.6, but clients on an earlier beta reject an update
+        // without them.
         if (this.lastTotal === null) {
           this.pendingRateLimit = message.rate_limit_info;
         } else {
@@ -566,8 +573,17 @@ export class SessionReports {
         this.noticeTexts.push(normalizeNoticeText(message.content));
         return true;
       }
-      default:
-        return false;
+      default: {
+        const title = titleChangedTo(message);
+        if (title === undefined) return false;
+        this.titles.onCliTitleChanged(title).catch((error) => {
+          this.host.logger.error(
+            `Session ${this.host.sessionId}: failed to update the title`,
+            error,
+          );
+        });
+        return true;
+      }
     }
   }
 

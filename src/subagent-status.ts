@@ -92,33 +92,29 @@ export class SubagentStatus {
   private readonly nested = new Map<string, NestedLaunches>();
   private reported: SubagentStatusEntry[] = [];
   private readonly sources = new WeakMap<SubagentStatusEntry, EntrySource>();
-  /** The agent ids that a metadata file names as `parentAgentId`. */
-  private readonly launchers: Set<string>;
+  /** The launches of each agent id that a metadata file names as `parentAgentId`. */
+  private readonly launchers = new Map<string, string[]>();
 
   private constructor(readonly history: SubagentHistory) {
-    this.launchers = new Set(
-      [...history.agents.values()].flatMap((record) => record.parentAgentId ?? []),
-    );
+    for (const [launchId, record] of history.agents) {
+      if (!record.parentAgentId) continue;
+      this.launchers.set(record.parentAgentId, [
+        ...(this.launchers.get(record.parentAgentId) ?? []),
+        launchId,
+      ]);
+    }
   }
 
   /** Reads the transcript ends of the children of `history`, and the launches of nested children. */
   static async read(history: SubagentHistory): Promise<SubagentStatus> {
     const status = new SubagentStatus(history);
-    const launchers = new Map<string, string[]>();
-    for (const [launchId, record] of history.agents) {
-      if (!record.parentAgentId) continue;
-      launchers.set(record.parentAgentId, [
-        ...(launchers.get(record.parentAgentId) ?? []),
-        launchId,
-      ]);
-    }
     await Promise.all([
       ...[...history.agents.values()].map(async ({ agentId }) => {
         const file = status.file(agentId);
         const tail = file ? await readTail(file) : undefined;
         if (tail) status.tails.set(agentId, tail);
       }),
-      ...[...launchers].map(async ([agentId, launchIds]) => {
+      ...[...status.launchers].map(async ([agentId, launchIds]) => {
         const file = status.file(agentId);
         if (file) status.nested.set(agentId, await readLaunches(file, launchIds, history));
       }),
@@ -198,12 +194,12 @@ export class SubagentStatus {
    * The status after appends to the child transcripts `files`, which it
    * reads the ends of again, with the entries of the same replay. Undefined
    * when one of them is not the transcript of a child of `history`, or is
-   * the transcript of a child that launched children: the replay renders
-   * the launches in it, so it must render again.
+   * the transcript of a child that launched children whose launches changed
+   * (see {@link launches}): the replay renders them, so it must render again.
    *
    * The replay depends on the other inputs only: the root transcript, the
-   * metadata files and the transcripts of the children that launched
-   * children. The caller checks that they are unchanged. The entries then
+   * metadata files and the launches of the children that launched children.
+   * The caller checks that the first two are unchanged. The entries then
    * equal those of a new replay.
    */
   async afterAppend(files: string[]): Promise<SubagentStatus | undefined> {
@@ -216,13 +212,21 @@ export class SubagentStatus {
     const changed = files.map((file) => agents.get(file));
     const sources = this.reported.map((entry) => this.sources.get(entry));
     if (
-      changed.some((agentId) => agentId === undefined || this.launchers.has(agentId)) ||
+      changed.some((agentId) => agentId === undefined) ||
       sources.some((source) => source === undefined)
     )
       return undefined;
     const status = new SubagentStatus(this.history);
     for (const [agentId, tail] of this.tails) status.tails.set(agentId, tail);
     for (const [agentId, launches] of this.nested) status.nested.set(agentId, launches);
+    // The scan continues from the bytes that the replay's scan read (see `readLaunches`).
+    for (const agentId of changed as string[]) {
+      const launchIds = this.launchers.get(agentId);
+      if (!launchIds) continue;
+      const launches = await readLaunches(this.file(agentId)!, launchIds, this.history);
+      if (JSON.stringify(launches) !== JSON.stringify(this.nested.get(agentId) ?? NO_LAUNCHES))
+        return undefined;
+    }
     await Promise.all(
       (changed as string[]).map(async (agentId) => {
         const tail = await readTail(this.file(agentId)!);

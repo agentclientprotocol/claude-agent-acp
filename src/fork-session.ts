@@ -17,7 +17,7 @@ import {
   pendingRewindEnd,
   withoutRewoundBranch,
 } from "./session-rewind.js";
-import { assistantMessageText } from "./session-failure-extension.js";
+import { messageText } from "./session-failure-extension.js";
 import { SessionTiming } from "./session-timing.js";
 
 type ForkSessionMeta = {
@@ -93,7 +93,7 @@ function assistantGroups(
     if (!messageId) continue;
     const group = groups.get(messageId) ?? { text: "" };
     if (typeof entry.uuid === "string" && entry.uuid.length > 0) group.uuid = entry.uuid;
-    group.text += assistantMessageText(entry.message) ?? "";
+    group.text += messageText(entry.message) ?? "";
     groups.set(messageId, group);
   }
   return groups;

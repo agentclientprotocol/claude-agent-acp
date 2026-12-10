@@ -31,7 +31,20 @@ export const SUPPORTED_PROMPT_CONTENT_TYPES: readonly string[] = [
   "resource",
 ];
 
-export function promptToClaude(prompt: PromptRequest): SDKUserMessage {
+/**
+ * The Claude Code user message of `prompt`.
+ *
+ * `author` says who wrote its text. The client's prompts are the user's own
+ * input, and carry the `human` origin. A prompt that the adapter writes
+ * itself (`"adapter"`: its idle `/compact`, and the continuation of an
+ * approved plan in a cleared context) carries no `origin`: Claude Code is to
+ * read `human` only on text that a person typed (SDK 0.3.337). It runs such a
+ * message as it runs one with the origin.
+ */
+export function promptToClaude(
+  prompt: PromptRequest,
+  author: "client" | "adapter" = "client",
+): SDKUserMessage {
   const content: any[] = [];
   const context: any[] = [];
 
@@ -124,6 +137,6 @@ export function promptToClaude(prompt: PromptRequest): SDKUserMessage {
     // send `{kind: "human"}` — an absent `origin` is treated as unattributed
     // and fails closed at the CLI's strict isHuman() trust gates (e.g. the
     // ultracode keyword opt-in honors only human-originated turns).
-    origin: { kind: "human" },
+    ...(author === "client" ? { origin: { kind: "human" } as const } : {}),
   };
 }

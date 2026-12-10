@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -100,8 +100,19 @@ describe("session read cursors", () => {
     const reads = new SessionReads();
     const { cursorId } = await reads.read(start, options);
     options.send.mockClear();
-    options.replay.mockResolvedValueOnce({ cwd: "/project", frames: [message("1"), message("2")] });
+    // Each render differs from the one before, so each check of a render fails.
+    const renders = (count: number) =>
+      Array.from({ length: count }, (_, i) => message(String(i + 1)));
+    for (const count of [2, 3, 4, 5]) {
+      options.replay.mockResolvedValueOnce({ cwd: "/project", frames: renders(count) });
+    }
+    options.replay.mockClear();
     await expect(reads.read(poll(cursorId), options)).rejects.toMatchObject({ code: -32603 });
+    expect(options.replay).toHaveBeenCalledTimes(4);
+    // A check that differs is retried with the later render.
+    options.replay.mockResolvedValueOnce({ cwd: "/project", frames: renders(2) });
+    expect(await reads.read(poll(cursorId), options)).toEqual({ cursorId });
+    expect(options.send).not.toHaveBeenCalled();
     options.replay.mockRejectedValueOnce(
       Object.assign(new Error("unreadable child"), { path: "/child" }),
     );
@@ -117,6 +128,41 @@ describe("session read cursors", () => {
       "cursor_update",
     ]);
   });
+
+  it.each(["malformed", "unreadable"])(
+    "reports repair advice for a %s rewind point on either protocol",
+    async (kind) => {
+      const sessionId = randomUUID();
+      const dir = await mkdtemp(path.join(tmpdir(), "claude-acp-read-rewind-"));
+      const project = path.join(dir, "projects", "-project");
+      const file = path.join(project, sessionId, "rewind.json");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+      try {
+        await writeTranscript(project, sessionId, [transcriptUser("u1", "Prompt", { cwd: dir })]);
+        await mkdir(path.dirname(file), { recursive: true });
+        if (kind === "malformed") await writeFile(file, "{ invalid JSON");
+        else await mkdir(file);
+        for (const protocol of [1, 2] as const) {
+          const options = {
+            ...reader([]),
+            protocol,
+            replay: async (id: string) => {
+              await readSessionTranscript(id);
+              return { cwd: dir, frames: [] };
+            },
+          };
+          await expect(new SessionReads().read({ sessionId }, options)).rejects.toMatchObject({
+            code: -32603,
+            message: expect.stringContaining("Repair rewind.json or its permissions, then retry"),
+          });
+          expect(options.send).not.toHaveBeenCalled();
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it.each(["title", "rewind"] as const)(
     "validates the %s observed while a sidecar briefly exists during each render",
