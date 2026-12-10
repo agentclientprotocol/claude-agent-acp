@@ -66,6 +66,7 @@ import {
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
+  usageRead,
   writeTranscript,
 } from "../helpers.js";
 import { acpProtocolRouter } from "../../serve.js";
@@ -32072,7 +32073,7 @@ describe("rate_limit_event", () => {
 
       const init = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
       expect(init.agentCapabilities?.quota).toEqual({});
-      expect(agent.quotaStatusResponse()).toEqual({ pools: [] });
+      expect(await agent.quotaStatusResponse()).toEqual({ pools: [] });
 
       const rateLimit = {
         status: "allowed_warning" as const,
@@ -32092,6 +32093,15 @@ describe("rate_limit_event", () => {
         yield successfulResultMessage({});
         yield { type: "system", subtype: "session_state_changed", state: "idle" };
       });
+      // The usage read after the event, through the session's query.
+      agent.sessions[
+        "test-session"
+      ]!.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+        usageRead({
+          model_scoped: [
+            { display_name: "Fable", utilization: 40, resets_at: "2100-01-01T00:00:00Z" },
+          ],
+        });
 
       await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
 
@@ -32112,13 +32122,26 @@ describe("rate_limit_event", () => {
               },
             ],
           },
+          {
+            poolId: "seven_day_fable",
+            label: "Fable weekly",
+            state: "available",
+            meters: [
+              {
+                meterId: "seven_day",
+                label: "Weekly limit",
+                usedPercent: 40,
+                window: "P7D",
+                resetsAt: "2100-01-01T00:00:00.000Z",
+              },
+            ],
+          },
         ],
       };
-      await vi.waitFor(() => expect(quotaUpdates).toEqual([expected]));
-      expect(agent.quotaStatusResponse()).toEqual(expected);
+      await vi.waitFor(() => expect(quotaUpdates.at(-1)).toEqual(expected));
+      expect(await agent.quotaStatusResponse()).toEqual(expected);
 
       await changeAccount(agent);
-      expect(agent.quotaStatusResponse()).toEqual({ pools: [] });
       await vi.waitFor(() => expect(quotaUpdates.at(-1)).toEqual({ pools: [] }));
     },
   );

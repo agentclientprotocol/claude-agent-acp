@@ -270,6 +270,8 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.quota = new QuotaStatusReporter({
       push: (status) => ctx.notify(v2.methods.client.quota.statusUpdate, status),
       logger,
+      liveQuery: () =>
+        [...this.sessions.values()].findLast((session) => session.liveQuery)?.liveQuery,
     });
     this.guard = new SubscriptionGuard(this.auth, logger, (sessionId) =>
       this.restarts.accountMayHaveChanged(sessionId),
@@ -403,11 +405,11 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.guard.signedOut(sessionId);
   }
 
-  rateLimit(info: SDKRateLimitInfo): void {
-    this.quota.noteRateLimit(info);
+  rateLimit(info: SDKRateLimitInfo, query: Query | undefined): void {
+    this.quota.noteRateLimit(info, query);
   }
 
-  quotaStatus(): v2.QuotaStatusResponse {
+  quotaStatus(): Promise<v2.QuotaStatusResponse> {
     return this.quota.status();
   }
 

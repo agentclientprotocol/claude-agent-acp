@@ -1789,6 +1789,9 @@ export class ClaudeAcpAgent {
   private readonly quotaStatus = new QuotaStatusReporter({
     push: (status) => this.client.quotaStatusUpdate(status),
     logger: { error: (...args) => this.logger.error(...args) },
+    liveQuery: () =>
+      Object.values(this.sessions).findLast((session) => !session.tornDown && !session.queryClosed)
+        ?.query,
   });
   /** Last auth identity reported to the client. Undefined means "not determined yet". */
   get currentAuthStatus(): AuthStatus | undefined {
@@ -2617,7 +2620,7 @@ export class ClaudeAcpAgent {
   }
 
   /** `quota/status` (see {@link QuotaStatusReporter.status}). */
-  quotaStatusResponse(): QuotaStatusResponse {
+  quotaStatusResponse(): Promise<QuotaStatusResponse> {
     return this.quotaStatus.status();
   }
 
@@ -7791,7 +7794,7 @@ export class ClaudeAcpAgent {
           }
           case "rate_limit_event": {
             session.idleCompaction?.noteRateLimit(message.rate_limit_info);
-            this.quotaStatus.noteRateLimit(message.rate_limit_info);
+            this.quotaStatus.noteRateLimit(message.rate_limit_info, session.query);
             turnRateLimit = message.rate_limit_info;
             // With partial messages on, the SDK sends this before the turn's
             // first assistant frame, while there is no usage yet to send it with.

@@ -13,6 +13,7 @@ import type {
   HookCallbackMatcher,
   ModelInfo,
   Options,
+  SDKControlGetUsageResponse,
   Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -123,6 +124,28 @@ export function catalogRows(
 }
 
 /**
+ * What the usage read (`usage_EXPERIMENTAL_…({ skipBehaviors: true })`)
+ * answers. `rateLimits` null is an account without plan limits, such as an
+ * API key.
+ */
+export function usageRead(rateLimits: Record<string, unknown> | null): SDKControlGetUsageResponse {
+  return {
+    session: {
+      total_cost_usd: 0,
+      total_api_duration_ms: 0,
+      total_duration_ms: 0,
+      total_lines_added: 0,
+      total_lines_removed: 0,
+      model_usage: {},
+    },
+    subscription_type: rateLimits ? "max" : null,
+    rate_limits_available: rateLimits !== null,
+    rate_limits: rateLimits,
+    behaviors: null,
+  } as SDKControlGetUsageResponse;
+}
+
+/**
  * Base stub for the SDK `query()` return object, covering the surface
  * ClaudeAcpAgent touches unconditionally at session creation. Tests pass
  * `overrides` for the parts they assert on (spies, custom models, rejecting
@@ -147,6 +170,8 @@ export function makeMockQuery(overrides: Record<string, unknown> = {}) {
     // No ultracode fields: session creation falls back to settings and the
     // model's effort levels, as with a CLI that does not report them.
     getSettings: async () => ({ applied: {} }),
+    // As for an API key, which has no plan limits.
+    usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => usageRead(null),
     close: () => {},
     interrupt: async () => undefined,
     [Symbol.asyncIterator]: async function* () {},

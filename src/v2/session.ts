@@ -130,8 +130,8 @@ export interface SessionConnection {
   ended(session: V2Session): void;
   /** A turn of the session failed for a missing login (`authRequired`). */
   signedOut(sessionId: string): void;
-  /** Account rate-limit info arrived on a session's SDK stream. */
-  rateLimit(info: SDKRateLimitInfo): void;
+  /** Account rate-limit info arrived on the stream of the session that `query` serves. */
+  rateLimit(info: SDKRateLimitInfo, query: Query | undefined): void;
 }
 
 type PendingPrompt = {
@@ -224,6 +224,10 @@ export class V2Session implements RequestTarget {
   private closing: Promise<void> | undefined;
   /** Set by {@link start}. */
   private query: Query | undefined;
+  /** The query to read account data such as the usage through, while the session is open. */
+  get liveQuery(): Query | undefined {
+    return this.closed ? undefined : this.query;
+  }
   readonly output: SessionOutput;
   /** Usage, quota, notices, compactions and the title (see {@link SessionReports}). */
   readonly reports: SessionReports;
@@ -1314,7 +1318,7 @@ export class V2Session implements RequestTarget {
   private report(message: SDKMessage): void {
     if (message.type === "rate_limit_event") {
       this.turnReport.rateLimit = message.rate_limit_info;
-      this.connection.rateLimit(message.rate_limit_info);
+      this.connection.rateLimit(message.rate_limit_info, this.query);
     }
     if (message.type === "tool_progress") {
       this.output.toolProgress(message);

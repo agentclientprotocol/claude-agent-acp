@@ -3,10 +3,12 @@ import { z } from "zod";
 
 const countSchema = z.number().finite().nonnegative();
 const percentSchema = countSchema.max(100);
-const usageWindowSchema = z
-  .object({ utilization: percentSchema.nullable(), resets_at: z.string().nullable() })
-  .nullable()
-  .optional();
+const usageWindowFields = {
+  utilization: percentSchema.nullable(),
+  utilization_precise: percentSchema.nullable().optional(),
+  resets_at: z.string().nullable(),
+};
+const usageWindowSchema = z.object(usageWindowFields).nullable().optional();
 const contributionSchema = z.object({ name: z.string(), pct: percentSchema });
 // Claude Code 2.1.305+ suggests one change per notable source, largest share first.
 const recommendationSchema = z.object({
@@ -45,13 +47,7 @@ const usageResponseSchema = z.object({
       seven_day_opus: usageWindowSchema,
       seven_day_sonnet: usageWindowSchema,
       model_scoped: z
-        .array(
-          z.object({
-            display_name: z.string(),
-            utilization: percentSchema.nullable(),
-            resets_at: z.string().nullable(),
-          }),
-        )
+        .array(z.object({ display_name: z.string(), ...usageWindowFields }))
         .optional(),
       extra_usage: z
         .object({
@@ -71,10 +67,33 @@ const usageResponseSchema = z.object({
 /** Validate the experimental SDK response at the runtime boundary. */
 export function parseUsageResponse(value: unknown): SDKControlGetUsageResponse | null {
   const parsed = usageResponseSchema.safeParse(value);
-  // Validate only the fields the renderer reads, but preserve the complete
-  // response. The experimental API may add values to unused subtrees without
-  // making the useful, already-validated portion unsafe to render.
+  // Validate only the fields that `/usage` and the quota snapshot read, but
+  // preserve the complete response. The experimental API may add values to
+  // unused subtrees without making the useful, already-validated portion
+  // unsafe to read.
   return parsed.success ? (value as SDKControlGetUsageResponse) : null;
+}
+
+/** One limit window of a usage read. `utilization` is a percentage. */
+export type UsageWindow = {
+  utilization: number | null;
+  utilization_precise?: number | null;
+  resets_at: string | null;
+};
+
+/**
+ * The weekly window of each model in a usage read: the `model_scoped` rows
+ * when Claude Code lists any, else the Opus and Sonnet fields.
+ */
+export function modelWeeklyWindows(
+  limits: NonNullable<SDKControlGetUsageResponse["rate_limits"]>,
+): { model: string; window: UsageWindow | null | undefined }[] {
+  return limits.model_scoped?.length
+    ? limits.model_scoped.map((row) => ({ model: row.display_name, window: row }))
+    : [
+        { model: "Opus", window: limits.seven_day_opus },
+        { model: "Sonnet", window: limits.seven_day_sonnet },
+      ];
 }
 
 export function isUsageCommandText(text: string): boolean {
@@ -190,13 +209,8 @@ export function formatUsageResponse(usage: SDKControlGetUsageResponse): string {
     const limitLines: string[] = [];
     appendLimit(limitLines, "5-hour limit", usage.rate_limits.five_hour);
     appendLimit(limitLines, "Weekly · all models", usage.rate_limits.seven_day);
-    const modelWindows = usage.rate_limits.model_scoped ?? [];
-    for (const model of modelWindows) {
-      appendLimit(limitLines, `Weekly · ${model.display_name}`, model);
-    }
-    if (modelWindows.length === 0) {
-      appendLimit(limitLines, "Weekly · Opus", usage.rate_limits.seven_day_opus);
-      appendLimit(limitLines, "Weekly · Sonnet", usage.rate_limits.seven_day_sonnet);
+    for (const { model, window } of modelWeeklyWindows(usage.rate_limits)) {
+      appendLimit(limitLines, `Weekly · ${model}`, window);
     }
     if (limitLines.length > 0) {
       if (limitLines.at(-1) === "") limitLines.pop();
