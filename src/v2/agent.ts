@@ -57,7 +57,7 @@ import {
   sdkMcpServers,
   startAroundRefusedMcpServers,
 } from "../mcp-servers.js";
-import { ALLOW_BYPASS, autoModeDisabled } from "../permissions/modes.js";
+import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
 import { followQueryPolicy } from "../query-settings.js";
 import {
   clientTakesPromptSuggestions,
@@ -1429,6 +1429,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       // Before the client's options: its own `mcpServersDelivery` and
       // `settingsDelivery` win.
       ...cliDelivery(client?.extraArgs),
+      // Before the client's options: its `false` wins.
+      ...AUTO_MODE_ASKS,
       ...client,
       // The checkpoints that AIR's file-change reports read (see
       // `file-changes.ts`), only for a client that declared them, as on v1.
