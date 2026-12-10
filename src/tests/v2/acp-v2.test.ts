@@ -1109,7 +1109,7 @@ describe("ACP v2 sessions", () => {
     );
 
     it.each(["prompt", "resume", "fork", "configuration"] as const)(
-      "allows %s while a title write waits for Claude Code",
+      "allows %s while an index rename waits for Claude Code",
       async (method) => {
         scriptTurns(async function* (options) {
           yield result(options);
@@ -1125,7 +1125,7 @@ describe("ACP v2 sessions", () => {
           await initializeV2(agent, indexClient);
           const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
           await stored("active", Date.now(), sessionId);
-          const renamed = agent.request(v2.methods.agent.session.setTitle, {
+          const renamed = agent.request("_session/rename", {
             sessionId,
             title: "Name",
           });
@@ -1176,8 +1176,6 @@ describe("ACP v2 sessions", () => {
     it.each([
       ["_session/rename", "running"],
       ["_session/rename", "requires_action"],
-      [v2.methods.agent.session.setTitle, "running"],
-      [v2.methods.agent.session.setTitle, "requires_action"],
       ["_session/unarchive", "running"],
       ["_session/unarchive", "requires_action"],
     ] as const)("allows %s while the session is %s", async (method, state) => {
@@ -1206,16 +1204,11 @@ describe("ACP v2 sessions", () => {
         await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("work") });
         try {
           await vi.waitFor(() => expect(v2Session(sessionId).statusState().state).toBe(state));
-          const response =
-            method === v2.methods.agent.session.setTitle
-              ? await agent.request(method, { sessionId, title: "Name" })
-              : await agent.request(
-                  method,
-                  method === "_session/unarchive" ? { sessionId } : { sessionId, title: "Name" },
-                );
-          expect(response).toEqual(
-            method === v2.methods.agent.session.setTitle ? { title: "Name" } : {},
+          const response = await agent.request(
+            method,
+            method === "_session/unarchive" ? { sessionId } : { sessionId, title: "Name" },
           );
+          expect(response).toEqual({});
           expect(v2Session(sessionId).statusState().state).toBe(state);
           expect(interrupt).not.toHaveBeenCalled();
         } finally {
@@ -1677,7 +1670,7 @@ describe("ACP v2 sessions", () => {
       });
     });
 
-    it.each([v2.methods.agent.session.setTitle, "_session/unarchive"])(
+    it.each(["_session/rename", "_session/unarchive"])(
       "keeps a prompt waiting for restart when %s arrives",
       async (method) => {
         const initializing = Promise.withResolvers<void>();

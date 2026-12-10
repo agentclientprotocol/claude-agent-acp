@@ -86,6 +86,7 @@ const PERSISTED_TRAILERS = [
  * and a continuation prompt whose framing is not recognized yields no summary
  * at all rather than model-facing instructions.
  */
+// Changes transcript text search: bump PROJECTION_VERSION in session-index/transcript-text.ts.
 export function compactionSummaryText(raw: string): string | undefined {
   let text = raw;
   for (const block of ANALYSIS_BLOCKS) {

@@ -128,6 +128,7 @@ function stripLocalCommandMetadataText(text: string): string | null {
  * e.g. a message like `<command-name>…</command-name>hi` becomes `hi`, and
  * `hi<system-reminder>…</system-reminder>` becomes `hi`.
  */
+// Changes transcript text search: bump PROJECTION_VERSION in session-index/transcript-text.ts.
 export function stripLocalCommandMetadata(content: unknown): unknown | null {
   if (typeof content === "string") {
     return stripLocalCommandMetadataText(content);
@@ -196,6 +197,7 @@ export function isSyntheticLoginMessage(apiMessage: unknown): boolean {
 /** Origin kinds of the meta user messages `getSessionMessages` returns since
  *  SDK 0.3.284 (messages from other agents, sessions and channels) and
  *  voice-call harness messages in SDK 0.3.331. */
+// Changes transcript text search: bump PROJECTION_VERSION in session-index/transcript-text.ts.
 const REPLAY_HIDDEN_META_ORIGIN_KINDS = new Set([
   "peer",
   "channel",

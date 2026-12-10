@@ -20,7 +20,7 @@ import {
   type HeadTail,
 } from "./session-index/transcript-scan.js";
 import { sanitizeTitle } from "./session-titles.js";
-import { activeSessionMessages, readRewindPoint } from "./session-rewind.js";
+import { activeSessionMessages, readRewindPoint, rewindPointReadError } from "./session-rewind.js";
 import { withReplyBranches } from "./transcript-branches.js";
 import { isNativeSubagentControlTool } from "./native-subagents.js";
 import { resolveSkillPath, type SkillScanCache } from "./tool-calls/reporters/interaction.js";
@@ -924,6 +924,8 @@ export class SessionReads {
       } catch (error) {
         check();
         if (error instanceof RequestError) throw error;
+        const rewindError = rewindPointReadError(sessionId, undefined, error);
+        if (rewindError) throw rewindError;
         const file = (error as { path?: string } | null)?.path;
         throw RequestError.internalError(
           {

@@ -636,47 +636,56 @@ describe("_session/batch_get", () => {
     },
   );
 
-  it("returns only the compacted suffix when recovery cannot reach its active branch", async () => {
-    const sessionId = randomUUID();
-    const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
-    await writeLinkedTranscript(directory, sessionId, [
-      { cwd: workspace, ...transcriptUser("u1", "old") },
-      transcriptAssistant("a1", "old answer"),
-      transcriptCompactBoundary("b1", "a1"),
-      transcriptCompactSummary("s1", "summary"),
-      transcriptUser("u2", "after compaction"),
-    ]);
-    const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
-      "@anthropic-ai/claude-agent-sdk",
-    );
-    vi.mocked(getSessionMessages)
-      .mockImplementationOnce(actual.getSessionMessages)
-      // Recovery could not link the earlier history to this snapshot's leaf.
-      .mockResolvedValueOnce([]);
-    const logError = vi.fn();
-    const service = new SessionIndexService({ logError });
-    try {
-      const response = await service.batchGet(
-        {
-          sessionIds: [sessionId],
-          transcriptText: { mode: "transcriptTextSnapshot", cwd: workspace },
-        },
-        () => undefined,
+  it.each(["unavailable active branch", "read failure"])(
+    "returns the compacted suffix for %s and logs only real errors",
+    async (failureKind) => {
+      const sessionId = randomUUID();
+      const directory = path.join(configDir, "projects", encodeProjectPath(workspace));
+      await writeLinkedTranscript(directory, sessionId, [
+        { cwd: workspace, ...transcriptUser("u1", "old") },
+        transcriptAssistant("a1", "old answer"),
+        transcriptCompactBoundary("b1", "a1"),
+        transcriptCompactSummary("s1", "summary"),
+        transcriptUser("u2", "after compaction"),
+      ]);
+      const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+        "@anthropic-ai/claude-agent-sdk",
       );
-      expect(
-        (response.sessions[0]?._meta as any).jetbrains.air.transcriptTextSnapshot,
-      ).toMatchObject({
-        messages: [
-          { role: "compact_summary", text: "summary" },
-          { role: "user", text: "after compaction" },
-        ],
-        truncated: true,
-      });
-      expect(logError).not.toHaveBeenCalled();
-    } finally {
-      service.dispose();
-    }
-  });
+      const failure = new Error("SDK recovery read failed");
+      vi.mocked(getSessionMessages).mockImplementationOnce(actual.getSessionMessages);
+      if (failureKind === "read failure")
+        vi.mocked(getSessionMessages).mockRejectedValueOnce(failure);
+      else vi.mocked(getSessionMessages).mockResolvedValueOnce([]);
+      const logError = vi.fn();
+      const service = new SessionIndexService({ logError });
+      try {
+        const response = await service.batchGet(
+          {
+            sessionIds: [sessionId],
+            transcriptText: { mode: "transcriptTextSnapshot", cwd: workspace },
+          },
+          () => undefined,
+        );
+        expect(
+          (response.sessions[0]?._meta as any).jetbrains.air.transcriptTextSnapshot,
+        ).toMatchObject({
+          messages: [
+            { role: "compact_summary", text: "summary" },
+            { role: "user", text: "after compaction" },
+          ],
+          truncated: true,
+        });
+        if (failureKind === "read failure")
+          expect(logError).toHaveBeenCalledWith(
+            expect.stringContaining("compacted history"),
+            failure,
+          );
+        else expect(logError).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    },
+  );
 
   it("does not reuse a file-only revision after projection semantics change", async () => {
     const session = await writeTranscript({});

@@ -98,7 +98,8 @@ export async function readResumedSession(
  * `options.records` supplies already-read records; otherwise they are loaded
  * from `dir`. `strict` rethrows read/link failures and includes reply branches.
  * Without it, failures are logged and only the supplied post-compaction chain
- * is returned.
+ * is returned. `onIncomplete` explicitly signals missing history; a caught
+ * read/link exception is passed to it, while an unavailable prefix has no error.
  *
  * The preserved-message metadata of each boundary is dropped. With it,
  * `getSessionMessages` moves the messages that a compaction kept to after the
@@ -111,14 +112,18 @@ export async function readHistoryAcrossCompactions(
   messages: SessionMessage[],
   logger?: ResumeLogger,
   dir?: string,
-  options: { records?: SessionStoreEntry[]; strict?: boolean } = {},
+  options: {
+    records?: SessionStoreEntry[];
+    strict?: boolean;
+    onIncomplete?(error?: unknown): void;
+  } = {},
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
     const records = options.records ?? (await loadFullSessionHistory(sessionId, dir));
     const positions = recordPositions(records);
     const entries = records.map((entry) =>
-      linkCompactBoundary(entry, positions, sessionId, logger),
+      linkCompactBoundary(entry, positions, sessionId, logger, options.onIncomplete),
     );
     const read = (records: SessionStoreEntry[]) =>
       getSessionMessages(sessionId, {
@@ -134,6 +139,7 @@ export async function readHistoryAcrossCompactions(
     const end = history.findIndex((message) => message.uuid === leaf);
     if (end < 0) {
       if (options.strict) throw new Error("Compacted history does not reach the active branch");
+      options.onIncomplete?.();
       logger?.error(
         `The history before the last compaction of session ${sessionId} does not reach message ${leaf}: replaying the messages after it`,
       );
@@ -142,6 +148,7 @@ export async function readHistoryAcrossCompactions(
     return history.slice(0, end + 1);
   } catch (error) {
     if (options.strict) throw error;
+    options.onIncomplete?.(error);
     logger?.error(
       `Failed to read the history before the last compaction of session ${sessionId}:`,
       error,
@@ -220,6 +227,7 @@ function linkCompactBoundary(
   positions: ReadonlyMap<unknown, number>,
   sessionId: string,
   logger?: ResumeLogger,
+  onIncomplete?: () => void,
 ): SessionStoreEntry {
   if (
     entry.type !== "system" ||
@@ -235,6 +243,7 @@ function linkCompactBoundary(
       `The compaction ${entry.uuid} of session ${sessionId} follows message ${logical}, which is not in the transcript: linking it to the last preserved message ${parentUuid}`,
     );
   } else if (!positions.has(logical) && !positions.has(preservedTail(entry))) {
+    onIncomplete?.();
     logger?.error(
       `The compaction ${entry.uuid} of session ${sessionId} follows message ${logical}, which is not in the transcript: leaving out the history before it`,
     );

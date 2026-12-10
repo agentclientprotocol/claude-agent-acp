@@ -1,13 +1,8 @@
 /** The ACP v2 lifecycle around the shared AIR session index. */
 import { deleteSession } from "@anthropic-ai/claude-agent-sdk";
-import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
-import type { Logger } from "../logger.js";
-import type { RetitledSession } from "../session-index/rename.js";
-import { archiveSession } from "../session-index/archive.js";
-import { SessionIndexConnection } from "../session-index/connection.js";
+import { SessionIndexConnection, type IndexConnectionDeps } from "../session-index/connection.js";
 import { isSessionId } from "../paths.js";
 import { visibleTitle } from "../session-index/archive-title.js";
-import type { ListChanges } from "../session-index/list-subscriptions.js";
 import {
   deleteSessionIfStored,
   SESSION_ARCHIVE_METHOD,
@@ -16,34 +11,16 @@ import {
   type RenameSessionRequest,
   type SessionIdRequest,
 } from "../session-index/service.js";
-import type { OwnSessionState } from "../session-index/activity.js";
 
-type IndexHost = {
-  liveSessionState(sessionId: string): OwnSessionState | undefined;
-  loaded(sessionId: string): RetitledSession | undefined;
+type IndexHost = IndexConnectionDeps & {
   settled(sessionId: string): Promise<void>;
-  close(sessionId: string): Promise<unknown>;
   setTitle(params: RenameSessionRequest): Promise<unknown>;
-  send(notification: v2.UpdateSessionNotification): void;
-  notify(changes: ListChanges): Promise<void>;
-  logger: Logger;
   assertRoot(sessionId: string, method: string): void;
-  retained(sessionId: string): boolean;
-  interrupt(sessionId: string): Promise<void>;
-  isUnwritten(sessionId: string): boolean;
 };
 
 export class V2SessionIndex extends SessionIndexConnection {
   constructor(private readonly host: IndexHost) {
-    super({
-      liveSessionState: (sessionId) => host.liveSessionState(sessionId),
-      loaded: (id) => host.loaded(id),
-      retained: (id) => host.retained(id),
-      isUnwritten: (id) => host.isUnwritten(id),
-      send: (notification) => host.send(notification),
-      notifyListChanges: (changes) => host.notify(changes),
-      logError: (message, error) => host.logger.error(`[session-index] ${message}:`, error),
-    });
+    super(host);
   }
 
   clientTitle(title: string): string {
@@ -77,19 +54,10 @@ export class V2SessionIndex extends SessionIndexConnection {
     return super.unarchive(params);
   }
 
-  async archive({ sessionId }: SessionIdRequest): Promise<Record<string, never>> {
-    const service = this.requireService(SESSION_ARCHIVE_METHOD);
-    this.host.assertRoot(sessionId, "archive");
-    await this.host.settled(sessionId);
-    const loaded = await archiveSession(service, sessionId, {
-      loaded: () => this.host.loaded(sessionId),
-      retained: () => this.host.retained(sessionId),
-      isUnwritten: () => this.host.isUnwritten(sessionId),
-      interrupt: () => this.host.interrupt(sessionId),
-      close: () => this.host.close(sessionId),
-      logError: (message, error) => this.host.logger.error(`[session-index] ${message}:`, error),
-    });
-    await this.reportArchived(sessionId, true, loaded);
-    return {};
+  override async archive(params: SessionIdRequest): Promise<Record<string, never>> {
+    this.requireService(SESSION_ARCHIVE_METHOD);
+    this.host.assertRoot(params.sessionId, "archive");
+    await this.host.settled(params.sessionId);
+    return super.archive(params);
   }
 }

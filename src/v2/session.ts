@@ -59,7 +59,8 @@ import { promptToClaude } from "../prompt-to-claude.js";
 import type { Logger } from "../logger.js";
 import {
   isUnwrittenSession,
-  noteSessionState,
+  turnStarted,
+  turnEnded,
   type OwnSessionState,
 } from "../session-index/activity.js";
 import type { McpCommand } from "../mcp-command.js";
@@ -1690,7 +1691,7 @@ export class V2Session implements RequestTarget {
     if (this.foreground) return;
     this.foreground = true;
     this.connection.sessionTurnStarted(this.sessionId);
-    noteSessionState(this, "idle", "running");
+    turnStarted(this);
     this.lastEnd = undefined;
     this.reportState();
   }
@@ -1721,7 +1722,7 @@ export class V2Session implements RequestTarget {
     this.elicitations.turnEnded();
     this.fileChanges?.turnClosed(cancelled);
     this.foreground = false;
-    noteSessionState(this, "running", "idle");
+    turnEnded(this);
     this.lastTurnFailed =
       idleOutcome(this.lastEnd, this.cancelledWork, this.turnReport, this.turnCommand !== undefined)
         .stopReason === "error";

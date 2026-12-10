@@ -301,7 +301,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     private readonly mcp: McpOverAcp,
   ) {
     this.sessionIndex = new V2SessionIndex({
-      logger,
+      logError: (message, error) => logger.error(`[session-index] ${message}:`, error),
       liveSessionState: (id) => this.restarts.indexSession(id)?.indexState(),
       loaded: (id) => this.sessions.get(id)?.reports.retitled(),
       settled: async (id) => {
@@ -311,7 +311,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       close: (id) => this.closeSession({ sessionId: id }),
       setTitle: (params) => this.setTitle(params),
       send: (notification) => this.send(notification),
-      notify: (changes) => this.ctx.notify(LIST_CHANGES_METHOD, changes),
+      notifyListChanges: (changes) => this.ctx.notify(LIST_CHANGES_METHOD, changes),
       interrupt: (id) =>
         this.sessions.get(id)?.cancel({ awaitInterrupt: false }) ?? Promise.resolve(),
       isUnwritten: (id) => this.sessions.get(id)?.isUnwritten() ?? false,

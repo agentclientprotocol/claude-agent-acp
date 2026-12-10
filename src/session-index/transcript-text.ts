@@ -1,6 +1,5 @@
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { getSessionMessages } from "@anthropic-ai/claude-agent-sdk";
-import path from "node:path";
 import { stat, open } from "node:fs/promises";
 import { compactionSummaryText, isCompactSummaryMessage } from "../context-compaction.js";
 import { shownUserMessageContent } from "../session-cursors.js";
@@ -8,7 +7,7 @@ import { readHistoryAcrossCompactions, readTranscriptEntriesOf } from "../resume
 import { fileVersion } from "../session-read.js";
 import { messageIdForGrouping } from "../sdk-to-acp.js";
 import { messageText } from "../session-failure-extension.js";
-import { activeSessionMessages, readRewindPoint } from "../session-rewind.js";
+import { activeSessionMessages, readRewindPoint, rewindPointReadError } from "../session-rewind.js";
 import { errorCode } from "./project-dirs.js";
 import type { SessionLookupRow } from "./session-index.js";
 
@@ -22,7 +21,9 @@ type TranscriptText = {
   truncated?: boolean;
 };
 
-// Bump when visibility, grouping or compaction-summary projection changes.
+// Bump when visibility, grouping or compaction-summary projection changes, including
+// REPLAY_HIDDEN_META_ORIGIN_KINDS, stripLocalCommandMetadata (message-filters.ts),
+// shownUserMessageContent (session-cursors.ts) and compactionSummaryText (context-compaction.ts).
 const PROJECTION_VERSION = "1";
 
 const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
@@ -50,14 +51,16 @@ export async function readTranscriptText(
     const history = await readHistoryAcrossCompactions(
       row.sessionId,
       activeSessionMessages(chain, rewindPoint),
-      {
-        error: () => {
-          truncated = true;
-        },
-        log: () => {},
-      },
       undefined,
-      { records: entries },
+      undefined,
+      {
+        records: entries,
+        onIncomplete: (error) => {
+          truncated = true;
+          if (error !== undefined)
+            logError?.(`Failed to recover compacted history of session ${row.sessionId}`, error);
+        },
+      },
     );
     signal?.throwIfAborted();
     const result = project(history);
@@ -72,15 +75,8 @@ export async function readTranscriptText(
     signal?.throwIfAborted();
     if (errorCode(error) === "ENOENT") return undefined;
     if (error instanceof RequestError) throw error;
-    if (
-      (error as { path?: unknown } | null)?.path ===
-      path.join(path.dirname(row.rewindTranscriptPath), row.sessionId, "rewind.json")
-    ) {
-      throw RequestError.internalError(
-        undefined,
-        `Session ${row.sessionId} was rewound, but its rewind point cannot be read (${error instanceof Error ? error.message : String(error)}). Repair rewind.json or its permissions, then retry.`,
-      );
-    }
+    const rewindError = rewindPointReadError(row.sessionId, row.rewindTranscriptPath, error);
+    if (rewindError) throw rewindError;
     logError?.(`Failed to read transcript text of session ${row.sessionId}`, error);
     throw RequestError.internalError(
       undefined,

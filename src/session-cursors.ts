@@ -275,6 +275,7 @@ export function isShownUserMessage(message: SessionMessage): boolean {
 }
 
 /** The visible user content of a replayed message, without local command metadata. */
+// Changes transcript text search: bump PROJECTION_VERSION in session-index/transcript-text.ts.
 export function shownUserMessageContent(message: SessionMessage): unknown {
   if (message.type !== "user" || !message.uuid) return undefined;
   if (message.parent_tool_use_id != null) return undefined;

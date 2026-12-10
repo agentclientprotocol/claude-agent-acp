@@ -20,6 +20,7 @@ import { retitleSession, type RetitledSession } from "./rename.js";
 import type { OwnSessionState } from "./activity.js";
 import {
   SESSION_BATCH_GET_METHOD,
+  SESSION_ARCHIVE_METHOD,
   SessionIndexService,
   SESSION_UNARCHIVE_METHOD,
   archiveTo,
@@ -36,10 +37,12 @@ import {
   type ListUnsubscribeRequest,
 } from "./list-subscriptions.js";
 
-type IndexConnectionDeps = Pick<SessionIndexDeps, "logError" | "notifyListChanges"> & {
+export type IndexConnectionDeps = Pick<SessionIndexDeps, "logError" | "notifyListChanges"> & {
   /** Reads the v1/v2 session; ownSessionState adds failures recorded by this connection. */
   liveSessionState(sessionId: string): OwnSessionState | undefined;
   loaded(sessionId: string): RetitledSession | undefined;
+  interrupt(sessionId: string): Promise<void>;
+  close(sessionId: string): Promise<unknown>;
   isUnwritten(sessionId: string): boolean;
   retained(sessionId: string): boolean;
   send(notification: {
@@ -103,6 +106,39 @@ export class SessionIndexConnection {
       this.sessionIndexService ??
       (this.fallbackService ??= new SessionIndexService({ logError: this.deps.logError }))
     );
+  }
+
+  /** Archives through the live CLI, closes it, then aligns stored titles and reports the state. */
+  async archive({ sessionId }: SessionIdRequest): Promise<EmptyResponse> {
+    const index = this.requireService(SESSION_ARCHIVE_METHOD);
+    const retained = this.deps.retained(sessionId);
+    if (this.deps.loaded(sessionId)) await this.deps.interrupt(sessionId);
+    await retitleSession(
+      index,
+      sessionId,
+      archiveTo(true),
+      undefined,
+      this.deps.loaded(sessionId),
+      {
+        mayBeUnwritten: this.deps.isUnwritten(sessionId),
+        sidecar: "existing",
+      },
+    );
+    if (retained) {
+      await this.deps.close(sessionId);
+      // The closing CLI may flush its older agent name. Align the stored copies
+      // again after close, as a best effort once its live title was archived.
+      try {
+        await index.retitle(sessionId, archiveTo(true), {
+          mayBeUnwritten: true,
+          sidecar: "existing",
+        });
+      } catch (error) {
+        this.deps.logError(`archiving ${sessionId} after its close failed`, error);
+      }
+    }
+    await this.reportArchived(sessionId, true, retained);
+    return {};
   }
 
   /** `_session/unarchive`. Idempotent; it does not load the session. */

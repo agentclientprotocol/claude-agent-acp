@@ -19,7 +19,6 @@ import type { Session } from "./acp-agent.js";
 import type { AcpClient } from "../acp-client.js";
 import type { Logger } from "../logger.js";
 import { SessionIndexConnection } from "../session-index/connection.js";
-import { archiveSession } from "../session-index/archive.js";
 import { isArchivedTitle, visibleTitle } from "../session-index/archive-title.js";
 import { renameSession, type RetitledSession } from "../session-index/rename.js";
 import {
@@ -75,6 +74,8 @@ export class V1SessionIndex extends SessionIndexConnection {
   constructor(private readonly host: SessionIndexHost) {
     super({
       loaded: (id) => this.loaded(id),
+      interrupt: (id) => host.interruptSession(id),
+      close: (id) => host.teardownSession(id),
       isUnwritten: (id) => this.isUnwrittenSession(id),
       retained: (id) => host.agent.sessions[id] !== undefined,
       send: (notification) => host.agent.client.sessionUpdate(notification),
@@ -137,25 +138,6 @@ export class V1SessionIndex extends SessionIndexConnection {
   private loaded(sessionId: string): RetitledSession | undefined {
     const session = this.host.agent.sessions[sessionId];
     return session && { session, titles: session.titles };
-  }
-
-  /** `_session/archive`: hides a session from the default list and stops
-   *  it. Idempotent; the session need not be loaded. A session loaded here
-   *  is interrupted, retitled through its CLI while that still runs, then
-   *  closed as `session/close` closes it. */
-  async archive(params: SessionIdRequest): Promise<EmptyResponse> {
-    const index = this.requireService(SESSION_ARCHIVE_METHOD);
-    const { sessionId } = params;
-    const loaded = await archiveSession(index, sessionId, {
-      loaded: () => this.loaded(sessionId),
-      isUnwritten: () => this.isUnwrittenSession(sessionId),
-      interrupt: () => this.host.interruptSession(sessionId),
-      close: () => this.host.teardownSession(sessionId),
-      logError: (message, error) =>
-        this.host.agent.logger.error(`[session-index] ${message}:`, error),
-    });
-    await this.reportArchived(sessionId, true, loaded);
-    return {};
   }
 
   /**

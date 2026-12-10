@@ -419,10 +419,16 @@ describe("readHistoryAcrossCompactions", () => {
     ]);
     const chain = await getSessionMessages(sessionId);
     const error = vi.fn();
+    const onIncomplete = vi.fn();
 
     expect(
-      texts(await readHistoryAcrossCompactions(sessionId, chain, { log: () => {}, error })),
+      texts(
+        await readHistoryAcrossCompactions(sessionId, chain, { log: () => {}, error }, undefined, {
+          onIncomplete,
+        }),
+      ),
     ).toEqual(["Summary s1", "identify yourself"]);
+    expect(onIncomplete).toHaveBeenCalledWith();
     expect(error).toHaveBeenCalledWith(expect.stringContaining("leaving out the history"));
   });
 
