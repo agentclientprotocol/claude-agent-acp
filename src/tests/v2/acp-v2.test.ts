@@ -5968,7 +5968,7 @@ describe("ACP v2 prompts", () => {
     /** The `size` of each `usage_update` of a session's first turn. */
     async function firstTurnSizes(
       modelUsage: Record<string, unknown> = {},
-    ): Promise<Array<number | undefined>> {
+    ): Promise<Array<number | null | undefined>> {
       scriptTurns(async function* (options) {
         yield assistantText(options, "Done.");
         yield result(options, { modelUsage });
