@@ -13627,7 +13627,7 @@ describe("stop reason propagation", () => {
     expect(sessionFailuresFromUpdates(updates)).toEqual([]);
   });
 
-  it("publishes no retry warning for an authentication_failed api_retry", async () => {
+  it("publishes no retry warning for the first authentication_failed api_retry", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(
       {
@@ -13666,6 +13666,60 @@ describe("stop reason propagation", () => {
     ).rejects.toThrow();
     await agent.sessions["test-session"]?.consumer;
     expect(sessionFailuresFromUpdates(updates)).toEqual([]);
+  });
+
+  it("warns of the authentication_failed retries after the first one", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await initializeClient(agent, airSessionFailureCapabilities);
+    // A refused API key is not a sign-out: the CLI retries it up to max_retries.
+    const retry = (attempt: number) => ({
+      type: "system" as const,
+      subtype: "api_retry" as const,
+      attempt,
+      max_retries: 10,
+      retry_delay_ms: 1_000,
+      error_status: 401,
+      error: "authentication_failed" as const,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    });
+    injectSession(agent, [
+      retry(1),
+      retry(2),
+      retry(3),
+      createAssistantError("authentication_failed", "Invalid API key"),
+      createResultMessage({
+        subtype: "success",
+        stop_reason: "end_turn",
+        is_error: true,
+        result: "Invalid API key",
+      }),
+    ]);
+
+    await expect(
+      agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
+    ).rejects.toThrow();
+    await agent.sessions["test-session"]?.consumer;
+    const warnings = sessionFailuresFromUpdates(updates);
+    expect(warnings).toEqual([
+      expect.objectContaining({
+        category: "access",
+        severity: "warning",
+        revision: 1,
+        title: "Retrying Claude, attempt 2 of 10.",
+        actions: [],
+      }),
+      expect.objectContaining({ revision: 2, title: "Retrying Claude, attempt 3 of 10." }),
+    ]);
+    expect(warnings[1].id).toBe(warnings[0].id);
   });
 
   it("keeps the historical failure record unchanged after recovery", async () => {
