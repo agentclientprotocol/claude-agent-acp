@@ -21,6 +21,7 @@ const OPTION_REBUILDS_SESSION = {
   agents: true,
   allowDangerouslySkipPermissions: true,
   allowedTools: true,
+  askWhenAutoModeCannotCheck: true,
   betas: true,
   debug: true,
   debugFile: true,
