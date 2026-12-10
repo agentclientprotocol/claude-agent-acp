@@ -78,6 +78,21 @@ export function cliDelivery(clientExtraArgs: Options["extraArgs"]): {
 }
 
 /**
+ * `--chrome` for a session whose `claudeInChromeDefaultEnabled` setting is on
+ * (see `SettingsManager.getChromeDefaultEnabled`). Claude Code ignores that
+ * setting without a terminal, so without the flag the session has no Claude
+ * in Chrome tools. Nothing when the client's `extraArgs` name `chrome` or
+ * `no-chrome`: the client's choice wins.
+ */
+export function chromeArgs(
+  enabled: boolean,
+  clientExtraArgs: Options["extraArgs"],
+): NonNullable<Options["extraArgs"]> {
+  const named = "chrome" in (clientExtraArgs ?? {}) || "no-chrome" in (clientExtraArgs ?? {});
+  return enabled && !named ? { chrome: null } : {};
+}
+
+/**
  * How the start of a Claude Code that cannot take a session's MCP servers or
  * settings over stdin fails:
  * - before 2.1.326, with MCP servers: the SDK ends the session, "This Claude

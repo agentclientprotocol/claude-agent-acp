@@ -37,7 +37,7 @@ import type { Logger } from "../logger.js";
 import { customAgents } from "../session-config-options.js";
 import { startsWithRemoteControl } from "../remote-control.js";
 import { AnnouncedChildren, restrictedChild } from "../acp-subagents.js";
-import { claudeCliPath, cliDelivery } from "../claude-cli.js";
+import { chromeArgs, claudeCliPath, cliDelivery } from "../claude-cli.js";
 import { clientSystemPrompt, sessionSystemPrompt } from "../client-system-prompt.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { forkSession } from "../fork-session.js";
@@ -1335,7 +1335,11 @@ class V2Agent implements AgentHandle, SessionConnection {
       ...elicitationOptions,
       pathToClaudeCodeExecutable,
       // Echoes each prompt that Claude Code takes in (see `V2Session`).
-      extraArgs: { ...client?.extraArgs, "replay-user-messages": "" },
+      extraArgs: {
+        ...chromeArgs(settings.getChromeDefaultEnabled(configured), client?.extraArgs),
+        ...client?.extraArgs,
+        "replay-user-messages": "",
+      },
       disallowedTools: [
         ...(client?.disallowedTools ?? []),
         ...(elicitationOptions.disallowedTools ?? []),

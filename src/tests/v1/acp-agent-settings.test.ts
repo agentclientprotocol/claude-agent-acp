@@ -100,6 +100,41 @@ describe("ClaudeAcpAgent settings", () => {
   }, 15_000);
 
   it.each([
+    { setting: true, client: undefined, expected: { chrome: null } },
+    { setting: false, client: undefined, expected: {} },
+    { setting: true, client: { "no-chrome": null }, expected: {} },
+  ])(
+    "passes --chrome for claudeInChromeDefaultEnabled: $setting, client extraArgs $client",
+    async ({ setting, client, expected }) => {
+      await fs.promises.writeFile(
+        path.join(tempDir, "settings.json"),
+        JSON.stringify({ claudeInChromeDefaultEnabled: setting }),
+      );
+      const projectDir = path.join(tempDir, "project");
+      await fs.promises.mkdir(projectDir, { recursive: true });
+      const { getCapturedOptions } = mockQuery();
+
+      const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
+      const agent: ClaudeAcpAgentType = new ClaudeAcpAgent(createMockClient());
+      await (agent as any).createSession({
+        cwd: projectDir,
+        mcpServers: [],
+        _meta: {
+          disableBuiltInTools: true,
+          ...(client && { claudeCode: { options: { extraArgs: client } } }),
+        },
+      });
+
+      expect(getCapturedOptions().extraArgs).toEqual({
+        ...expected,
+        ...client,
+        "replay-user-messages": "",
+      });
+    },
+    15_000,
+  );
+
+  it.each([
     { recommended: false, setting: undefined, explicit: undefined, expected: "default" },
     { recommended: false, setting: "low", explicit: "high", expected: "high" },
     { recommended: true, setting: undefined, explicit: undefined, expected: "medium" },

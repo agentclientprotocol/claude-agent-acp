@@ -126,3 +126,35 @@ describe("SettingsManager.getShowClearContextOnPlanAccept", () => {
     unset.dispose();
   });
 });
+
+describe("SettingsManager.getChromeDefaultEnabled", () => {
+  it("is on only for true: managed outranks the --settings override, which outranks the files", async () => {
+    const files = await managerResolving({
+      effective: { claudeInChromeDefaultEnabled: true },
+      provenance: {},
+      sources: [],
+    });
+    expect(files.getChromeDefaultEnabled()).toBe(true);
+    expect(files.getChromeDefaultEnabled({ claudeInChromeDefaultEnabled: false } as never)).toBe(
+      false,
+    );
+    files.dispose();
+
+    const managed = await managerResolving({
+      effective: { claudeInChromeDefaultEnabled: false },
+      provenance: {},
+      sources: [{ source: "managed", settings: { claudeInChromeDefaultEnabled: false } }],
+    });
+    expect(managed.getChromeDefaultEnabled({ claudeInChromeDefaultEnabled: true } as never)).toBe(
+      false,
+    );
+    managed.dispose();
+
+    const unset = await managerResolving({ effective: {}, provenance: {}, sources: [] });
+    expect(unset.getChromeDefaultEnabled()).toBe(false);
+    expect(unset.getChromeDefaultEnabled({ claudeInChromeDefaultEnabled: true } as never)).toBe(
+      true,
+    );
+    unset.dispose();
+  });
+});
