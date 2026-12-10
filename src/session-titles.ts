@@ -17,7 +17,8 @@
  * {@link SessionTitles.onPrompt} and {@link SessionTitles.onAssistantText} to
  * collect text, {@link SessionTitles.onPromptQueued} once a prompt is sent to
  * the CLI, {@link SessionTitles.onTurnEnd} at `session_state_changed: idle`,
- * and, in v1, {@link SessionTitles.reset} on `conversation_reset`.
+ * {@link SessionTitles.onCliTitleChanged} at `session_title_changed`, and, in
+ * v1, {@link SessionTitles.reset} on `conversation_reset`.
  */
 
 import type {
@@ -25,7 +26,12 @@ import type {
   PromptRequest,
   SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
-import { getSessionInfo, type Query, type SDKSessionInfo } from "@anthropic-ai/claude-agent-sdk";
+import {
+  getSessionInfo,
+  type Query,
+  type SDKMessage,
+  type SDKSessionInfo,
+} from "@anthropic-ai/claude-agent-sdk";
 import { ExplicitTitle } from "./session-index/explicit-title.js";
 
 /** What titles read of their session. */
@@ -108,6 +114,15 @@ export function appendTitleContext(previous: string | undefined, text: string): 
 /** The text chunks of a prompt, one per line. */
 function promptText(prompt: PromptRequest["prompt"]): string {
   return prompt.flatMap((chunk) => (chunk.type === "text" ? [chunk.text] : [])).join("\n");
+}
+
+/** The name in Claude Code's `system/session_title_changed` frame, which the
+ *  SDK's types (0.3.337) leave out; undefined for any other message. */
+export function titleChangedTo(message: SDKMessage): string | undefined {
+  const frame = message as { subtype?: unknown; title?: unknown };
+  return frame.subtype === "session_title_changed" && typeof frame.title === "string"
+    ? frame.title
+    : undefined;
 }
 
 /** Whether this SDK still offers on-demand title generation. */
@@ -351,23 +366,22 @@ export class SessionTitles {
   }
 
   /**
-   * Claude Code renamed the session while it runs (`/rename`): the CLI emits
-   * `system/session_title_changed` with the new title and when it was written.
-   * Publish it at once through the same path as a stored title, and latch it:
-   * a generated title must never overwrite a rename, and a later
-   * {@link publishCurrent} must not revert it — the rename is recorded as the
-   * stored title, and the file holds it by the time the message arrives
-   * (`written_at` is when it was written). A client title change in flight
-   * still owns the title: the rename is adopted at the next turn end, as
-   * {@link onTurnEnd} does for a stored title.
+   * Adopts the session name that Claude Code reports (see
+   * {@link titleChangedTo}). It sends one after each `/rename`, at the start
+   * of a resumed session that has a name, after a `/clear` that keeps the
+   * name, and as the echo of a client rename (`rename_session`). The name
+   * settles the title, as a stored title does at turn end. A name that comes
+   * while a client rename is in flight is skipped: it is that rename's echo,
+   * or a `/rename` that a later turn end adopts (see {@link onTurnEnd}). It
+   * goes out without `updatedAt`, as a client title does: the frame also
+   * comes at startup, when nothing changed.
    */
-  async onCliTitleChanged(title: string, writtenAt?: string): Promise<void> {
-    if (!title || this.explicit.active) return;
+  async onCliTitleChanged(title: string): Promise<void> {
+    if (this.explicit.changing) return;
     this.settled = true;
     this.context = undefined;
-    this.persistedTitle = title;
-    const lastModified = writtenAt === undefined ? NaN : Date.parse(writtenAt);
-    await this.publish(title, Number.isNaN(lastModified) ? Date.now() : lastModified);
+    this.rememberStoredTitle(title);
+    await this.publish(title);
   }
 
   /** Read the SDK's stored info for this session. A missing session file or read
@@ -382,7 +396,7 @@ export class SessionTitles {
   }
 
   /** Notify the client of a title, unless it is the one we last sent. */
-  private async publish(rawTitle: string, lastModified: number): Promise<void> {
+  private async publish(rawTitle: string, lastModified?: number): Promise<void> {
     const title = sanitizeTitle(this.agent.clientTitle?.(rawTitle) ?? rawTitle);
     if (title === this.lastTitle) {
       return;
@@ -393,7 +407,7 @@ export class SessionTitles {
       update: {
         sessionUpdate: "session_info_update",
         title,
-        updatedAt: new Date(lastModified).toISOString(),
+        ...(lastModified !== undefined ? { updatedAt: new Date(lastModified).toISOString() } : {}),
       },
     });
   }

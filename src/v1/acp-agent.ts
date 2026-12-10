@@ -109,7 +109,7 @@ import {
   initialConfigOptions,
   SESSION_OPTIONS_CAPABILITY,
 } from "../initial-config-options.js";
-import { sanitizeTitle, SessionTitles } from "../session-titles.js";
+import { sanitizeTitle, SessionTitles, titleChangedTo } from "../session-titles.js";
 import {
   AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY,
   AcpSessionNotification,
@@ -5372,21 +5372,6 @@ export class ClaudeAcpAgent {
 
         switch (message.type) {
           case "system":
-            // Claude Code renamed the session mid-run (`/rename`, issue
-            // #1803): publish the new title at once instead of waiting for
-            // turn-end. The SDK has no type for this subtype, so it is matched
-            // on the raw field before the exhaustive switch, like
-            // `command_lifecycle` above.
-            if ((message as { subtype?: string }).subtype === "session_title_changed") {
-              const renamed = message as unknown as { title?: unknown; written_at?: unknown };
-              if (typeof renamed.title === "string") {
-                await session.titles.onCliTitleChanged(
-                  renamed.title,
-                  typeof renamed.written_at === "string" ? renamed.written_at : undefined,
-                );
-              }
-              break;
-            }
             switch (message.subtype) {
               case "init":
                 // The mode at the start of the turn (see `modeReported`).
@@ -6271,9 +6256,12 @@ export class ClaudeAcpAgent {
                 }
                 break;
               }
-              default:
-                unreachable(message, this.logger);
+              default: {
+                const title = titleChangedTo(message);
+                if (title !== undefined) await session.titles.onCliTitleChanged(title);
+                else unreachable(message, this.logger);
                 break;
+              }
             }
             break;
           case "result": {

@@ -2971,6 +2971,24 @@ describe("session title after an explicit rename", () => {
     ]);
     expect(generateSessionTitle).not.toHaveBeenCalled();
   });
+
+  it("adopts a name Claude Code reports after a client rename, but not the echo of one in flight", async () => {
+    const updates: any[] = [];
+    const agent: any = {
+      client: { sessionUpdate: async (update: unknown) => updates.push(update) },
+      logger: { error: () => {} },
+      sessions: {},
+    };
+    const titles = new SessionTitles(agent, "s1");
+    const stored = Promise.withResolvers<string>();
+    const renamed = titles.setExplicitTitle("Mine", () => stored.promise);
+    // Claude Code echoes `rename_session` before it answers.
+    await titles.onCliTitleChanged("Mine");
+    stored.resolve("Mine");
+    await renamed;
+    await titles.onCliTitleChanged("Renamed in the CLI");
+    expect(updates.map((update) => update.update.title)).toEqual(["Mine", "Renamed in the CLI"]);
+  });
 });
 
 describe("worktrees after git worktree move", () => {

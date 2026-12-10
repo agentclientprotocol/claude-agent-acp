@@ -569,97 +569,49 @@ describe("session titles", () => {
     expect(titles()).toEqual(["Investigate Kafka lag alert on prod-3"]);
   });
 
-  it("publishes a session_info_update when the CLI renames the session mid-turn", async () => {
-    const sessionUpdates: any[] = [];
+  it("publishes each name Claude Code reports, without updatedAt", async () => {
+    const updates: any[] = [];
     const agent = newAgent({
       sessionUpdate: async (u: any) => {
-        sessionUpdates.push(u);
+        if (u.update?.sessionUpdate === "session_info_update") updates.push(u.update);
       },
     } as unknown as AcpClient);
-
-    // The session file holds no title yet: the rename is the only title.
+    // The turn end finds no title: each name comes from its frame.
     vi.mocked(getSessionInfo).mockResolvedValue(undefined);
 
+    // `/rename` as Claude Code runs it: the name before the result, no echo.
     const input = new Pushable<any>();
-    async function* renamedTurn() {
-      const { value: userMessage } = await input[Symbol.asyncIterator]().next();
-      yield userEcho(userMessage);
-      yield successfulResultMessage();
-      // The CLI's `/rename` message, as in issue #1803.
-      yield {
-        type: "system",
-        subtype: "session_title_changed",
-        title: "aaa",
-        uuid: randomUUID(),
-        session_id: "test-session",
-        written_at: "2026-12-10T06:41:12.937Z",
-      };
-      yield { type: "system", subtype: "session_state_changed", state: "idle" };
-    }
-    agent.sessions["test-session"] = mockSessionState(
-      { query: wrapQuery(renamedTurn()), input },
-      agent,
-    );
-
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
-    await agent.sessions["test-session"]?.consumer;
-
-    const titleUpdate = sessionUpdates.find(
-      (u) => u.update?.sessionUpdate === "session_info_update",
-    );
-    expect(titleUpdate?.update).toEqual({
-      sessionUpdate: "session_info_update",
-      title: "aaa",
-      updatedAt: "2026-12-10T06:41:12.937Z",
-    });
-    // The rename is recorded as the stored title, and the title is latched.
-    const session = agent.sessions["test-session"]!;
-    expect(session.titles.storedTitle).toBe("aaa");
-    expect(session.titles.shownTitle).toBe("aaa");
-  });
-
-  it("adopts a second CLI rename, and a later publishCurrent does not revert it", async () => {
-    const { client, titles } = titleRecorder();
-    const agent = newAgent(client);
-
-    // No title in the session file while the renames land.
-    vi.mocked(getSessionInfo).mockResolvedValue(undefined);
-
-    const input = new Pushable<any>();
-    async function* renamedTwiceTurn() {
-      const { value: userMessage } = await input[Symbol.asyncIterator]().next();
-      yield userEcho(userMessage);
-      yield successfulResultMessage();
+    async function* renames() {
+      const iter = input[Symbol.asyncIterator]();
       for (const title of ["aaa", "bbb"]) {
+        await iter.next();
         yield {
           type: "system",
           subtype: "session_title_changed",
           title,
           uuid: randomUUID(),
           session_id: "test-session",
-          written_at: "2026-12-10T06:47:54.679Z",
+          written_at: new Date().toISOString(),
         };
+        yield successfulResultMessage();
+        yield { type: "system", subtype: "session_state_changed", state: "idle" };
       }
-      yield { type: "system", subtype: "session_state_changed", state: "idle" };
     }
     agent.sessions["test-session"] = mockSessionState(
-      { query: wrapQuery(renamedTwiceTurn()), input },
+      { query: wrapQuery(renames()), input },
       agent,
     );
 
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
-    await agent.sessions["test-session"]?.consumer;
+    for (const title of ["aaa", "bbb"]) {
+      await agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: `/rename ${title}` }],
+      });
+    }
 
-    expect(titles()).toEqual(["aaa", "bbb"]);
-
-    // The file still has no custom title — only the raw first prompt as summary.
-    vi.mocked(getSessionInfo).mockResolvedValue({
-      sessionId: "test-session",
-      summary: "please fix the build",
-      lastModified: 1_700_000_000_000,
-    } as any);
-    await publishCurrentSessionInfo(agent);
-
-    expect(titles()).toEqual(["aaa", "bbb", "bbb"]);
+    expect(updates).toEqual([
+      { sessionUpdate: "session_info_update", title: "aaa" },
+      { sessionUpdate: "session_info_update", title: "bbb" },
+    ]);
   });
 });

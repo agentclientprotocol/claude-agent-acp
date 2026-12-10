@@ -4639,34 +4639,34 @@ describe("ACP v2 prompts", () => {
     });
   });
 
-  it("publishes a session_info_update when the CLI renames the session mid-turn", async () => {
+  it("publishes the name Claude Code reports, without updatedAt", async () => {
+    // `/rename` as Claude Code runs it: the name before the result.
     scriptTurns(async function* (options) {
-      yield assistantText(options, "Done.");
-      yield result(options);
-      // The CLI's `/rename` message, as in issue #1803.
       yield {
         type: "system",
         subtype: "session_title_changed",
         title: "aaa",
         uuid: randomUUID(),
         session_id: options.sessionId,
-        written_at: "2026-12-10T06:41:12.937Z",
+        written_at: new Date().toISOString(),
       };
+      yield result(options);
       yield idleState(options);
     });
     const client = v2Client();
     await client.app.connectWith(connectRouter(), async (agent) => {
       await initializeV2(agent);
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
-      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+      await agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: text("/rename aaa"),
+      });
       await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
       await client.authUpdate(1);
     });
-    expect(client.updates("session_info_update")).toContainEqual({
-      sessionUpdate: "session_info_update",
-      title: "aaa",
-      updatedAt: "2026-12-10T06:41:12.937Z",
-    });
+    expect(client.updates("session_info_update")).toEqual([
+      { sessionUpdate: "session_info_update", title: "aaa" },
+    ]);
   });
 
   it("reports the running turn of a live session it resumes, before the response", async () => {
