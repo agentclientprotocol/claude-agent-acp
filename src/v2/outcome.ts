@@ -19,7 +19,7 @@ import { AUTONOMOUS_RESULT_ORIGINS } from "../result-end.js";
 import { isSyntheticLoginMessage } from "../message-filters.js";
 import { resultEnd, turnErrorData } from "../result-end.js";
 import { isQuotaExceeded, quotaExceededError } from "../quota-status.js";
-import { assistantMessageText, providerFailureCategory } from "../session-failure-extension.js";
+import { messageText, providerFailureCategory } from "../session-failure-extension.js";
 import {
   getMatchingModelUsage,
   modelUsageIncrement,
@@ -157,7 +157,7 @@ export class TurnReport {
       return true;
     }
     if (!message.error || message.message.model !== "<synthetic>") return false;
-    const text = assistantMessageText(message.message);
+    const text = messageText(message.message);
     if (!text) return false;
     this.apiError = text;
     return true;

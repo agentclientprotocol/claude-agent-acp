@@ -111,7 +111,7 @@ import {
   initialConfigOptions,
   SESSION_OPTIONS_CAPABILITY,
 } from "../initial-config-options.js";
-import { sanitizeTitle, SessionTitles } from "../session-titles.js";
+import { sanitizeTitle, SessionTitles, titleChangedTo } from "../session-titles.js";
 import {
   AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY,
   AcpSessionNotification,
@@ -298,7 +298,7 @@ import {
   activeUsageLimitMessage,
   apiRetryWarning,
   airSessionFailureCapabilityMeta,
-  assistantMessageText,
+  messageText,
   type ClaudeFailureKind,
   createSessionFailureState,
   isSyntheticUsageLimitMessage,
@@ -1859,7 +1859,7 @@ export class ClaudeAcpAgent {
     this.logger.error(`Session ${sessionId}: could not take the new model list:`, error),
   );
   /** The session index (docs/air-extensions.md, "Session index"). */
-  private readonly sessionIndex = new sessionIndex.SessionIndexConnection({
+  private readonly sessionIndex = new sessionIndex.V1SessionIndex({
     agent: this,
     isAirClient: () => this.toolCallCapabilities.air.client,
     interruptSession: (sessionId) => this.cancelTurns({ sessionId }, { awaitInterrupt: false }),
@@ -2295,7 +2295,7 @@ export class ClaudeAcpAgent {
 
   /** Runs `fork`, the handler of a `session/fork` request of `sourceId`,
    *  with its forks held back from the session list (see
-   *  {@link sessionIndex.SessionIndexConnection.forking}). */
+   *  {@link sessionIndex.V1SessionIndex.forking}). */
   forking<T>(sourceId: string, fork: () => Promise<T>): Promise<T> {
     return this.sessionIndex.forking(sourceId, fork);
   }
@@ -2565,7 +2565,7 @@ export class ClaudeAcpAgent {
   }
 
   /** A stored session title as this client shows it (see
-   *  {@link sessionIndex.SessionIndexConnection.clientTitle}). */
+   *  {@link sessionIndex.V1SessionIndex.clientTitle}). */
   clientTitle(title: string): string {
     return this.sessionIndex.clientTitle(title);
   }
@@ -2578,8 +2578,8 @@ export class ClaudeAcpAgent {
   async unsubscribeSessionList(params: ListUnsubscribeRequest) {
     return this.sessionIndex.unsubscribeList(params);
   }
-  async batchGetSessions(params: BatchGetSessionsRequest) {
-    return this.sessionIndex.batchGet(params);
+  async batchGetSessions(params: BatchGetSessionsRequest, signal?: AbortSignal) {
+    return this.sessionIndex.batchGet(params, signal);
   }
   renameSessionTitle(params: RenameSessionRequest) {
     return this.sessionIndex.rename(params);
@@ -6285,9 +6285,12 @@ export class ClaudeAcpAgent {
                 }
                 break;
               }
-              default:
-                unreachable(message, this.logger);
+              default: {
+                const title = titleChangedTo(message);
+                if (title !== undefined) await session.titles.onCliTitleChanged(title);
+                else unreachable(message, this.logger);
                 break;
+              }
             }
             break;
           case "result": {
@@ -7419,7 +7422,7 @@ export class ClaudeAcpAgent {
             ) {
               if (isSyntheticUsageLimitMessage(message.message)) {
                 lastAssistantWasUsageLimit = true;
-                lastAssistantFailureTitle = assistantMessageText(message.message);
+                lastAssistantFailureTitle = messageText(message.message);
                 if (message.error) {
                   lastAssistantError = message.error;
                 }
@@ -7456,7 +7459,7 @@ export class ClaudeAcpAgent {
               }
               lastAssistantWasUsageLimit = isSyntheticUsageLimitMessage(message.message);
               if (message.error || lastAssistantWasUsageLimit) {
-                lastAssistantFailureTitle = assistantMessageText(message.message);
+                lastAssistantFailureTitle = messageText(message.message);
               }
               if (message.message.model && message.message.model !== "<synthetic>") {
                 lastAssistantModel = message.message.model;
@@ -7485,7 +7488,7 @@ export class ClaudeAcpAgent {
               message.message.model === "<synthetic>"
             ) {
               const commandMarkdown = await takeLocalCommandMarkdown(
-                assistantMessageText(message.message) ?? "",
+                messageText(message.message) ?? "",
               );
               if (session.cancelled) break;
               if (commandMarkdown !== undefined) {
@@ -7564,7 +7567,7 @@ export class ClaudeAcpAgent {
               await failActiveWithSessionFailure(
                 "auth_required",
                 RequestError.authRequired(),
-                assistantMessageText(message.message),
+                messageText(message.message),
               );
               break;
             }
@@ -8615,12 +8618,12 @@ export class ClaudeAcpAgent {
     return savedSessionStatus(sessionId);
   }
 
-  /** See {@link sessionIndex.SessionIndexConnection.setTitle}. */
+  /** See {@link sessionIndex.V1SessionIndex.setTitle}. */
   setSessionTitle(params: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
     return this.sessionIndex.setTitle(params);
   }
 
-  /** Per client: see {@link sessionIndex.SessionIndexConnection.deleteSession}. */
+  /** Per client: see {@link sessionIndex.V1SessionIndex.deleteSession}. */
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     return this.sessionReads.transition(params.sessionId, "close", () =>
       this.sessionIndex.deleteSession(params),
@@ -9114,7 +9117,7 @@ export class ClaudeAcpAgent {
         message.parent_tool_use_id === null &&
         isSyntheticUsageLimitMessage(message.message)
       ) {
-        const title = assistantMessageText(message.message);
+        const title = messageText(message.message);
         if (title) {
           await sessionFailures.restore(
             replayTurnId ? `${replayTurnId}:error` : `${sessionId}:history-error:${message.uuid}`,

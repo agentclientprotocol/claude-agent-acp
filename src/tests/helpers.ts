@@ -251,8 +251,13 @@ export function sideloadRefusal(): Error {
  * `error_code`, such as `not_found` for "Model 'gpt-4' not found".
  */
 export function setModelRefusal(message: string, errorCode: string): Error {
+  return controlRequestRefusal("set_model", message, errorCode);
+}
+
+/** A CLI control refusal, distinct from an SDK transport or process error. */
+export function controlRequestRefusal(subtype: string, message: string, errorCode?: string): Error {
   return Object.assign(new Error(message), {
-    telemetryMessage: "Claude Code control request failed (set_model)",
+    telemetryMessage: `Claude Code control request failed (${subtype})`,
     errorClass: "control_request_failed",
     errorCode,
   });

@@ -179,11 +179,8 @@ export function sessionFailureMeta(failure: PublishedSessionFailure) {
   });
 }
 
-/** `getSessionMessages` deliberately exposes only the API message and strips
- *  transcript-level `error` / `isApiErrorMessage` fields. The SDK exports the
- *  exact stable prefixes used by its synthetic usage-limit errors, so replay
- *  can recover this one typed failure without matching arbitrary model prose. */
-export function assistantMessageText(apiMessage: unknown): string | undefined {
+/** Joins the text blocks of an API message, leaving out non-text content. */
+export function messageText(apiMessage: unknown): string | undefined {
   if (!apiMessage || typeof apiMessage !== "object") return undefined;
   const { content } = apiMessage as { content?: unknown };
   if (typeof content === "string") return content || undefined;
@@ -203,11 +200,15 @@ export function assistantMessageText(apiMessage: unknown): string | undefined {
   return text || undefined;
 }
 
+/** `getSessionMessages` deliberately exposes only the API message and strips
+ *  transcript-level `error` / `isApiErrorMessage` fields. The SDK exports the
+ *  exact stable prefixes used by its synthetic usage-limit errors, so replay
+ *  can recover this one typed failure without matching arbitrary model prose. */
 export function isSyntheticUsageLimitMessage(apiMessage: unknown): boolean {
   if (!apiMessage || typeof apiMessage !== "object") return false;
   const { model } = apiMessage as { model?: unknown };
   if (model !== "<synthetic>") return false;
-  const text = assistantMessageText(apiMessage);
+  const text = messageText(apiMessage);
   if (!text) return false;
   return USAGE_LIMIT_ERROR_PREFIXES.some((prefix) => text.startsWith(prefix));
 }
@@ -219,7 +220,7 @@ export function activeUsageLimitMessage(
   for (const message of messages) {
     if (message.type !== "assistant" || message.parent_tool_use_id !== null) continue;
     if (isSyntheticUsageLimitMessage(message.message)) {
-      const title = assistantMessageText(message.message);
+      const title = messageText(message.message);
       if (title) active = { uuid: message.uuid, title };
       continue;
     }

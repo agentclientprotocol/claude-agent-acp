@@ -58,6 +58,12 @@ import type {
 import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
 import { promptToClaude } from "../prompt-to-claude.js";
 import type { Logger } from "../logger.js";
+import {
+  isUnwrittenSession,
+  turnStarted,
+  turnEnded,
+  type OwnSessionState,
+} from "../session-index/activity.js";
 import type { McpCommand } from "../mcp-command.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { Pushable } from "../utils.js";
@@ -107,6 +113,9 @@ import { SessionTasks, type RequestTarget, type RequestContext } from "./tasks.j
 
 /** What a session needs of its connection. */
 export interface SessionConnection {
+  sessionTurnStarted(sessionId: string): void;
+  sessionIndexChanged(sessionId: string): void;
+  clientTitle(title: string): string;
   readonly logger: Logger;
   readonly translator: V2UpdateTranslator;
   /** The AIR extensions that the client takes, read at `initialize` (see `air.ts`). */
@@ -126,8 +135,8 @@ export interface SessionConnection {
     signal: AbortSignal,
   ): Promise<CreateElicitationResponse>;
   completeElicitation(params: CompleteElicitationNotification): Promise<void>;
-  /** The query of `session` ended on its own: the session cannot go on. */
-  ended(session: V2Session): void;
+  /** The query ended on its own; `cancelled` distinguishes a stopped turn from a failure. */
+  ended(session: V2Session, cancelled: boolean): void;
   /** A turn of the session failed for a missing login (`authRequired`). */
   signedOut(sessionId: string): void;
   /** Account rate-limit info arrived on a session's SDK stream. */
@@ -161,6 +170,9 @@ type McpServers = Parameters<Query["setMcpServers"]>[0];
 type CommandLifecycleFrame = { type: "command_lifecycle"; command_uuid: string; state: string };
 
 export class V2Session implements RequestTarget {
+  lastTurnEndedAt?: number;
+  lastTurnFailed = false;
+  private lastTotalCostUsd?: number;
   /** The prompts not inserted yet, by uuid. */
   private readonly pending = new Map<string, PendingPrompt>();
   /** Priority prompts whose reply still belongs to the open foreground work. */
@@ -209,6 +221,8 @@ export class V2Session implements RequestTarget {
    * a session cursor (see {@link inserted}).
    */
   private hasHistory = false;
+  /** Whether this query started from a stored conversation. */
+  resumedFromHistory = false;
   /** The last entity of the session that the client holds: the end cursor is placed after it. */
   private readonly entities = new LastReportedEntity();
   /**
@@ -314,6 +328,7 @@ export class V2Session implements RequestTarget {
       isBusy: () => this.foreground || this.pending.size > 0 || this.requests.size > 0,
       compact: () => this.compact(),
       titledSession: () => (this.query && !this.closed ? titled : undefined),
+      clientTitle: (title) => connection.clientTitle(title),
     });
     this.output.onAgentText = (content) => this.reports.agentText(content);
     this.fileChanges = TurnFileChanges.create(connection.air.fileChangeReport, {
@@ -431,6 +446,7 @@ export class V2Session implements RequestTarget {
     this.keys = keys;
     this.usage = new ResultUsage(resumed);
     this.hasHistory = resumed;
+    this.resumedFromHistory = resumed;
     this.mcpServers = JSON.stringify(mcpServers);
     this.mcpServersRefused = mcpServersRefused;
     this.commands = new SessionCommands(query, this.adapter.remoteSession);
@@ -504,6 +520,31 @@ export class V2Session implements RequestTarget {
    */
   statusState(): v2.StateUpdate {
     return this.background.snapshot(this.sessionId, this.foregroundState());
+  }
+
+  indexState(): OwnSessionState {
+    return {
+      state: this.foregroundState(),
+      lastTurnEndedAt: this.lastTurnEndedAt,
+      lastTurnFailed: this.lastTurnFailed,
+      costUsd: this.lastTotalCostUsd,
+    };
+  }
+
+  /** A new session may lack its transcript until its first turn ends. */
+  isUnwritten(): boolean {
+    return isUnwrittenSession(this, this.closed);
+  }
+
+  /** The old query can finish a turn while its replacement starts. Copy after it retires. */
+  indexRestartedFrom(previous: V2Session): void {
+    // Claude Code can finish an autonomous turn on the new query during its start.
+    if (this.lastTurnEndedAt === undefined) {
+      this.lastTurnEndedAt = previous.lastTurnEndedAt;
+      this.lastTurnFailed = previous.lastTurnFailed;
+      this.lastTotalCostUsd = previous.lastTotalCostUsd;
+    }
+    this.connection.sessionIndexChanged(this.sessionId);
   }
 
   /**
@@ -794,7 +835,7 @@ export class V2Session implements RequestTarget {
    * The interrupt goes out also while the session is idle:
    * Claude Code may run a cycle that this session has not read yet.
    */
-  async cancel(): Promise<void> {
+  async cancel({ awaitInterrupt = true } = {}): Promise<void> {
     if (this.closed || !this.query) return;
     this.reports.disarmIdleCompaction("cancel");
     this.stopForeground();
@@ -807,9 +848,16 @@ export class V2Session implements RequestTarget {
     const done = interrupt.call(this.query, { cancelQueued: true }).then(
       () => undefined,
       (error: unknown) => {
-        // `session/cancel` is a notification: no one can be answered. Nothing
-        // stopped, so the work's idle reports how it really ends.
         this.connection.logger.error(`Session ${this.sessionId}: the interrupt failed`, error);
+        // The SDK can reject the interrupt on transport close before the reader
+        // sees the query end. Only a CLI refusal means the work was not cancelled.
+        if (
+          this.closed ||
+          !(error instanceof Error) ||
+          !("errorClass" in error) ||
+          error.errorClass !== "control_request_failed"
+        )
+          return;
         this.cancelledWork = false;
         this.output.cancelled = false;
         this.stopped.interruptFailed();
@@ -819,8 +867,10 @@ export class V2Session implements RequestTarget {
       },
     );
     this.interrupting = done;
-    await done;
-    if (this.interrupting === done) this.interrupting = undefined;
+    void done.then(() => {
+      if (this.interrupting === done) this.interrupting = undefined;
+    });
+    if (awaitInterrupt) await done;
   }
 
   /**
@@ -1468,6 +1518,8 @@ export class V2Session implements RequestTarget {
       this.fastModeReported(message, "result");
     }
     this.reports.result(message);
+    this.lastTotalCostUsd = message.total_cost_usd;
+    this.connection.sessionIndexChanged(this.sessionId);
     // Before the result's text below, which can repeat the failed request's.
     this.reportApiError(end);
     // The turn goes on in a fresh context (see `ClearContext`).
@@ -1617,7 +1669,7 @@ export class V2Session implements RequestTarget {
     }
     this.closed = true;
     this.checkBoundary();
-    this.connection.ended(this);
+    this.connection.ended(this, this.cancelledWork);
   }
 
   /** The session ends: its idle compaction is off, and its own `/compact` settles. */
@@ -1648,6 +1700,8 @@ export class V2Session implements RequestTarget {
     }
     if (this.foreground) return;
     this.foreground = true;
+    this.connection.sessionTurnStarted(this.sessionId);
+    turnStarted(this);
     this.lastEnd = undefined;
     this.reportState();
   }
@@ -1678,6 +1732,10 @@ export class V2Session implements RequestTarget {
     this.elicitations.turnEnded();
     this.fileChanges?.turnClosed(cancelled);
     this.foreground = false;
+    turnEnded(this);
+    this.lastTurnFailed =
+      idleOutcome(this.lastEnd, this.cancelledWork, this.turnReport, this.turnCommand !== undefined)
+        .stopReason === "error";
     this.reportState();
     this.cancelledWork = false;
     this.output.cancelled = false;
@@ -1723,6 +1781,7 @@ export class V2Session implements RequestTarget {
     // if the work goes on after all, such as when the interrupt fails.
     if (withdrawnByCancel && state === "running") return;
     this.reportedState = state;
+    this.connection.sessionIndexChanged(this.sessionId);
     const update = this.stateUpdate(state);
     // Before the idle: the client holds the end cursor when the work has ended.
     if (state === "idle") this.announceEnd();

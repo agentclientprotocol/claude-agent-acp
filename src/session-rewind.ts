@@ -370,7 +370,7 @@ export type RewindPoint = {
 /** `<projectDir>/<sessionId>/rewind.json`, beside the session's `subagents/`. */
 async function rewindPointFile(sessionId: string): Promise<string | undefined> {
   const transcript = await findTranscript(sessionId);
-  return transcript && path.join(path.dirname(transcript), sessionId, "rewind.json");
+  return transcript && rewindPointPath(sessionId, transcript);
 }
 
 /** Records the last rewind of a session. */
@@ -393,6 +393,8 @@ export async function writeRewindPoint(sessionId: string, point: RewindPoint): P
  * `rewind.json`, ENOENT). A record that cannot be read (EACCES, EISDIR) or
  * parsed fails with an internal error: reading it as "no rewind" would show or
  * resume the dropped turns. The file stays, so the client can retry.
+ * `{ transcript }` skips discovery and preserves a raw Error with the failing
+ * `.path`; its caller maps the error for its request.
  */
 export async function readRewindPoint(
   sessionId: string,
@@ -401,7 +403,7 @@ export async function readRewindPoint(
 ): Promise<RewindPoint | undefined> {
   try {
     const file = options
-      ? path.join(path.dirname(options.transcript), sessionId, "rewind.json")
+      ? rewindPointPath(sessionId, options.transcript)
       : await rewindPointFile(sessionId);
     if (!file) return undefined;
     let point: Partial<RewindPoint>;
@@ -417,18 +419,45 @@ export async function readRewindPoint(
     }
     return { resumeSessionAt, droppedPromptUuid };
   } catch (error) {
-    if (options) {
+    if (typeof options === "object") {
       if (typeof (error as { path?: unknown } | null)?.path === "string") throw error;
       throw Object.assign(new Error("Failed to read the rewind point", { cause: error }), {
-        path: path.join(path.dirname(options.transcript), sessionId, "rewind.json"),
+        path: rewindPointPath(sessionId, options.transcript),
       });
     }
     logger?.error(`Failed to read the rewind point of session ${sessionId}:`, error);
-    throw RequestError.internalError(
-      undefined,
-      `Session ${sessionId} was rewound, but its rewind point cannot be read (${error instanceof Error ? error.message : String(error)}). Try again.`,
+    throw (
+      rewindPointReadError(sessionId, undefined, error) ?? unreadableRewindPoint(sessionId, error)
     );
   }
+}
+
+function rewindPointPath(sessionId: string, transcript: string): string {
+  return path.join(path.dirname(transcript), sessionId, "rewind.json");
+}
+
+/** Maps a raw rewind-sidecar failure; unrelated transcript errors stay with the caller. */
+export function rewindPointReadError(
+  sessionId: string,
+  transcript: string | undefined,
+  error: unknown,
+): RequestError | undefined {
+  const file = (error as { path?: unknown } | null)?.path;
+  if (typeof file !== "string") return undefined;
+  if (
+    transcript !== undefined
+      ? file !== rewindPointPath(sessionId, transcript)
+      : path.basename(file) !== "rewind.json" || path.basename(path.dirname(file)) !== sessionId
+  )
+    return undefined;
+  return unreadableRewindPoint(sessionId, error);
+}
+
+function unreadableRewindPoint(sessionId: string, error: unknown): RequestError {
+  return RequestError.internalError(
+    undefined,
+    `Session ${sessionId} was rewound, but its rewind point cannot be read (${error instanceof Error ? error.message : String(error)}). Repair rewind.json or its permissions, then retry.`,
+  );
 }
 
 /** Removes the record of the last rewind. */
