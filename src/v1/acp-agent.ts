@@ -148,6 +148,8 @@ import {
   AIR_SESSION_REWIND_CAPABILITY,
   AIR_GOAL_KEY,
   AIR_LOAD_REPLAY_END_CAPABILITY,
+  AIR_MESSAGE_END_CAPABILITY,
+  AIR_MESSAGE_END_KEY,
   AIR_LOAD_REPLAY_END_KEY,
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
   AIR_SESSION_WRITER_GUARD_CAPABILITY,
@@ -344,6 +346,7 @@ import {
   contextCompactionMetadataFromBoundary,
   replayCompactSummary,
 } from "../context-compaction.js";
+import { MessageEnds, type MessageEnd } from "../message-ends.js";
 import { IdleCompaction } from "../idle-compaction.js";
 import {
   clientSupportsNotices,
@@ -2110,6 +2113,12 @@ export class ClaudeAcpAgent {
                   AIR_SESSION_REWIND_CAPABILITY,
                 )
                   ? [AIR_SESSION_REWIND_CAPABILITY]
+                  : []),
+                ...(clientSupportsAirCapability(
+                  request.clientCapabilities,
+                  AIR_MESSAGE_END_CAPABILITY,
+                )
+                  ? [AIR_MESSAGE_END_CAPABILITY]
                   : []),
               ),
               AIR_GOAL_KEY,
@@ -4114,6 +4123,25 @@ export class ClaudeAcpAgent {
           "_claude/model": lastAssistantModel,
         },
       };
+    };
+
+    const messageEnds = new MessageEnds();
+    const sendMessageEnd = async (ended: MessageEnd | undefined) => {
+      if (
+        !ended ||
+        !clientSupportsAirCapability(this.clientCapabilities, AIR_MESSAGE_END_CAPABILITY)
+      ) {
+        return;
+      }
+      await sendUpdate({
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: ended.sessionUpdate,
+          messageId: ended.messageId,
+          content: { type: "text", text: "" },
+          _meta: withAirMeta(undefined, AIR_MESSAGE_END_KEY, ended.end),
+        },
+      });
     };
 
     const internalErrorForClient = (data: unknown, rawDetail?: string) =>
@@ -6153,6 +6181,8 @@ export class ClaudeAcpAgent {
                 // Todo: process via status api: https://docs.claude.com/en/docs/claude-code/hooks#hook-output
                 break;
               case "api_retry": {
+                const { responseCut } = messageEnds;
+                await sendMessageEnd(messageEnds.retried());
                 const kind =
                   message.error_status === null
                     ? "transport_lost"
@@ -6177,7 +6207,7 @@ export class ClaudeAcpAgent {
                   (asyncTasks.autonomousTurnOpen ? undefined : firstUnsettledQueuedTurn());
                 await publishSessionFailure(kind, {
                   turnId: retryTurn?.promptUuid,
-                  ...apiRetryWarning(message),
+                  ...apiRetryWarning(message, responseCut),
                   severity: "warning",
                 });
                 break;
@@ -6304,6 +6334,7 @@ export class ClaudeAcpAgent {
             }
             break;
           case "result": {
+            messageEnds.turnEnded();
             session.modelRequestSinceResult = false;
             // The CLI predicts the next prompt right after this result, so a
             // `prompt_suggestion` from here on belongs to the turn just ended.
@@ -7172,6 +7203,7 @@ export class ClaudeAcpAgent {
             if (droppedStreams.has(streamKey)) {
               break;
             }
+            await sendMessageEnd(messageEnds.streamEvent(message));
             // Accumulate the text/thinking actually streamed live, so the
             // `assistant` case below can diff its assembled blocks against what
             // already reached the client as chunks and forward only the
@@ -7227,6 +7259,7 @@ export class ClaudeAcpAgent {
           case "user":
           case "assistant": {
             if (message.type === "assistant") {
+              await sendMessageEnd(messageEnds.assistant(message));
               await closeRetractedToolCalls(message);
               retractedToolCallsOf(session).sent(message);
               recordDispatchedToolUses(session, message.message.content);
@@ -7768,6 +7801,7 @@ export class ClaudeAcpAgent {
                 ),
               );
             }
+            if (message.type === "assistant") await sendMessageEnd(messageEnds.completed(message));
             break;
           }
           case "tool_progress": {

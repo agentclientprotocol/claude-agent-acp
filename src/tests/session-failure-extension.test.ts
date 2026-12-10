@@ -40,11 +40,18 @@ describe("apiRetryWarning", () => {
       details: "No HTTP status (cloud credential error). Next attempt in 1s.",
     },
     {
+      name: "a connection that broke during the response",
+      message: { error_status: null, error: "unknown" as const, retry_delay_ms: 600 },
+      responseCut: true,
+      details: "Connection lost during the response. Next attempt in 1s.",
+    },
+    {
       name: "a message with no error kind as unknown",
       message: { error_status: 503, error: undefined, retry_delay_ms: 600 },
       details: "HTTP 503. Next attempt in 1s.",
     },
-  ])("describes $name", ({ message, details }) => {
-    expect(apiRetryWarning({ attempt: 1, max_retries: 10, ...message }).details).toBe(details);
+  ])("describes $name", ({ message, responseCut, details }) => {
+    const warning = apiRetryWarning({ attempt: 1, max_retries: 10, ...message }, responseCut);
+    expect(warning.details).toBe(details);
   });
 });

@@ -2862,6 +2862,49 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it("takes back the text that Claude Code dropped to ask again", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude } = await openSession(agent);
+      const event = (event: unknown, fields: object = {}) =>
+        claude.send({
+          type: "stream_event",
+          event,
+          parent_tool_use_id: null,
+          uuid: randomUUID(),
+          ...fields,
+        });
+      const delta = (index: number, text: string) =>
+        event({ type: "content_block_delta", index, delta: { type: "text_delta", text } });
+      event({ type: "message_start", message: { id: "msg_cut", content: [], usage: {} } });
+      delta(0, "Whole. ");
+      claude.send(assistant("msg_cut", [{ type: "text", text: "Whole. " }]));
+      delta(1, "Half");
+      event(
+        { type: "message_stop" },
+        { abandoned_blocks: { api_message_id: "msg_cut", from_block_index: 1 } },
+      );
+      for (const event of textDelta("msg_again", "Again.")) claude.send(event);
+      claude.send(assistant("msg_again", [{ type: "text", text: "Again." }]));
+      claude.send(result());
+      claude.send(sessionState("idle"));
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+    });
+
+    const messages = client.sessionUpdates.flatMap((update) =>
+      update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_message"
+        ? [[update.sessionUpdate, update.messageId, update.content]]
+        : [],
+    );
+    const text = (text: string) => ({ type: "text", text });
+    expect(messages).toEqual([
+      ["agent_message_chunk", "msg_cut", text("Whole. ")],
+      ["agent_message_chunk", "msg_cut", text("Half")],
+      ["agent_message", "msg_cut", [text("Whole. ")]],
+      ["agent_message_chunk", "msg_again", text("Again.")],
+    ]);
+  });
+
   it("removes the origin of a usage update when the next result has none", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {

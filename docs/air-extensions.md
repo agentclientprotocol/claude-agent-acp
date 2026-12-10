@@ -34,6 +34,7 @@ It describes only this adapter.
 - [Context compaction](#context-compaction)
 - [Question custom answers](#question-custom-answers)
 - [Load replay end](#load-replay-end)
+- [Message end](#message-end)
 - [Session writers](#session-writers)
 - [Session fork point](#session-fork-point)
 - [Session rewind](#session-rewind)
@@ -194,6 +195,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made. | [List response](#list-response)                         |
 | `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                      | [Session rewind](#session-rewind)                       |
 | `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.     | [Session writers](#session-writers)                     |
+| `messageEnd`             | on request          | Sends where each message and thought ends, and whether Claude Code kept it.                                     | [Message end](#message-end)                             |
 | `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                             | [Load replay end](#load-replay-end)                     |
 | `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                            | [Tool call contract](#tool-call-contract)               |
 
@@ -232,6 +234,7 @@ The adapter sends these keys only to an AIR client. "AIR" in the Gate column mea
 | `kind`                         | session mode `_meta.jetbrains.air` and mode config option value `_meta.jetbrains.air` | `standard`, `plan`, `auto_review`, or `full_access`                    | AIR                                                                                    |
 | `kind`                         | available command `_meta.jetbrains.air` of a skill                                    | `skill`                                                                | AIR, when the skill's `SKILL.md` is found; not for a built-in command or an MCP prompt |
 | `skillPath`                    | available command `_meta.jetbrains.air` of a skill                                    | absolute path of the skill's `SKILL.md`                                | AIR, together with `kind: "skill"`                                                     |
+| `messageEnd`                   | `agent_message_chunk` and `agent_thought_chunk` `_meta.jetbrains.air`                 | `"completed"` or `"dropped"`                                           | `messageEnd`                                                                           |
 | `loadReplayEnd`                | `session_info_update._meta.jetbrains.air`                                             | `true`                                                                 | `loadReplayEnd`                                                                        |
 | `fork`                         | `session/fork` request `_meta.jetbrains.air` (client to agent)                        | `{version: 1, messageId, messageFingerprint?, messageOccurrence?}`     | none                                                                                   |
 | `modelList`                    | `providers/set` request `_meta.jetbrains.air` (client to agent)                       | `{revision}`                                                           | none: the client sends it only to an agent that lists `modelList`                      |
@@ -2189,6 +2192,35 @@ After the history replay of the loaded session, the agent then sends one more up
 - It does not come when the replay stops or fails. The replay stops when the CLI start fails during the replay.
 - It does not come for a live update, and it does not come to a client without the capability.
 - The `session/load` can still fail after it, for example when the CLI start fails after the replay. The event means that the recorded history arrived whole. The client decides what to do with the failed load.
+
+## Message end
+
+When the connection to the model breaks or stalls, Claude Code stops reading the response and asks again.
+It drops the text that was streaming, and Claude writes it again with another `messageId`.
+The client holds the dropped half already, and shows it as a message of its own with the whole answer after it.
+
+ACP v1 has no update that takes text back.
+So a client that declares `messageEnd` gets one more chunk when a message or a thought ends, with its kind, its `messageId` and no text:
+
+```json
+{
+  "sessionUpdate": "agent_message_chunk",
+  "messageId": "msg_01",
+  "content": { "type": "text", "text": "" },
+  "_meta": { "jetbrains": { "air": { "version": 1, "messageEnd": "dropped" } } }
+}
+```
+
+| `messageEnd` | Meaning                                                                                                                                                                                                                              |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `completed`  | The message or thought is part of the conversation.                                                                                                                                                                                  |
+| `dropped`    | Claude Code dropped it and asked again. The client removes its text since the last end of the same `messageId` and kind: a response can hold more than one block of text, which all have its `messageId`, and each gets its own end. |
+
+- A `dropped` comes as soon as Claude Code asks again: before the `sessionFailure` warning of a retry, or before the first update of the next response.
+- A message that the turn ends without completing gets no end, such as one that a cancel cuts short, or the last try of a request that failed. The client keeps it.
+- A thought gets an end only if the client got text of it. A subagent's messages get none: they come whole.
+
+On ACP v2 the agent replaces the message instead, with an `agent_message` or `agent_thought` update with the text that is left. It needs no capability.
 
 ## Session writers
 
