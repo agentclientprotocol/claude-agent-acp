@@ -708,6 +708,39 @@ describe("ACP v2 core", () => {
       });
     });
 
+    it("shows the effort that Claude Code runs, not the one of the user settings, also after a model switch", async () => {
+      sdk.models = [
+        {
+          value: "default",
+          displayName: "Default",
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high"],
+        },
+        {
+          value: "sonnet",
+          displayName: "Sonnet",
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high"],
+        },
+      ];
+      // Claude Code runs "medium": it does not apply the user's top-level level.
+      await settingsUnderPolicy({ effortLevel: "high" }, {});
+      await v2Client().connect(async (agent) => {
+        const { response } = await openSession(agent);
+        expect(option(response, "effort").currentValue).toBe("medium");
+
+        const switched = await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: response.sessionId,
+          configId: "model",
+          type: "id",
+          value: "sonnet",
+        } as v2.SetSessionConfigOptionRequest);
+        expect(option(switched as v2.NewSessionResponse, "effort").currentValue).toBe("medium");
+      });
+    });
+
     it.each([
       {
         policy: { permissions: { disableBypassPermissionsMode: "disable" as const } },

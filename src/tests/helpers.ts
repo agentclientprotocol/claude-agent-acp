@@ -184,6 +184,9 @@ export function makeMockQuery(overrides: Record<string, unknown> = {}) {
  * `user` is the user settings tier, `policy` the managed one, which wins in
  * `effective`, and `model` the resolved id of the model that the session
  * runs (`claude-sonnet-5-5` for a `claude-sonnet-5-5[1m]` pin).
+ * `applied.effort` is the policy's `effortLevel`, else the model's own
+ * "medium": Claude Code 2.1.341 does not apply a top-level `effortLevel` of
+ * the user settings.
  */
 export function cliSettingsReport(
   report: { user?: Settings; policy?: Settings; model?: string } = {},
@@ -204,7 +207,7 @@ export function cliSettingsReport(
     served_settings_state: "ineligible",
     applied: {
       model: report.model ?? "claude-opus-5-5",
-      effort: "medium",
+      effort: report.policy?.effortLevel ?? "medium",
       advisor: null,
       ultracode: false,
       ultracodeRequested: false,
