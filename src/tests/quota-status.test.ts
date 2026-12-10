@@ -154,6 +154,24 @@ describe("QuotaStatusReporter", () => {
       ],
     });
   });
+  it.each([
+    ["out of credits", { overageStatus: "rejected", overageDisabledReason: "out_of_credits" }],
+    ["a rejected overage window", { overageStatus: "rejected" }],
+  ] as const)("marks the extra usage pool exhausted for %s", (_, overage) => {
+    const reporter = new QuotaStatusReporter({
+      push: async () => {},
+      logger: { error: vi.fn() },
+    });
+
+    reporter.noteRateLimit({ status: "rejected", rateLimitType: "five_hour", ...overage });
+
+    expect(reporter.status().pools.at(-1)).toEqual({
+      poolId: "extra_usage",
+      label: "Extra usage",
+      state: "exhausted",
+      meters: [{ meterId: "overage", label: "Extra usage", status: "exceeded" }],
+    });
+  });
 });
 
 describe("quotaExceededError", () => {
