@@ -329,6 +329,14 @@ export class SessionReports {
     }
   }
 
+  /** Claude Code renamed the session while it runs (`/rename`, issue #1803):
+   *  publish the new title at once instead of waiting for turn-end. */
+  cliTitleChanged(title: string, writtenAt: string | undefined): void {
+    this.titles.onCliTitleChanged(title, writtenAt).catch((error) => {
+      this.host.logger.error(`Session ${this.host.sessionId}: failed to update the title`, error);
+    });
+  }
+
   /** Drops the armed idle compaction: a prompt or a cancel came. */
   disarmIdleCompaction(reason: string): void {
     this.idleCompaction?.disarm(reason);
