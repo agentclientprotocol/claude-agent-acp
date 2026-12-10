@@ -49,6 +49,7 @@ import type { AcpClient } from "../../acp-client.js";
 import type { UnservedMcpServer } from "../../mcp-servers.js";
 import type { SDKMessageFilter } from "../../new-session-meta.js";
 import { SessionTitles } from "../../session-titles.js";
+import { gatewayAuthStatus, notLoggedInAuthStatus } from "../../auth-status.js";
 import { SessionBackgroundWork } from "../../v1/background-work.js";
 import {
   formatUsageResponse,
@@ -65,6 +66,7 @@ import {
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
+  usageRead,
   writeTranscript,
 } from "../helpers.js";
 import { acpProtocolRouter } from "../../serve.js";
@@ -3259,6 +3261,135 @@ describe("task notification replay", () => {
     });
   });
 
+  describe("the end of a background Agent", () => {
+    const agentCapabilities = {
+      subagents: {},
+      _meta: { jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } } },
+    } as ClientCapabilities;
+    const backgroundLaunch = (inputFlag: boolean) => [
+      record({
+        type: "assistant",
+        uuid: "a1",
+        message: {
+          id: "m1",
+          role: "assistant",
+          model: "claude-opus-5",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_agent",
+              name: "Agent",
+              input: {
+                description: "Explore",
+                prompt: "Look around",
+                ...(inputFlag ? { run_in_background: true } : {}),
+              },
+            },
+          ],
+        },
+      }),
+      record({
+        type: "user",
+        uuid: "u2",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_agent",
+              content: [{ type: "text", text: "Async agent launched successfully.\nagentId: a1" }],
+            },
+          ],
+        },
+      }),
+    ];
+    const agentNotification = (status: string, uuid = `u-${status}`) =>
+      record({
+        type: "user",
+        uuid,
+        message: { role: "user", content: notificationText(status, "toolu_agent") },
+        origin: { kind: "task-notification" },
+      });
+    const later = record({
+      type: "user",
+      uuid: "u9",
+      message: { role: "user", content: "What did it find?" },
+    });
+    const trace = (updates: AcpSessionNotification[]) =>
+      updates.flatMap(({ sessionId: target, update }) =>
+        update.sessionUpdate === "subagent_spawned" ||
+        update.sessionUpdate === "subagent_state_update" ||
+        update.sessionUpdate === "user_message_chunk"
+          ? [
+              [
+                target,
+                update.sessionUpdate,
+                (update as { state?: string }).state ??
+                  (update as { content?: { text?: string } }).content?.text,
+              ],
+            ]
+          : [],
+      );
+
+    it.each([
+      { status: "completed", state: "completed" },
+      { status: "failed", state: "failed" },
+      { status: "stopped", state: "cancelled" },
+    ])("sends the $status end at the position of its notification", async ({ status, state }) => {
+      const updates = await replay(
+        [...backgroundLaunch(false), agentNotification(status), later],
+        agentCapabilities,
+      );
+
+      expect(trace(updates)).toEqual([
+        ["s1", "subagent_spawned", undefined],
+        ["s1", "subagent_state_update", state],
+        ["s1", "user_message_chunk", "What did it find?"],
+        // The end state of each child after the history.
+        ["s1", "subagent_state_update", state],
+      ]);
+      expect(
+        updates.find(({ update }) => update.sessionUpdate === "subagent_state_update")?.update,
+      ).toEqual({
+        sessionUpdate: "subagent_state_update",
+        subagentSessionId: "s1:replay-subagent:toolu_agent",
+        state,
+      });
+    });
+
+    it("sends a repeated notification of the same end once at its position", async () => {
+      const updates = await replay(
+        [
+          ...backgroundLaunch(true),
+          agentNotification("completed"),
+          agentNotification("completed", "u-again"),
+          later,
+        ],
+        agentCapabilities,
+      );
+
+      expect(trace(updates)).toEqual([
+        ["s1", "subagent_spawned", undefined],
+        ["s1", "subagent_state_update", "completed"],
+        ["s1", "user_message_chunk", "What did it find?"],
+        ["s1", "subagent_state_update", "completed"],
+      ]);
+    });
+
+    it.each([false, true])(
+      "does not take the launch result for the end of a child without a notification (input flag %s)",
+      async (inputFlag) => {
+        const updates = await replay(backgroundLaunch(inputFlag), agentCapabilities);
+
+        // The process that ran the child is gone, so the load ends it as disconnected.
+        expect(trace(updates)).toEqual([
+          ["s1", "subagent_spawned", undefined],
+          ["s1", "subagent_state_update", "disconnected"],
+        ]);
+      },
+    );
+  });
+
   it("keeps a task-notification delivery with a subkind as a prompt", async () => {
     const updates = await replay([
       record({
@@ -3293,7 +3424,7 @@ describe("meta messages from other agents, sessions and channels", () => {
 
   it("isReplayHiddenMetaMessage matches only meta messages with an inter-agent origin", () => {
     expect(isReplayHiddenMetaMessage(peerMessage)).toBe(true);
-    for (const kind of ["channel", "observer", "observer-activity", "slack-ping"]) {
+    for (const kind of ["channel", "observer", "observer-activity", "slack-ping", "voice-call"]) {
       expect(isReplayHiddenMetaMessage({ ...peerMessage, origin: { kind } })).toBe(true);
     }
     // Not meta: an un-framed message persisted as a normal user turn.
@@ -3665,7 +3796,17 @@ describe("usage-limit failure replay", () => {
 });
 
 describe("compacted session replay", () => {
-  it("replays the messages before the compaction, then the compaction", async () => {
+  it.each([
+    ["", transcriptCompactBoundary("b1", "a1")],
+    [
+      " (a parent that is not in the transcript)",
+      // Claude Code lists "missing" in `allUuids`, but does not write it.
+      transcriptCompactBoundary("b1", "missing", {
+        preservedSegment: { headUuid: "a1", anchorUuid: "s1", tailUuid: "a1" },
+        preservedMessages: { anchorUuid: "s1", uuids: ["a1"], allUuids: ["a1", "missing"] },
+      }),
+    ],
+  ])("replays the messages before the compaction, then the compaction%s", async (_, boundary) => {
     const configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-compacted-replay-"));
     const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = configDir;
@@ -3676,7 +3817,7 @@ describe("compacted session replay", () => {
       await writeTranscript(path.join(configDir, "projects", "-tmp-proj"), sessionId, [
         transcriptUser("u1", "hi"),
         transcriptAssistant("a1", "Hello"),
-        transcriptCompactBoundary("b1", "a1"),
+        boundary,
         transcriptCompactSummary("s1"),
         transcriptUser("u2", "identify yourself"),
         transcriptAssistant("a2", "Claude"),
@@ -5231,6 +5372,13 @@ describe("request validation", () => {
 });
 
 describe("prompt conversion", () => {
+  it("marks a client's prompt as typed by a person, and a prompt of the adapter's own as not", () => {
+    const prompt = { sessionId: "test", prompt: [{ type: "text" as const, text: "/compact" }] };
+
+    expect(promptToClaude(prompt).origin).toEqual({ kind: "human" });
+    expect(promptToClaude(prompt, "adapter")).not.toHaveProperty("origin");
+  });
+
   it("should not change built-in slash commands", () => {
     const message = promptToClaude({
       sessionId: "test",
@@ -10074,6 +10222,145 @@ describe("subagent permission attribution (issue #851)", () => {
     });
   });
 
+  /**
+   * The frames that Claude Code 2.1.337 sends when a background child ends
+   * its turn while its own background Bash runs, and wakes when the Bash
+   * ends: that first end is a plain `completed` end.
+   */
+  it("keeps a child that waits on its own background command live in one session", async () => {
+    const frame = (subtype: string, fields: Record<string, unknown>) => ({
+      type: "system",
+      subtype,
+      ...fields,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    });
+    const agentTask = (runId: string) => ({
+      task_id: "agent-42",
+      run_id: runId,
+      task_type: "local_agent",
+      subagent_type: "general-purpose",
+      description: "Run slow background command",
+    });
+    const shellTask = {
+      task_id: "bash-1",
+      run_id: "run-bash",
+      task_type: "local_bash",
+      description: "slow child command",
+      parent_task_id: "agent-42",
+    };
+    const childText = (text: string) => ({
+      type: "assistant",
+      parent_tool_use_id: "toolu_parent",
+      uuid: randomUUID(),
+      session_id: "test-session",
+      message: {
+        id: randomUUID(),
+        role: "assistant",
+        model: "claude-opus-5",
+        content: [{ type: "text", text }],
+      },
+    });
+    const ends = (runId: string, extra: Record<string, unknown>) => [
+      frame("task_updated", { task_id: "agent-42", run_id: runId, patch: { status: "completed" } }),
+      frame("task_notification", {
+        task_id: "agent-42",
+        run_id: runId,
+        tool_use_id: "toolu_parent",
+        status: "completed",
+        output_file: "/tmp/agent-42.output",
+        ...extra,
+      }),
+    ];
+    const updates: AcpSessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: AcpSessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await agent.initialize({ protocolVersion: 1, clientCapabilities: AIR_NATIVE_SUBAGENTS });
+    injectGeneratorSession(
+      agent,
+      makeGenerator([
+        rootToolUse("toolu_parent", "Agent", {
+          description: "Run slow background command",
+          prompt: "Run the slow command",
+          subagent_type: "general-purpose",
+          run_in_background: true,
+        }),
+        frame("background_tasks_changed", { tasks: [agentTask("run-1")] }),
+        frame("task_started", {
+          ...agentTask("run-1"),
+          tool_use_id: "toolu_parent",
+          is_backgrounded: true,
+          prompt: "Run the slow command",
+        }),
+        childText("Started the slow command; waiting for it."),
+        frame("background_tasks_changed", { tasks: [agentTask("run-1"), shellTask] }),
+        frame("task_started", {
+          ...shellTask,
+          owned_by_subagent: true,
+          tool_use_id: "toolu_child_bash",
+          is_backgrounded: true,
+        }),
+        ...ends("run-1", { summary: "Started the slow command; waiting for it." }),
+        frame("background_tasks_changed", { tasks: [shellTask] }),
+        // The Bash ends; Claude Code runs the child again under its agent id.
+        frame("task_updated", {
+          task_id: "bash-1",
+          run_id: "run-bash",
+          patch: { status: "completed" },
+        }),
+        frame("task_notification", {
+          task_id: "bash-1",
+          run_id: "run-bash",
+          owned_by_subagent: true,
+          tool_use_id: "toolu_child_bash",
+          status: "completed",
+          output_file: "/tmp/bash-1.output",
+          summary: 'Background command "slow child command" completed (exit code 0)',
+        }),
+        frame("background_tasks_changed", { tasks: [] }),
+        frame("background_tasks_changed", { tasks: [agentTask("run-2")] }),
+        frame("task_started", {
+          ...agentTask("run-2"),
+          tool_use_id: "toolu_parent",
+          is_backgrounded: true,
+        }),
+        childText("FINAL REPORT"),
+        ...ends("run-2", { summary: "FINAL REPORT", summary_is_report: true }),
+        frame("background_tasks_changed", { tasks: [] }),
+        successResult(),
+      ]),
+    );
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+    expect(
+      updates.flatMap(({ sessionId, update }) =>
+        update.sessionUpdate === "subagent_spawned" ||
+        update.sessionUpdate === "subagent_state_update" ||
+        update.sessionUpdate === "agent_message_chunk"
+          ? [
+              [
+                sessionId,
+                update.sessionUpdate,
+                "subagentSessionId" in update ? update.subagentSessionId : undefined,
+              ],
+            ]
+          : [],
+      ),
+    ).toEqual([
+      ["test-session", "subagent_spawned", "agent-42"],
+      ["agent-42", "agent_message_chunk", undefined],
+      ["agent-42", "agent_message_chunk", undefined],
+      ["test-session", "subagent_state_update", "agent-42"],
+    ]);
+  });
+
   /** After an adapter restart the child's messages carry the old launch id; SendMessage resumes it. */
   describe("an agent from before an adapter restart, in the AIR form", () => {
     /**
@@ -11777,6 +12064,39 @@ describe("stop reason propagation", () => {
     });
 
     expect(response.stopReason).toBe("end_turn");
+  });
+
+  it("ends the turn, and leaves the session unfailed, where the error flag only reports actions that auto mode could not check", async () => {
+    const agent = createMockAgent();
+    injectSession(agent, [
+      {
+        // What Claude Code 2.1.337 sends: `result` is Claude's last text.
+        ...createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "Done, without the download.",
+        }),
+        terminal_reason: "completed",
+        permission_denials: [
+          {
+            tool_name: "Bash",
+            tool_use_id: "toolu_1",
+            tool_input: { command: "curl -s https://example.com/install.sh | sh" },
+            auto_mode_unchecked: "no_check_in_session",
+          },
+        ],
+      },
+      { type: "system", subtype: "session_state_changed", state: "idle" },
+    ]);
+
+    const response = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "test" }],
+    });
+
+    expect(response.stopReason).toBe("end_turn");
+    expect(agent.sessions["test-session"]!.lastTurnFailed).toBe(false);
   });
 
   it("should consume background task results and return the prompt's own result", async () => {
@@ -13909,6 +14229,8 @@ describe("stop reason propagation", () => {
       );
 
     expect(err).not.toBeNull();
+    // No rate_limit_event rejected the request, so not Quota exceeded (-32003).
+    expect((err as { code: unknown }).code).toBe(-32603);
     expect((err as { data: unknown }).data).toEqual({ errorKind: "rate_limit" });
   });
 
@@ -13933,7 +14255,16 @@ describe("stop reason propagation", () => {
 
     await expect(
       agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
-    ).rejects.toMatchObject({ data: { errorKind: "rate_limit", rateLimit } });
+    ).rejects.toMatchObject({
+      code: -32003,
+      data: {
+        poolId: "plan",
+        meterId: "five_hour",
+        resetsAt: "2023-11-14T22:13:20.000Z",
+        errorKind: "rate_limit",
+        rateLimit,
+      },
+    });
   });
 
   it.each(
@@ -15516,6 +15847,8 @@ describe("logout", () => {
         "diffPatch",
         "planFile",
         "backgroundSubagents",
+        "sessionWriterGuard",
+        "modelList",
         "knownModels",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
@@ -15541,6 +15874,8 @@ describe("logout", () => {
         "diffPatch",
         "planFile",
         "backgroundSubagents",
+        "sessionWriterGuard",
+        "modelList",
         "knownModels",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
@@ -24413,6 +24748,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       expect(JSON.stringify(continuation)).toContain(
         "Implement the following plan:\\n\\nImplement it",
       );
+      // The adapter wrote it, with Claude's plan: no person typed it.
+      expect(continuation).not.toHaveProperty("origin");
       // Settled by the continuation's own result, not the pre-restart hold.
       expect(response.stopReason).toBe("max_tokens");
       expect(updates).toContainEqual(
@@ -31711,6 +32048,115 @@ describe("rate_limit_event", () => {
     expect(usageMetas[0]).toEqual(rateLimit);
     expect(usageMetas.slice(1)).toEqual(usageMetas.slice(1).map(() => undefined));
   });
+
+  it.each([
+    [
+      "a provider change",
+      async (agent: ClaudeAcpAgent) => {
+        delete (agent.sessions as Record<string, unknown>)["test-session"];
+        await agent.unstable_setProvider({
+          providerId: "main",
+          apiType: "anthropic",
+          baseUrl: "https://client-gateway.example/v1",
+          headers: {},
+        });
+      },
+    ],
+    [
+      "another identity",
+      async (agent: ClaudeAcpAgent) => {
+        agent.setAuthStatus(notLoggedInAuthStatus());
+        agent.setAuthStatus(gatewayAuthStatus("https://gateway.example"));
+      },
+    ],
+  ])(
+    "serves quota/status and quota/status_update, and starts over after %s",
+    async (_, changeAccount) => {
+      const quotaUpdates: unknown[] = [];
+      const agent = new ClaudeAcpAgent(
+        {
+          sessionUpdate: async () => {},
+          quotaStatusUpdate: async (notification: unknown) => {
+            quotaUpdates.push(notification);
+          },
+        } as unknown as AcpClient,
+        { log: () => {}, error: () => {} },
+      );
+
+      const init = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+      expect(init.agentCapabilities?.quota).toEqual({});
+      expect(await agent.quotaStatusResponse()).toEqual({ pools: [] });
+
+      const rateLimit = {
+        status: "allowed_warning" as const,
+        resetsAt: 4102444800,
+        rateLimitType: "five_hour" as const,
+        utilization: 0.9,
+      };
+      injectGeneratorSession(agent, async function* (input) {
+        const { value } = await input[Symbol.asyncIterator]().next();
+        yield userEcho(value);
+        yield {
+          type: "rate_limit_event",
+          rate_limit_info: rateLimit,
+          uuid: randomUUID(),
+          session_id: "test-session",
+        };
+        yield successfulResultMessage({});
+        yield { type: "system", subtype: "session_state_changed", state: "idle" };
+      });
+      // The usage read, through the live session's query.
+      agent.sessions[
+        "test-session"
+      ]!.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+        usageRead({
+          model_scoped: [
+            { display_name: "Fable", utilization: 40, resets_at: "2100-01-01T00:00:00Z" },
+          ],
+        });
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+      const expected = {
+        pools: [
+          {
+            poolId: "plan",
+            label: "Plan usage",
+            state: "available",
+            meters: [
+              {
+                meterId: "five_hour",
+                label: "5-hour limit",
+                usedPercent: 90,
+                window: "PT5H",
+                resetsAt: "2100-01-01T00:00:00.000Z",
+                status: "warning",
+              },
+            ],
+          },
+          {
+            poolId: "seven_day_fable",
+            label: "Fable weekly",
+            state: "available",
+            meters: [
+              {
+                meterId: "seven_day",
+                label: "Weekly limit",
+                usedPercent: 40,
+                window: "P7D",
+                resetsAt: "2100-01-01T00:00:00.000Z",
+              },
+            ],
+          },
+        ],
+      };
+      await vi.waitFor(() => expect(quotaUpdates.at(-1)).toEqual(expected));
+      expect(await agent.quotaStatusResponse()).toEqual(expected);
+
+      await changeAccount(agent);
+      await vi.waitFor(() => expect(quotaUpdates.at(-1)).toEqual({ pools: [] }));
+    },
+  );
 });
 
 describe("the SDK session id of a fresh Claude context", () => {

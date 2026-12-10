@@ -2,24 +2,30 @@
  * Session cursors (the unstable session cursors RFD): the positions of a
  * session that a method can act at.
  *
- * The adapter announces one kind: the position before a user message that the
- * session's history stores, with the `fork` capability. `session/fork` with
- * its `cursorId` copies the history before that message, so a client can edit
- * the message or ask again from there. The first entry of a history has no
- * cursor: nothing is before it, and Claude Code forks at an entry, not before
- * the first one.
+ * The adapter announces two kinds, both with the `fork` capability:
  *
- * A `cursorId` is derived from the uuid of its user message, which Claude Code
- * stores. So it is the same live, in every replay and after a restart, and
- * the adapter keeps no cursors of its own: a fork finds the position in the
- * stored history.
+ * - The position before a user message that the session's history stores.
+ *   `session/fork` with its `cursorId` copies the history before that message,
+ *   so a client can edit the message or ask again from there. The first entry
+ *   of a history has no cursor: nothing is before it, and Claude Code forks at
+ *   an entry, not before the first one.
+ * - The end of the conversation, each time a turn ends and at the end of a
+ *   replay (see {@link endCursorUpdate}). `session/fork` with its `cursorId`
+ *   copies the history up to that end, whatever the session stored since.
+ *
+ * A `cursorId` is derived from the uuid of an entry that Claude Code stores:
+ * the user message, or the entry that ended the conversation. So it is the
+ * same live, in every replay and after a restart, and the adapter keeps no
+ * cursors of its own: a fork finds the position in the stored history.
  */
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { isCompactSummaryMessage } from "./context-compaction.js";
 import { isReplayHiddenMetaMessage, stripLocalCommandMetadata } from "./message-filters.js";
 
-/** What the cursor ids start with. The rest is the uuid of the user message. */
+/** What the id of a cursor before a user message starts with. The rest is the uuid of that message. */
 const BEFORE_MESSAGE = "before:";
+/** What the id of an end cursor starts with. The rest is the uuid of the stored entry it lies after. */
+const AFTER_ENTRY = "after:";
 
 /** The entity that a cursor is anchored to. */
 export type CursorEntity =
@@ -45,6 +51,59 @@ export function forkCursorUpdate(messageId: string) {
  */
 export function anchoredForkCursorUpdate(messageId: string, anchor: CursorAnchor) {
   return { ...forkCursorBase(messageId), anchor };
+}
+
+/**
+ * The `cursor_update` of the cursor after the stored entry `entryId`, which
+ * was the end of the conversation when the adapter announced it. `anchor`
+ * places it after the last entity that the client holds. A fork at it ends
+ * with that entry (see {@link forkPointOf}).
+ */
+export function endCursorUpdate(entryId: string, anchor: CursorAnchor) {
+  return {
+    sessionUpdate: "cursor_update" as const,
+    cursorId: `${AFTER_ENTRY}${entryId}`,
+    capabilities: { fork: {} },
+    anchor,
+  };
+}
+
+/**
+ * The uuid of the last entry of the session's own conversation in the stored
+ * history `messages`, if it has one: what its end cursor lies after. A
+ * subagent's entries are not on that conversation.
+ */
+export function lastEntryOf(messages: readonly SessionMessage[]): string | undefined {
+  return messages.findLast((message) => message.uuid && message.parent_tool_use_id === null)?.uuid;
+}
+
+/**
+ * The uuid of the newest entry of the session's own conversation that Claude
+ * Code stored, as far as the stream shows it after `message`: the end cursor
+ * lies after it. `current` is that uuid before `message`.
+ *
+ * - An assistant message, or the tool results that follow one, is that entry.
+ * - A compaction leaves it unknown (undefined). Claude Code stores the
+ *   boundary and the summary after it, and the stream carries the uuid of
+ *   neither, so a fork at the entry before them would drop the compaction
+ *   that the client holds. The next assistant message makes it known again.
+ * - Any other message changes nothing: a subagent's output, and the echo of
+ *   a prompt, which can come while the turn before it still runs.
+ */
+export function endEntryAfter(
+  message: {
+    type: string;
+    subtype?: string;
+    uuid?: string;
+    parent_tool_use_id?: string | null;
+    isReplay?: boolean;
+  },
+  current: string | undefined,
+): string | undefined {
+  if (message.type === "system" && message.subtype === "compact_boundary") return undefined;
+  if (message.parent_tool_use_id !== null || !message.uuid) return current;
+  if (message.type === "assistant") return message.uuid;
+  return message.type === "user" && !message.isReplay ? message.uuid : current;
 }
 
 /**
@@ -94,10 +153,12 @@ export class LastReportedEntity {
       update: { sessionUpdate: string; _meta?: unknown } & Record<string, unknown>;
     },
     protocol: 1 | 2 = 1,
+    /** The session is a child's own stream, whose entities name their launch. */
+    child = false,
   ): void {
     const { sessionId, update } = notification;
     const meta = update._meta as { claudeCode?: { parentToolUseId?: unknown } } | null | undefined;
-    if (meta?.claudeCode?.parentToolUseId) return;
+    if (!child && meta?.claudeCode?.parentToolUseId) return;
     const messageId = typeof update.messageId === "string" ? update.messageId : undefined;
     switch (update.sessionUpdate) {
       case "user_message":
@@ -147,6 +208,11 @@ export class LastReportedEntity {
     let records = this.beforeCursor.get(sessionId);
     if (!records) this.beforeCursor.set(sessionId, (records = new Map()));
     records.set(cursorId, before);
+  }
+
+  /** Whether the agent announced `cursorId` since the client last rebuilt the session's entities. */
+  announced(sessionId: string, cursorId: string): boolean {
+    return this.beforeCursor.get(sessionId)?.has(cursorId) ?? false;
   }
 
   /**
@@ -204,31 +270,43 @@ export function hasForkCursor(messages: readonly SessionMessage[], index: number
 }
 
 /** Whether a replay shows `message` as a user message of the session's own conversation. */
-function isShownUserMessage(message: SessionMessage): boolean {
-  if (message.type !== "user" || !message.uuid) return false;
-  if (message.parent_tool_use_id !== null) return false;
-  if (isReplayHiddenMetaMessage(message) || isCompactSummaryMessage(message)) return false;
+export function isShownUserMessage(message: SessionMessage): boolean {
+  return shownUserMessageContent(message) !== undefined;
+}
+
+/** The visible user content of a replayed message, without local command metadata. */
+// Changes transcript text search: bump PROJECTION_VERSION in session-index/transcript-text.ts.
+export function shownUserMessageContent(message: SessionMessage): unknown {
+  if (message.type !== "user" || !message.uuid) return undefined;
+  if (message.parent_tool_use_id != null) return undefined;
+  if (isReplayHiddenMetaMessage(message) || isCompactSummaryMessage(message)) return undefined;
   // `null`: the message was command metadata alone, which a replay does not show.
   const content = stripLocalCommandMetadata(
     (message.message as { content?: unknown } | undefined)?.content,
   );
-  if (typeof content === "string") return content.length > 0;
+  if (typeof content === "string") return content.length > 0 ? content : undefined;
   // A message of tool results alone is no user message.
-  return (
-    Array.isArray(content) &&
+  return Array.isArray(content) &&
     content.some((block) => (block as { type?: unknown } | null)?.type !== "tool_result")
-  );
+    ? content
+    : undefined;
 }
 
 /**
- * The uuid of the entry that a fork at `cursorId` ends with: the entry before
- * the cursor's user message in the stored history `messages`. Undefined for
- * an id that is no cursor of that history (see {@link hasForkCursor}).
+ * The uuid of the entry that a fork at `cursorId` ends with, in the stored
+ * history `messages`: the entry before the user message of a cursor before a
+ * message, or the entry of an end cursor. Undefined for an id that is no
+ * cursor of that history (see {@link hasForkCursor}), such as an end cursor
+ * of an entry that the history does not hold.
  */
 export function forkPointOf(
   cursorId: string,
   messages: readonly SessionMessage[],
 ): string | undefined {
+  if (cursorId.startsWith(AFTER_ENTRY)) {
+    const entryId = cursorId.slice(AFTER_ENTRY.length);
+    return messages.some((message) => message.uuid === entryId) ? entryId : undefined;
+  }
   if (!cursorId.startsWith(BEFORE_MESSAGE)) return undefined;
   const messageId = cursorId.slice(BEFORE_MESSAGE.length);
   const index = messages.findIndex((message) => message.uuid === messageId);

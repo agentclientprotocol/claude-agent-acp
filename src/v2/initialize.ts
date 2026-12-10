@@ -21,8 +21,8 @@ import { SESSION_STATUS_CAPABILITY } from "../session-status.js";
  *   serves over the ACP connection (`acp`). v2 has no SSE transport.
  * - `systemPrompt`, in `append` and `override` mode.
  * - `session/status` (unstable), with the foreground state of an open session.
- * - `session/options` (unstable), and `configOptions` on `session/new` and
- *   `session/resume`.
+ * - `session/options` (unstable), and `configOptions` on `session/new`,
+ *   `session/resume` and `session/fork`.
  */
 export const V2_SESSION_CAPABILITIES: v2.SessionCapabilities = {
   prompt: { image: {}, embeddedContext: {} },

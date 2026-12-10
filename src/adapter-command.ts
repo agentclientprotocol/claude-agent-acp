@@ -6,6 +6,7 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk/unstable";
 import type { Query, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import { claudeCliPath, isRemoteSession } from "./claude-cli.js";
+import { claudeCodeOffersCommand } from "./claude-code-commands.js";
 import type { NewSessionMeta } from "./new-session-meta.js";
 import {
   parsePluginCommand,
@@ -16,7 +17,6 @@ import {
 } from "./plugin-command.js";
 import {
   adapterRemoteControlCommand,
-  claudeCodeOffersCommand,
   parseRemoteControlCommand,
   REMOTE_CONTROL_COMMAND_NAME,
   type RemoteControlCommand,

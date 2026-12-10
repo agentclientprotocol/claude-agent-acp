@@ -3,7 +3,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { deriveActivity, selectCost, type ActivityState } from "../session-index/activity.js";
-import { LiveSessionRegistry, type LiveRecord } from "../session-index/live-registry.js";
+import {
+  LiveSessionRegistry,
+  linuxProcessStarts,
+  type LiveRecord,
+} from "../session-index/live-registry.js";
 import { isSessionId } from "../paths.js";
 import {
   encodeProjectPath,
@@ -245,6 +249,7 @@ describe("change signature", () => {
   it("is the same for an unmarked row as without the agentWorktree field", () => {
     const row: IndexRow = {
       sessionId: SESSION,
+      filePath: `/config/projects/-repo/${SESSION}.jsonl`,
       cwd: "/repo",
       title: "Fix it",
       updatedAtMs: Date.parse("2026-01-01T00:00:00Z"),
@@ -1033,5 +1038,19 @@ describe("archive titles (AIR's Claude format)", () => {
       title: "[archived] Prompt",
       archived: false,
     });
+  });
+});
+
+describe("Linux process start times", () => {
+  it("reads field 22 of /proc/<pid>/stat, as the CLI records it on Linux", async () => {
+    // Fields 3 to 21, then the start time, then the rest. The command name holds spaces and parentheses.
+    const fields = ["S", ...Array.from({ length: 18 }, (_, i) => String(i + 1)), "36699", "0", "0"];
+    const stats: Record<number, string> = { 42: `42 (claude (x) y) ${fields.join(" ")}\n` };
+    const starts = await linuxProcessStarts([42, 43], async (pid) => {
+      const stat = stats[pid];
+      if (stat === undefined) throw new Error("ENOENT");
+      return stat;
+    });
+    expect([...starts]).toEqual([[42, "36699"]]);
   });
 });

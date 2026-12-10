@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -10,6 +10,8 @@ import { writeRewindPoint } from "../session-rewind.js";
 import {
   parallelToolCallRecords,
   transcriptAssistant,
+  transcriptCompactBoundary,
+  transcriptCompactSummary,
   transcriptUser,
   writeTranscript,
 } from "./helpers.js";
@@ -65,13 +67,52 @@ describe("session read cursors", () => {
     expect(options.send).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a status read in a full read", { filters: { subagents: "status" } }, {}],
+    ["a full read in a status read", {}, { filters: { subagents: "status" } }],
+    ["a full read in a child read", {}, { subagentSessionId: "child" }],
+    ["a child read in a full read", { subagentSessionId: "child" }, {}],
+    ["another session", {}, { sessionId: "other" }],
+  ] as const)("refuses a cursor from %s before it renders", async (_name, first, other) => {
+    const options = {
+      ...reader([message("1")]),
+      subagents: true,
+      replay: vi.fn(async (_id: string, cwd = "/project", _observe: boolean, scope: object) => ({
+        frames: [message("1")],
+        cwd,
+        ...("subagentSessionId" in scope ? { stream: "root" } : {}),
+      })),
+    };
+    const reads = new SessionReads();
+    const { cursorId } = await reads.read({ ...start, ...first }, options);
+    expect(cursorId).toBeTruthy();
+    options.replay.mockClear();
+    options.send.mockClear();
+    await expect(reads.read({ ...poll(cursorId), ...other }, options)).rejects.toMatchObject(
+      invalid,
+    );
+    expect(options.replay).not.toHaveBeenCalled();
+    expect(options.send).not.toHaveBeenCalled();
+  });
+
   it("keeps the previous cursor usable when the confirmation replay changes or a file cannot be read", async () => {
     const options = reader([message("1")]);
     const reads = new SessionReads();
     const { cursorId } = await reads.read(start, options);
     options.send.mockClear();
-    options.replay.mockResolvedValueOnce({ cwd: "/project", frames: [message("1"), message("2")] });
+    // Each render differs from the one before, so each check of a render fails.
+    const renders = (count: number) =>
+      Array.from({ length: count }, (_, i) => message(String(i + 1)));
+    for (const count of [2, 3, 4, 5]) {
+      options.replay.mockResolvedValueOnce({ cwd: "/project", frames: renders(count) });
+    }
+    options.replay.mockClear();
     await expect(reads.read(poll(cursorId), options)).rejects.toMatchObject({ code: -32603 });
+    expect(options.replay).toHaveBeenCalledTimes(4);
+    // A check that differs is retried with the later render.
+    options.replay.mockResolvedValueOnce({ cwd: "/project", frames: renders(2) });
+    expect(await reads.read(poll(cursorId), options)).toEqual({ cursorId });
+    expect(options.send).not.toHaveBeenCalled();
     options.replay.mockRejectedValueOnce(
       Object.assign(new Error("unreadable child"), { path: "/child" }),
     );
@@ -87,6 +128,41 @@ describe("session read cursors", () => {
       "cursor_update",
     ]);
   });
+
+  it.each(["malformed", "unreadable"])(
+    "reports repair advice for a %s rewind point on either protocol",
+    async (kind) => {
+      const sessionId = randomUUID();
+      const dir = await mkdtemp(path.join(tmpdir(), "claude-acp-read-rewind-"));
+      const project = path.join(dir, "projects", "-project");
+      const file = path.join(project, sessionId, "rewind.json");
+      vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+      try {
+        await writeTranscript(project, sessionId, [transcriptUser("u1", "Prompt", { cwd: dir })]);
+        await mkdir(path.dirname(file), { recursive: true });
+        if (kind === "malformed") await writeFile(file, "{ invalid JSON");
+        else await mkdir(file);
+        for (const protocol of [1, 2] as const) {
+          const options = {
+            ...reader([]),
+            protocol,
+            replay: async (id: string) => {
+              await readSessionTranscript(id);
+              return { cwd: dir, frames: [] };
+            },
+          };
+          await expect(new SessionReads().read({ sessionId }, options)).rejects.toMatchObject({
+            code: -32603,
+            message: expect.stringContaining("Repair rewind.json or its permissions, then retry"),
+          });
+          expect(options.send).not.toHaveBeenCalled();
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it.each(["title", "rewind"] as const)(
     "validates the %s observed while a sidecar briefly exists during each render",
@@ -174,6 +250,34 @@ describe("session read cursors", () => {
       }
     },
   );
+
+  it("reads the messages before a compaction whose parent is not in the transcript", async () => {
+    const sessionId = randomUUID();
+    const dir = await mkdtemp(path.join(tmpdir(), "claude-acp-read-missing-parent-"));
+    const project = path.join(dir, "projects", "-project");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+    try {
+      // Claude Code lists "missing" in `allUuids`, but does not write it.
+      await writeTranscript(project, sessionId, [
+        { cwd: dir, ...transcriptUser("u1", "hi") },
+        { cwd: dir, ...transcriptAssistant("a1", "Hello") },
+        {
+          cwd: dir,
+          ...transcriptCompactBoundary("b1", "missing", {
+            preservedSegment: { headUuid: "a1", anchorUuid: "s1", tailUuid: "a1" },
+            preservedMessages: { anchorUuid: "s1", uuids: ["a1"], allUuids: ["a1", "missing"] },
+          }),
+        },
+        { cwd: dir, ...transcriptCompactSummary("s1") },
+        { cwd: dir, ...transcriptUser("u2", "identify yourself") },
+      ]);
+      const { messages } = await readSessionTranscript(sessionId);
+      expect(messages.map((message) => message.uuid)).toEqual(["u1", "a1", "s1", "u2"]);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 
   it.each(["results", "third call", "streamed call", "skill text"] as const)(
     "reads each record of parallel tool calls of the root in file order: %s",

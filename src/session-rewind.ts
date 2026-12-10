@@ -34,6 +34,8 @@ import {
   findTranscript,
   loadFullSessionHistory,
   readHistoryAcrossCompactions,
+  recordParentUuid,
+  recordPositions,
 } from "./resumed-session.js";
 import { cursorMessageId, forkPointOf } from "./session-cursors.js";
 
@@ -328,9 +330,10 @@ export async function withoutRewoundBranch(
   const point = await readRewindPoint(sessionId, logger);
   if (!point) return entries;
   const dropped = new Set<string>([point.droppedPromptUuid]);
+  const positions = recordPositions(entries);
   return entries.filter((entry) => {
     if (typeof entry.uuid !== "string") return true;
-    const parent = entry.parentUuid || entry.logicalParentUuid;
+    const parent = recordParentUuid(entry, positions);
     const inDropped =
       entry.uuid === point.droppedPromptUuid || (typeof parent === "string" && dropped.has(parent));
     if (inDropped) dropped.add(entry.uuid);
@@ -367,7 +370,7 @@ export type RewindPoint = {
 /** `<projectDir>/<sessionId>/rewind.json`, beside the session's `subagents/`. */
 async function rewindPointFile(sessionId: string): Promise<string | undefined> {
   const transcript = await findTranscript(sessionId);
-  return transcript && path.join(path.dirname(transcript), sessionId, "rewind.json");
+  return transcript && rewindPointPath(sessionId, transcript);
 }
 
 /** Records the last rewind of a session. */
@@ -390,6 +393,8 @@ export async function writeRewindPoint(sessionId: string, point: RewindPoint): P
  * `rewind.json`, ENOENT). A record that cannot be read (EACCES, EISDIR) or
  * parsed fails with an internal error: reading it as "no rewind" would show or
  * resume the dropped turns. The file stays, so the client can retry.
+ * `{ transcript }` skips discovery and preserves a raw Error with the failing
+ * `.path`; its caller maps the error for its request.
  */
 export async function readRewindPoint(
   sessionId: string,
@@ -398,7 +403,7 @@ export async function readRewindPoint(
 ): Promise<RewindPoint | undefined> {
   try {
     const file = options
-      ? path.join(path.dirname(options.transcript), sessionId, "rewind.json")
+      ? rewindPointPath(sessionId, options.transcript)
       : await rewindPointFile(sessionId);
     if (!file) return undefined;
     let point: Partial<RewindPoint>;
@@ -414,18 +419,45 @@ export async function readRewindPoint(
     }
     return { resumeSessionAt, droppedPromptUuid };
   } catch (error) {
-    if (options) {
+    if (typeof options === "object") {
       if (typeof (error as { path?: unknown } | null)?.path === "string") throw error;
       throw Object.assign(new Error("Failed to read the rewind point", { cause: error }), {
-        path: path.join(path.dirname(options.transcript), sessionId, "rewind.json"),
+        path: rewindPointPath(sessionId, options.transcript),
       });
     }
     logger?.error(`Failed to read the rewind point of session ${sessionId}:`, error);
-    throw RequestError.internalError(
-      undefined,
-      `Session ${sessionId} was rewound, but its rewind point cannot be read (${error instanceof Error ? error.message : String(error)}). Try again.`,
+    throw (
+      rewindPointReadError(sessionId, undefined, error) ?? unreadableRewindPoint(sessionId, error)
     );
   }
+}
+
+function rewindPointPath(sessionId: string, transcript: string): string {
+  return path.join(path.dirname(transcript), sessionId, "rewind.json");
+}
+
+/** Maps a raw rewind-sidecar failure; unrelated transcript errors stay with the caller. */
+export function rewindPointReadError(
+  sessionId: string,
+  transcript: string | undefined,
+  error: unknown,
+): RequestError | undefined {
+  const file = (error as { path?: unknown } | null)?.path;
+  if (typeof file !== "string") return undefined;
+  if (
+    transcript !== undefined
+      ? file !== rewindPointPath(sessionId, transcript)
+      : path.basename(file) !== "rewind.json" || path.basename(path.dirname(file)) !== sessionId
+  )
+    return undefined;
+  return unreadableRewindPoint(sessionId, error);
+}
+
+function unreadableRewindPoint(sessionId: string, error: unknown): RequestError {
+  return RequestError.internalError(
+    undefined,
+    `Session ${sessionId} was rewound, but its rewind point cannot be read (${error instanceof Error ? error.message : String(error)}). Repair rewind.json or its permissions, then retry.`,
+  );
 }
 
 /** Removes the record of the last rewind. */
@@ -461,7 +493,7 @@ export async function prepareRewoundResume(
     const byUuid = entriesByUuid(history);
     const newest = newestMainChainUuid(history);
     if (!newest) return undefined;
-    const active = chainUuids(newest, byUuid);
+    const active = chainUuids(newest, history, byUuid);
     const pending = isPending(point, history, active);
     const leaf = pending ? point.resumeSessionAt : newest;
     await markResumedLeaf(sessionId, history, byUuid, leaf, pending);
@@ -519,7 +551,7 @@ async function markResumedLeaf(
       continue;
     }
   }
-  const branch = chainUuids(leaf, byUuid);
+  const branch = chainUuids(leaf, history, byUuid);
   const lastPrompt = history
     .filter((entry) => branch.has(entry.uuid as string) && entry.type === "user")
     .map(promptText)
@@ -580,20 +612,22 @@ function newestMainChainUuid(entries: SessionStoreEntry[]): string | undefined {
   )?.uuid;
 }
 
-/** The uuids of `leaf` and of every entry it descends from. A compaction
- *  boundary has no `parentUuid`; its `logicalParentUuid` carries the chain on. */
+/** The uuids of `leaf` and of every entry of `history` it descends from. A
+ *  compaction boundary has no `parentUuid`; the message before the compaction
+ *  carries the chain on (see `recordParentUuid`). */
 function chainUuids(
   leaf: string | undefined,
+  history: SessionStoreEntry[],
   byUuid: ReadonlyMap<string, SessionStoreEntry>,
 ): Set<string> {
+  const positions = recordPositions(history);
   const chain = new Set<string>();
   let cursor = leaf;
   while (cursor && !chain.has(cursor)) {
     const entry = byUuid.get(cursor);
     if (!entry) break;
     chain.add(cursor);
-    const parent = entry.parentUuid || entry.logicalParentUuid;
-    cursor = typeof parent === "string" ? parent : undefined;
+    cursor = recordParentUuid(entry, positions);
   }
   return chain;
 }

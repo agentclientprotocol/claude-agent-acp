@@ -13,6 +13,7 @@ import type {
   HookCallbackMatcher,
   ModelInfo,
   Options,
+  SDKControlGetUsageResponse,
   Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -33,6 +34,9 @@ const CATALOG: Record<string, string> = {
   "anthropic/claude-opus-4.8": "Opus 4.8",
   "claude-opus-4-8": "Opus 4.8",
   "anthropic/claude-sonnet-4.6": "Sonnet 4.6",
+  "anthropic/claude-sonnet-5": "Sonnet 5",
+  "claude-fable-4": "Fable 4",
+  "claude-opus-4-6[1m]": "Opus 4.6 (1M context)",
 };
 
 /**
@@ -94,26 +98,51 @@ export function pickerModels(options: Options): string[] {
  * already has (its `value` or `resolvedModel`) gets no row, and neither do
  * the models of `NO_ROW`. A known model gets its catalog name, an unknown
  * model (`default` too) its own ID. A picker row resolves to its own ID,
- * and `default` to the default model.
+ * and `default` to the default model. `builtInRows` replaces the built-in
+ * rows of the real CLI, for a test with its own; the first is the default.
  */
-export function catalogRows(options: Options): ModelInfo[] {
+export function catalogRows(
+  options: Options,
+  builtInRows: ModelInfo[] = BUILT_IN_ROWS,
+): ModelInfo[] {
   const builtInNames = new Set(
-    BUILT_IN_ROWS.filter((row) => row.value !== "default").flatMap((row) => [
-      row.value,
-      row.resolvedModel ?? row.value,
-    ]),
+    builtInRows
+      .filter((row) => row.value !== "default")
+      .flatMap((row) => [row.value, row.resolvedModel ?? row.value]),
   );
   return [
-    ...BUILT_IN_ROWS,
+    ...builtInRows,
     ...pickerModels(options)
       .filter((model) => !NO_ROW.has(model) && !builtInNames.has(model))
       .map((model) => ({
         value: model,
-        resolvedModel: model === "default" ? BUILT_IN_ROWS[0].resolvedModel : model,
+        resolvedModel: model === "default" ? builtInRows[0]?.resolvedModel : model,
         displayName: CATALOG[model] ?? model,
         description: `Custom model (${model})`,
       })),
   ];
+}
+
+/**
+ * What the usage read (`usage_EXPERIMENTAL_…({ skipBehaviors: true })`)
+ * answers. `rateLimits` null is an account without plan limits, such as an
+ * API key.
+ */
+export function usageRead(rateLimits: Record<string, unknown> | null): SDKControlGetUsageResponse {
+  return {
+    session: {
+      total_cost_usd: 0,
+      total_api_duration_ms: 0,
+      total_duration_ms: 0,
+      total_lines_added: 0,
+      total_lines_removed: 0,
+      model_usage: {},
+    },
+    subscription_type: rateLimits ? "max" : null,
+    rate_limits_available: rateLimits !== null,
+    rate_limits: rateLimits,
+    behaviors: null,
+  } as SDKControlGetUsageResponse;
 }
 
 /**
@@ -222,8 +251,13 @@ export function sideloadRefusal(): Error {
  * `error_code`, such as `not_found` for "Model 'gpt-4' not found".
  */
 export function setModelRefusal(message: string, errorCode: string): Error {
+  return controlRequestRefusal("set_model", message, errorCode);
+}
+
+/** A CLI control refusal, distinct from an SDK transport or process error. */
+export function controlRequestRefusal(subtype: string, message: string, errorCode?: string): Error {
   return Object.assign(new Error(message), {
-    telemetryMessage: "Claude Code control request failed (set_model)",
+    telemetryMessage: `Claude Code control request failed (${subtype})`,
     errorClass: "control_request_failed",
     errorCode,
   });
@@ -233,6 +267,17 @@ export function setModelRefusal(message: string, errorCode: string): Error {
  * Declares the client capabilities through `initialize`, as a real client
  * does. The agent reads its capability choices only there.
  */
+/**
+ * Whether `update` announces the session cursor before a user message, which
+ * a fork or a rewind starts at, and not the one at the end of the conversation.
+ */
+export function isCursorBeforeMessage(update: {
+  sessionUpdate?: unknown;
+  cursorId?: unknown;
+}): boolean {
+  return update.sessionUpdate === "cursor_update" && String(update.cursorId).startsWith("before:");
+}
+
 export async function initializeClient(
   agent: { initialize(request: InitializeRequest): Promise<unknown> },
   clientCapabilities: ClientCapabilities,
