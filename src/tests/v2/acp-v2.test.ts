@@ -4639,6 +4639,36 @@ describe("ACP v2 prompts", () => {
     });
   });
 
+  it("publishes the name Claude Code reports, without updatedAt", async () => {
+    // `/rename` as Claude Code runs it: the name before the result.
+    scriptTurns(async function* (options) {
+      yield {
+        type: "system",
+        subtype: "session_title_changed",
+        title: "aaa",
+        uuid: randomUUID(),
+        session_id: options.sessionId,
+        written_at: new Date().toISOString(),
+      };
+      yield result(options);
+      yield idleState(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      await agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: text("/rename aaa"),
+      });
+      await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
+      await client.authUpdate(1);
+    });
+    expect(client.updates("session_info_update")).toEqual([
+      { sessionUpdate: "session_info_update", title: "aaa" },
+    ]);
+  });
+
   it("reports the running turn of a live session it resumes, before the response", async () => {
     const answer = Promise.withResolvers<void>();
     scriptTurns(async function* (options) {

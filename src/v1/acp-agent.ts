@@ -109,7 +109,7 @@ import {
   initialConfigOptions,
   SESSION_OPTIONS_CAPABILITY,
 } from "../initial-config-options.js";
-import { sanitizeTitle, SessionTitles } from "../session-titles.js";
+import { sanitizeTitle, SessionTitles, titleChangedTo } from "../session-titles.js";
 import {
   AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY,
   AcpSessionNotification,
@@ -6256,9 +6256,12 @@ export class ClaudeAcpAgent {
                 }
                 break;
               }
-              default:
-                unreachable(message, this.logger);
+              default: {
+                const title = titleChangedTo(message);
+                if (title !== undefined) await session.titles.onCliTitleChanged(title);
+                else unreachable(message, this.logger);
                 break;
+              }
             }
             break;
           case "result": {

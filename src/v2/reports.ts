@@ -53,7 +53,7 @@ import {
   ZERO_USAGE,
   type UsageSnapshot,
 } from "../session-usage.js";
-import { SessionTitles, type TitledSession } from "../session-titles.js";
+import { SessionTitles, titleChangedTo, type TitledSession } from "../session-titles.js";
 import type { RetitledSession } from "../session-index/rename.js";
 import type { SettingsManager } from "../settings.js";
 import { createTaskHook } from "../tools.js";
@@ -485,7 +485,8 @@ export class SessionReports {
 
   /**
    * The messages that only report: Claude Code's notices, compaction states,
-   * rate limits and predicted prompts. Returns whether `message` was one.
+   * rate limits, predicted prompts and session names. Returns whether
+   * `message` was one.
    */
   handle(message: SDKMessage): boolean {
     switch (message.type) {
@@ -566,8 +567,17 @@ export class SessionReports {
         this.noticeTexts.push(normalizeNoticeText(message.content));
         return true;
       }
-      default:
-        return false;
+      default: {
+        const title = titleChangedTo(message);
+        if (title === undefined) return false;
+        this.titles.onCliTitleChanged(title).catch((error) => {
+          this.host.logger.error(
+            `Session ${this.host.sessionId}: failed to update the title`,
+            error,
+          );
+        });
+        return true;
+      }
     }
   }
 
