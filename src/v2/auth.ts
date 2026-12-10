@@ -66,10 +66,10 @@ export interface SessionRouting {
   settings?: ProviderRouteSettings;
   /**
    * The models the session offers: those of the provider's model list or
-   * listing among `models`. `targets` are the rows before the allowlist
-   * (`sessionModelRows`).
+   * listing among `models`. `beforeAllowlist` has the rows before an
+   * `availableModels` allowlist, `undefined` without one (`sessionModelRows`).
    */
-  models(models: ModelInfo[], targets: ModelInfo[]): ModelInfo[];
+  models(models: ModelInfo[], beforeAllowlist: ModelInfo[] | undefined): ModelInfo[];
   /** Whether {@link models} narrows the models to a gateway's list. */
   narrowsModels: boolean;
   /**
@@ -284,7 +284,8 @@ export class V2Auth {
       env: providerEnv,
       ...(config ? { settings: providerRouteSettings(providerEnv, config) } : {}),
       ...(this.provider ? { provider: this.provider } : {}),
-      models: (models, targets) => routedModels(config, models, this.logger, targets),
+      models: (models, beforeAllowlist) =>
+        routedModels(config, models, this.logger, beforeAllowlist),
       narrowsModels: config?.listedModels !== undefined,
     };
   }

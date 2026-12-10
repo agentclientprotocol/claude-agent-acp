@@ -77,7 +77,7 @@ export async function refreshedSessionModels(
     (await query.initializationResult()).models,
     settings,
     querySettings,
-    (allowed, targets) => routedModels(config, allowed, logger, targets),
+    (allowed, beforeAllowlist) => routedModels(config, allowed, logger, beforeAllowlist),
     resumedModel,
   );
   let current = currentModelId;

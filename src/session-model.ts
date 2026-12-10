@@ -941,9 +941,9 @@ export function hasAllowlist(
  * model of a resumed session, under its family alias
  * ({@link aliasResumedModelRow}), narrowed by the `availableModels`
  * allowlist of `querySettings`, the settings that the query got, and then by
- * the route (`narrow`, which is `routedModels`). `narrow` also gets
- * `sdkModels`: a model list finds the targets of its entries in the rows
- * before the allowlist (`resolveModelList`). The allowlist rebuilds the
+ * the route (`narrow`, which is `routedModels`). With an allowlist, `narrow`
+ * also gets the rows before it, else `undefined`: a model list finds the
+ * targets of its entries there (`resolveModelList`). The allowlist rebuilds the
  * rows from the user's exact spellings and `modelOverrides` targets, and drops
  * the managed `deniedModels`. Session setup on v1 and v2 and the refresh of a
  * running session's model list all pick their rows here. The result has the
@@ -953,19 +953,19 @@ export async function sessionModelRows(
   sdkModels: ModelInfo[],
   settings: ModelSelectionSettings,
   querySettings: Settings | undefined,
-  narrow: (models: ModelInfo[], sdkModels: ModelInfo[]) => ModelInfo[],
+  narrow: (models: ModelInfo[], beforeAllowlist: ModelInfo[] | undefined) => ModelInfo[],
   resumedModel?: string,
 ): Promise<{ models: ModelInfo[]; sdkModels: ModelInfo[] }> {
   const listed = aliasResumedModelRow(sdkModels, resumedModel);
   const { availableModels, modelOverrides } = settings.getModelSelectionSettings(querySettings);
-  const allowed = Array.isArray(availableModels)
-    ? await applyAvailableModelsAllowlist(
-        listed,
-        availableModels,
-        modelOverrides,
-        settings.getManagedDeniedModels(),
-      )
-    : listed;
+  if (!Array.isArray(availableModels))
+    return { models: narrow(listed, undefined), sdkModels: listed };
+  const allowed = await applyAvailableModelsAllowlist(
+    listed,
+    availableModels,
+    modelOverrides,
+    settings.getManagedDeniedModels(),
+  );
   return { models: narrow(allowed, listed), sdkModels: listed };
 }
 

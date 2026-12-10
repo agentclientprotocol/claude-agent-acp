@@ -11552,7 +11552,8 @@ export class ClaudeAcpAgent {
         initializationResult.models,
         settingsManager,
         settings,
-        (models, targets) => routedModels(resolvedProvider, models, this.logger, targets),
+        (models, beforeAllowlist) =>
+          routedModels(resolvedProvider, models, this.logger, beforeAllowlist),
         resumedRowModel,
       );
 

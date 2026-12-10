@@ -315,14 +315,16 @@ export function modelListSettings(modelList: ModelList): ModelListSettings {
  *
  * The target of an entry is the Claude Code row of exactly its `behavesAs`,
  * else of exactly its own match (`knownId`). That row is the first row other
- * than `default` of `targets` whose `resolvedModel` is the id, else whose
- * value is the id, else the probe row of the id in `targetRows`. `targets` are
- * the rows of Claude Code before an `availableModels` allowlist, and `models`
- * the rows after it (`sessionModelRows`): an allowlist of `["opus"]` leaves no
- * Sonnet row in `models`, and an entry with the `behavesAs` of Sonnet still
- * takes the settings of Sonnet. With an allowlist, the session drops an entry
- * whose listed id has no row in `models`: the allowlist or the managed
- * `deniedModels` keeps Claude Code from running it. The rows of a running session
+ * than `default` of the rows of Claude Code whose `resolvedModel` is the id,
+ * else whose value is the id, else the probe row of the id in `targetRows`.
+ * With an `availableModels` allowlist, `beforeAllowlist` has the rows of
+ * Claude Code before it, and `models` the rows after it (`sessionModelRows`):
+ * an allowlist of `["opus"]` leaves no Sonnet row in `models`, and an entry
+ * with the `behavesAs` of Sonnet still takes the settings of Sonnet. The
+ * session then drops an entry whose listed id has no row in `models`: the
+ * allowlist or the managed `deniedModels` keeps Claude Code from running it.
+ * Without an allowlist, `beforeAllowlist` is `undefined`, the rows of Claude
+ * Code are `models`, and no entry is dropped this way. The rows of a running session
  * come from its first `initialize` answer, so a model that is not built in
  * and that a later model list added has only its probe row. The row of the
  * entry takes the settings of its target, such as its effort levels, and its
@@ -334,7 +336,7 @@ export function modelListSettings(modelList: ModelList): ModelListSettings {
  * Without `onlyCompatible`, the rows keep the listed order, one for each
  * entry. With `onlyCompatible`, the session drops each entry without a
  * target. Without `keepOrder`, the rows then follow the picker order of
- * Claude Code: the place of the target among `targets`, and
+ * Claude Code: the place of the target among the rows of Claude Code, and
  * after them for a probe row. The sort is stable, so the rows of one target
  * keep the listed order. When no row is left, the result is that of
  * `noCompatibleModels`. A model list without entries gives no row, whatever
@@ -345,12 +347,13 @@ export function resolveModelList(
   models: ModelInfo[],
   modelList: ModelList,
   logger: ModelListLogger,
-  targets: ModelInfo[] = models,
+  beforeAllowlist?: ModelInfo[],
 ): ModelInfo[] {
   if (modelList.entries.length === 0) return [];
+  const targets = beforeAllowlist ?? models;
   const known = targets.filter((model) => model.value !== "default");
   const entries =
-    targets === models
+    beforeAllowlist === undefined
       ? modelList.entries
       : modelList.entries.filter((entry) => models.some((model) => model.value === entry.id));
   // A row of the session, else the probe row of a target that is not built
@@ -400,16 +403,16 @@ export type ModelRoute = {
 
 /**
  * The models a session of `route` offers: those of its model list
- * ({@link resolveModelList}, which finds the targets in `targets`), else
- * those its gateway listed (`narrowToGatewayModels`), else all of `models`.
+ * ({@link resolveModelList}, which gets `beforeAllowlist`), else those its
+ * gateway listed (`narrowToGatewayModels`), else all of `models`.
  */
 export function routedModels(
   route: ModelRoute | null | undefined,
   models: ModelInfo[],
   logger: ModelListLogger,
-  targets: ModelInfo[] = models,
+  beforeAllowlist?: ModelInfo[],
 ) {
-  if (route?.modelList) return resolveModelList(models, route.modelList, logger, targets);
+  if (route?.modelList) return resolveModelList(models, route.modelList, logger, beforeAllowlist);
   if (route?.listedModels) {
     return narrowToGatewayModels(models, route.listedModels, route.bedrockRegionPrefix);
   }

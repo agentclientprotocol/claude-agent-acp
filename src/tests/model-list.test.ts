@@ -648,7 +648,7 @@ describe("sessionModelRows with a model list", () => {
       MODELS,
       NO_SETTINGS_FILES,
       { availableModels: ["openai/gpt-6", "opus"] },
-      (allowed, targets) => routedModels({ modelList }, allowed, warnings, targets),
+      (allowed, beforeAllowlist) => routedModels({ modelList }, allowed, warnings, beforeAllowlist),
     );
 
     expect(rows).toEqual([
