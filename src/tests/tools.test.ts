@@ -5083,6 +5083,25 @@ describe("Skill tool rendering", () => {
       expect(resolveSkillPath("second", root)).toBe(added);
     });
 
+    // The marketplaces listing is loop-invariant for one pass, so it is
+    // listed once for the whole pass rather than once per scoped command.
+    it("lists the marketplaces once for the whole resolution pass", () => {
+      const scans: SkillScanCache = new Map();
+      writeSkill(".claude/plugins/marketplaces/official/plugins/reviewer/skills/auditor", "audit");
+      expect(resolveSkillPath("reviewer:audit", root, scans)).toBe(
+        path.join(
+          root,
+          ".claude/plugins/marketplaces/official/plugins/reviewer/skills/auditor/SKILL.md",
+        ),
+      );
+      const added = writeSkill(
+        ".claude/plugins/marketplaces/other/plugins/helper/skills/fixer",
+        "fix",
+      );
+      expect(resolveSkillPath("helper:fix", root, scans)).toBeUndefined();
+      expect(resolveSkillPath("helper:fix", root)).toBe(added);
+    });
+
     describe("frontmatter", () => {
       const resolves = (content: string, name = "commits") => {
         const file = writeSkillFile(".claude/skills/holder", content);
