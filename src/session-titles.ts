@@ -350,6 +350,26 @@ export class SessionTitles {
     this.persistedTitle = title;
   }
 
+  /**
+   * Claude Code renamed the session while it runs (`/rename`): the CLI emits
+   * `system/session_title_changed` with the new title and when it was written.
+   * Publish it at once through the same path as a stored title, and latch it:
+   * a generated title must never overwrite a rename, and a later
+   * {@link publishCurrent} must not revert it — the rename is recorded as the
+   * stored title, and the file holds it by the time the message arrives
+   * (`written_at` is when it was written). A client title change in flight
+   * still owns the title: the rename is adopted at the next turn end, as
+   * {@link onTurnEnd} does for a stored title.
+   */
+  async onCliTitleChanged(title: string, writtenAt?: string): Promise<void> {
+    if (!title || this.explicit.active) return;
+    this.settled = true;
+    this.context = undefined;
+    this.persistedTitle = title;
+    const lastModified = writtenAt === undefined ? NaN : Date.parse(writtenAt);
+    await this.publish(title, Number.isNaN(lastModified) ? Date.now() : lastModified);
+  }
+
   /** Read the SDK's stored info for this session. A missing session file or read
    *  error is non-fatal: the title is best-effort and another turn will retry. */
   private async readSessionInfo(session: TitledSession): Promise<SDKSessionInfo | undefined> {
