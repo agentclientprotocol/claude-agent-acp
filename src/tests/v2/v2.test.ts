@@ -4140,19 +4140,26 @@ describe("ACP v2 core", () => {
       { code: -32000, message: "Authentication required: Failed to authenticate. API Error: 401" },
     ],
     [
+      "a 403 that a sign-in does not fix with its error kind",
+      "authentication_failed",
+      "Failed to authenticate. API Error: 403 Attention Required! | Cloudflare",
+      { code: -32603, data: { errorKind: "authentication_failed" } },
+      403,
+    ],
+    [
       // No rate_limit_event rejected the request, so not Quota exceeded (-32003).
       "another failure with its error kind",
       "rate_limit",
       "API Error: 429",
       { code: -32603, data: { errorKind: "rate_limit" } },
     ],
-  ])("reports %s, from the assistant message's error", async (_, kind, text, error) => {
+  ])("reports %s, from the assistant message's error", async (_, kind, text, error, status?) => {
     const client = v2Client();
     await client.connect(async (agent) => {
       const { claude } = await openSession(agent);
       claude.send(cycleStart());
       claude.send({ ...assistant("msg_failed", [{ type: "text", text }]), error: kind });
-      claude.send(result({ is_error: true, result: text }));
+      claude.send(result({ is_error: true, result: text, api_error_status: status ?? null }));
       await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
     });
 

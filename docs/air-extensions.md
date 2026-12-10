@@ -1551,6 +1551,7 @@ It does not publish a clear record, and it does not delete or rewrite the entry.
 | Claude condition                                                    | Category     | Severity | Actions                |
 | ------------------------------------------------------------------- | ------------ | -------- | ---------------------- |
 | `verification_required`, `cloud_credential_error`                   | `service`    | error    | `retry`                |
+| `authentication_failed` with HTTP 403, unless the token was revoked | `service`    | error    | `retry`                |
 | `billing_error`, `account_on_hold`, a usage or spend limit          | `limit`      | error    | none                   |
 | `rate_limit`                                                        | `limit`      | error    | `retry`                |
 | `max_output_tokens`, a turn limit                                   | `limit`      | error    | `new_session`          |
@@ -1563,7 +1564,8 @@ It does not publish a clear record, and it does not delete or rewrite the entry.
 | an API retry (`api_retry`), `connection` when no HTTP response came | as above     | warning  | none                   |
 | a model fallback notice                                             | `unknown`    | warning  | none                   |
 
-`authentication_failed`, `oauth_org_not_allowed`, and the synthetic login message get no session failure. The prompt ends with the ACP `authRequired` error.
+Any other `authentication_failed`, `oauth_org_not_allowed`, and the synthetic login message get no session failure. The prompt ends with the ACP `authRequired` error.
+A 403 gets one, with the `reason` `forbidden`, because a new sign-in does not fix it: a firewall in front of the API refused the request, or an access rule of a gateway or a cloud provider.
 
 An unknown SDK error kind becomes `service`. It never becomes a success.
 The category drives only the icon and a generic accessibility label.

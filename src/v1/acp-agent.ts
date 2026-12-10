@@ -6156,7 +6156,9 @@ export class ClaudeAcpAgent {
                 const kind =
                   message.error_status === null
                     ? "transport_lost"
-                    : providerFailureCategory(message.error);
+                    : providerFailureCategory(message.error, false, {
+                        status: message.error_status,
+                      });
                 // Signed in with an account, the CLI re-checks the credential
                 // after a 401, gives up on the first attempt and reports the
                 // sign-out, which is the real signal and carries the `login`
@@ -6164,8 +6166,10 @@ export class ClaudeAcpAgent {
                 // `auth_required` rejection with no action to clear it (issue
                 // #1072). Later attempts are not that re-check: the CLI sends a
                 // refused API key or auth token again up to `max_retries`
-                // times, which takes minutes.
-                if (kind === "auth_required" && message.attempt <= 1) break;
+                // times, which takes minutes. A retry after a 403 does not say
+                // whether the token was revoked, so a sign-out may follow it too.
+                if ((kind === "auth_required" || kind === "forbidden") && message.attempt <= 1)
+                  break;
                 // The CLI holds the echo of a prompt back until the first
                 // assistant frame or stream event of the turn, so the retries
                 // of a request that gets no response come before the echo
@@ -6898,7 +6902,10 @@ export class ClaudeAcpAgent {
                       break;
                     }
                     await failActiveWithSessionFailure(
-                      providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
+                      providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit, {
+                        status: message.api_error_status,
+                        text: ended.error,
+                      }),
                       turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
                       lastAssistantFailureTitle ?? ended.error,
                     );
