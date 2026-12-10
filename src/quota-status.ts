@@ -1,104 +1,70 @@
 /**
- * Connection-scoped account quota reporting for the ACP Quotas and Limits RFD
- * (`quota/status`, `quota/status_update`, and the `-32003` Quota exceeded
- * error), shared by the v1 and v2 cores.
+ * The connection's account quota, shared by the v1 and v2 cores: the
+ * `quota/status` answer, the `quota/status_update` pushes, and the `-32003`
+ * (Quota exceeded) error of a turn that a rate limit rejected.
  *
- * Maps Claude Agent SDK `rate_limit_event` payloads into ACP `QuotaPool` /
- * `QuotaMeter` snapshots. Each event carries one window (`five_hour`,
- * `seven_day`, `seven_day_opus`, `seven_day_sonnet`,
- * `seven_day_overage_included`, `overage`) plus optional overage fields, so
- * {@link QuotaStatusReporter} merges observed windows into a full snapshot in
- * display order (`plan`, model-scoped weekly pools, `extra_usage`) and pushes
- * `quota/status_update` only when the snapshot changes.
- *
- * Existing `_claude/rateLimit` session-update metadata and `errorKind` /
- * `rateLimit` error-data keys are preserved alongside the ACP quota fields for
- * clients that still read them during the transition period.
+ * The data comes from Claude Code's `rate_limit_event`. Each event reports one
+ * window: the one that limits the request, or one that crossed a warning
+ * threshold. The snapshot keeps the latest event of each window until that
+ * window resets, and has no pools before the first event. The
+ * `_claude/rateLimit` metadata and the `errorKind` and `rateLimit` error data
+ * stay for clients that read them.
  */
 import {
   RequestError,
-  type QuotaCapabilities,
   type QuotaMeter,
   type QuotaMeterStatus,
   type QuotaPool,
-  type QuotaPoolState,
   type QuotaStatusResponse,
   type QuotaStatusUpdateNotification,
 } from "@agentclientprotocol/sdk/unstable";
 import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
 
-/** Empty capability object advertised under `quota` in `initialize`. */
-export const QUOTA_CAPABILITY: QuotaCapabilities = {};
-
-/** JSON-RPC error code for ACP `Quota exceeded` (unstable_quota). */
+/** The JSON-RPC code of ACP's Quota exceeded error. */
 export const QUOTA_EXCEEDED_ERROR_CODE = -32003;
 
-type ReporterLogger = { error: (...args: unknown[]) => void };
-
-export interface QuotaStatusReporterOptions {
-  /** Sends `quota/status_update` to the client. */
-  push: (params: QuotaStatusUpdateNotification) => Promise<void>;
-  logger: ReporterLogger;
-}
-
-export interface QuotaTarget {
-  poolId: string;
+type RateLimitType = NonNullable<SDKRateLimitInfo["rateLimitType"]>;
+type Window = {
+  pool: { poolId: string; label: string };
   meterId: string;
-}
+  label: string;
+  /** ISO 8601 duration. */
+  window?: string;
+};
 
-const PLAN_POOL_ID = "plan";
-const EXTRA_USAGE_POOL_ID = "extra_usage";
+const PLAN = { poolId: "plan", label: "Plan usage" };
+const EXTRA_USAGE = { poolId: "extra_usage", label: "Extra usage" };
 
-const PLAN_METER_ORDER = ["five_hour", "seven_day", "seven_day_overage_included", "plan"] as const;
-
-const WINDOW_META: Record<
-  NonNullable<SDKRateLimitInfo["rateLimitType"]>,
-  { poolId: string; poolLabel: string; meterId: string; meterLabel: string; window?: string }
-> = {
-  five_hour: {
-    poolId: PLAN_POOL_ID,
-    poolLabel: "Plan usage",
-    meterId: "five_hour",
-    meterLabel: "5-hour limit",
-    window: "PT5H",
-  },
-  seven_day: {
-    poolId: PLAN_POOL_ID,
-    poolLabel: "Plan usage",
-    meterId: "seven_day",
-    meterLabel: "Weekly limit",
-    window: "P7D",
-  },
+/** The pool and meter of each window, in display order. */
+const WINDOWS: Record<RateLimitType, Window> = {
+  five_hour: { pool: PLAN, meterId: "five_hour", label: "5-hour limit", window: "PT5H" },
+  seven_day: { pool: PLAN, meterId: "seven_day", label: "Weekly limit", window: "P7D" },
   seven_day_overage_included: {
-    poolId: PLAN_POOL_ID,
-    poolLabel: "Plan usage",
+    pool: PLAN,
     meterId: "seven_day_overage_included",
-    meterLabel: "Weekly limit (overage included)",
+    label: "Weekly limit (overage included)",
     window: "P7D",
   },
   seven_day_opus: {
-    poolId: "seven_day_opus",
-    poolLabel: "Opus weekly",
+    pool: { poolId: "seven_day_opus", label: "Opus weekly" },
     meterId: "seven_day",
-    meterLabel: "Weekly limit",
+    label: "Weekly limit",
     window: "P7D",
   },
   seven_day_sonnet: {
-    poolId: "seven_day_sonnet",
-    poolLabel: "Sonnet weekly",
+    pool: { poolId: "seven_day_sonnet", label: "Sonnet weekly" },
     meterId: "seven_day",
-    meterLabel: "Weekly limit",
+    label: "Weekly limit",
     window: "P7D",
   },
-  overage: {
-    poolId: EXTRA_USAGE_POOL_ID,
-    poolLabel: "Extra usage",
-    meterId: "overage",
-    meterLabel: "Extra usage",
-  },
+  overage: { pool: EXTRA_USAGE, meterId: "overage", label: "Extra usage" },
 };
 
-const OVERAGE_DISABLED_DESCRIPTIONS: Record<string, string> = {
+/** The description of an `unavailable` extra usage pool, by the reason Claude Code gave. */
+const OVERAGE_UNAVAILABLE: Record<
+  NonNullable<SDKRateLimitInfo["overageDisabledReason"]>,
+  string | undefined
+> = {
   overage_not_provisioned: "Extra usage is not set up",
   org_level_disabled: "Disabled by your organization",
   org_level_disabled_until: "Temporarily disabled by your organization",
@@ -109,45 +75,44 @@ const OVERAGE_DISABLED_DESCRIPTIONS: Record<string, string> = {
   group_zero_credit_limit: "Zero credit limit for your group",
   member_zero_credit_limit: "Zero credit limit for your account",
   no_limits_configured: "No extra usage limits configured",
+  // Makes the pool `exhausted` instead.
+  out_of_credits: undefined,
+  // Say nothing about whether extra usage can be used.
+  fetch_error: undefined,
+  unknown: undefined,
 };
 
-const RATE_LIMIT_STATUS_MAP: Record<SDKRateLimitInfo["status"], QuotaMeterStatus> = {
+const METER_STATUS: Record<SDKRateLimitInfo["status"], QuotaMeterStatus> = {
   allowed: "ok",
   allowed_warning: "warning",
   rejected: "exceeded",
 };
 
-/** Maps a Claude SDK rate-limit status to an ACP `QuotaMeterStatus`. */
-export function mapRateLimitStatus(status: SDKRateLimitInfo["status"]): QuotaMeterStatus {
-  return RATE_LIMIT_STATUS_MAP[status];
+/** Unix seconds as RFC 3339. Undefined when Claude Code sent no time. */
+function isoTime(seconds: number | undefined): string | undefined {
+  return seconds !== undefined && Number.isFinite(seconds)
+    ? new Date(seconds * 1000).toISOString()
+    : undefined;
 }
 
-/** Converts a Unix-seconds timestamp to RFC 3339, or undefined when absent/invalid. */
-export function resetsAtIso(resetsAt: number | undefined): string | undefined {
-  if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) {
-    return undefined;
-  }
-  return new Date(resetsAt * 1000).toISOString();
-}
-
-/** Converts a 0..1 fraction (or >1 over-limit fraction) to a 0..100 percentage. */
-export function utilizationToPercent(utilization: number | undefined): number | undefined {
-  if (typeof utilization !== "number" || !Number.isFinite(utilization) || utilization < 0) {
-    return undefined;
-  }
-  return Math.round(utilization * 1000) / 10;
-}
-
-/** Returns the ACP `(poolId, meterId)` that `info` maps to. */
-export function rateLimitTarget(info: SDKRateLimitInfo): QuotaTarget {
-  const mapped = info.rateLimitType ? WINDOW_META[info.rateLimitType] : undefined;
-  if (mapped) return { poolId: mapped.poolId, meterId: mapped.meterId };
-  return { poolId: PLAN_POOL_ID, meterId: PLAN_POOL_ID };
+function meter(window: Window, info: SDKRateLimitInfo): QuotaMeter {
+  const resetsAt = isoTime(info.resetsAt);
+  return {
+    meterId: window.meterId,
+    label: window.label,
+    // A fraction: 0.9 is 90%.
+    ...(info.utilization !== undefined
+      ? { usedPercent: Math.round(info.utilization * 1000) / 10 }
+      : {}),
+    ...(window.window ? { window: window.window } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
+    status: METER_STATUS[info.status],
+  };
 }
 
 /**
- * Whether a turn that failed with `errorKind` is reported as `-32003`: Claude
- * Code reported `rate_limit` and the turn's `rate_limit_event` rejected the
+ * Whether a turn that failed with `errorKind` gets `-32003`: Claude Code
+ * reported `rate_limit` and the turn's `rate_limit_event` rejected the
  * request. Any other `rate_limit` failure keeps the internal error: an API 429
  * from a burst of requests is not a used-up quota, and a limit message that
  * came without a `rate_limit_event` names no window to report.
@@ -160,190 +125,103 @@ export function isQuotaExceeded(
 }
 
 /**
- * Builds the `data` payload for a `-32003` (`Quota exceeded`) error from the
- * rejected window. Includes ACP `QuotaExceededErrorData` fields (`poolId`,
- * `meterId`, `resetsAt`) alongside the transition keys (`errorKind`,
- * `rateLimit`) read by existing clients.
+ * The `-32003` error of a turn that {@link isQuotaExceeded}. Its data names the
+ * pool and meter of the rejected window, when the event named one, and keeps
+ * the `errorKind` and `rateLimit` keys of the internal error it replaces.
  */
-export function quotaExceededErrorData(rateLimit: SDKRateLimitInfo): Record<string, unknown> {
-  const target = rateLimitTarget(rateLimit);
-  const resetsAt = resetsAtIso(rateLimit.resetsAt);
-  return {
-    poolId: target.poolId,
-    meterId: target.meterId,
-    ...(resetsAt !== undefined ? { resetsAt } : {}),
+export function quotaExceededError(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+  const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
+  const resetsAt = isoTime(rateLimit.resetsAt);
+  return new RequestError(QUOTA_EXCEEDED_ERROR_CODE, message || "Quota exceeded", {
+    ...(window ? { poolId: window.pool.poolId, meterId: window.meterId } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
     errorKind: "rate_limit",
     rateLimit,
-  };
+  });
 }
 
-/**
- * Builds a `-32003` (`Quota exceeded`) {@link RequestError} for a turn that
- * {@link isQuotaExceeded}.
- */
-export function quotaExceededError(rateLimit: SDKRateLimitInfo, detail?: string): RequestError {
-  return new RequestError(
-    QUOTA_EXCEEDED_ERROR_CODE,
-    detail || "Quota exceeded",
-    quotaExceededErrorData(rateLimit),
-  );
-}
-
-interface PoolRecord {
-  poolId: string;
-  label: string;
-  description?: string;
-  stateOverride?: QuotaPoolState;
-  meters: Map<string, QuotaMeter>;
-}
-
-/**
- * Holds the connection's latest quota snapshot, updated from Claude SDK
- * `rate_limit_event` messages and reset on account changes.
- */
+/** The connection's quota snapshot (see the module comment). */
 export class QuotaStatusReporter {
-  private readonly pools = new Map<string, PoolRecord>();
-  private lastPushedJson: string | undefined;
+  /** The latest event of each window. */
+  private readonly windows = new Map<RateLimitType, SDKRateLimitInfo>();
+  /** The latest event that reported on extra usage. */
+  private overage?: SDKRateLimitInfo;
+  /** The last snapshot pushed. A client that got none holds no pools. */
+  private pushed = JSON.stringify({ pools: [] });
 
-  constructor(private readonly options: QuotaStatusReporterOptions) {}
+  constructor(
+    private readonly options: {
+      push: (status: QuotaStatusUpdateNotification) => Promise<void>;
+      logger: { error: (...args: unknown[]) => void };
+    },
+  ) {}
 
-  /** Returns the current full snapshot for `quota/status`. */
+  /** The `quota/status` answer: the windows that have not reset yet. */
   status(): QuotaStatusResponse {
-    return this.buildSnapshot();
-  }
-
-  /**
-   * Merges a Claude SDK `rate_limit_event` payload into the connection's
-   * snapshot and pushes `quota/status_update` if the snapshot changed.
-   */
-  noteRateLimit(info: SDKRateLimitInfo): void {
-    const mapped = info.rateLimitType ? WINDOW_META[info.rateLimitType] : undefined;
-    const poolId = mapped?.poolId ?? PLAN_POOL_ID;
-    const poolLabel = mapped?.poolLabel ?? "Plan usage";
-    const meterId = mapped?.meterId ?? PLAN_POOL_ID;
-    const meterLabel = mapped?.meterLabel;
-
-    const pool = this.ensurePool(poolId, poolLabel);
-    const usedPercent = utilizationToPercent(info.utilization);
-    const resetsAt = resetsAtIso(info.resetsAt);
-    const meter: QuotaMeter = {
-      meterId,
-      ...(meterLabel ? { label: meterLabel } : {}),
-      ...(usedPercent !== undefined ? { usedPercent } : {}),
-      ...(mapped?.window ? { window: mapped.window } : {}),
-      ...(resetsAt !== undefined ? { resetsAt } : {}),
-      status: mapRateLimitStatus(info.status),
+    const now = Date.now();
+    const pools = new Map<string, QuotaPool>();
+    const poolOf = ({ poolId, label }: Window["pool"]) => {
+      let pool = pools.get(poolId);
+      if (!pool) pools.set(poolId, (pool = { poolId, label, state: "available", meters: [] }));
+      return pool;
     };
-    pool.meters.set(meterId, meter);
-
-    this.applyOverage(info);
-    this.pushIfChanged();
-  }
-
-  /**
-   * Clears cached quota pools after an account change (`auth/login`,
-   * `auth/logout`, or provider switch) and pushes an empty snapshot if a
-   * non-empty snapshot was previously sent.
-   */
-  reset(): void {
-    if (this.pools.size === 0) return;
-    this.pools.clear();
-    this.pushIfChanged();
-  }
-
-  private ensurePool(poolId: string, label: string): PoolRecord {
-    let pool = this.pools.get(poolId);
-    if (!pool) {
-      pool = { poolId, label, meters: new Map() };
-      this.pools.set(poolId, pool);
+    for (const [type, window] of Object.entries(WINDOWS) as [RateLimitType, Window][]) {
+      const info = this.windows.get(type);
+      // A window that reset says nothing about the new one. Claude Code likewise
+      // drops a rejected event once its window reset.
+      if (!info || (info.resetsAt !== undefined && info.resetsAt * 1000 <= now)) continue;
+      const pool = poolOf(window.pool);
+      pool.meters.push(meter(window, info));
+      if (info.status === "rejected") pool.state = "exhausted";
     }
-    return pool;
+    const reason = this.overage?.overageDisabledReason;
+    const unavailable = reason && OVERAGE_UNAVAILABLE[reason];
+    if (reason === "out_of_credits") {
+      poolOf(EXTRA_USAGE).state = "exhausted";
+    } else if (unavailable) {
+      const pool = poolOf(EXTRA_USAGE);
+      if (pool.state !== "exhausted") {
+        pool.state = "unavailable";
+        pool.description = unavailable;
+      }
+    } else if (this.overage?.overageEnabled) {
+      poolOf(EXTRA_USAGE);
+    }
+    return { pools: [...pools.values()] };
   }
 
-  private applyOverage(info: SDKRateLimitInfo): void {
-    const hasOverageSignal =
+  /** Takes in a `rate_limit_event` and pushes the snapshot if it changed. */
+  noteRateLimit(info: SDKRateLimitInfo): void {
+    // An event without a window only reports on extra usage.
+    if (info.rateLimitType) this.windows.set(info.rateLimitType, info);
+    if (
       info.overageStatus !== undefined ||
-      info.overageResetsAt !== undefined ||
       info.overageDisabledReason !== undefined ||
-      info.rateLimitType === "overage";
-    if (!hasOverageSignal) return;
-
-    const extra = this.ensurePool(EXTRA_USAGE_POOL_ID, "Extra usage");
-    const reason = info.overageDisabledReason;
-    if (reason === "out_of_credits" || info.overageStatus === "rejected") {
-      extra.stateOverride = "exhausted";
-      extra.description = undefined;
-    } else if (reason && reason !== "unknown" && reason !== "fetch_error") {
-      extra.stateOverride = "unavailable";
-      extra.description = OVERAGE_DISABLED_DESCRIPTIONS[reason];
-    } else if (
-      info.overageStatus === "allowed" ||
-      info.overageStatus === "allowed_warning" ||
-      info.overageEnabled === true
+      info.overageEnabled !== undefined
     ) {
-      extra.stateOverride = "available";
-      extra.description = undefined;
+      this.overage = info;
+      // Any event can carry the status and reset of the extra usage window.
+      if (info.rateLimitType !== "overage" && info.overageStatus !== undefined) {
+        this.windows.set("overage", { status: info.overageStatus, resetsAt: info.overageResetsAt });
+      }
     }
-
-    if (info.overageStatus !== undefined || info.overageResetsAt !== undefined) {
-      const existing = extra.meters.get("overage");
-      const resetsAt = resetsAtIso(info.overageResetsAt) ?? existing?.resetsAt;
-      const status = info.overageStatus ? mapRateLimitStatus(info.overageStatus) : existing?.status;
-      extra.meters.set("overage", {
-        ...(existing ?? { meterId: "overage", label: "Extra usage" }),
-        ...(resetsAt !== undefined ? { resetsAt } : {}),
-        ...(status !== undefined ? { status } : {}),
-      });
-    }
+    this.push();
   }
 
-  private buildSnapshot(): QuotaStatusResponse {
-    const orderedPools: QuotaPool[] = [];
-    const poolIds = [...this.pools.keys()].sort(
-      (a, b) => poolRank(a) - poolRank(b) || a.localeCompare(b),
-    );
-    for (const id of poolIds) {
-      const record = this.pools.get(id)!;
-      const meters =
-        id === PLAN_POOL_ID
-          ? [...record.meters.values()].sort(
-              (a, b) => planMeterRank(a.meterId) - planMeterRank(b.meterId),
-            )
-          : [...record.meters.values()];
-      const state: QuotaPoolState =
-        record.stateOverride ??
-        (meters.some((m) => m.status === "exceeded") ? "exhausted" : "available");
-      orderedPools.push({
-        poolId: record.poolId,
-        label: record.label,
-        ...(record.description ? { description: record.description } : {}),
-        state,
-        meters,
-      });
-    }
-    return { pools: orderedPools };
+  /** The traffic bills another account: the snapshot starts over. */
+  reset(): void {
+    this.windows.clear();
+    this.overage = undefined;
+    this.push();
   }
 
-  private pushIfChanged(): void {
-    const snapshot = this.buildSnapshot();
-    const serialized = JSON.stringify(snapshot);
-    if (serialized === this.lastPushedJson) return;
-    this.lastPushedJson = serialized;
+  private push(): void {
+    const status = this.status();
+    const json = JSON.stringify(status);
+    if (json === this.pushed) return;
+    this.pushed = json;
     void Promise.resolve()
-      .then(() => this.options.push(snapshot))
-      .catch((error) => {
-        this.options.logger.error("Failed to send quota/status_update:", error);
-      });
+      .then(() => this.options.push(status))
+      .catch((error) => this.options.logger.error("Failed to send quota/status_update:", error));
   }
-}
-
-function poolRank(poolId: string): number {
-  if (poolId === PLAN_POOL_ID) return 0;
-  if (poolId === EXTRA_USAGE_POOL_ID) return 2;
-  return 1;
-}
-
-function planMeterRank(meterId: string): number {
-  const idx = PLAN_METER_ORDER.indexOf(meterId as (typeof PLAN_METER_ORDER)[number]);
-  return idx === -1 ? PLAN_METER_ORDER.length : idx;
 }

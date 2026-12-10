@@ -142,7 +142,7 @@ export class ChangedMetaClient implements AcpClient {
   }
 
   quotaStatusUpdate(params: QuotaStatusUpdateNotification): Promise<void> {
-    return this.inner.quotaStatusUpdate?.(params) ?? Promise.resolve();
+    return this.inner.quotaStatusUpdate(params);
   }
 
   extNotification(method: string, params: Record<string, unknown>): Promise<void> {

@@ -4179,7 +4179,7 @@ describe("ACP v2 core", () => {
   it("advertises quota capability, answers quota/status on v2, and clears it on a provider change", async () => {
     const rateLimit = {
       status: "allowed_warning" as const,
-      resetsAt: 1700000000,
+      resetsAt: 4102444800,
       rateLimitType: "seven_day" as const,
       utilization: 0.75,
     };
@@ -4234,7 +4234,7 @@ describe("ACP v2 core", () => {
               label: "Weekly limit",
               usedPercent: 75,
               window: "P7D",
-              resetsAt: "2023-11-14T22:13:20.000Z",
+              resetsAt: "2100-01-01T00:00:00.000Z",
               status: "warning",
             },
           ],

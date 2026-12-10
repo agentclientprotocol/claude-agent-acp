@@ -55,6 +55,8 @@ export interface AuthStatusReporterOptions {
   providerOverride: () => boolean;
   /** A completed probe read `kind`. */
   onProbe?: (kind: AuthStatusKind) => void;
+  /** The reported identity changed. Not called for the first identity. */
+  onAccountChange?: () => void;
 }
 
 export class AuthStatusReporter {
@@ -111,8 +113,11 @@ export class AuthStatusReporter {
       return;
     }
     if (!sameAuthStatus(this.current, next)) {
-      // The built-in models of Claude Code can depend on the account.
-      if (this.current) forgetKnownModels();
+      // The built-in models and the quota of Claude Code depend on the account.
+      if (this.current) {
+        forgetKnownModels();
+        this.options.onAccountChange?.();
+      }
       this.current = next;
       // Older clients still get the actual identity, including one the guard refused.
       void Promise.resolve()

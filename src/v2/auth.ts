@@ -94,8 +94,8 @@ export interface AuthEvents {
    */
   modelListChanged(): Promise<void>;
   /**
-   * The account may have changed: an `auth/login`, an `auth/logout`, or a
-   * route change. Account-scoped state such as the quota snapshot is stale.
+   * The traffic bills another account: the reported identity changed, or the
+   * route changed. The quota snapshot is stale.
    */
   accountChanged(): void;
   /** An auth status probe read the identity `kind`. */
@@ -133,6 +133,7 @@ export class V2Auth {
       gatewayLogin: () => this.gatewayLogin !== undefined,
       providerOverride: () => this.provider !== undefined,
       onProbe: (kind) => events.probed(kind),
+      onAccountChange: () => events.accountChanged(),
     });
   }
 
@@ -186,7 +187,6 @@ export class V2Auth {
     // The gateway holds the credentials from here on. A probe that started
     // before this login is stale.
     this.status.changed();
-    this.events.accountChanged();
     this.status.set(gatewayAuthStatus(gatewayRequestToProviderConfig(this.gatewayLogin)?.baseUrl));
     return {};
   }
@@ -201,7 +201,6 @@ export class V2Auth {
     const routed = this.overridesRoute() || this.providerUpdates > 0;
     this.gatewayLogin = undefined;
     this.status.changed();
-    this.events.accountChanged();
     await this.updateProvider(async () => {
       this.provider = undefined;
     });

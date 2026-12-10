@@ -45,7 +45,7 @@ export interface AcpClient {
   /** Sends `auth/status_update`: the connection's auth state changed. */
   authStatusUpdate(params: AuthStatusUpdateNotification): Promise<void>;
   /** Sends `quota/status_update`: the connection's account quota snapshot changed. */
-  quotaStatusUpdate?(params: QuotaStatusUpdateNotification): Promise<void>;
+  quotaStatusUpdate(params: QuotaStatusUpdateNotification): Promise<void>;
   /** Send a custom (extension) notification, e.g. `_claude/sdkMessage`. */
   extNotification(method: string, params: Record<string, unknown>): Promise<void>;
   /**

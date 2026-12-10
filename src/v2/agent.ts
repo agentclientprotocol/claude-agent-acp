@@ -66,7 +66,7 @@ import {
   type PromptSuggestionForms,
 } from "../prompt-suggestions.js";
 import { applyProviderRoute, sessionSettings } from "../providers.js";
-import { QUOTA_CAPABILITY, QuotaStatusReporter } from "../quota-status.js";
+import { QuotaStatusReporter } from "../quota-status.js";
 import {
   readHistoryAcrossCompactions,
   readResumedTail,
@@ -439,7 +439,8 @@ class V2Agent implements AgentHandle, SessionConnection {
         // `providers/list`, `set`, and `disable`, served for every client.
         providers: {},
         auth,
-        quota: QUOTA_CAPABILITY,
+        // `quota/status` and `quota/status_update`.
+        quota: {},
         _meta,
       },
       authMethods,

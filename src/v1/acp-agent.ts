@@ -99,12 +99,7 @@ import {
   toGoalSnapshot,
 } from "./goal-extension.js";
 import { checklistPlanUpdate, resetPlanUpdates, type SubagentChecklists } from "../plans.js";
-import {
-  isQuotaExceeded,
-  QUOTA_CAPABILITY,
-  QuotaStatusReporter,
-  quotaExceededError,
-} from "../quota-status.js";
+import { isQuotaExceeded, QuotaStatusReporter, quotaExceededError } from "../quota-status.js";
 import {
   clientTakesPromptSuggestions,
   promptSuggestionOptions,
@@ -1789,9 +1784,10 @@ export class ClaudeAcpAgent {
     gatewayLogin: () => this.gatewayAuthRequest !== undefined,
     providerOverride: () => this.providerConfig !== undefined,
     onProbe: (kind) => this.markSessionsWhoseAccountKindChanged(kind),
+    onAccountChange: () => this.quotaStatus.reset(),
   });
   private readonly quotaStatus = new QuotaStatusReporter({
-    push: (status) => this.client.quotaStatusUpdate?.(status) ?? Promise.resolve(),
+    push: (status) => this.client.quotaStatusUpdate(status),
     logger: { error: (...args) => this.logger.error(...args) },
   });
   /** Last auth identity reported to the client. Undefined means "not determined yet". */
@@ -2063,7 +2059,7 @@ export class ClaudeAcpAgent {
           status: {},
         },
         // `quota/status` and `quota/status_update`.
-        quota: QUOTA_CAPABILITY,
+        quota: {},
         // Client-managed LLM routing via `providers/list`, `providers/set`, and
         // `providers/disable`. Advertised unconditionally; there is no client
         // capability prerequisite for the provider methods.
@@ -2604,7 +2600,6 @@ export class ClaudeAcpAgent {
       // whatever the CLI store reported. Bumping the epoch discards any probe
       // that started before this login: its answer is now stale.
       this.authStatus.changed();
-      this.quotaStatus.reset();
       this.authStatus.set(
         gatewayAuthStatus(gatewayRequestToProviderConfig(this.gatewayAuthRequest)?.baseUrl),
       );
@@ -2727,7 +2722,6 @@ export class ClaudeAcpAgent {
     // Any probe already running read the pre-logout world; the bump makes its
     // answer unpublishable so it cannot resurrect the identity being cleared.
     this.authStatus.changed();
-    this.quotaStatus.reset();
     // Learned context windows are per-account state too: 1M-context
     // entitlement is gated per org/tier, and an OAuth re-login is invisible to
     // the env-derived provider cache key, so windows learned under the old
