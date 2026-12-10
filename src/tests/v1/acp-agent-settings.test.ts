@@ -67,7 +67,7 @@ describe("ClaudeAcpAgent settings", () => {
     } else {
       delete process.env.CLAUDE_CONFIG_DIR;
     }
-    await fs.promises.rm(tempDir, { recursive: true, force: true });
+    await fs.promises.rm(tempDir, { recursive: true, force: true, maxRetries: 10 });
   });
 
   it("uses permissions.defaultMode for new sessions", async () => {

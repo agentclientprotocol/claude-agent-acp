@@ -179,7 +179,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.clearAllMocks();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
   });
 
   async function start(capabilities: ClientCapabilities = REWIND_CLIENT) {
