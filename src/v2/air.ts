@@ -8,6 +8,7 @@
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
+  AIR_REQUEST_USAGE_CAPABILITY,
   airCapabilityMeta,
   clientSupportsAirCapability,
   isAirClient,
@@ -31,6 +32,8 @@ export interface AirSupport {
   readonly recommendedValue: boolean;
   /** `agentFileChangeReport`: the changed files of a prompt's turn. */
   readonly fileChangeReport: boolean;
+  /** `requestUsage`: the usage of each model request. */
+  readonly requestUsage: boolean;
 }
 
 /** A client that is not AIR. */
@@ -38,6 +41,7 @@ export const NO_AIR: AirSupport = {
   client: false,
   recommendedValue: false,
   fileChangeReport: false,
+  requestUsage: false,
 };
 
 /** What the client declared in `initialize`. */
@@ -50,14 +54,16 @@ export function airSupport(capabilities: v2.ClientCapabilities | null | undefine
       AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
     ),
     fileChangeReport: supportsAgentFileChangeReport(capabilities),
+    requestUsage: clientSupportsAirCapability(capabilities, AIR_REQUEST_USAGE_CAPABILITY),
   };
 }
 
 /**
  * The `initialize` response `_meta` of an AIR client: the capabilities this
- * core serves, which the v1 core advertises too. `loadReplayEnd` is served
- * (see `setup.ts`) but not listed: the client declares it, and the agent does
- * not advertise it. Undefined for every other client.
+ * core serves, which the v1 core advertises too. `loadReplayEnd` (see
+ * `setup.ts`) and `requestUsage` are served but not listed: the client
+ * declares them, and the agent does not advertise them. Undefined for every
+ * other client.
  */
 export function airInitializeMeta(
   air: AirSupport,

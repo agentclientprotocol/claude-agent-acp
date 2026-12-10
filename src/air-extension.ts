@@ -66,6 +66,12 @@ export const AIR_SESSION_REWIND_CAPABILITY = "sessionRewind";
  */
 export const AIR_LOAD_REPLAY_END_CAPABILITY = "loadReplayEnd";
 /**
+ * The client wants the usage of each model request. When a response of the main
+ * conversation ends, the agent sends a `usage_update` with `_meta.quota`. The
+ * client declares it; the agent does not advertise it.
+ */
+export const AIR_REQUEST_USAGE_CAPABILITY = "requestUsage";
+/**
  * The agent refuses a second writer of a session: `session/load`,
  * `session/resume` and `session/prompt` fail with `data.reason`
  * `thread_active_writer` when another live Claude Code process holds the

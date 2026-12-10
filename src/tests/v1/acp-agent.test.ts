@@ -17671,6 +17671,82 @@ describe("usage_update computation", () => {
     expect(usageUpdates[2].update.cost).toBeDefined();
   });
 
+  it.each([true, false])(
+    "reports each model request to a client that declares requestUsage: %s",
+    async (declared) => {
+      const { agent, updates } = createMockAgentWithCapture();
+      await agent.initialize({
+        protocolVersion: 1,
+        clientCapabilities: {
+          _meta: {
+            jetbrains: { air: { version: 1, capabilities: declared ? ["requestUsage"] : [] } },
+          },
+        },
+      });
+      const model = "claude-opus-5-5";
+      const start = (cacheRead: number, parentToolUseId: string | null = null) =>
+        createStreamEvent(
+          "message_start",
+          {
+            model,
+            usage: {
+              input_tokens: 2,
+              output_tokens: 1,
+              cache_read_input_tokens: cacheRead,
+              cache_creation_input_tokens: 30,
+            },
+          },
+          parentToolUseId,
+        );
+      const stop = (parentToolUseId: string | null = null) => ({
+        type: "stream_event" as const,
+        parent_tool_use_id: parentToolUseId,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        event: { type: "message_stop" },
+      });
+      injectSession(agent, [
+        // Its connection broke: no message_delta.
+        start(1000),
+        stop(),
+        start(2000),
+        createStreamEvent("message_delta", { usage: { output_tokens: 50 } }),
+        stop(),
+        start(3000, "toolu_agent"),
+        stop("toolu_agent"),
+        createResultMessageWithModel({ modelUsage: {} }),
+        { type: "system", subtype: "session_state_changed", state: "idle" },
+      ]);
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+
+      const counts = (cachedInputTokens: number, outputTokens: number) => ({
+        totalTokens: 2 + cachedInputTokens + 30 + outputTokens,
+        inputTokens: 2,
+        cachedInputTokens,
+        cachedWriteTokens: 30,
+        outputTokens,
+        reasoningOutputTokens: 0,
+      });
+      const quota = (...args: Parameters<typeof counts>) => ({
+        token_count: counts(...args),
+        model_usage: [{ model, token_count: counts(...args) }],
+      });
+      expect(
+        updates
+          .filter((u: any) => u.update?._meta?.quota)
+          .map((u: any) => [u.update.used, u.update._meta.quota]),
+      ).toEqual(
+        declared
+          ? [
+              [1033, quota(1000, 1)],
+              [2082, quota(2000, 50)],
+            ]
+          : [],
+      );
+    },
+  );
+
   it("subagent stream_event does not emit usage_update", async () => {
     const { agent, updates } = createMockAgentWithCapture();
     injectSession(agent, [

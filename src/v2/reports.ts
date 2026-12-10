@@ -48,6 +48,7 @@ import {
 import {
   DEFAULT_CONTEXT_WINDOW,
   getMatchingModelUsage,
+  requestQuotaMeta,
   snapshotFromUsage,
   totalTokens,
   ZERO_USAGE,
@@ -67,6 +68,8 @@ export interface ReportsHost {
   readonly logger: Logger;
   /** The forms of the predicted follow-up prompt that the client takes (see `prompt-suggestions.ts`). */
   readonly promptSuggestions: PromptSuggestionForms;
+  /** The client takes the usage of each model request (AIR's `requestUsage`). */
+  readonly requestUsage: boolean;
   /** Sends v1-shaped updates of the session, in the order of the calls. */
   emit(notifications: AcpSessionNotification[]): void;
   /**
@@ -133,6 +136,8 @@ export class SessionReports {
   private pendingRateLimit: unknown = null;
   /** The last result's `usage_update` carried `_claude/origin`, so the client holds it. */
   private originReported = false;
+  /** The last `usage_update` carried `_meta.quota`, so the client holds it. */
+  private quotaReported = false;
   /** The normalized texts of the turn's notices (see {@link repeats}). */
   private noticeTexts: string[] = [];
 
@@ -433,6 +438,22 @@ export class SessionReports {
           usage.cache_creation_input_tokens ?? prev.cache_creation_input_tokens,
       };
     } else {
+      // Claude Code also sends `message_stop` for a response that it stopped
+      // reading, such as one whose connection broke. The turn's usage counts
+      // that one too.
+      if (
+        event.type === "message_stop" &&
+        this.host.requestUsage &&
+        this.lastUsage &&
+        this.lastModel
+      ) {
+        this.sendUsage({
+          sessionUpdate: "usage_update",
+          used: totalTokens(this.lastUsage),
+          size: this.contextWindow,
+          _meta: requestQuotaMeta(this.lastUsage, this.lastModel),
+        });
+      }
       return;
     }
     const used = totalTokens(this.lastUsage);
@@ -657,6 +678,11 @@ export class SessionReports {
       this.pendingRateLimit = null;
     }
     if (this.lastModel) meta["_claude/model"] = this.lastModel;
+    // As `_claude/origin` in `result`: `null` removes the quota that an
+    // earlier update left, when this one reports no request.
+    const quotaLeft = this.quotaReported;
+    this.quotaReported = "quota" in meta;
+    if (quotaLeft && !this.quotaReported) meta.quota = null;
     this.host.emit([
       {
         sessionId: this.host.sessionId,

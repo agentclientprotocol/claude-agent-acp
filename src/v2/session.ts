@@ -324,6 +324,7 @@ export class V2Session implements RequestTarget {
       sessionId,
       logger: connection.logger,
       promptSuggestions: connection.promptSuggestions,
+      requestUsage: connection.air.requestUsage,
       emit: (notifications) => this.output.emitV1(notifications),
       isBusy: () => this.foreground || this.pending.size > 0 || this.requests.size > 0,
       compact: () => this.compact(),

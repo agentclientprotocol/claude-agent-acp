@@ -53,6 +53,21 @@ export function quotaMeta(usage: AccumulatedUsage, modelUsage: ModelTokenTally |
   };
 }
 
+/** `_meta.quota` of a `usage_update`: what one model request, answered by
+ *  `model`, spent. A turn makes many requests, and the quota of its prompt
+ *  response is their sum. The sum cannot be priced for a model whose price
+ *  depends on the size of a request, and on ACP v1 a turn that Claude Code
+ *  starts on its own has no prompt response. */
+export function requestQuotaMeta(usage: UsageSnapshot, model: string) {
+  const spent: AccumulatedUsage = {
+    inputTokens: usage.input_tokens,
+    outputTokens: usage.output_tokens,
+    cachedReadTokens: usage.cache_read_input_tokens,
+    cachedWriteTokens: usage.cache_creation_input_tokens,
+  };
+  return quotaMeta(spent, { [model]: spent });
+}
+
 /** One `token_count` object. `cachedInputTokens` is cache reads, matching
  *  codex's field; Claude also reports cache writes, which codex has no slot
  *  for, so those ride along in an extra sibling (the same name the ACP `usage`
