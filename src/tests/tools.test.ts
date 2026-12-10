@@ -813,6 +813,21 @@ describe("Bash terminal output", () => {
       expect(update._meta).toBeUndefined();
     });
 
+    it("should lengthen the console fence when the output contains a fence", () => {
+      const toolResult = makeBashResult("```tasks\nnot done\n```\nafter the block\n", "", 0);
+      const update = toolUpdateFromToolResult(toolResult, bashToolUse, false);
+
+      expect(update.content).toEqual([
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: "````console\n```tasks\nnot done\n```\nafter the block\n````",
+          },
+        },
+      ]);
+    });
+
     it("should return no content with _meta when supportsTerminalOutput is true", () => {
       const toolResult = makeBashResult("file1.txt\nfile2.txt", "", 0);
       const update = toolUpdateFromToolResult(toolResult, bashToolUse, true);
