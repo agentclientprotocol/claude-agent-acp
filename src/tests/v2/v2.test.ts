@@ -32,6 +32,7 @@ import { v2ElicitationRequest } from "../../v2/elicitation.js";
 import { StoppedWork } from "../../v2/stopped-work.js";
 import {
   cliSettingsReport,
+  controlRequestRefusal,
   isCursorBeforeMessage,
   transcriptAssistant,
   transcriptCompactBoundary,
@@ -5370,7 +5371,10 @@ describe("ACP v2 core", () => {
         );
         await vi.waitFor(() => expect(client.states()).toEqual(["running", "requires_action"]));
         claude.interrupt.mockImplementationOnce(
-          () => new Promise((_, reject) => setTimeout(() => reject(new Error("refused")), 20)),
+          () =>
+            new Promise((_, reject) =>
+              setTimeout(() => reject(controlRequestRefusal("interrupt", "refused")), 20),
+            ),
         );
         await agent.notify(v2.methods.agent.session.cancel, { sessionId: response.sessionId });
         await vi.waitFor(() =>

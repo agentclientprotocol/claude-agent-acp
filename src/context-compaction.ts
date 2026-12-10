@@ -4,7 +4,7 @@ import {
   ContextCompactionTrigger,
   createContextCompactionMeta,
 } from "./context-compaction-meta.js";
-import { assistantMessageText } from "./session-failure-extension.js";
+import { messageText } from "./session-failure-extension.js";
 import { compactionToolCall } from "./tool-calls/reporters/compaction.js";
 
 type CompactionStatus = "completed" | "failed";
@@ -69,6 +69,8 @@ const ANALYSIS_BLOCKS = [
 const CONTINUATION_PREAMBLE = /^\s*This session is being continued from a previous conversation/i;
 const PERSISTED_PREAMBLE =
   /^\s*This session is being continued from a previous conversation[^\n]*\n(?:[\s\S]*?\n)?Summary:[ \t]*\r?\n/;
+const CURRENT_PERSISTED_PREAMBLE =
+  /^\s*This session is being continued from a previous conversation that ran out of context\. The summary below covers the earlier portion of the conversation\.\r?\n\s*(?:<system-reminder>[\s\S]*?<\/system-reminder>\s*)?(?:Summary:[ \t]*\r?\n)?/;
 const PERSISTED_TRAILERS = [
   /\n+If you need specific details from before compaction[\s\S]*$/,
   /\n+(?:Please )?[Cc]ontinue the conversation from where it left (?:it )?off[\s\S]*$/,
@@ -84,6 +86,7 @@ const PERSISTED_TRAILERS = [
  * and a continuation prompt whose framing is not recognized yields no summary
  * at all rather than model-facing instructions.
  */
+// Changes transcript text search: bump PROJECTION_VERSION in session-index/transcript-text.ts.
 export function compactionSummaryText(raw: string): string | undefined {
   let text = raw;
   for (const block of ANALYSIS_BLOCKS) {
@@ -93,9 +96,10 @@ export function compactionSummaryText(raw: string): string | undefined {
   if (tagged !== undefined) {
     text = tagged;
   } else if (CONTINUATION_PREAMBLE.test(text)) {
-    const body = text.replace(PERSISTED_PREAMBLE, "");
-    if (body === text) return undefined;
-    text = body;
+    const preamble =
+      text.match(CURRENT_PERSISTED_PREAMBLE)?.[0] ?? text.match(PERSISTED_PREAMBLE)?.[0];
+    if (!preamble) return undefined;
+    text = text.slice(preamble.length);
     for (const trailer of PERSISTED_TRAILERS) {
       text = text.replace(trailer, "");
     }
@@ -158,7 +162,7 @@ export async function replayCompactSummary(
     ...options,
     presentation: "compaction_update",
   });
-  replayed.recordSummary(assistantMessageText(message.message));
+  replayed.recordSummary(messageText(message.message));
   await replayed.finish(message.uuid, "completed");
   return true;
 }

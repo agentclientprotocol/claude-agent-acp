@@ -10,7 +10,7 @@ Check `_meta.sessionRead.supported` in the initialize response. On v1 declare `c
 
 Omitting `replayFrom` or setting it to `null` requests a full replay and returns `{}`. A v1 client without cursor support gets the same result from `start`. The optional absolute `cwd` overrides the working directory recorded in the root transcript for replay.
 
-A missing transcript returns `-32002`. A session already open, opening, closing or being read on the same connection returns `-32600` with reason `session_already_open`. An unreadable history file returns `-32603` with reason `history_read_failed`. A read can also return a retryable error if the writer changes the history in each of four renders of one read.
+A missing transcript returns `-32002`. A session already open, opening, closing or being read on the same connection returns `-32600` with reason `session_already_open`. An unreadable history file returns `-32603` with reason `history_read_failed`. A damaged or unreadable `rewind.json` instead returns `-32603` without error data (`reason` or `retryable`), with instructions to repair the file or its permissions before retrying. A read can also return a retryable error if the writer changes the history in each of four renders of one read.
 
 ## Polling cost and scope
 
