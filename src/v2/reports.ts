@@ -502,6 +502,10 @@ export class SessionReports {
       case "rate_limit_event":
         this.idleCompaction?.noteRateLimit(message.rate_limit_info);
         // Sent before the turn's first usage: it goes out with that usage.
+        // TODO: once v2 is stable, send it at once without `used` and `size`
+        // and drop `pendingRateLimit`. Both are patch fields since schema
+        // v2.0.0-beta.6, but clients on an earlier beta reject an update
+        // without them.
         if (this.lastTotal === null) {
           this.pendingRateLimit = message.rate_limit_info;
         } else {
