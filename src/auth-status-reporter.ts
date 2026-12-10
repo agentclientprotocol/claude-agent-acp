@@ -59,7 +59,7 @@ export interface AuthStatusReporterOptions {
   /**
    * The reported login changed ({@link sameIdentity}). Not called for the first
    * identity, or for another read of the same login: the CLI probe reports the
-   * plan as "Claude Ultra" and a session as "max".
+   * plan as "max" and a session as "Claude Ultra".
    */
   onAccountChange?: () => void;
 }
