@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.117.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.117.0...v0.117.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* name the plan window that resets last in a quota error ([#1821](https://github.com/agentclientprotocol/claude-agent-acp/issues/1821)) ([1a75c30](https://github.com/agentclientprotocol/claude-agent-acp/commit/1a75c30057010e977fb8bed7861cca38c7ce8088))
+* refuse /clear, whose new conversation a session/load can't find ([#1824](https://github.com/agentclientprotocol/claude-agent-acp/issues/1824)) ([f609676](https://github.com/agentclientprotocol/claude-agent-acp/commit/f6096762e019d5edf1a207c2fedef92d6b7d3836))
+* remove the plan approval's clear-context option ([#1825](https://github.com/agentclientprotocol/claude-agent-acp/issues/1825)) ([69af87f](https://github.com/agentclientprotocol/claude-agent-acp/commit/69af87f149ffee1acd0984b494293da60f1976d3)), closes [#1724](https://github.com/agentclientprotocol/claude-agent-acp/issues/1724)
+* report a 403 as a refused request, not as a sign-out ([#1818](https://github.com/agentclientprotocol/claude-agent-acp/issues/1818)) ([a87b15e](https://github.com/agentclientprotocol/claude-agent-acp/commit/a87b15e747562f29eb04a0ae5eb02acc5d8d06cb))
+* show the effort level that Claude Code runs ([#1816](https://github.com/agentclientprotocol/claude-agent-acp/issues/1816)) ([56fe5b6](https://github.com/agentclientprotocol/claude-agent-acp/commit/56fe5b6511ac80919b8b9c75f2c27521e968548d))
+* start a fork in the permission mode of its live source session ([#1755](https://github.com/agentclientprotocol/claude-agent-acp/issues/1755)) ([dcbd412](https://github.com/agentclientprotocol/claude-agent-acp/commit/dcbd412433d6fbb5f816efa31cd9dca0ac9b7125))
+
 ## [0.117.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.116.0...v0.117.0) (2026-12-10)
 
 
