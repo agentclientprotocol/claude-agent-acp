@@ -463,6 +463,7 @@ import {
   mergeEffortSettings,
   settleEffortAfterModelSwitch,
   settingsEffortForModel,
+  withEffortInEffect,
   withoutEffort,
 } from "../session-effort.js";
 import {
@@ -10622,8 +10623,11 @@ export class ClaudeAcpAgent {
       );
       session.effortPinnedLevel = effort.state.pinned;
       session.appliedEffortLevel = effort.state.applied;
-      session.configOptions = session.configOptions.flatMap((option) =>
-        option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+      session.configOptions = await withEffortInEffect(
+        session.query,
+        session.configOptions.flatMap((option) =>
+          option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+        ),
       );
       if ("error" in effort) {
         this.logger.error(
@@ -11686,7 +11690,7 @@ export class ClaudeAcpAgent {
         useBooleanOption: clientSupportsBooleanConfigOptions(this.clientCapabilities),
       };
 
-      const configOptions = buildConfigOptions(
+      let configOptions = buildConfigOptions(
         modes,
         models,
         modelInfos,
@@ -11701,13 +11705,15 @@ export class ClaudeAcpAgent {
         ultracode,
       );
       rejectSkippedSettings(settingsErrors);
-      if (creationOpts.optionsOnly) {
-        this.discardUnregisteredQuery(q, input, settingsManager);
-        return { sessionId, modes, configOptions };
-      }
       const initialEffort = configOptions.find((option) => option.id === EFFORT_CONFIG_ID);
       if (useRecommendedValue && typeof initialEffort?.currentValue === "string") {
         await q.applyFlagSettings(effortFlagSettings(initialEffort.currentValue, ultracodeEnabled));
+      }
+      // After the apply, and before the answer to `session/options`.
+      configOptions = await withEffortInEffect(q, configOptions);
+      if (creationOpts.optionsOnly) {
+        this.discardUnregisteredQuery(q, input, settingsManager);
+        return { sessionId, modes, configOptions };
       }
       // Seed the context window without awaited IPC. The cached authoritative
       // window from a prior turn wins (`result.modelUsage`, cross-session),

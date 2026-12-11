@@ -62,6 +62,7 @@ import {
   effortForModelSwitch,
   settleEffortAfterModelSwitch,
   settingsEffortForModel,
+  withEffortInEffect,
   type EffortState,
 } from "../session-effort.js";
 import {
@@ -332,7 +333,8 @@ export class SessionConfig {
         fastModeDisabledReason,
         ultracodeEnabled,
         ultracodeWorkflowsEnabled: workflowsEnabled,
-        configOptions,
+        // After the apply above.
+        configOptions: await withEffortInEffect(query, configOptions),
       },
       setup.effortSettings,
       setup.modelSelection,
@@ -777,8 +779,11 @@ export class SessionConfig {
       (settings) => this.session.query.applyFlagSettings(settings),
     );
     this.effort = effort.state;
-    this.session.configOptions = options.flatMap((option) =>
-      option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+    this.session.configOptions = await withEffortInEffect(
+      this.session.query,
+      options.flatMap((option) =>
+        option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+      ),
     );
     // The model switch already happened: a failed effort sync only logs.
     if ("error" in effort) {
