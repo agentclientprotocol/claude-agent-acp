@@ -99,7 +99,7 @@ import {
   toGoalSnapshot,
 } from "./goal-extension.js";
 import { checklistPlanUpdate, resetPlanUpdates, type SubagentChecklists } from "../plans.js";
-import { isQuotaExceeded, QuotaStatusReporter, quotaExceededError } from "../quota-status.js";
+import { isQuotaExceeded, QuotaStatusReporter } from "../quota-status.js";
 import {
   clientTakesPromptSuggestions,
   promptSuggestionOptions,
@@ -4129,7 +4129,7 @@ export class ClaudeAcpAgent {
       rawDetail?: string,
     ) =>
       isQuotaExceeded(errorKind, rateLimit)
-        ? quotaExceededError(
+        ? this.quotaStatus.exceededError(
             rateLimit,
             supportsAirSessionFailures(this.clientCapabilities) ? undefined : rawDetail,
           )
@@ -7808,7 +7808,9 @@ export class ClaudeAcpAgent {
           }
           case "rate_limit_event": {
             session.idleCompaction?.noteRateLimit(message.rate_limit_info);
-            this.quotaStatus.noteRateLimit(message.rate_limit_info);
+            // Before the turn's result, whose `-32003` reads the usage (see
+            // `QuotaStatusReporter.noteRateLimit`).
+            await this.quotaStatus.noteRateLimit(message.rate_limit_info);
             turnRateLimit = message.rate_limit_info;
             // With partial messages on, the SDK sends this before the turn's
             // first assistant frame, while there is no usage yet to send it with.

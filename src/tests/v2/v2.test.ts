@@ -4196,8 +4196,10 @@ describe("ACP v2 core", () => {
     });
   });
 
-  it("adds the turn's rate limit to a rate-limit failure's error data", async () => {
+  it("names the full window that resets last, with the turn's rate limit", async () => {
     const rateLimit = { status: "rejected", resetsAt: 1700000000, rateLimitType: "five_hour" };
+    // What the usage read that the event starts answers, after the result arrived.
+    sdk.rateLimits = { seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } };
     const client = v2Client();
     await client.connect(async (agent) => {
       const { claude } = await openSession(agent);
@@ -4219,8 +4221,8 @@ describe("ACP v2 core", () => {
         code: -32003,
         data: {
           poolId: "plan",
-          meterId: "five_hour",
-          resetsAt: "2023-11-14T22:13:20.000Z",
+          meterId: "seven_day",
+          resetsAt: "2100-01-01T00:00:00.000Z",
           errorKind: "rate_limit",
           rateLimit,
         },

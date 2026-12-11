@@ -14307,7 +14307,7 @@ describe("stop reason propagation", () => {
     expect((err as { data: unknown }).data).toEqual({ errorKind: "rate_limit" });
   });
 
-  it("adds the turn's rate limit to a rate-limit failure's data", async () => {
+  it("names the full window that resets last, with the turn's rate limit", async () => {
     const agent = createMockAgent();
     const rateLimit = { status: "rejected", resetsAt: 1700000000, rateLimitType: "five_hour" };
     injectSession(agent, [
@@ -14325,6 +14325,13 @@ describe("stop reason propagation", () => {
         result: "You've hit your 5-hour limit · resets 5:30pm (America/Los_Angeles)",
       }),
     ]);
+    // The read that the event starts answers after the result arrived, as
+    // Claude Code's control round trip does.
+    agent.sessions["test-session"].query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET =
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return usageRead({ seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } });
+      };
 
     await expect(
       agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
@@ -14332,8 +14339,8 @@ describe("stop reason propagation", () => {
       code: -32003,
       data: {
         poolId: "plan",
-        meterId: "five_hour",
-        resetsAt: "2023-11-14T22:13:20.000Z",
+        meterId: "seven_day",
+        resetsAt: "2100-01-01T00:00:00.000Z",
         errorKind: "rate_limit",
         rateLimit,
       },
