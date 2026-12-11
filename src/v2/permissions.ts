@@ -20,7 +20,6 @@ import {
 } from "../permissions/presentation.js";
 import { decodeClaudePermissionResponse } from "../permissions/response.js";
 import { ClientCapabilities } from "../tool-calls/client-capabilities.js";
-import type { ClearContextReset } from "../clear-context-coordinator.js";
 import type { RequestTarget } from "./tasks.js";
 import { v2ToolCallPatch } from "./tool-call.js";
 
@@ -48,20 +47,8 @@ export interface PermissionHost {
   prePlanMode(): string | undefined;
   /** An allowed answer, with a mode the model cannot serve set as its fallback (see `config.ts`). */
   permissionAllowed(result: PermissionResult): Promise<PermissionResult>;
-  /**
-   * Whether ExitPlanMode of the agent `agentId` offers to clear the context
-   * (see `ClearContext`), and how much of the context is in use.
-   */
-  contextReset(agentId: string | undefined): {
-    offered: boolean;
-    shown: boolean;
-    usedPercent: number | undefined;
-  };
-  /**
-   * An ExitPlanMode answer that interrupts the cycle: "No, keep planning", or
-   * a plan accepted with clearing the context (`reset`).
-   */
-  exitPlanInterrupting(toolUseId: string, reset: ClearContextReset | undefined): void;
+  /** The user answered ExitPlanMode `toolUseId` with "No, keep planning", which interrupts the cycle. */
+  exitPlanInterrupting(toolUseId: string): void;
   /**
    * A permission request of `target` is about to show the tool call
    * `toolCallId` of `toolName` (see `SessionTasks.requestShows`).
@@ -160,7 +147,6 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       airClient: host.airClient,
     });
     if (toolCallMeta) presentation.toolCall._meta = toolCallMeta;
-    const contextReset = host.contextReset(agentID);
     const options = buildClaudePermissionOptions({
       toolName,
       displayName,
@@ -171,9 +157,6 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       defaultToNo,
       availableModes: host.availableModes(),
       prePlanMode: host.prePlanMode(),
-      allowContextReset: contextReset.offered,
-      showClearContextOnPlanAccept: contextReset.shown,
-      contextUsedPercent: contextReset.usedPercent,
     });
     // The stream never shows SandboxNetworkAccess's tool call: the client
     // gets it before the request, and its status after the answer.
@@ -199,7 +182,7 @@ export function canUseTool(host: PermissionHost): CanUseTool {
         decisionClassification: "user_reject",
       };
     }
-    const decision = decodeClaudePermissionResponse(
+    const decoded = decodeClaudePermissionResponse(
       response,
       toolName,
       toolInput,
@@ -207,15 +190,8 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       options,
       durableChangeSet,
     );
-    const decoded = decision.permissionResult;
     if (toolName === "ExitPlanMode" && decoded.behavior === "deny" && decoded.interrupt === true) {
-      const plan = typeof toolInput.plan === "string" ? toolInput.plan.trim() : "";
-      host.exitPlanInterrupting(
-        toolUseID,
-        decision.contextResetMode && plan
-          ? { toolUseId: toolUseID, plan, mode: decision.contextResetMode }
-          : undefined,
-      );
+      host.exitPlanInterrupting(toolUseID);
     }
     const permissionResult = await host.permissionAllowed(decoded);
     if (networkAccess) {

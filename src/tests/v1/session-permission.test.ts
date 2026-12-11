@@ -47,7 +47,6 @@ describe("session permission updates", () => {
       emittedToolCalls: new Set(["toolu_1"]),
       contextWindowSize: 200_000,
       toolUseCache: {},
-      settingsManager: { getShowClearContextOnPlanAccept: () => false },
     } as any;
   });
 
@@ -83,7 +82,7 @@ describe("session permission updates", () => {
     ]);
   });
 
-  it("offers clearing the context when the client's settings option turns it on", async () => {
+  it("offers no clearing of the context, even when the client's settings option turns it on", async () => {
     permissionResponse = { outcome: { outcome: "selected", optionId: "exit-plan-default" } };
     const session = agent.sessions[SESSION_ID];
     // Not initialized: it has read no settings file, so only the option counts.
@@ -98,7 +97,6 @@ describe("session permission updates", () => {
 
     expect(capturedPermissionRequest.options.map((option: any) => option.optionId)).toEqual([
       "exit-plan-default",
-      "exit-plan-clear-accept-edits",
       "exit-plan-accept-edits",
       "reject",
     ]);
