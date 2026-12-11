@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.117.2](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.117.1...v0.117.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* title each forked session from its own prompts ([#1826](https://github.com/agentclientprotocol/claude-agent-acp/issues/1826)) ([2a7e145](https://github.com/agentclientprotocol/claude-agent-acp/commit/2a7e145bf8440fb7bca378b5f40c2a595101758d))
+
 ## [0.117.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.117.0...v0.117.1) (2026-12-11)
 
 
