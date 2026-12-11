@@ -141,6 +141,8 @@ export interface SessionConnection {
   signedOut(sessionId: string): void;
   /** Account rate-limit info arrived on a session's SDK stream. */
   rateLimit(info: SDKRateLimitInfo): void;
+  /** The `-32003` error of a turn whose rate limit rejected it (see `QuotaStatusReporter`). */
+  quotaExceeded(rateLimit: SDKRateLimitInfo, message?: string): RequestError;
 }
 
 type PendingPrompt = {
@@ -214,7 +216,9 @@ export class V2Session implements RequestTarget {
   /** Whether Claude Code sends `command_lifecycle` frames (`msg_lifecycle_v1`). */
   private lifecycleFrames = false;
   /** What the open turn's assistant messages reported about its end (see {@link TurnReport}). */
-  private readonly turnReport = new TurnReport();
+  private readonly turnReport = new TurnReport((rateLimit, message) =>
+    this.connection.quotaExceeded(rateLimit, message),
+  );
   /**
    * Whether the conversation holds an entry: the query resumed a stored one,
    * or a prompt of this session was inserted. A prompt that follows one gets

@@ -495,6 +495,10 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.quota.noteRateLimit(info);
   }
 
+  quotaExceeded(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+    return this.quota.exceededError(rateLimit, message);
+  }
+
   quotaStatus(): Promise<v2.QuotaStatusResponse> {
     return this.quota.status();
   }

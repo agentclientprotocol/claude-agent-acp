@@ -4195,6 +4195,35 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it("names the plan window that resets last when two plan windows are exceeded", async () => {
+    const weekly = { status: "rejected", resetsAt: 4102444800, rateLimitType: "seven_day" };
+    const rateLimit = { status: "rejected", resetsAt: 4102000000, rateLimitType: "five_hour" };
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude } = await openSession(agent);
+      claude.send(cycleStart());
+      for (const [index, info] of [weekly, rateLimit].entries()) {
+        claude.send({
+          type: "rate_limit_event",
+          rate_limit_info: info,
+          uuid: `00000000-0000-4000-8000-00000000e01${index}`,
+          session_id: "session",
+        });
+      }
+      claude.send({ ...assistant("msg_limited", []), error: "rate_limit" });
+      claude.send(result({ is_error: true, result: "You've hit your 5-hour limit" }));
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+    });
+
+    expect(client.sessionUpdates.at(-1)).toMatchObject({
+      stopReason: "error",
+      error: {
+        code: -32003,
+        data: { poolId: "plan", meterId: "seven_day", resetsAt: "2100-01-01T00:00:00.000Z" },
+      },
+    });
+  });
+
   it("advertises quota capability, answers quota/status on v2, and clears it on a provider change", async () => {
     const rateLimit = {
       status: "allowed_warning" as const,

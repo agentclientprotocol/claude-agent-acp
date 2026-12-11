@@ -18,7 +18,7 @@ import type {
 import { AUTONOMOUS_RESULT_ORIGINS } from "../result-end.js";
 import { isSyntheticLoginMessage } from "../message-filters.js";
 import { resultEnd, turnErrorData } from "../result-end.js";
-import { isQuotaExceeded, quotaExceededError } from "../quota-status.js";
+import { isQuotaExceeded } from "../quota-status.js";
 import { messageText, providerFailureCategory } from "../session-failure-extension.js";
 import {
   getMatchingModelUsage,
@@ -99,7 +99,7 @@ export function idleOutcome(
         // renewed."
         RequestError.authRequired(undefined, ended.loginRequired ? undefined : ended.error)
       : isQuotaExceeded(kind, report?.rateLimit)
-        ? quotaExceededError(report.rateLimit, ended.error)
+        ? report.quotaExceeded(report.rateLimit, ended.error)
         : RequestError.internalError(turnErrorData(kind, report?.rateLimit), ended.error),
   );
 }
@@ -134,6 +134,11 @@ export class TurnReport {
    * incomplete.", until {@link takeApiError} reads it.
    */
   private apiError: string | undefined;
+
+  /** `quotaExceeded`: the `-32003` of a rejected rate limit, from the connection's quota. */
+  constructor(
+    readonly quotaExceeded: (rateLimit: SDKRateLimitInfo, message?: string) => RequestError,
+  ) {}
 
   /**
    * An assistant message of the main conversation. Returns whether the

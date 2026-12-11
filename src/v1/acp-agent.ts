@@ -99,7 +99,7 @@ import {
   toGoalSnapshot,
 } from "./goal-extension.js";
 import { checklistPlanUpdate, resetPlanUpdates, type SubagentChecklists } from "../plans.js";
-import { isQuotaExceeded, QuotaStatusReporter, quotaExceededError } from "../quota-status.js";
+import { isQuotaExceeded, QuotaStatusReporter } from "../quota-status.js";
 import {
   clientTakesPromptSuggestions,
   promptSuggestionOptions,
@@ -4128,7 +4128,7 @@ export class ClaudeAcpAgent {
       rawDetail?: string,
     ) =>
       isQuotaExceeded(errorKind, rateLimit)
-        ? quotaExceededError(
+        ? this.quotaStatus.exceededError(
             rateLimit,
             supportsAirSessionFailures(this.clientCapabilities) ? undefined : rawDetail,
           )

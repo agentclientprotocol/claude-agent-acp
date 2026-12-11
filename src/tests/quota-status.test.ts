@@ -328,6 +328,46 @@ describe("QuotaStatusReporter", () => {
   });
 });
 
+describe("QuotaStatusReporter.exceededError", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: NOW * 1000 });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const weeklyFull = { utilization: 100, resets_at: "2023-11-20T00:00:00Z" };
+  it.each([
+    [
+      "the plan's full weekly window, which resets last",
+      { seven_day: weeklyFull },
+      { meterId: "seven_day", resetsAt: "2023-11-20T00:00:00.000Z" },
+    ],
+    [
+      "the rejected window when only another pool is full",
+      { model_scoped: [{ display_name: "Fable", ...weeklyFull }] },
+      { meterId: "five_hour", resetsAt: "2023-11-14T22:13:20.000Z" },
+    ],
+  ])("names %s", async (_, limits, meter) => {
+    const { query } = usageQuery(async () => usageRead(limits));
+    const { quota } = reporter(() => query);
+    const rateLimit = {
+      status: "rejected" as const,
+      rateLimitType: "five_hour" as const,
+      resetsAt: 1700000000,
+    };
+    await quota.status();
+    quota.noteRateLimit(rateLimit);
+
+    expect(quota.exceededError(rateLimit).data).toEqual({
+      poolId: "plan",
+      ...meter,
+      errorKind: "rate_limit",
+      rateLimit,
+    });
+  });
+});
+
 // The v1 and v2 turn tests cover the `-32003` of a rejected window and the
 // `-32603` of a 429 without a `rate_limit_event`.
 describe("quotaExceededError", () => {

@@ -173,15 +173,30 @@ export function isQuotaExceeded(
 
 /**
  * The `-32003` error of a turn that {@link isQuotaExceeded}. Its data names the
- * pool and meter of the rejected window, when the event named one, and keeps
- * the `errorKind` and `rateLimit` keys of the internal error it replaces.
+ * pool of the rejected window, when the event named one, and keeps the
+ * `errorKind` and `rateLimit` keys of the internal error it replaces. The
+ * meter is the rejected window, or another exceeded meter of `pool` (the
+ * snapshot's pool of that window) that resets later: a retry fails until
+ * every exceeded window of the pool resets, e.g. a full weekly window after
+ * the 5-hour window that Claude Code named.
  */
-export function quotaExceededError(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+export function quotaExceededError(
+  rateLimit: SDKRateLimitInfo,
+  message?: string,
+  pool?: QuotaPool,
+): RequestError {
   const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
-  const resetsAt = isoTime(rateLimit.resetsAt);
+  let meterId = window ? window.meterId : undefined;
+  let resetsAt = isoTime(rateLimit.resetsAt);
+  for (const meter of pool?.meters ?? []) {
+    if (meter.status === "exceeded" && resetsAt && meter.resetsAt && meter.resetsAt > resetsAt) {
+      meterId = meter.meterId;
+      resetsAt = meter.resetsAt;
+    }
+  }
   // ACP's Quota exceeded.
   return new RequestError(-32003, message || "Quota exceeded", {
-    ...(window ? { poolId: window.pool.poolId, meterId: window.meterId } : {}),
+    ...(window ? { poolId: window.pool.poolId, meterId } : {}),
     ...(resetsAt ? { resetsAt } : {}),
     errorKind: "rate_limit",
     rateLimit,
@@ -242,6 +257,16 @@ export class QuotaStatusReporter {
     // `-32003` for the same event.
     this.push();
     void this.readUsage();
+  }
+
+  /**
+   * The `-32003` error of a turn that {@link isQuotaExceeded}, checked against
+   * the snapshot (see {@link quotaExceededError}).
+   */
+  exceededError(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+    const poolId = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType].pool.poolId;
+    const pool = this.snapshot().pools.find((candidate) => candidate.poolId === poolId);
+    return quotaExceededError(rateLimit, message, pool);
   }
 
   /** The traffic bills another account: the snapshot starts over. */

@@ -14340,6 +14340,34 @@ describe("stop reason propagation", () => {
     });
   });
 
+  it("names the plan window that resets last when two plan windows are exceeded", async () => {
+    const agent = createMockAgent();
+    const weekly = { status: "rejected", resetsAt: 4102444800, rateLimitType: "seven_day" };
+    const rateLimit = { status: "rejected", resetsAt: 4102000000, rateLimitType: "five_hour" };
+    injectSession(agent, [
+      ...[weekly, rateLimit].map((info) => ({
+        type: "rate_limit_event",
+        rate_limit_info: info,
+        uuid: randomUUID(),
+        session_id: "test-session",
+      })),
+      createAssistantError("rate_limit"),
+      createResultMessage({
+        subtype: "success",
+        stop_reason: "end_turn",
+        is_error: true,
+        result: "You've hit your 5-hour limit",
+      }),
+    ]);
+
+    await expect(
+      agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
+    ).rejects.toMatchObject({
+      code: -32003,
+      data: { poolId: "plan", meterId: "seven_day", resetsAt: "2100-01-01T00:00:00.000Z" },
+    });
+  });
+
   it.each(
     [false, true].flatMap((typedFailures) =>
       [undefined, "authentication_failed" as const].map((staleError) => ({
