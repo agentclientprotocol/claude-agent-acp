@@ -3722,6 +3722,252 @@ describe("ACP v2 core", () => {
       });
     });
 
+    describe("session/rewind", () => {
+      const REWIND_CLIENT: v2.ClientCapabilities = { session: { rewind: {} } };
+      const REWOUND = { sessionUpdate: "session_rewound", cursorId: "before:u2" };
+      const CANCELLED = result({ subtype: "error_during_execution", is_error: true });
+
+      /** A session that stores `twoTurns`: a rewind can cut before `u2`. */
+      async function openStored(agent: v2.ClientContext, capabilities = REWIND_CLIENT) {
+        const { response, claude } = await openSession(agent, capabilities);
+        const directory = path.join(tempDir, "claude", "projects", "project");
+        await writeTranscript(directory, response.sessionId, [
+          transcriptUser("u1", "Build it"),
+          transcriptAssistant("a1", "Built."),
+          transcriptUser("u2", "Test it"),
+        ]);
+        return {
+          sessionId: response.sessionId,
+          claude,
+          point: path.join(directory, response.sessionId, "rewind.json"),
+        };
+      }
+      const rewind = (agent: v2.ClientContext, sessionId: string) => {
+        // The rewind's read of the stored history.
+        vi.mocked(getSessionMessages).mockResolvedValueOnce(twoTurns);
+        return agent.request(v2.methods.agent.session.rewind, { sessionId, cursorId: "before:u2" });
+      };
+
+      it("restarts the query at the cursor, and sends session_rewound before it answers", async () => {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { sessionId, claude } = await openStored(agent);
+
+          expect(await rewind(agent, sessionId)).toEqual({});
+
+          expect(claude.close).toHaveBeenCalled();
+          expect(sdk.processes[1].options).toMatchObject({
+            resume: sessionId,
+            resumeSessionAt: "a1",
+          });
+          expect(client.sessionUpdates.at(-1)).toEqual(REWOUND);
+        });
+      });
+
+      it("cancels the running prompt first, and sends a prompt that follows it to the new query", async () => {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { sessionId, claude } = await openStored(agent);
+          const first = agent.request(v2.methods.agent.session.prompt, {
+            sessionId,
+            prompt: PROMPT,
+          });
+          claude.send(sessionState("running"));
+          claude.send(lifecycle(await claude.prompt(0), "started"));
+          await first;
+
+          const rewinding = rewind(agent, sessionId);
+          const following = agent.request(v2.methods.agent.session.prompt, {
+            sessionId,
+            prompt: [{ type: "text", text: "edited" }],
+          });
+          await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
+          claude.send(CANCELLED);
+          claude.send(sessionState("idle"));
+          expect(await rewinding).toEqual({});
+          const resumed = sdk.processes[1];
+          resumed.send(lifecycle(await resumed.prompt(0), "started"));
+          await following;
+
+          expect(claude.prompts).toHaveLength(1);
+        });
+
+        expect(
+          client.sessionUpdates.flatMap((update) =>
+            update.sessionUpdate === "state_update" && update.state === "idle"
+              ? [`idle ${update.stopReason}`]
+              : update.sessionUpdate === "session_rewound" ||
+                  update.sessionUpdate === "user_message"
+                ? [update.sessionUpdate]
+                : [],
+          ),
+        ).toEqual(["user_message", "idle cancelled", "session_rewound", "user_message"]);
+        // The edited prompt's cursor: a rewind can cut there again.
+        expect(client.sessionUpdates.findLast(isCursorBeforeMessage)).toMatchObject({
+          capabilities: { fork: {}, rewind: {} },
+        });
+      });
+
+      it("does not cancel a prompt that follows it while it waits for a restart of the query", async () => {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { sessionId } = await openStored(agent);
+          const started = Promise.withResolvers<void>();
+          sdk.startGate = started.promise;
+          const restarting = agent.request(v2.methods.agent.providers.set, {
+            providerId: "main",
+            apiType: "anthropic",
+            baseUrl: "https://gateway.example.com",
+          });
+          await vi.waitFor(() => expect(sdk.processes).toHaveLength(2));
+
+          const rewinding = rewind(agent, sessionId);
+          const following = agent.request(v2.methods.agent.session.prompt, {
+            sessionId,
+            prompt: PROMPT,
+          });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          started.resolve();
+          await restarting;
+          expect(await rewinding).toEqual({});
+          const resumed = sdk.processes[2];
+          resumed.send(lifecycle(await resumed.prompt(0), "started"));
+          await following;
+        });
+      });
+
+      it("ends a background subagent and a background command with the old query, before session_rewound", async () => {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { sessionId, claude } = await openStored(agent);
+          void agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT });
+          claude.send(lifecycle(await claude.prompt(0), "started"));
+          const helper = subagent("agent-1", "toolu_agent", { is_backgrounded: true });
+          claude.send(helper.launch());
+          claude.send(helper.started());
+          claude.send(
+            assistant("msg_bash", [
+              {
+                type: "tool_use",
+                id: "toolu_bg",
+                name: "Bash",
+                input: { command: "make test", run_in_background: true },
+              },
+            ]),
+          );
+          claude.send({
+            type: "system",
+            subtype: "task_started",
+            task_id: "bg1",
+            task_type: "local_bash",
+            description: "make test",
+            tool_use_id: "toolu_bg",
+            is_backgrounded: true,
+            uuid: randomUUID(),
+          });
+          claude.send({
+            type: "user",
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: "toolu_bg",
+                  content: "Command running in background with ID: bg1.",
+                },
+              ],
+            },
+            tool_use_result: {
+              stdout: "",
+              stderr: "",
+              interrupted: false,
+              backgroundTaskId: "bg1",
+            },
+            parent_tool_use_id: null,
+            uuid: randomUUID(),
+          });
+          claude.send(result());
+          await vi.waitFor(() => expect(client.states().at(-1)).toBe("idle"));
+
+          expect(await rewind(agent, sessionId)).toEqual({});
+        });
+
+        expect(
+          client.notifications.flatMap(({ sessionId, update }) =>
+            update.sessionUpdate === "terminal_update" && update.exitStatus
+              ? ["terminal exit"]
+              : update.sessionUpdate === "state_update" &&
+                  sessionId === "agent-1" &&
+                  update.state === "idle"
+                ? [`subagent ${update.stopReason}`]
+                : update.sessionUpdate === "session_rewound"
+                  ? ["session_rewound"]
+                  : [],
+          ),
+        ).toEqual(["terminal exit", "subagent error", "session_rewound"]);
+      });
+
+      it("fails with -32603, and keeps the query and the rewind point as they were, when the new query cannot start", async () => {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { sessionId, claude, point } = await openStored(agent);
+          sdk.startFailure = new Error("spawn failed");
+
+          await expect(rewind(agent, sessionId)).rejects.toMatchObject({ code: -32603 });
+
+          expect(claude.close).not.toHaveBeenCalled();
+          await expect(readFile(point)).rejects.toMatchObject({ code: "ENOENT" });
+        });
+        expect(client.sessionUpdates.map((update) => update.sessionUpdate)).not.toContain(
+          "session_rewound",
+        );
+      });
+
+      it("answers method not found to a client that did not declare session.rewind", async () => {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { sessionId, claude } = await openStored(agent, {});
+          await expect(
+            agent.request(v2.methods.agent.session.rewind, { sessionId, cursorId: "before:u2" }),
+          ).rejects.toMatchObject({ code: -32601 });
+          expect(claude.interrupt).not.toHaveBeenCalled();
+        });
+      });
+
+      it("puts rewind on a replayed cursor that the newest compaction left a resume point for", async () => {
+        const summary = {
+          ...stored("user", "s1", { role: "user", content: "Summary" }),
+          isCompactSummary: true,
+        };
+        vi.mocked(getSessionMessages).mockResolvedValueOnce([
+          ...(twoTurns as never[]),
+          summary,
+          stored("user", "u3", { role: "user", content: "Ship it" }),
+        ] as never);
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          await agent.request(v2.methods.agent.initialize, {
+            protocolVersion: v2.PROTOCOL_VERSION,
+            info: { name: "v2-test-client", version: "1.0.0" },
+            capabilities: REWIND_CLIENT,
+          });
+          await agent.request(v2.methods.agent.session.resume, {
+            sessionId: randomUUID(),
+            cwd,
+            replayFrom: { type: "start" },
+          });
+        });
+
+        expect(client.sessionUpdates.filter(isCursorBeforeMessage)).toMatchObject([
+          { cursorId: "before:u2", capabilities: { fork: {} } },
+          { cursorId: "before:u3", capabilities: { fork: {}, rewind: {} } },
+        ]);
+        expect(client.sessionUpdates.find(isCursorBeforeMessage)).not.toHaveProperty(
+          "capabilities.rewind",
+        );
+      });
+    });
+
     it.each([
       ["forks the history before a cursor's message", "before:u2", { upToMessageId: "a1" }],
       ["forks the history up to the entry of an end cursor", "after:u2", { upToMessageId: "u2" }],

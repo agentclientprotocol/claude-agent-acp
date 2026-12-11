@@ -86,6 +86,7 @@ import {
   LastReportedEntity,
   lastEntryOf,
   promptGetsCursor,
+  withRewindCapability,
 } from "../session-cursors.js";
 import { agentFileChangeReportMeta } from "../file-change-audit.js";
 import type { AirSupport } from "./air.js";
@@ -129,6 +130,8 @@ export interface SessionConnection {
   readonly elicitation: ElicitationSupport;
   /** The forms of the predicted follow-up prompt that the client takes, read at `initialize`. */
   readonly promptSuggestions: PromptSuggestionForms;
+  /** Whether the client declared `session.rewind`: its cursors then carry `rewind`. */
+  readonly rewind: boolean;
   createElicitation(
     request: CreateElicitationRequest,
     signal: AbortSignal,
@@ -309,6 +312,7 @@ export class V2Session implements RequestTarget {
       connection.translator,
       (update) => this.send(update),
       connection.logger,
+      { rewind: connection.rewind },
     );
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const session = this;
@@ -1380,7 +1384,8 @@ export class V2Session implements RequestTarget {
    * The prompt `uuid` is inserted: its `user_message` goes out, and its
    * response. A prompt that follows an entry of the conversation also gets
    * its session cursor, which `session/fork` takes to copy the history
-   * before the prompt (see `session-cursors.ts`). The cursor is announced at
+   * before the prompt, and `session/rewind` to cut it there (see
+   * `session-cursors.ts`). The cursor is announced at
    * once, and a fork finds it once Claude Code stored the message. A slash
    * command gets none.
    */
@@ -1391,7 +1396,10 @@ export class V2Session implements RequestTarget {
     this.send({ sessionUpdate: "user_message", messageId: uuid, content: prompt.prompt });
     // Claude Code stores a prompt that gets a cursor: it is the newest entry now.
     if (promptGetsCursor(prompt.prompt)) {
-      if (this.hasHistory) this.send(forkCursorUpdate(uuid));
+      if (this.hasHistory) {
+        const cursor = forkCursorUpdate(uuid);
+        this.send(this.connection.rewind ? withRewindCapability(cursor) : cursor);
+      }
       this.lastEntry = uuid;
     }
     this.hasHistory = true;
