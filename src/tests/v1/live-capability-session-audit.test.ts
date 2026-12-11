@@ -40,21 +40,6 @@ function rawSubtype(message: JsonObject): string | undefined {
   return typeof message.subtype === "string" ? message.subtype : undefined;
 }
 
-function rawSessionId(message: JsonObject): string | undefined {
-  return typeof message.session_id === "string" ? message.session_id : undefined;
-}
-
-function transcriptText(updates: SessionNotification[], from = 0): string {
-  return updates
-    .slice(from)
-    .map(updateBody)
-    .filter((update) => update.sessionUpdate === "agent_message_chunk")
-    .map((update) => object(update.content))
-    .filter((content): content is JsonObject => content?.type === "text")
-    .map((content) => String(content.text ?? ""))
-    .join("");
-}
-
 function toolStatusSequence(updates: SessionNotification[], toolCallId: string): string[] {
   return updates
     .map(updateBody)
@@ -242,58 +227,6 @@ describe.skipIf(!enabled)("live Claude SDK to ACP capability audit", () => {
       ).toBeDefined();
       expect(announcementIndex).toBeGreaterThanOrEqual(0);
       expect(permissionIndex).toBeGreaterThan(announcementIndex);
-    } finally {
-      await harness.dispose();
-    }
-  }, 120_000);
-
-  it("keeps ACP routing stable across a real /clear and follow-up", async () => {
-    const harness = await createHarness();
-    try {
-      console.info("LIVE_CAPABILITY_AUDIT reset stage=before-first-prompt");
-      await harness.agent.prompt({
-        sessionId: harness.sessionId,
-        prompt: [{ type: "text", text: "Reply with exactly BEFORE." }],
-      });
-      console.info("LIVE_CAPABILITY_AUDIT reset stage=after-first-prompt");
-      const resetStart = harness.rawMessages.length;
-      await harness.agent.prompt({
-        sessionId: harness.sessionId,
-        prompt: [{ type: "text", text: "/clear" }],
-      });
-      console.info("LIVE_CAPABILITY_AUDIT reset stage=after-clear");
-      const followUpStart = harness.updates.length;
-      await harness.agent.prompt({
-        sessionId: harness.sessionId,
-        prompt: [{ type: "text", text: "Reply with exactly AFTER." }],
-      });
-      console.info("LIVE_CAPABILITY_AUDIT reset stage=after-follow-up");
-
-      const resetMessages = harness.rawMessages.slice(resetStart);
-      const resetIndex = resetMessages.findIndex(
-        (message) => message.type === "conversation_reset",
-      );
-      const reset = resetIndex >= 0 ? resetMessages[resetIndex] : undefined;
-      const providerIdsAfterReset = [
-        ...new Set(
-          resetMessages
-            .slice(resetIndex + 1)
-            .map(rawSessionId)
-            .filter(Boolean),
-        ),
-      ];
-      const routedIds = [...new Set(harness.updates.map((update) => update.sessionId))];
-
-      printResult("reset", {
-        newConversationId: reset?.new_conversation_id,
-        providerIdsAfterReset,
-        routedIds,
-        rawCounts: summarizeRaw(resetMessages),
-      });
-
-      expect(reset, "the real SDK must emit conversation_reset for /clear").toBeDefined();
-      expect(routedIds).toEqual([harness.sessionId]);
-      expect(transcriptText(harness.updates, followUpStart)).toContain("AFTER");
     } finally {
       await harness.dispose();
     }

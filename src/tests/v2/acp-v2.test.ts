@@ -5516,7 +5516,7 @@ describe("ACP v2 prompts", () => {
       await initializeV2(agent);
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
       await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("plan") });
-      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("/clear") });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("Again") });
       await vi.waitFor(() => expect(client.updates("plan_removed")).toHaveLength(2));
       await client.authUpdate(1);
     });
@@ -7164,7 +7164,7 @@ describe("ACP v2 prompts", () => {
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
       await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("plan") });
       await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
-      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("/clear") });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("Again") });
       await vi.waitFor(() =>
         expect(turnTrace(client.sessionUpdates).filter((e) => e === "idle end_turn")).toHaveLength(
           2,
@@ -9758,7 +9758,7 @@ describe("ACP v2 requests that subagents make", () => {
         await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("go") });
         await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
         client.sessionUpdates.length = 0;
-        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("/clear") });
+        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("Again") });
         await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
         await client.authUpdate(1);
       });
@@ -15702,5 +15702,30 @@ describe("ACP v2 /plugin", () => {
       expect(pluginRunner.run).not.toHaveBeenCalled();
       expect(response.availableCommands?.map((command) => command.name)).not.toContain("plugin");
     });
+  });
+});
+
+describe("ACP v2 /clear", () => {
+  it("refuses /clear and sends Claude Code nothing", async () => {
+    const echoed = scriptTurns(async function* (options) {
+      yield result(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      await expect(
+        agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("/new") }),
+      ).rejects.toMatchObject({
+        code: -32600,
+        message: expect.stringContaining(
+          "/new would start a new conversation that this session can't follow. Start a new session to clear the context.",
+        ),
+      });
+      await client.authUpdate(1);
+    });
+
+    expect(echoed).toEqual([]);
+    expect(turnTrace(client.sessionUpdates)).toEqual([]);
   });
 });
