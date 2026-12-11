@@ -421,7 +421,7 @@ describe("task plan lifecycle", () => {
 
       await agent.prompt({
         sessionId: "test-session",
-        prompt: [{ type: "text", text: "/clear" }],
+        prompt: [{ type: "text", text: "Start over" }],
       });
       await agent.prompt({
         sessionId: "test-session",
@@ -482,7 +482,7 @@ describe("task plan lifecycle", () => {
     await initializeClient(agent, { plan: {} });
 
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "Plan" }] });
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "/clear" }] });
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "Again" }] });
 
     const entries = (content: string) => [{ content, status: "in_progress", priority: "medium" }];
     expect(
@@ -19903,7 +19903,7 @@ describe("assembled assistant text fallback", () => {
       return generator();
     });
 
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "/clear" }] });
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "Again" }] });
     await agent.prompt({
       sessionId: "test-session",
       prompt: [{ type: "text", text: "compact fresh context" }],

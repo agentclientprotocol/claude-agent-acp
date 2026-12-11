@@ -1,13 +1,19 @@
 /**
  * The commands the adapter serves itself instead of passing to Claude Code
- * (`/remote-control` and `/plugin`), in one place so that the command list and
- * the dispatch in the v1 and v2 cores apply the same rule.
+ * (`/remote-control` and `/plugin`), and the one it refuses (`/clear`), in one
+ * place so that the command list and the dispatch in the v1 and v2 cores apply
+ * the same rule.
  */
-import type { AvailableCommand } from "@agentclientprotocol/sdk/unstable";
+import {
+  type AvailableCommand,
+  type PromptRequest,
+  RequestError,
+} from "@agentclientprotocol/sdk/unstable";
 import type { Query, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import { claudeCliPath, isRemoteSession } from "./claude-cli.js";
 import { claudeCodeOffersCommand } from "./claude-code-commands.js";
 import type { NewSessionMeta } from "./new-session-meta.js";
+import { promptToClaude } from "./prompt-to-claude.js";
 import {
   parsePluginCommand,
   pluginCommandMarkdown,
@@ -24,7 +30,7 @@ import {
   supportsRemoteControl,
 } from "./remote-control.js";
 
-type PromptContent = ReadonlyArray<{ type: string; text?: unknown }>;
+type PromptContent = PromptRequest["prompt"];
 
 export interface AdapterCommand {
   readonly name: typeof REMOTE_CONTROL_COMMAND_NAME | typeof PLUGIN_COMMAND_NAME;
@@ -73,17 +79,31 @@ const REMOTE_CONTROL_ENTRY: AvailableCommand = {
  *  the form of an adapter command. Whether the adapter serves it is
  *  {@link adapterCommand}'s decision. */
 export function mayBeAdapterCommand(prompt: PromptContent): boolean {
-  return parseRemoteControlCommand(prompt) !== null || parsePluginCommand(prompt) !== null;
+  return (
+    parseRemoteControlCommand(prompt) !== null ||
+    parsePluginCommand(prompt) !== null ||
+    typedClearCommand(prompt) !== undefined
+  );
 }
 
 /** The adapter command of `prompt` that the adapter runs, or `null` for a
- *  prompt that goes to Claude Code. */
+ *  prompt that goes to Claude Code. Throws for a `/clear` that would run
+ *  Claude Code's own command (see {@link typedClearCommand}). */
 export async function adapterCommand(
   prompt: PromptContent,
   query: Query,
   terminalCommands: readonly string[] | undefined,
   context: AdapterCommandContext,
 ): Promise<AdapterCommand | null> {
+  const clear = typedClearCommand(prompt);
+  // The user's own command of that name runs instead of Claude Code's.
+  if (clear && !claudeCodeOffersCommand(await query.supportedCommands(), terminalCommands, clear)) {
+    throw RequestError.invalidRequest(
+      undefined,
+      `/${clear} would start a new conversation that this session can't follow. Start a new session to clear the context.`,
+    );
+  }
+
   const remoteControl = await adapterRemoteControlCommand(prompt, query, terminalCommands);
   if (remoteControl) {
     return {
@@ -123,9 +143,27 @@ export async function adapterCommand(
   };
 }
 
+/**
+ * The name typed for Claude Code's `/clear` or one of its aliases (2.1.341
+ * lists `reset` and `new`), or `undefined`. `/clear` mounts a new Claude Code
+ * conversation, but the ACP session ID still names the old one, so a
+ * `session/load` after a restart resumes the conversation from before the
+ * clear (#906).
+ *
+ * Claude Code runs a message as a command when its last block is text that
+ * starts with `/name`: not after leading whitespace, and case-sensitively.
+ * So this reads the message that the prompt becomes, which ends with the
+ * text of any embedded resource.
+ */
+function typedClearCommand(prompt: PromptContent): string | undefined {
+  const { content } = promptToClaude({ sessionId: "", prompt }).message;
+  const last = Array.isArray(content) ? content.at(-1) : undefined;
+  return last?.type === "text" ? /^\/(clear|reset|new)(?!\S)/.exec(last.text)?.[1] : undefined;
+}
+
 /** The name the user typed: `plugin`, `plugins` or `marketplace`. */
 function typedCommandName(prompt: PromptContent): string {
-  const text = typeof prompt[0]?.text === "string" ? prompt[0].text : "";
+  const text = prompt[0]?.type === "text" ? prompt[0].text : "";
   return /^\/([^\s]+)/.exec(text.trim())?.[1] ?? PLUGIN_COMMAND_NAME;
 }
 
