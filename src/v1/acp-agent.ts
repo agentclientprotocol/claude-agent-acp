@@ -111,7 +111,8 @@ import {
   initialConfigOptions,
   SESSION_OPTIONS_CAPABILITY,
 } from "../initial-config-options.js";
-import { sanitizeTitle, SessionTitles, titleChangedTo } from "../session-titles.js";
+import { mapSdkSessionList } from "../session-list.js";
+import { SessionTitles, titleChangedTo } from "../session-titles.js";
 import {
   AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY,
   AcpSessionNotification,
@@ -2550,16 +2551,7 @@ export class ClaudeAcpAgent {
       offset,
     });
     const page = this.sessionIndex.hideArchived(sdkSessions.slice(0, SESSION_LIST_PAGE_SIZE));
-    const visible = [];
-    for (const session of page) {
-      if (!session.cwd) continue;
-      visible.push({
-        sessionId: session.sessionId,
-        cwd: session.cwd,
-        title: sanitizeTitle(session.summary),
-        updatedAt: new Date(session.lastModified).toISOString(),
-      });
-    }
+    const visible = mapSdkSessionList(page, params.cwd);
     return sdkSessions.length > SESSION_LIST_PAGE_SIZE
       ? { sessions: visible, nextCursor: `offset:${offset + SESSION_LIST_PAGE_SIZE}` }
       : { sessions: visible };

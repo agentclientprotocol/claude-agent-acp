@@ -80,7 +80,7 @@ import {
   SessionReads,
 } from "../session-read.js";
 import { cutAtRewindPoint, prepareRewoundResume } from "../session-rewind.js";
-import { sanitizeTitle } from "../session-titles.js";
+import { mapSdkSessionList } from "../session-list.js";
 import { renameSession } from "../session-index/rename.js";
 import { V2SessionIndex } from "./session-index.js";
 import {
@@ -843,18 +843,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       limit: SESSION_LIST_PAGE_SIZE + 1,
       offset,
     });
-    const sessions = stored.slice(0, SESSION_LIST_PAGE_SIZE).flatMap((session) =>
-      session.cwd
-        ? [
-            {
-              sessionId: session.sessionId,
-              cwd: session.cwd,
-              title: sanitizeTitle(session.summary),
-              updatedAt: new Date(session.lastModified).toISOString(),
-            },
-          ]
-        : [],
-    );
+    const sessions = mapSdkSessionList(stored.slice(0, SESSION_LIST_PAGE_SIZE), params.cwd);
     return stored.length > SESSION_LIST_PAGE_SIZE
       ? { sessions, nextCursor: `offset:${offset + SESSION_LIST_PAGE_SIZE}` }
       : { sessions };
