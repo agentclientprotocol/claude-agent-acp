@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { createRequire } from "node:module";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
@@ -437,6 +438,84 @@ describe("session titles", () => {
 
     expect(generateSessionTitle).not.toHaveBeenCalled();
     expect(titles()).toEqual(["Renamed by the user"]);
+  });
+
+  // A fork's transcript: the copied records, then the title `forkSession`
+  // wrote, which the CLI writes again when it resumes the fork, then the
+  // fork's own rename, if any.
+  it.each([
+    {
+      name: "replaces the title a fork inherited with one generated from its own prompt",
+      stored: "Parent (fork)",
+      generatedWith: [[LONG_PROMPT, { persist: false }]],
+      renamedTo: [["Set up TestFlight", "test-session"]],
+      titles: ["Set up TestFlight"],
+    },
+    {
+      name: "adopts the title a fork was renamed to",
+      stored: "Mine",
+      generatedWith: [],
+      renamedTo: [],
+      titles: ["Mine"],
+    },
+  ])("$name", async ({ stored, generatedWith, renamedTo, titles: expected }) => {
+    const dir = path.join(process.env.CLAUDE_CONFIG_DIR!, "projects", "-repo");
+    await mkdir(dir, { recursive: true });
+    const forkedFrom = { forkedFrom: { sessionId: randomUUID(), messageUuid: randomUUID() } };
+    const records = [
+      {
+        type: "user",
+        sessionId: "test-session",
+        message: { role: "user", content: "hi" },
+        ...forkedFrom,
+      },
+      {
+        type: "custom-title",
+        sessionId: "test-session",
+        customTitle: "Parent (fork)",
+        uuid: randomUUID(),
+      },
+      { type: "custom-title", customTitle: "Parent (fork)", sessionId: "test-session" },
+      ...(stored === "Parent (fork)"
+        ? []
+        : [{ type: "custom-title", customTitle: stored, sessionId: "test-session" }]),
+    ];
+    await writeFile(
+      path.join(dir, "test-session.jsonl"),
+      records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+    );
+    let customTitle = stored;
+    vi.mocked(getSessionInfo).mockImplementation(
+      async () =>
+        ({
+          sessionId: "test-session",
+          summary: customTitle,
+          customTitle,
+          lastModified: 1_700_000_000_000,
+        }) as any,
+    );
+
+    const { client, titles } = titleRecorder();
+    const agent = newAgent(client);
+    const input = new Pushable<any>();
+    const { query, generateSessionTitle } = wrapTitleQuery(oneTurn(input), "Set up TestFlight");
+    const renameSession = vi.fn(async (title: string, _sessionId?: string) => {
+      customTitle = title;
+    });
+    agent.sessions["test-session"] = mockSessionState(
+      { query: Object.assign(query, { renameSession }), input },
+      agent,
+    );
+
+    await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: LONG_PROMPT }],
+    });
+    await agent.sessions["test-session"]?.consumer;
+    await vi.waitFor(() => expect(titles()).toEqual(expected));
+
+    expect(generateSessionTitle.mock.calls).toEqual(generatedWith);
+    expect(renameSession.mock.calls).toEqual(renamedTo);
   });
 
   it("generates once per session, and a later turn can't fall back to the prompt", async () => {
