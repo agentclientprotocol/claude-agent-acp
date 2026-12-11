@@ -13392,6 +13392,68 @@ describe("stop reason propagation", () => {
     expect(failures).toEqual([]);
   });
 
+  it("reports a 403 as a forbidden request, not as a sign-out", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await initializeClient(agent, airSessionFailureCapabilities);
+    const text = "Failed to authenticate. API Error: 403 Attention Required! | Cloudflare";
+    const retry = (attempt: number) => ({
+      type: "system" as const,
+      subtype: "api_retry" as const,
+      attempt,
+      max_retries: 10,
+      retry_delay_ms: 1_000,
+      error_status: 403,
+      error: "authentication_failed" as const,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    });
+    injectSession(agent, [
+      retry(1),
+      retry(2),
+      createAssistantError("authentication_failed", text),
+      {
+        ...createResultMessage({
+          subtype: "success",
+          stop_reason: "stop_sequence",
+          is_error: true,
+          result: text,
+        }),
+        api_error_status: 403,
+      },
+    ]);
+
+    const response = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "test" }],
+    });
+
+    const forbidden = { category: "service", reason: "forbidden" };
+    const warnings = sessionFailuresFromUpdates(updates);
+    expect(warnings).toEqual([
+      expect.objectContaining({
+        ...forbidden,
+        severity: "warning",
+        title: "Retrying Claude, attempt 2 of 10.",
+      }),
+    ]);
+    expect(sessionFailureFromResponse(response)).toEqual({
+      ...forbidden,
+      id: warnings[0].id,
+      revision: 2,
+      severity: "error",
+      title: text,
+      actions: ["retry"],
+    });
+  });
+
   it("recovers auth_required internally after a successful auth_status", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(

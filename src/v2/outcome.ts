@@ -90,7 +90,10 @@ export function idleOutcome(
   const authFailure =
     ended.loginRequired ||
     ((result.subtype === "success" || result.subtype === "error_during_execution") &&
-      providerFailureCategory(kind) === "auth_required");
+      providerFailureCategory(kind, false, {
+        status: result.subtype === "success" ? result.api_error_status : undefined,
+        text: ended.error,
+      }) === "auth_required");
   return failed(
     authFailure
       ? // Claude Code's `/login` instruction is for its terminal, so that text

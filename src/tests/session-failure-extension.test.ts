@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { apiRetryWarning } from "../session-failure-extension.js";
+import { apiRetryWarning, providerFailureCategory } from "../session-failure-extension.js";
 
 describe("apiRetryWarning", () => {
   // Each input is one the bundled CLI sends: the CLI derives `error` from the
@@ -46,5 +46,24 @@ describe("apiRetryWarning", () => {
     },
   ])("describes $name", ({ message, details }) => {
     expect(apiRetryWarning({ attempt: 1, max_retries: 10, ...message }).details).toBe(details);
+  });
+});
+
+describe("providerFailureCategory of authentication_failed", () => {
+  // The texts are ones the bundled CLI sends.
+  it.each([
+    [401, "Failed to authenticate. API Error: 401 Invalid bearer token", "auth_required"],
+    [403, "Failed to authenticate. API Error: 403 Attention Required! | Cloudflare", "forbidden"],
+    [
+      403,
+      "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.",
+      "auth_required",
+    ],
+    // A retry has no text.
+    [403, undefined, "forbidden"],
+    // No request was sent.
+    [undefined, "Not logged in", "auth_required"],
+  ])("with HTTP status %s and the text %j is %s", (status, text, kind) => {
+    expect(providerFailureCategory("authentication_failed", false, { status, text })).toBe(kind);
   });
 });
