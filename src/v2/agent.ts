@@ -618,19 +618,14 @@ class V2Agent implements AgentHandle, SessionConnection {
    * `session_rewound`, and answers. The old query's end stops the background
    * work and reports it ended. A rewind that left the conversation as it was
    * fails with the error of `rewindRefusedError`.
-   *
-   * Not `async` up to the cancel, which happens in the same call as the
-   * request: it stops the prompts that came before the rewind, and the ones
-   * after it wait for the rewind (`SessionRestarts.rewinding`).
    */
-  rewindSession(params: v2.RewindSessionRequest): Promise<v2.RewindSessionResponse> {
+  async rewindSession(params: v2.RewindSessionRequest): Promise<v2.RewindSessionResponse> {
     const { sessionId } = params;
-    try {
-      if (!this.rewind) throw RequestError.methodNotFound(v2.methods.agent.session.rewind);
-      if (this.children.has(sessionId)) throw restrictedChild(sessionId, "rewind");
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    if (!this.rewind) throw RequestError.methodNotFound(v2.methods.agent.session.rewind);
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "rewind");
+    // No await before the cancel and `rewinding`, so both happen in the same
+    // call as the request: the cancel stops the prompts that came before the
+    // rewind, and the ones after it wait for the rewind.
     const cancelled = this.cancel(sessionId);
     return this.restarts.rewinding(sessionId, async () => {
       await cancelled;

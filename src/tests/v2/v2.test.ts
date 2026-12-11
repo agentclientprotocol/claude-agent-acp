@@ -3733,7 +3733,6 @@ describe("ACP v2 core", () => {
     describe("session/rewind", () => {
       const REWIND_CLIENT: v2.ClientCapabilities = { session: { rewind: {} } };
       const REWOUND = { sessionUpdate: "session_rewound", cursorId: "before:u2" };
-      const CANCELLED = result({ subtype: "error_during_execution", is_error: true });
 
       /** A session that stores `twoTurns`: a rewind can cut before `u2`. */
       async function openStored(agent: v2.ClientContext, capabilities = REWIND_CLIENT) {
@@ -3790,7 +3789,7 @@ describe("ACP v2 core", () => {
             prompt: [{ type: "text", text: "edited" }],
           });
           await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
-          claude.send(CANCELLED);
+          claude.send(result({ subtype: "error_during_execution", is_error: true }));
           claude.send(sessionState("idle"));
           expect(await rewinding).toEqual({});
           const resumed = sdk.processes[1];

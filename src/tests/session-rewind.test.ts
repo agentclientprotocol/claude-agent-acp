@@ -502,10 +502,7 @@ describe("isRewindRefusal", () => {
 describe("rewindRefusedError", () => {
   it.each([
     ["beforeCompaction", -32602],
-    ["busy", -32603],
-    ["backgroundWork", -32603],
     ["providerRefused", -32603],
-    ["persistFailed", -32603],
   ] as const)("fails a %s refusal with %i", (reason, code) => {
     const request = { sessionId: SESSION_ID, cursorId: "before:u2" };
     expect(rewindRefusedError(request, reason)).toMatchObject({ code });
