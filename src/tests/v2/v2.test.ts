@@ -89,6 +89,8 @@ const sdk = vi.hoisted(() => ({
   flagRefusal: undefined as Error | undefined,
   /** When set, Claude Code's start waits for it. */
   startGate: undefined as Promise<void> | undefined,
+  /** When set, a closed Claude Code process exits only once it resolves. */
+  exitGate: undefined as Promise<void> | undefined,
   /** When set, the query serves Remote Control with it (`enableRemoteControl`). */
   enableRemoteControl: undefined as ((...args: unknown[]) => Promise<unknown>) | undefined,
   /** Whether Claude Code asks at `initialize` for Remote Control to start with the query. */
@@ -139,7 +141,12 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         setPermissionMode: vi.fn(async () => {}),
         setModel: vi.fn(async () => {}),
         stopTask: vi.fn(async () => {}),
-        close: vi.fn(() => push({ value: undefined, done: true })),
+        close: vi.fn(() => {
+          push({ value: undefined, done: true });
+          // As the SDK: it reports the exit of the process that it spawned.
+          const { onProcessExit } = options as { onProcessExit?: (code: number) => void };
+          void Promise.resolve(sdk.exitGate).then(() => onProcessExit?.(0));
+        }),
         applyFlagSettings: vi.fn(async () => {
           if (sdk.flagRefusal) throw sdk.flagRefusal;
         }),
@@ -271,6 +278,7 @@ beforeEach(async () => {
   sdk.optionsRefusal = undefined;
   sdk.flagRefusal = undefined;
   sdk.startGate = undefined;
+  sdk.exitGate = undefined;
   sdk.enableRemoteControl = undefined;
   sdk.remoteControlAtStartup = false;
   sdk.settingsReport = undefined;
@@ -3904,7 +3912,34 @@ describe("ACP v2 core", () => {
                   ? ["session_rewound"]
                   : [],
           ),
-        ).toEqual(["terminal exit", "subagent error", "session_rewound"]);
+        ).toEqual(["terminal exit", "subagent cancelled", "session_rewound"]);
+      });
+
+      it.each([
+        ["once the old Claude Code process has exited", (exit: () => void) => exit()],
+        [
+          "10 seconds after the close, when no exit is reported",
+          () => vi.advanceTimersByTimeAsync(1_000),
+        ],
+      ])("answers %s", async (_name, proceed) => {
+        vi.useFakeTimers({ toFake: ["setTimeout"] });
+        onTestFinished(() => void vi.useRealTimers());
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { sessionId, claude } = await openStored(agent);
+          const exit = Promise.withResolvers<void>();
+          sdk.exitGate = exit.promise;
+
+          const rewinding = rewind(agent, sessionId);
+          await vi.waitFor(() => expect(claude.close).toHaveBeenCalled());
+          await vi.advanceTimersByTimeAsync(9_000);
+          expect(client.sessionUpdates.map((update) => update.sessionUpdate)).not.toContain(
+            "session_rewound",
+          );
+          await proceed(exit.resolve);
+
+          expect(await rewinding).toEqual({});
+        });
       });
 
       it("fails with -32603, and keeps the query and the rewind point as they were, when the new query cannot start", async () => {

@@ -45,6 +45,7 @@
  * so work that started on it during the start, such as a turn that Claude
  * Code started on its own, is not cut. Retirement ends background commands
  * and tool tasks with the old query; it does not wait for them to finish.
+ * Only a rewind's restart waits for the old Claude Code process to exit.
  * The new query starts without
  * the effort of the setup's `_meta`, and the client's choices are set again
  * on it (`SessionConfig.restoreFrom`), which then reports its options in a
@@ -445,7 +446,8 @@ export class SessionRestarts {
    * Starts the new query, then ends the old one and sets the client's choices
    * on the new one. With `keepOnFailure`, a failed start rejects and leaves
    * `previous` active. Otherwise the session is lost. With `endsAgents`, the
-   * old query ends while subagents run on it, which ends them.
+   * old query ends while subagents run on it, which ends them as cancelled,
+   * and the restart waits for its Claude Code process to exit.
    */
   private swap(
     sessionId: string,
@@ -475,7 +477,7 @@ export class SessionRestarts {
       // as a turn that Claude Code started on its own, ends first. New
       // prompts wait for this restart meanwhile (`beforePrompt`).
       await previous.turnBoundary(!endsAgents);
-      await previous.retire();
+      await previous.retire(endsAgents);
       this.retiring.delete(sessionId);
       session.indexRestartedFrom(previous);
       // A close during the restart closes the new session next.

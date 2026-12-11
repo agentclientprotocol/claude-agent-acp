@@ -1591,6 +1591,17 @@ class V2Agent implements AgentHandle, SessionConnection {
       ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
       ...(optionsOnly && cliProbeOptions(querySettings, client?.managedSettings)),
     };
+    // The SDK calls `onProcessExit`, which its typings do not have, when the
+    // process that it spawned exits. It does not for the process of a
+    // client's `spawnClaudeCodeProcess`.
+    const hooks = options as Options & { onProcessExit?: (code: number | null) => void };
+    const clientHook = hooks.onProcessExit;
+    session.processExit = new Promise((resolve) => {
+      hooks.onProcessExit = (code) => {
+        resolve();
+        clientHook?.(code);
+      };
+    });
     let q: Query;
     try {
       q = query({ prompt: input, options });

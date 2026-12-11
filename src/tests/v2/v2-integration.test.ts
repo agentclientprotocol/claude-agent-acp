@@ -271,11 +271,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
               : [],
         ),
       ).toEqual(["terminal exit", "session_rewound"]);
-      // The old Claude Code process ends the command as it exits, which the rewind does not wait for.
-      const deadline = Date.now() + 10_000;
-      while (commandRuns() && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
+      // The old Claude Code process ends the command as it exits, which the rewind waits for.
       expect(commandRuns()).toBe(false);
 
       const recalled = updates.length;

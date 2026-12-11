@@ -176,6 +176,13 @@ type McpServers = Parameters<Query["setMcpServers"]>[0];
 /** The `command_lifecycle` frame of a uuid-stamped prompt. It is not part of the SDK's types. */
 type CommandLifecycleFrame = { type: "command_lifecycle"; command_uuid: string; state: string };
 
+/**
+ * How long a rewind waits for the Claude Code process of the query that it
+ * replaced to exit. The SDK kills a process that still runs 7 seconds after
+ * its query closed.
+ */
+const PROCESS_EXIT_TIMEOUT_MS = 10_000;
+
 export class V2Session implements RequestTarget {
   lastTurnEndedAt?: number;
   lastTurnFailed = false;
@@ -243,6 +250,11 @@ export class V2Session implements RequestTarget {
   /** Set by `session/close`, or when the query ends: nothing more goes out. */
   private closed = false;
   private closing: Promise<void> | undefined;
+  /**
+   * Resolves when the SDK reports the exit of the query's Claude Code
+   * process. The agent's `startQuery` sets it.
+   */
+  processExit: Promise<void> = Promise.resolve();
   /** Set by {@link start}. */
   private query: Query | undefined;
   /** The query to read account data such as the usage through, while the session is open. */
@@ -936,16 +948,32 @@ export class V2Session implements RequestTarget {
    * Ends the session's query, which a new one replaced (see `restarts.ts`).
    * The session is idle then. Its background work ends with the query: its
    * terminals exit and its listed tool calls end before the list drops them,
-   * as when a query ends. Then it closes as {@link close} does.
+   * as when a query ends. A subagent that still works ends `error`. Then it
+   * closes as {@link close} does. With `rewound`, the client's
+   * `session/rewind` replaced the query: such a subagent ends `cancelled`,
+   * and the result waits for the Claude Code process to exit, so that no
+   * background command of it runs after the rewind's response. It waits for
+   * at most {@link PROCESS_EXIT_TIMEOUT_MS}: the SDK's typings do not have
+   * the hook that reports the exit, and the SDK does not call it for the
+   * process of a client's `spawnClaudeCodeProcess`.
    */
-  retire(): Promise<void> {
+  async retire(rewound = false): Promise<void> {
     if (!this.closed && !this.closing) {
-      this.tasks.queryEnded({
-        code: RequestError.internalError().code,
-        message: "The session's query restarted",
-      });
+      this.tasks.queryEnded(
+        rewound
+          ? "cancelled"
+          : {
+              code: RequestError.internalError().code,
+              message: "The session's query restarted",
+            },
+      );
     }
-    return this.close();
+    await this.close();
+    if (!rewound) return;
+    await Promise.race([
+      this.processExit,
+      new Promise((resolve) => setTimeout(resolve, PROCESS_EXIT_TIMEOUT_MS).unref()),
+    ]);
   }
 
   // --- Permission requests -----------------------------------------------
