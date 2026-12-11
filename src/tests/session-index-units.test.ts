@@ -125,6 +125,91 @@ describe("transcript scan", () => {
     expect(hook.lastTurnEndedAt).toBe(Date.parse("2026-01-01T00:00:09Z"));
   });
 
+  it("sees the turn go on after the feedback of a blocking Stop hook, and end after the continuation", () => {
+    const blocked = [
+      assistant("end_turn", "2026-01-01T00:00:01Z"),
+      user("Stop hook feedback:\n[goal]: Not done yet.", "2026-01-01T00:00:02Z", { isMeta: true }),
+      { type: "attachment", attachment: { type: "goal_status", met: false } },
+      {
+        type: "system",
+        subtype: "stop_hook_summary",
+        hasOutput: true,
+        preventedContinuation: false,
+        timestamp: "2026-01-01T00:00:03Z",
+      },
+    ];
+    expect(scan(lines(...blocked)).turnState).toBe("unfinished");
+    const ended = scan(
+      lines(...blocked, assistant("end_turn", "2026-01-01T00:00:04Z"), {
+        type: "system",
+        subtype: "stop_hook_summary",
+        hasOutput: false,
+        preventedContinuation: false,
+        timestamp: "2026-01-01T00:00:05Z",
+      }),
+    );
+    expect(ended.turnState).toBe("finished");
+    // A summary that prevented the continuation ends the turn.
+    expect(
+      scan(
+        lines(...blocked.slice(0, 2), {
+          type: "system",
+          subtype: "stop_hook_summary",
+          hasOutput: true,
+          preventedContinuation: true,
+          timestamp: "2026-01-01T00:00:03Z",
+        }),
+      ).turnState,
+    ).toBe("finished");
+  });
+
+  it("ends a turn at a summary with output when no Stop hook continues it, at the time of the summary", () => {
+    const summary = {
+      type: "system",
+      subtype: "stop_hook_summary",
+      hasOutput: true,
+      preventedContinuation: false,
+      timestamp: "2026-01-01T00:00:09Z",
+    };
+    const nonBlocking = {
+      type: "attachment",
+      attachment: { type: "hook_non_blocking_error", hookName: "Stop", hookEvent: "Stop" },
+    };
+    for (const stopReason of [null, "end_turn"]) {
+      const facts = scan(
+        lines(assistant(stopReason, "2026-01-01T00:00:01Z"), nonBlocking, summary),
+      );
+      expect(facts.turnState).toBe("finished");
+      expect(facts.lastTurnEndedAt).toBe(Date.parse("2026-01-01T00:00:09Z"));
+    }
+  });
+
+  it("sees the turn go on after the additional context of a Stop hook", () => {
+    const facts = scan(
+      lines(
+        assistant("end_turn", "2026-01-01T00:00:01Z"),
+        {
+          type: "attachment",
+          attachment: {
+            type: "hook_additional_context",
+            content: ["Check the tests."],
+            hookName: "Stop",
+            hookEvent: "Stop",
+          },
+        },
+        {
+          type: "system",
+          subtype: "stop_hook_summary",
+          hasOutput: true,
+          preventedContinuation: false,
+          hookAdditionalContext: ["Check the tests."],
+          timestamp: "2026-01-01T00:00:03Z",
+        },
+      ),
+    );
+    expect(facts.turnState).toBe("unfinished");
+  });
+
   it("sees an unfinished turn and keeps the previous turn end", () => {
     const facts = scan(
       lines(

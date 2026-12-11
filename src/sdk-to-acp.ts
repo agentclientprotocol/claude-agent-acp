@@ -194,7 +194,7 @@ function applyMessageId(
 /** Built-in tools that drive the task list (headless/SDK sessions use these
  *  instead of TodoWrite). Their tool_use/tool_result are surfaced as `plan`
  *  snapshots rather than as tool_calls. */
-function isTaskTool(toolName: string): boolean {
+export function isTaskTool(toolName: string): boolean {
   return (
     toolName === "TaskCreate" ||
     toolName === "TaskUpdate" ||

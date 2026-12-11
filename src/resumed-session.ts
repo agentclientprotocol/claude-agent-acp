@@ -94,7 +94,6 @@ export async function readResumedSession(
  *
  * `dir` is the project directory of the first read: both reads then resolve
  * the same transcript file. Without it, all project directories are searched.
- *
  * `options.records` supplies already-read records; otherwise they are loaded
  * from `dir`. `strict` rethrows read/link failures and includes reply branches.
  * Without it, failures are logged and only the supplied post-compaction chain
@@ -106,6 +105,10 @@ export async function readResumedSession(
  * summary, and the relinked boundary then leads from them back to the summary:
  * the chain loops and ends there. Without it, the kept messages stay where
  * they were said, before the boundary.
+ *
+ * With `strict`, a failed read throws instead. `onIncomplete` runs when the
+ * result leaves out history before the last compaction: a failed read or a
+ * result that does not reach the last message.
  */
 export async function readHistoryAcrossCompactions(
   sessionId: string,
@@ -138,8 +141,8 @@ export async function readHistoryAcrossCompactions(
     const leaf = messages.at(-1)?.uuid;
     const end = history.findIndex((message) => message.uuid === leaf);
     if (end < 0) {
-      if (options.strict) throw new Error("Compacted history does not reach the active branch");
       options.onIncomplete?.();
+      if (options.strict) throw new Error("Compacted history does not reach the active branch");
       logger?.error(
         `The history before the last compaction of session ${sessionId} does not reach message ${leaf}: replaying the messages after it`,
       );
@@ -147,8 +150,8 @@ export async function readHistoryAcrossCompactions(
     }
     return history.slice(0, end + 1);
   } catch (error) {
-    if (options.strict) throw error;
     options.onIncomplete?.(error);
+    if (options.strict) throw error;
     logger?.error(
       `Failed to read the history before the last compaction of session ${sessionId}:`,
       error,
@@ -302,14 +305,14 @@ export async function readResumedTail(
 /** The first non-empty regular transcript file in project-directory order. */
 export async function findTranscript(
   sessionId: string,
-  options?: { strict: boolean },
+  { strict = false }: { strict?: boolean } = {},
 ): Promise<string | undefined> {
   const projects = projectsRoot();
   let directories: string[];
   try {
     directories = await readdir(projects);
   } catch (error) {
-    if (options?.strict && errorCode(error) !== "ENOENT") throw error;
+    if (strict && errorCode(error) !== "ENOENT") throw error;
     return undefined;
   }
   let lookupError: unknown;
@@ -319,7 +322,7 @@ export async function findTranscript(
       const info = await stat(candidate);
       if (isStoredTranscript(info)) return candidate;
     } catch (error) {
-      if (options?.strict && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR")
+      if (strict && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR")
         lookupError ??= error;
       // Not in this project directory.
     }

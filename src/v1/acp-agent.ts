@@ -149,11 +149,29 @@ import {
   AIR_GOAL_KEY,
   AIR_LOAD_REPLAY_END_CAPABILITY,
   AIR_LOAD_REPLAY_END_KEY,
+  AIR_HISTORY_CURSOR_KEY,
+  AIR_HISTORY_TAIL_CAPABILITY,
+  AIR_LAZY_SUBAGENT_HISTORY_CAPABILITY,
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
   AIR_SESSION_WRITER_GUARD_CAPABILITY,
   clientSupportsAirCapability,
   withAirMeta,
 } from "../air-extension.js";
+import {
+  HISTORY_TAIL_METHOD,
+  HistoryRecorder,
+  HistoryTails,
+  parseHistoryTailRequest,
+  subagentHistorySource,
+  transcriptState,
+  type HistorySource,
+  type HistoryTailRequest,
+  type HistoryTailResponse,
+  type StoredSubagents,
+  type LazySubagents,
+  type ReplaySink,
+} from "./history-tail.js";
+import { ReplaySplice, type ReplayBlocks, type SplicedSink } from "./replay-blocks.js";
 import { defaultSessionWriters } from "./session-writers.js";
 import * as sessionIndex from "./session-index.js";
 import type {
@@ -262,7 +280,6 @@ import {
   SYSTEM_PROMPT_CAPABILITY,
 } from "../client-system-prompt.js";
 import {
-  readSubagentMessages,
   readSubagentMessagesOrFail,
   subagentHistory,
   type SubagentHistory,
@@ -518,6 +535,7 @@ import { computeSessionFingerprint } from "./session-fingerprint.js";
 import { promptToClaude, SUPPORTED_PROMPT_CONTENT_TYPES } from "../prompt-to-claude.js";
 import { isAbortedResult } from "../result-end.js";
 import {
+  isTaskTool,
   messageIdForGrouping,
   stampParentToolUseId,
   streamEventToAcpNotifications,
@@ -1733,6 +1751,8 @@ type SessionCreation = {
   optionsOnly?: boolean;
 };
 
+/** How long a sign-out counts the session as run here after it closed the query. */
+
 export class ClaudeAcpAgent {
   sessions: {
     [key: string]: Session;
@@ -1810,8 +1830,10 @@ export class ClaudeAcpAgent {
     string,
     Map<string, { model: string; sent: ModelEntry }>
   >();
+  private readonly historyTails = new HistoryTails();
   /** The live processes that write each session (docs/air-extensions.md, "Session writers"). */
   private readonly sessionWriters = defaultSessionWriters();
+  /** Sessions whose just-closed query may still have a live registry record. */
   /**
    * The last start of the query of each session that runs now: a load, a
    * resume, or a replacement of the query. A writer check waits for it, so
@@ -2025,6 +2047,8 @@ export class ClaudeAcpAgent {
                 AIR_DIFF_PATCH_CAPABILITY,
                 AIR_PLAN_FILE_CAPABILITY,
                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
+                AIR_HISTORY_TAIL_CAPABILITY,
+                AIR_LAZY_SUBAGENT_HISTORY_CAPABILITY,
                 AIR_SESSION_WRITER_GUARD_CAPABILITY,
                 AIR_MODEL_LIST_CAPABILITY,
                 AIR_KNOWN_MODELS_CAPABILITY,
@@ -2136,9 +2160,11 @@ export class ClaudeAcpAgent {
     await this.validateCwd(params.cwd, params.additionalDirectories);
     clientSystemPrompt(params.systemPrompt);
     const pending = this.pendingReplay(params.cwd, params._meta);
+    // Before the transcript read, so the cursor's signature is not newer than what the replay read.
+    const sink = await this.loadReplaySink(params.sessionId);
     const transcript = readResumedSession(params.sessionId, this.logger);
     const replay = transcript
-      .then(({ messages }) => this.replaySessionHistory(params.sessionId, messages, pending))
+      .then(({ messages }) => this.replaySessionHistory(params.sessionId, messages, pending, sink))
       .then(
         () => ({ ok: true as const }),
         (error: unknown) => ({ ok: false as const, error }),
@@ -2273,6 +2299,16 @@ export class ClaudeAcpAgent {
     if (!creationParams || session.queryClosed) {
       throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
     }
+    // The mark holds across the replacement and the recovery after a failed one.
+    return this.rewindLiveSessionNow(params, session, creationParams);
+  }
+
+  private rewindLiveSessionNow(
+    params: SessionRewindRequest,
+    session: Session,
+    creationParams: NewSessionRequest,
+  ): Promise<SessionRewindResponse> {
+    const { sessionId } = params;
     return rewindSession(params, {
       logger: this.logger,
       // An adapter command in flight answers into the session's output
@@ -2371,10 +2407,11 @@ export class ClaudeAcpAgent {
     await this.assertSoleWriter(params.sessionId);
     let result: NewSessionResponse;
     if (this.sessions[params.sessionId]) {
+      const sink = await this.loadReplaySink(params.sessionId);
       const resumedSession = await readResumedSession(params.sessionId, this.logger);
       result = await this.getOrCreateSession(params, { resumedSession });
       timing.phase("session-ready");
-      await this.replaySessionHistory(params.sessionId, resumedSession.messages);
+      await this.replaySessionHistory(params.sessionId, resumedSession.messages, undefined, sink);
     } else {
       result = await this.createSessionWhileReplaying(params, timing);
     }
@@ -2397,8 +2434,82 @@ export class ClaudeAcpAgent {
       assertRoot: (sessionId) => this.assertNoChildSession(sessionId, "read"),
       clientTitle: (title) => this.sessionIndex.clientTitle(title),
       render: (sessionId, cwd, replay) =>
-        this.replaySessionHistory(sessionId, undefined, this.pendingReplay(cwd), replay),
+        this.replaySessionHistory(
+          sessionId,
+          undefined,
+          this.pendingReplay(cwd, undefined),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          replay,
+        ),
     });
+  }
+
+  /**
+   * `_session/history_tail`: the updates that the replay of a `session/load`
+   * gives, after the record cursor of the request (see
+   * `historyTailAnswer`). It reads the transcript files, sends no
+   * update, and starts no Claude Code process and no session.
+   *
+   * For a client with native subagent sessions in the AIR form, `child`
+   * reads the history of one subagent, and a client that declared
+   * `lazySubagentHistory` gets a root answer that reads no subagent
+   * transcript (see `LazySubagents`).
+   */
+  async historyTail(params: HistoryTailRequest): Promise<HistoryTailResponse> {
+    const startedAt = performance.now();
+    const airForm = subagentForm(this.clientCapabilities) === "air";
+    // Each replay gets new replay state: the replay again after a `ReusedTaskConflict`
+    // must not see the tasks, plans and failures of the failed one.
+    const replay = (
+      sink: ReplaySink,
+      lazy?: LazySubagents,
+      history?: SessionMessage[],
+      subagents?: StoredSubagents,
+      blocks?: ReplayBlocks,
+    ) =>
+      this.replaySessionHistory(
+        params.sessionId,
+        undefined,
+        this.pendingReplay(params.cwd, params._meta),
+        sink,
+        lazy,
+        history,
+        subagents,
+        blocks,
+      );
+    let source: HistorySource;
+    if (params.child !== undefined) {
+      if (!airForm) {
+        throw RequestError.invalidParams(
+          undefined,
+          "history tail child needs native subagent sessions",
+        );
+      }
+      source = subagentHistorySource(params.sessionId, params.child, replay, this.logger);
+    } else {
+      const lazy =
+        airForm &&
+        clientSupportsAirCapability(this.clientCapabilities, AIR_LAZY_SUBAGENT_HISTORY_CAPABILITY);
+      source = this.historyTails.rootSource(params.sessionId, lazy, replay, this.logger);
+    }
+    const answer = await this.historyTails.read(
+      params,
+      source,
+      this.toolCallCapabilities.air.client,
+      String(this.forwardsSubagentText(params._meta)),
+      () =>
+        this.sessionStarts.has(params.sessionId) || this.runsQueryOf(params.sessionId)
+          ? Promise.resolve(undefined)
+          : this.sessionWriters.held(params.sessionId),
+    );
+    this.logger.log(
+      `[session/history_tail] sessionId=${params.sessionId}${params.child !== undefined ? " child=true" : source.lazy ? " lazy=true" : ""} status=${answer.status} updates=${answer.updates.length}${answer.status === "ok" && answer.more ? " more=true" : ""} durationMs=${Math.round(performance.now() - startedAt)}`,
+    );
+    return answer;
   }
 
   /**
@@ -2446,6 +2557,43 @@ export class ClaudeAcpAgent {
       this.clientCapabilities,
       AIR_SESSION_WRITER_GUARD_CAPABILITY,
     );
+  }
+
+  /** The replay state of a replay that runs before its session record exists. */
+  private pendingReplay(cwd: string, meta: NewSessionRequest["_meta"]): PendingReplay {
+    return {
+      state: {
+        cwd,
+        taskState: new Map(),
+        subagentChecklists: new Set(),
+        forwardSubagentText: this.forwardsSubagentText(meta),
+        messageIdToUuid: new Map(),
+        sessionFailureState: createSessionFailureState(),
+      },
+      stopped: false,
+    };
+  }
+
+  /** For a client that declared `historyTail`, the sink that counts the
+   *  records of a load replay for the cursor in its load replay end. A
+   *  transcript state that cannot be read gives a load replay end with no cursor. */
+  private async loadReplaySink(sessionId: string): Promise<ReplaySink | undefined> {
+    if (!clientSupportsAirCapability(this.clientCapabilities, AIR_HISTORY_TAIL_CAPABILITY)) {
+      return undefined;
+    }
+    let state: Awaited<ReturnType<typeof transcriptState>>;
+    let failed = false;
+    try {
+      state = await transcriptState(sessionId);
+    } catch (error) {
+      this.logger.error(`Failed to read the transcript state of session ${sessionId}:`, error);
+      failed = true;
+    }
+    const sink = new HistoryRecorder(state ?? { turnOpen: false }, (notification) =>
+      this.client.sessionUpdate(notification),
+    );
+    if (failed) sink.dropped();
+    return sink;
   }
 
   /**
@@ -8425,6 +8573,7 @@ export class ClaudeAcpAgent {
   async dispose(): Promise<void> {
     this.sessionReads.dispose();
     this.sessionIndex.dispose();
+    this.historyTails.dispose();
     await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
   }
 
@@ -8445,6 +8594,7 @@ export class ClaudeAcpAgent {
   /** Idempotent: a session that is not loaded here is already closed. */
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
     return this.sessionReads.transition(params.sessionId, "close", async () => {
+      this.historyTails.forget(params.sessionId);
       await this.endSession(params.sessionId);
       return {};
     });
@@ -8560,24 +8710,24 @@ export class ClaudeAcpAgent {
     return { configOptions: session.configOptions };
   }
 
-  private pendingReplay(cwd: string, meta?: NewSessionRequest["_meta"]): PendingReplay {
-    return {
-      state: {
-        cwd,
-        taskState: new Map(),
-        subagentChecklists: new Set(),
-        forwardSubagentText: this.forwardsSubagentText(meta),
-        messageIdToUuid: new Map(),
-        sessionFailureState: createSessionFailureState(),
-      },
-      stopped: false,
-    };
-  }
-
+  /**
+   * Replays the history of `sessionId`. With `lazy` (AIR's form only), it
+   * reads no subagent transcript; with `lazy.child`, it replays the records
+   * of that one subagent instead of the root transcript (see `LazySubagents`).
+   * With `history`, the caller read the root history across compactions
+   * already, and the replay reads no root transcript. With `storedSubagents`,
+   * the caller read the subagent transcripts already (AIR's form only), and
+   * the replay reads no subagent transcript.
+   */
   private async replaySessionHistory(
     sessionId: string,
     resumedMessages?: SessionMessage[],
     pending?: PendingReplay,
+    sink?: ReplaySink,
+    lazy?: LazySubagents,
+    history?: SessionMessage[],
+    storedSubagents?: StoredSubagents,
+    blocks?: ReplayBlocks,
     detached?: DetachedReplay,
   ): Promise<void> {
     const replayStartedAt = performance.now();
@@ -8586,19 +8736,32 @@ export class ClaudeAcpAgent {
       detached?.publish ??
       ((notification: AcpSessionNotification) => this.client.sessionUpdate(notification));
     // A replay rebuilds the client's entities, and its cursors anchor to those.
-    if (!detached) this.lastEntities.forget(sessionId);
-    // A load replays the messages before each compaction too, unless reading them fails.
+    // A detached replay sends nothing to the client, so it leaves them as they are.
+    if (!sink?.detached && !detached) this.lastEntities.forget(sessionId);
+    // Every update goes to the sink, detached reader, or client.
+    const emit = (notification: AcpSessionNotification): Promise<void> =>
+      sink ? sink.sessionUpdate(notification) : publish(notification);
+    // A load replays the messages before each compaction too. When it cannot
+    // read them, it replays the rest, and its load replay end has no cursor.
     // The rewind cut comes first: the dropped turns get no replay and no cursor.
+    // A subagent read on request replays the transcript of the child as it is.
+    // With `history`, the caller cut it at the rewind point and read it across compactions already.
     const current =
+      lazy?.child?.messages ??
+      history ??
       detached?.messages ??
       (await cutAtRewindPoint(
         sessionId,
         resumedMessages ?? (await getSessionMessages(sessionId)),
         this.logger,
       ));
-    const messages = detached
-      ? current
-      : await readHistoryAcrossCompactions(sessionId, current, this.logger);
+    const messages =
+      lazy?.child || history || detached
+        ? current
+        : await readHistoryAcrossCompactions(sessionId, current, this.logger, undefined, {
+            strict: sink?.detached === true,
+            onIncomplete: () => sink?.dropped?.(),
+          });
     // A cursor whose resume point a compaction left out cannot be rewound to.
     const currentUuids = new Set(current.map((message) => message.uuid));
     const historyLoadedAt = performance.now();
@@ -8627,12 +8790,14 @@ export class ClaudeAcpAgent {
             state: session.sessionFailureState,
             capabilities: this.clientCapabilities,
             isCurrent: () => {
+              // A detached replay is a read of the files: a live session of the same id does not replace it.
+              if (sink?.detached) return true;
               if (detached) return !detached.signal.aborted;
               const live = this.sessions[sessionId];
               if (!live) return pending !== undefined && !pending.stopped;
               return live.sessionFailureState === session.sessionFailureState;
             },
-            sendUpdate: publish,
+            sendUpdate: (notification) => emit(notification),
             logger: this.logger,
           })
         : undefined;
@@ -8675,24 +8840,9 @@ export class ClaudeAcpAgent {
     // no model to the list, and each child's model is its id until the load
     // response refines it (see `publishCurrentSubagentStates`).
     const replayModels = pending ? undefined : this.subagentModels(sessionId);
-    const readSubagentHistory = async () =>
-      detached
-        ? (detached.child?.history ??
-          detached.subagentStatus?.history ??
-          subagentHistory(sessionId, { strict: true, transcript: detached.transcript }))
-        : subagentHistory(sessionId);
-    const readChildMessages = async (
-      agentId: string,
-      history: SubagentHistory,
-      launchId: string,
-    ): Promise<SessionMessage[]> => {
-      if (!detached) return readSubagentMessages(sessionId, agentId, history, this.logger);
-      // A child read leaves out the transcripts of the other children.
-      if (detached.child && !detached.child.expand(agentId)) return [];
-      const read = await readSubagentMessagesOrFail(sessionId, agentId, history, launchId);
-      detached.child?.read(agentId, read);
-      return read;
-    };
+    // A tail replay with kept subagent histories reuses the history of each
+    // child whose transcripts did not change (see `ReplaySplice`).
+    let splice: ReplaySplice | undefined;
 
     // Registers the Agent and Task launches of `list`, and the terminal state
     // of each launch from its tool_result.
@@ -8711,8 +8861,14 @@ export class ClaudeAcpAgent {
             "tool_use_id" in block &&
             typeof block.tool_use_id === "string"
           ) {
-            if (isBackgroundLaunchResult(block)) replayBackgroundLaunches.add(block.tool_use_id);
-            else replayTerminalStates.set(block.tool_use_id, replaySubagentTerminalState(block));
+            if (isBackgroundLaunchResult(block)) {
+              replayBackgroundLaunches.add(block.tool_use_id);
+              splice?.backgroundLaunch(block.tool_use_id);
+            } else {
+              const state = replaySubagentTerminalState(block);
+              replayTerminalStates.set(block.tool_use_id, state);
+              splice?.terminalState(block.tool_use_id, state);
+            }
           }
           if (
             typeof block !== "object" ||
@@ -8764,6 +8920,19 @@ export class ClaudeAcpAgent {
       }
     };
     if (nativeReplayEnabled) registerLaunches(messages);
+    // The read of one subagent: the root answer announced it and sends its state.
+    const shownChildSessionId = lazy?.child
+      ? `${sessionId}:replay-subagent:${lazy.child.launchId}`
+      : undefined;
+    if (lazy?.child && shownChildSessionId) {
+      replayChildren.set(lazy.child.launchId, {
+        sessionId: shownChildSessionId,
+        name: "",
+        task: "",
+        reconstructable: true,
+        announced: true,
+      });
+    }
 
     const announceReplayChild = async (
       parentToolUseId: string,
@@ -8794,7 +8963,7 @@ export class ClaudeAcpAgent {
         const parentSessionId = child.parentToolUseId
           ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
           : sessionId;
-        await publish(
+        await emit(
           asSdkSessionNotification({
             sessionId: parentSessionId,
             update: {
@@ -8811,10 +8980,47 @@ export class ClaudeAcpAgent {
       return child.sessionId;
     };
 
-    // Only a history with an Agent or Task launch has subagent transcripts to read.
+    // A tail fails on a subagent file that it cannot read. A load leaves out
+    // the history that it cannot read, and its load replay end has no cursor.
+    const failsOnRead = sink?.detached === true || detached !== undefined;
+    // A load leaves out only the subagent whose metadata file it cannot read.
+    const readSubagentHistory = async (): Promise<SubagentHistory> =>
+      detached
+        ? (detached.child?.history ??
+          detached.subagentStatus?.history ??
+          subagentHistory(sessionId, { strict: true, transcript: detached.transcript }))
+        : failsOnRead
+          ? subagentHistory(sessionId, { strict: true })
+          : subagentHistory(sessionId, {
+              onFailure: (error) => {
+                this.logger.error(`Failed to read the subagents of session ${sessionId}:`, error);
+                sink?.dropped?.();
+              },
+            });
+    const readChildMessages = async (
+      agentId: string,
+      history: SubagentHistory,
+      launchId: string,
+    ): Promise<SessionMessage[]> => {
+      if (detached?.child && !detached.child.expand(agentId)) return [];
+      try {
+        const messages = detached
+          ? await readSubagentMessagesOrFail(sessionId, agentId, history, launchId)
+          : await readSubagentMessagesOrFail(sessionId, agentId, history);
+        detached?.child?.read(agentId, messages);
+        return messages;
+      } catch (error) {
+        this.logger.error(`Failed to read the history of subagent ${agentId}:`, error);
+        if (failsOnRead) throw error;
+        sink?.dropped?.();
+        return [];
+      }
+    };
+    // Only a history with an Agent or Task launch has subagent transcripts to
+    // read. A lazy replay reads none, so each launch gets no history here.
     const subagents =
-      nativeReplayEnabled && replayChildren.size > 0
-        ? await readSubagentHistory()
+      nativeReplayEnabled && replayChildren.size > 0 && !lazy
+        ? (storedSubagents?.history ?? (await readSubagentHistory()))
         : { agents: new Map() };
     const airReplay = nativeReplayEnabled ? new ReplayTranscript(subagents) : undefined;
     airReplay?.scan(messages, sessionId);
@@ -8832,7 +9038,7 @@ export class ClaudeAcpAgent {
       form === "rfd"
         ? new RfdSubagentReplay(
             rfdHistory,
-            publish,
+            (notification) => emit(asSdkSessionNotification(notification)),
             detached ? undefined : this.subagentModels(sessionId),
             session?.cwd,
           )
@@ -8849,7 +9055,7 @@ export class ClaudeAcpAgent {
     const replayAsyncTasks = new AsyncTaskRuntime(
       clientSupportsAsyncTasks(this.clientCapabilities),
       sessionId,
-      publish,
+      async (notification) => emit(asSdkSessionNotification(notification)),
       {
         routeOf: (toolCallId) => {
           const target = replayToolUses.get(toolCallId)?.sessionId;
@@ -8860,6 +9066,27 @@ export class ClaudeAcpAgent {
         toolNameOf: (toolCallId) => replayToolUses.get(toolCallId)?.name,
       },
     );
+    if (
+      blocks &&
+      nativeReplayEnabled &&
+      sink?.detached &&
+      typeof (sink as Partial<SplicedSink>).appendRecorded === "function" &&
+      storedSubagents &&
+      !lazy
+    ) {
+      splice = new ReplaySplice(blocks, {
+        sink: sink as ReplaySink & SplicedSink,
+        stamps: storedSubagents.stamps,
+        agentIdOf: (launchId) => subagents.agents.get(launchId)?.agentId,
+        children: replayChildren,
+        terminalStates: replayTerminalStates,
+        backgroundLaunches: replayBackgroundLaunches,
+        toolUses: replayToolUses,
+        replayed: replayedSubagents,
+        checklists: replayState()?.subagentChecklists,
+        asyncTasks: replayAsyncTasks,
+      });
+    }
     // The replay counterpart of the live `task_notification` frame.
     const restoreTaskNotification = async (
       notification: PersistedTaskNotification,
@@ -8867,6 +9094,7 @@ export class ClaudeAcpAgent {
       if (rfdReplay?.taskNotification(notification.task_id, notification.status)) return;
       const toolUseId = notification.tool_use_id;
       if (!toolUseId) return;
+      splice?.readsToolUse(toolUseId);
       const child = replayChildren.get(toolUseId);
       const toolUse = replayToolUses.get(toolUseId);
       if (child || (toolUse && isNativeSubagentControlTool(toolUse.name))) {
@@ -8884,7 +9112,7 @@ export class ClaudeAcpAgent {
           child.sentState !== state
         ) {
           child.sentState = state;
-          await publish(
+          await emit(
             asSdkSessionNotification({
               sessionId: child.parentToolUseId
                 ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
@@ -8924,6 +9152,9 @@ export class ClaudeAcpAgent {
       if (pending?.stopped || isReplayHiddenMetaMessage(message)) {
         return;
       }
+      sink?.beginRecord(message);
+      // A root record in a child history reads the turn and failure state of the root.
+      if (splice && parentToolUseIdOf(message) === null) splice.taint();
       // In the RFD form a child's history comes from its own transcript, so a
       // subagent message that the session transcript stores inline is skipped.
       if (rfdReplay && !child && parentToolUseIdOf(message)) return;
@@ -8996,7 +9227,7 @@ export class ClaudeAcpAgent {
           if (replayChild?.announced && entry && !sameModelEntry(replayChild.model, entry)) {
             replayChild.responseModel = model;
             replayChild.model = entry;
-            await publish({
+            await emit({
               sessionId: replayChild.sessionId,
               update: {
                 sessionUpdate: "config_option_update",
@@ -9039,6 +9270,9 @@ export class ClaudeAcpAgent {
               input: block.input,
               sessionId: replayTargetSessionId,
             });
+            splice?.toolUse(block.id, String(block.name), block.input, replayTargetSessionId);
+            // A task tool call changes the task list of the whole session.
+            if (isTaskTool(String(block.name))) splice?.taint();
           }
         }
       }
@@ -9051,7 +9285,7 @@ export class ClaudeAcpAgent {
       if (
         replayCompactionUpdates &&
         parentToolUseId === null &&
-        (await replayCompactSummary(message, publish, {
+        (await replayCompactSummary(message, (notification) => emit(notification), {
           sessionId,
           airClient: this.toolCallCapabilities.air.client,
         }))
@@ -9097,7 +9331,7 @@ export class ClaudeAcpAgent {
           : undefined;
         if (handback !== undefined) {
           if (handback !== null) {
-            await publish({
+            await emit({
               sessionId: replayTargetSessionId,
               update: {
                 sessionUpdate: "agent_message_chunk",
@@ -9109,7 +9343,7 @@ export class ClaudeAcpAgent {
           continue;
         }
         const replayed = { ...notification, sessionId: replayTargetSessionId };
-        await publish(
+        await emit(
           rfdReplay
             ? asSdkSessionNotification(rfdReplay.withTarget(replayed, replayTargetSessionId))
             : replayed,
@@ -9121,10 +9355,18 @@ export class ClaudeAcpAgent {
       // a time, and keeps no subagent history after that.
       if (nativeReplayEnabled && message.type === "assistant") {
         for (const toolUseId of subagentLaunchIds(content)) {
+          sink?.beginLaunch?.(message, toolUseId);
           await announceReplayChild(toolUseId);
           const agentId = subagents.agents.get(toolUseId)?.agentId;
-          if (!agentId || replayedSubagents.has(agentId)) continue;
+          splice?.launch(toolUseId, agentId);
+          if (!agentId) continue;
+          if (replayedSubagents.has(agentId)) {
+            splice?.taint();
+            continue;
+          }
+          if (splice?.reuse(toolUseId, agentId)) continue;
           replayedSubagents.add(agentId);
+          const frame = splice?.open(toolUseId, agentId);
           if (detached?.subagentStatus) {
             // A status read: the child's launches only (see `SubagentStatus.launches`).
             const launches = detached.subagentStatus.launches(agentId, toolUseId);
@@ -9138,10 +9380,13 @@ export class ClaudeAcpAgent {
             }
             continue;
           }
-          const childMessages = await readChildMessages(agentId, subagents, toolUseId);
+          const childMessages = storedSubagents
+            ? await storedSubagents.messages(agentId)
+            : await readChildMessages(agentId, subagents, toolUseId);
           registerLaunches(childMessages);
           airReplay?.scan(childMessages, agentId);
           for (const childMessage of childMessages) await replayMessage(childMessage);
+          if (frame) splice!.close(frame);
         }
       }
       // The RFD form announces a child right after its launch, then sends its
@@ -9168,7 +9413,9 @@ export class ClaudeAcpAgent {
       const before = detached ? undefined : this.lastEntities.last(sessionId);
       await replayMessage(message);
       // A task notification record is no user message to the client (see `replayMessage`).
+      // A detached replay announces no cursor: the client does not get its updates.
       if (
+        !sink?.detached &&
         !pending?.stopped &&
         hasForkCursor(messages, index) &&
         !isTaskNotificationRecord(message)
@@ -9188,6 +9435,7 @@ export class ClaudeAcpAgent {
     // The end of the replayed history gets the end cursor. A detached read
     // tracks no entities to place it after.
     if (!detached && !pending?.stopped) this.announceEndCursor(sessionId, lastEntryOf(messages));
+    sink?.bodyEnded();
     detached?.endHistory();
     if (rfdReplay && !pending?.stopped) {
       detached?.subagentStatus?.report(rfdReplay.statusEntries(detached.subagentStatus, sessionId));
@@ -9197,7 +9445,8 @@ export class ClaudeAcpAgent {
         sessionId,
         !detached?.subagentStatus,
       );
-      if (!detached) this.replayedSubagents.set(sessionId, rfdReplay);
+      // A detached replay leaves the state of the last load as it is.
+      if (!sink?.detached && !detached) this.replayedSubagents.set(sessionId, rfdReplay);
     }
 
     if (nativeReplayEnabled && !pending?.stopped) {
@@ -9224,22 +9473,25 @@ export class ClaudeAcpAgent {
       // but not task_started/task_updated lifecycle frames. Recover terminal
       // state from the launch tool_result. Missing results and malformed or
       // orphan lineage use the draft protocol's deterministic disconnected state.
+      // A background child ends only on its task notification. A detached
+      // replay (a history tail) reads a session that another process can
+      // still run, so such a child without a notification gets no state.
       // A status read reports the states in its status update, outside the cursor.
       // A background child ends only on its task notification. A detached
       // replay (a `_session/read`) reads a session that another process can
       // still run, so such a child without a notification gets no state.
       for (const child of status ? [] : [...replayChildren.values()].reverse()) {
-        if (!child.announced) continue;
+        if (!child.announced || child.sessionId === shownChildSessionId) continue;
         const state = child.reconstructable
           ? (child.notifiedState ??
             child.terminalState ??
-            (child.background && detached ? undefined : "disconnected"))
+            (child.background && (sink?.detached || detached) ? undefined : "disconnected"))
           : "disconnected";
         if (!state) continue;
         const parentSessionId = child.parentToolUseId
           ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
           : sessionId;
-        await publish(
+        await emit(
           asSdkSessionNotification({
             sessionId: parentSessionId,
             update: {
@@ -9253,22 +9505,32 @@ export class ClaudeAcpAgent {
     }
     const replayFinishedAt = performance.now();
     this.logger.log(
-      `[session/replay] sessionId=${sessionId} phase=publish durationMs=${Math.round(replayFinishedAt - historyLoadedAt)} totalMs=${Math.round(replayFinishedAt - replayStartedAt)} messages=${messages.length}`,
+      `[session/replay] sessionId=${sessionId} phase=publish durationMs=${Math.round(replayFinishedAt - historyLoadedAt)} totalMs=${Math.round(replayFinishedAt - replayStartedAt)} messages=${messages.length}${splice ? ` reusedBlocks=${blocks!.reused} keptBlocks=${blocks!.replayed}` : ""}`,
     );
     // A client with `loadReplayEnd` gets one more update after the whole
     // replay, the subagent history included. A stopped replay (the CLI start
     // failed) does not get it, and a failed replay throws before this line.
+    // A detached replay does not get it: its answer ends it. With a sink, the
+    // update carries the cursor of the replayed history, unless the replay
+    // left out a history that it could not read.
     if (
       !detached &&
       !pending?.stopped &&
+      !sink?.detached &&
       clientSupportsAirCapability(this.clientCapabilities, AIR_LOAD_REPLAY_END_CAPABILITY)
     ) {
-      await publish({
+      await emit({
         sessionId,
         // No `title` and no `updatedAt`: `null` would clear them.
         update: {
           sessionUpdate: "session_info_update",
-          _meta: withAirMeta(undefined, AIR_LOAD_REPLAY_END_KEY, true),
+          _meta: withAirMeta(
+            sink && !sink.incomplete
+              ? withAirMeta(undefined, AIR_HISTORY_CURSOR_KEY, sink.cursor())
+              : undefined,
+            AIR_LOAD_REPLAY_END_KEY,
+            true,
+          ),
         },
       });
     }
@@ -11781,6 +12043,16 @@ export class ClaudeAcpAgent {
     resumeAt?: { resumeSessionAt: string; resumeDropsTurn?: string },
     keepState?: ReplayState,
   ): Promise<void> {
+    await this.replaceSessionQueryNow(sessionId, session, creationParams, resumeAt, keepState);
+  }
+
+  private async replaceSessionQueryNow(
+    sessionId: string,
+    session: Session,
+    creationParams: NewSessionRequest,
+    resumeAt?: { resumeSessionAt: string; resumeDropsTurn?: string },
+    keepState?: ReplayState,
+  ): Promise<void> {
     this.closeQueryStream(session);
     // Keep the old record visible so closeSession and dispose can mark it torn down.
     // Without the creation-time effort: restoreSessionChoices restores the current pin instead.
@@ -12362,6 +12634,11 @@ export function v1AgentApp(
     .onNotification(methods.agent.session.cancel, (ctx) => agent.cancel(ctx.params))
     .onRequest<SteerRequest, SteerResponse>(STEER_METHOD, { parse: parseSteerRequest }, (ctx) =>
       agent.steer(ctx.params),
+    )
+    .onRequest<HistoryTailRequest, HistoryTailResponse>(
+      HISTORY_TAIL_METHOD,
+      { parse: parseHistoryTailRequest },
+      ofRootSession("read the history of", (ctx) => agent.historyTail(ctx.params)),
     )
     .onRequest<AsyncTaskStopRequest, AsyncTaskStopResponse>(
       ASYNC_TASK_STOP_METHOD,
