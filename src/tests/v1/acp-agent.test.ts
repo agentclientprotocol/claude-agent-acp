@@ -16035,10 +16035,11 @@ describe("session/fork", () => {
       mcpServers: [],
     });
 
-    // It starts like a resumed session, from the copied transcript.
+    // It starts like a resumed session: from the copied transcript, in the
+    // mode the transcript records, since the source is not live here.
     expect(createSession).toHaveBeenCalledWith(
       expect.objectContaining({ cwd: "/workspace", mcpServers: [] }),
-      expect.objectContaining({ resume: "fork-id" }),
+      expect.objectContaining({ resume: "fork-id", permissionMode: undefined }),
     );
     expect(response).toEqual({ sessionId: "fork-id", modes, configOptions: [] });
     await expect(

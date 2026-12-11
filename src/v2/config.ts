@@ -366,6 +366,10 @@ export class SessionConfig {
     return { id, info: this.modelInfos.find((model) => model.value === id) };
   }
 
+  currentMode(): string {
+    return this.session.modes.currentModeId;
+  }
+
   availableModeIds(): string[] {
     return this.session.modes.availableModes.map((mode) => mode.id);
   }
@@ -442,9 +446,7 @@ export class SessionConfig {
           this.session.autoModeFallbackWarningPending = false;
         }
       }
-      if (this.session.modes.currentModeId === "plan") {
-        this.session.prePlanMode = previous.session.prePlanMode;
-      }
+      this.keepPrePlanMode(previous.prePlanMode());
       // The user's intent, not the option: a model without support hides it.
       if (this.ultracodeEnabled !== previous.ultracodeEnabled) {
         await restore("ultracode", () => this.setUltracode(previous.ultracodeEnabled));
@@ -465,6 +467,17 @@ export class SessionConfig {
         }
       }
     });
+  }
+
+  /**
+   * In plan mode, the session returns to `prePlanMode`: the mode that the
+   * session it continues left for plan mode (a restart's old query, or a
+   * fork's source). Outside plan mode there is nothing to return to.
+   */
+  keepPrePlanMode(prePlanMode: string | undefined): void {
+    if (this.session.modes.currentModeId === "plan") {
+      this.session.prePlanMode = prePlanMode;
+    }
   }
 
   /**
