@@ -36,8 +36,7 @@ export const SUPPORTED_PROMPT_CONTENT_TYPES: readonly string[] = [
  *
  * `author` says who wrote its text. The client's prompts are the user's own
  * input, and carry the `human` origin. A prompt that the adapter writes
- * itself (`"adapter"`: its idle `/compact`, and the continuation of an
- * approved plan in a cleared context) carries no `origin`: Claude Code is to
+ * itself (`"adapter"`: its idle `/compact`) carries no `origin`: Claude Code is to
  * read `human` only on text that a person typed (SDK 0.3.337). It runs such a
  * message as it runs one with the origin.
  */

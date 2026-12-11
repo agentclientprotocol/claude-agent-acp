@@ -581,20 +581,6 @@ export class SessionConfig {
     }
   }
 
-  /**
-   * Sets the mode `requested` on the query, and records the mode that Claude
-   * Code then names as in effect (see `SessionModeManager.setQueryMode`):
-   * `auto` that the model cannot serve runs as its fallback, with a notice.
-   */
-  enterMode(requested: PermissionMode): Promise<void> {
-    return this.serialized(() => this.applyMode(requested));
-  }
-
-  /** The mode that `requested` runs as on the current model (see the module doc). */
-  effectiveMode(requested: PermissionMode): PermissionMode {
-    return this.rules.effectiveMode(this.session, requested);
-  }
-
   private async applyMode(requested: PermissionMode, duringSetup = false): Promise<void> {
     const asked = this.rules.effectiveMode(this.session, requested);
     // The mode that Claude Code names in its answer, not always the one asked for.

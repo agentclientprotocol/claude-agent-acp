@@ -70,7 +70,6 @@ export class SettingsManager {
   private managedModelSettings: ModelSelectionSettings = {};
   private managedApiKeyHelper?: string;
   private managedCompactionSettings: CompactionSettings = {};
-  private managedShowClearContextOnPlanAccept?: boolean;
   /** Asked at every load once the session's CLI runs (see {@link followCliPolicy}). */
   private readCliPolicy?: CliPolicyReader;
   /** Whether the last load resolved with a policy tier that the CLI reported. */
@@ -195,9 +194,6 @@ export class SettingsManager {
           ?.autoCompactEnabled,
         env: Object.assign({}, ...managed.map((tier) => tier.env)),
       };
-      this.managedShowClearContextOnPlanAccept = managed.findLast(
-        (tier) => tier.showClearContextOnPlanAccept !== undefined,
-      )?.showClearContextOnPlanAccept;
     } catch (error) {
       this.logger.error("Failed to resolve settings:", error);
       this.effective = {};
@@ -205,7 +201,6 @@ export class SettingsManager {
       this.managedModelSettings = {};
       this.managedApiKeyHelper = undefined;
       this.managedCompactionSettings = {};
-      this.managedShowClearContextOnPlanAccept = undefined;
     }
   }
 
@@ -344,21 +339,6 @@ export class SettingsManager {
         this.effective.autoCompactEnabled,
       env,
     };
-  }
-
-  /**
-   * Whether an approved plan may be continued in a fresh context, as the CLI
-   * resolves `showClearContextOnPlanAccept`: managed settings outrank the
-   * `--settings` override, which outranks the user/project/local files. Off
-   * unless one of them sets it, like the CLI.
-   */
-  getShowClearContextOnPlanAccept(settingsOverride?: Settings): boolean {
-    return (
-      this.managedShowClearContextOnPlanAccept ??
-      settingsOverride?.showClearContextOnPlanAccept ??
-      this.effective.showClearContextOnPlanAccept ??
-      false
-    );
   }
 
   /**
