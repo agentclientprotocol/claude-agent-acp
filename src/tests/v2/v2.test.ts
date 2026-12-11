@@ -708,6 +708,39 @@ describe("ACP v2 core", () => {
       });
     });
 
+    it("shows the effort that Claude Code runs, not the one of the user settings, also after a model switch", async () => {
+      sdk.models = [
+        {
+          value: "default",
+          displayName: "Default",
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high"],
+        },
+        {
+          value: "sonnet",
+          displayName: "Sonnet",
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high"],
+        },
+      ];
+      // Claude Code runs "medium": it does not apply the user's top-level level.
+      await settingsUnderPolicy({ effortLevel: "high" }, {});
+      await v2Client().connect(async (agent) => {
+        const { response } = await openSession(agent);
+        expect(option(response, "effort").currentValue).toBe("medium");
+
+        const switched = await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: response.sessionId,
+          configId: "model",
+          type: "id",
+          value: "sonnet",
+        } as v2.SetSessionConfigOptionRequest);
+        expect(option(switched as v2.NewSessionResponse, "effort").currentValue).toBe("medium");
+      });
+    });
+
     it.each([
       {
         policy: { permissions: { disableBypassPermissionsMode: "disable" as const } },
@@ -1387,12 +1420,23 @@ describe("ACP v2 core", () => {
     expect(claude.options.env?.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS).toBe("1");
   });
 
-  it.each([
+  it.each<{ name: string; option: string; own?: unknown; byDefault?: unknown }>([
     { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
     { name: "lets the client choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },
     { name: "sends settings over stdin", option: "settingsDelivery" },
     { name: "lets the client choose settings delivery", option: "settingsDelivery", own: "argv" },
-  ])("$name", async ({ option, own }) => {
+    {
+      name: "asks where auto mode cannot check",
+      option: "askWhenAutoModeCannotCheck",
+      byDefault: true,
+    },
+    {
+      name: "lets the client keep such actions refused",
+      option: "askWhenAutoModeCannotCheck",
+      byDefault: true,
+      own: false,
+    },
+  ])("$name", async ({ option, own, byDefault = "initialize" }) => {
     const client = v2Client();
     await client.connect(async (agent) => {
       await agent.request(v2.methods.agent.initialize, {
@@ -1402,11 +1446,11 @@ describe("ACP v2 core", () => {
       });
       await agent.request(v2.methods.agent.session.new, {
         cwd,
-        ...(own && { _meta: { claudeCode: { options: { [option]: own } } } }),
+        ...(own !== undefined && { _meta: { claudeCode: { options: { [option]: own } } } }),
       });
     });
 
-    expect((sdk.processes[0].options as Record<string, unknown>)[option]).toBe(own ?? "initialize");
+    expect((sdk.processes[0].options as Record<string, unknown>)[option]).toBe(own ?? byDefault);
   });
 
   it("answers a prompt when Claude Code starts it, and reports the work until the turn's result", async () => {
@@ -1726,7 +1770,7 @@ describe("ACP v2 core", () => {
           )
           .catch((error: unknown) => error);
         const waiting = await claude.prompt(1);
-        expect(waiting.priority).toBe("now");
+        expect(waiting.priority).toBe("next");
         claude.send(result({ user_message_uuids: [running.uuid] }));
         await vi.waitFor(() =>
           expect(client.sessionUpdates).toContainEqual(
@@ -4258,8 +4302,10 @@ describe("ACP v2 core", () => {
     });
   });
 
-  it("adds the turn's rate limit to a rate-limit failure's error data", async () => {
+  it("names the full window that resets last, with the turn's rate limit", async () => {
     const rateLimit = { status: "rejected", resetsAt: 1700000000, rateLimitType: "five_hour" };
+    // What the usage read that the event starts answers, after the result arrived.
+    sdk.rateLimits = { seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } };
     const client = v2Client();
     await client.connect(async (agent) => {
       const { claude } = await openSession(agent);
@@ -4281,8 +4327,8 @@ describe("ACP v2 core", () => {
         code: -32003,
         data: {
           poolId: "plan",
-          meterId: "five_hour",
-          resetsAt: "2023-11-14T22:13:20.000Z",
+          meterId: "seven_day",
+          resetsAt: "2100-01-01T00:00:00.000Z",
           errorKind: "rate_limit",
           rateLimit,
         },

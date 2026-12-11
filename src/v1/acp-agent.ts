@@ -99,7 +99,7 @@ import {
   toGoalSnapshot,
 } from "./goal-extension.js";
 import { checklistPlanUpdate, resetPlanUpdates, type SubagentChecklists } from "../plans.js";
-import { isQuotaExceeded, QuotaStatusReporter, quotaExceededError } from "../quota-status.js";
+import { isQuotaExceeded, QuotaStatusReporter } from "../quota-status.js";
 import {
   clientTakesPromptSuggestions,
   promptSuggestionOptions,
@@ -284,7 +284,7 @@ import {
   type ResumedSessionSnapshot,
 } from "../resumed-session.js";
 import { SessionTiming } from "../session-timing.js";
-import { ALLOW_BYPASS, autoModeDisabled } from "../permissions/modes.js";
+import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
 import { normalizeDurablePermissionChangeSet } from "../permissions/normalization.js";
 import { buildClaudePermissionOptions } from "../permissions/options.js";
 import {
@@ -463,6 +463,7 @@ import {
   mergeEffortSettings,
   settleEffortAfterModelSwitch,
   settingsEffortForModel,
+  withEffortInEffect,
   withoutEffort,
 } from "../session-effort.js";
 import {
@@ -847,15 +848,15 @@ type Turn = {
   deferredSettle?: TurnOutcome;
   /** Uuids of `steer()`-injected messages the SDK has not replayed back yet.
    *
-   *  A steer is normally delivered at priority `now`. When it lands during
-   *  generation the CLI ABORTS the running cycle: it emits its own human-origin
-   *  `result` — indistinguishable from a turn's terminal one — and the steered
-   *  message runs as a SECOND cycle. When it lands during a foreground tool call
-   *  (CLI 2.1.286) the CLI moves the tool to the background instead and either
-   *  joins the steer into the running cycle (ONE result stamped with both
-   *  uuids) or still ends that cycle early and runs the steer as a second one.
-   *  Settling at an interrupted cycle's result would answer `session/prompt`
-   *  mid-work, so a steered turn's results only RECORD their outcome
+   *  A steer is normally delivered at priority `next` (see `steer()`). The
+   *  CLI either joins it into the running cycle at a tool boundary (ONE result
+   *  stamped with both uuids) or runs it as a SECOND cycle after that cycle's
+   *  human-origin `result` — indistinguishable from a turn's terminal one. A
+   *  `now` steer (the goal control) ABORTS the running cycle into the same
+   *  two-cycle shape, or, during a foreground tool call (CLI 2.1.286), moves
+   *  the tool to the background and takes either shape. Settling at the first
+   *  cycle's result would answer `session/prompt` mid-work, so a steered
+   *  turn's results only RECORD their outcome
    *  (`steeredSettle`) until one provably answers the steer.
    *
    *  Two signals prove it. Exact: a result whose `user_message_uuids` names
@@ -1195,8 +1196,9 @@ export type Session = {
    *  Enabled by either the ACP capability or the pre-existing SDK option. */
   forwardSubagentText: boolean;
   /** The ACP permission and elicitation requests that await user input.
-   *  Parallel subagents can ask concurrently. Steering stays non-interrupting
-   *  while any request is open, and the idle compaction waits until none is. */
+   *  Parallel subagents can ask concurrently. A steer waits for the running
+   *  cycle (`later`) while any request is open, and the idle compaction waits
+   *  until none is. */
   openUserInputs?: Set<OpenUserInput>;
   /** Context window size of the session's current model, carried across
    *  prompts so mid-stream usage_update notifications report a correct `size`
@@ -3473,11 +3475,16 @@ export class ClaudeAcpAgent {
   async goal(params: GoalRequest): Promise<GoalControlResponse> {
     const command = params.action === "set" ? `/goal ${params.objective}` : "/goal clear";
     const prompt = [{ type: "text" as const, text: command }];
-    const steering = await this.steer({
-      sessionId: params.sessionId,
-      prompt,
-      _meta: { steering: { idleBehavior: "promptRequired" } },
-    });
+    // At `now`: while a goal keeps the turn going, a `/goal` command at the
+    // default `next` could wait behind its Stop-hook workflow.
+    const steering = await this.steer(
+      {
+        sessionId: params.sessionId,
+        prompt,
+        _meta: { steering: { idleBehavior: "promptRequired" } },
+      },
+      { interrupt: true },
+    );
     if (steering.outcome === "promptRequired") {
       await this.prompt({ sessionId: params.sessionId, prompt });
     }
@@ -3568,27 +3575,25 @@ export class ClaudeAcpAgent {
    *  an `SDKUserMessage` onto the same streaming input, which the SDK routes
    *  into the in-flight turn. The injected message's echo carries a uuid that
    *  matches no queued turn, so the consumer drops it as an unrelated replay
-   *  without promoting/settling anything. It is normally delivered at priority
-   *  `now` so it pre-empts the current generation (interrupting a single-shot
-   *  response, or slotting in between a multi-step turn's tool calls). While a
-   *  permission or elicitation is awaiting user input it uses `later`, because
+   *  without promoting/settling anything. It is delivered at priority `next`:
+   *  Claude Code takes it in at a tool boundary of the running cycle, or runs
+   *  it as a cycle of its own after that cycle's `result`. While a permission
+   *  or elicitation is awaiting user input it uses `later`, because
    *  interrupting that SDK callback cancels the ACP request and can strand the
-   *  prompt (IJAI-1191). The steered message's own output streams via
-   *  `session/update`, not this response.
+   *  prompt (IJAI-1191). `interrupt` (the goal control) uses `now`, which
+   *  aborts the running generation, or moves a foreground tool call (Bash,
+   *  Agent, MCP) to the background (CLI 2.1.286). The steered message's own
+   *  output streams via `session/update`, not this response.
    *
-   *  Pre-empting generation means ABORTING: the interrupted cycle emits a
-   *  `result` of its own and the steered message runs as a second one. A steer
-   *  during a foreground tool call moves that tool (Bash, Agent, MCP) to the
-   *  background instead, and may join the running cycle (CLI 2.1.286). Either
-   *  way the turn is marked (`Turn.steeredEchoes`) to settle only once a result
-   *  answers the steer.
+   *  At every priority the turn is marked (`Turn.steeredEchoes`) to settle
+   *  only once a result answers the steer.
    *
    *  When the session is idle, the opt-in path returns `promptRequired` WITHOUT
    *  calling `prompt()`, pushing SDK input, or mutating `turnQueue`: the content
    *  stays Host-owned so the Host can submit it through a standard
    *  `session/prompt`. Without the opt-in, the existing detached `prompt()` and
    *  `startedNewTurn` result are preserved for compatibility. */
-  async steer(params: SteerRequest): Promise<SteerResponse> {
+  async steer(params: SteerRequest, options: { interrupt?: boolean } = {}): Promise<SteerResponse> {
     const sessionId = params.sessionId;
     let session = this.sessions[sessionId];
     if (!session) {
@@ -3686,7 +3691,10 @@ export class ClaudeAcpAgent {
     userMessage.uuid = steeredUuid;
     // Deliver into the running turn rather than queuing behind it as a fresh
     // prompt would.
-    userMessage.priority = steeringPriority((session.openUserInputs?.size ?? 0) > 0);
+    userMessage.priority = steeringPriority(
+      (session.openUserInputs?.size ?? 0) > 0,
+      options.interrupt,
+    );
     // Mark before the push and in the same synchronous section as the in-flight
     // check: the interrupt can have the CLI finalizing the aborted cycle by the
     // time the consumer next runs, and an unmarked result would settle the turn
@@ -4133,7 +4141,7 @@ export class ClaudeAcpAgent {
       rawDetail?: string,
     ) =>
       isQuotaExceeded(errorKind, rateLimit)
-        ? quotaExceededError(
+        ? this.quotaStatus.exceededError(
             rateLimit,
             supportsAirSessionFailures(this.clientCapabilities) ? undefined : rawDetail,
           )
@@ -6162,12 +6170,15 @@ export class ClaudeAcpAgent {
                   message.error_status === null
                     ? "transport_lost"
                     : providerFailureCategory(message.error);
-                // A 401 retry is the CLI's credential re-check: it gives up on
-                // the first attempt and reports the sign-out, which is the real
-                // signal and carries the `login` action. A "Retrying" warning
-                // here would outlive the `auth_required` rejection with no
-                // action to clear it (issue #1072).
-                if (kind === "auth_required") break;
+                // Signed in with an account, the CLI re-checks the credential
+                // after a 401, gives up on the first attempt and reports the
+                // sign-out, which is the real signal and carries the `login`
+                // action. A "Retrying" warning here would outlive the
+                // `auth_required` rejection with no action to clear it (issue
+                // #1072). Later attempts are not that re-check: the CLI sends a
+                // refused API key or auth token again up to `max_retries`
+                // times, which takes minutes.
+                if (kind === "auth_required" && message.attempt <= 1) break;
                 // The CLI holds the echo of a prompt back until the first
                 // assistant frame or stream event of the turn, so the retries
                 // of a request that gets no response come before the echo
@@ -7809,7 +7820,9 @@ export class ClaudeAcpAgent {
           }
           case "rate_limit_event": {
             session.idleCompaction?.noteRateLimit(message.rate_limit_info);
-            this.quotaStatus.noteRateLimit(message.rate_limit_info);
+            // Before the turn's result, whose `-32003` reads the usage (see
+            // `QuotaStatusReporter.noteRateLimit`).
+            await this.quotaStatus.noteRateLimit(message.rate_limit_info);
             turnRateLimit = message.rate_limit_info;
             // With partial messages on, the SDK sends this before the turn's
             // first assistant frame, while there is no usage yet to send it with.
@@ -10624,8 +10637,11 @@ export class ClaudeAcpAgent {
       );
       session.effortPinnedLevel = effort.state.pinned;
       session.appliedEffortLevel = effort.state.applied;
-      session.configOptions = session.configOptions.flatMap((option) =>
-        option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+      session.configOptions = await withEffortInEffect(
+        session.query,
+        session.configOptions.flatMap((option) =>
+          option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+        ),
       );
       if ("error" in effort) {
         this.logger.error(
@@ -11276,6 +11292,8 @@ export class ClaudeAcpAgent {
       // Before `userProvidedOptions`, so a client's own `mcpServersDelivery`
       // and `settingsDelivery` win.
       ...cliDelivery(userProvidedOptions?.extraArgs),
+      // Before `userProvidedOptions`, so a client's `false` wins.
+      ...AUTO_MODE_ASKS,
       ...userProvidedOptions,
       // Claude Code uses the same checkpoint store for /rewind. Enable it only
       // for clients that negotiated per-turn file-change reports; this avoids
@@ -11698,7 +11716,7 @@ export class ClaudeAcpAgent {
         useBooleanOption: clientSupportsBooleanConfigOptions(this.clientCapabilities),
       };
 
-      const configOptions = buildConfigOptions(
+      let configOptions = buildConfigOptions(
         modes,
         models,
         modelInfos,
@@ -11713,13 +11731,15 @@ export class ClaudeAcpAgent {
         ultracode,
       );
       rejectSkippedSettings(settingsErrors);
-      if (creationOpts.optionsOnly) {
-        this.discardUnregisteredQuery(q, input, settingsManager);
-        return { sessionId, modes, configOptions };
-      }
       const initialEffort = configOptions.find((option) => option.id === EFFORT_CONFIG_ID);
       if (useRecommendedValue && typeof initialEffort?.currentValue === "string") {
         await q.applyFlagSettings(effortFlagSettings(initialEffort.currentValue, ultracodeEnabled));
+      }
+      // After the apply, and before the answer to `session/options`.
+      configOptions = await withEffortInEffect(q, configOptions);
+      if (creationOpts.optionsOnly) {
+        this.discardUnregisteredQuery(q, input, settingsManager);
+        return { sessionId, modes, configOptions };
       }
       // Seed the context window without awaited IPC. The cached authoritative
       // window from a prior turn wins (`result.modelUsage`, cross-session),
@@ -12332,11 +12352,15 @@ function recordDispatchedToolCall(session: Session, toolCallId: string): void {
   }
 }
 
-/** Records the tool_use blocks of a complete assistant message. */
+/** Records the tool_use blocks of a complete assistant message. Server tools
+ *  (e.g. `advisor`) run at Anthropic, never reach the tool runner, and must
+ *  stay out of the dispatched set: an unanswered one would otherwise be
+ *  misclassified as stuck at `end_turn` and fail the turn (#1486). */
 function recordDispatchedToolUses(session: Session, content: unknown): void {
   if (!Array.isArray(content)) return;
   for (const block of content) {
-    if (isToolUseBlock(block)) recordDispatchedToolCall(session, block.id);
+    if (isToolUseBlock(block) && block.type !== "server_tool_use")
+      recordDispatchedToolCall(session, block.id);
   }
 }
 

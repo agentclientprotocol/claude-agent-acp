@@ -58,7 +58,7 @@ import {
   sdkMcpServers,
   startAroundRefusedMcpServers,
 } from "../mcp-servers.js";
-import { ALLOW_BYPASS, autoModeDisabled } from "../permissions/modes.js";
+import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
 import { followQueryPolicy } from "../query-settings.js";
 import {
   clientTakesPromptSuggestions,
@@ -501,8 +501,12 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.guard.signedOut(sessionId);
   }
 
-  rateLimit(info: SDKRateLimitInfo): void {
-    this.quota.noteRateLimit(info);
+  rateLimit(info: SDKRateLimitInfo): Promise<void> | undefined {
+    return this.quota.noteRateLimit(info);
+  }
+
+  quotaExceeded(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+    return this.quota.exceededError(rateLimit, message);
   }
 
   quotaStatus(): Promise<v2.QuotaStatusResponse> {
@@ -1457,6 +1461,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       // Before the client's options: its own `mcpServersDelivery` and
       // `settingsDelivery` win.
       ...cliDelivery(client?.extraArgs),
+      // Before the client's options: its `false` wins.
+      ...AUTO_MODE_ASKS,
       ...client,
       // The checkpoints that AIR's file-change reports read (see
       // `file-changes.ts`), only for a client that declared them, as on v1.

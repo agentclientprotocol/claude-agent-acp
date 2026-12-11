@@ -249,14 +249,19 @@ export function toAcpContentBlock(content: ToolResultContent, isError: boolean):
   }
 }
 
-export function markdownEscape(text: string): string {
+/**
+ * Wraps `text` in a code fence longer than any backtick fence in it, with `info`
+ * (e.g. `console`) after the opening fence. CommonMark lets a closing fence be
+ * indented by up to three spaces, so those lines count too.
+ */
+export function markdownEscape(text: string, info = ""): string {
   let escape = "```";
-  for (const [m] of text.matchAll(/^```+/gm)) {
-    while (m.length >= escape.length) {
+  for (const [, fence] of text.matchAll(/^ {0,3}(`{3,})/gm)) {
+    while (fence.length >= escape.length) {
       escape += "`";
     }
   }
-  return escape + "\n" + text + (text.endsWith("\n") ? "" : "\n") + escape;
+  return escape + info + "\n" + text + (text.endsWith("\n") ? "" : "\n") + escape;
 }
 
 /** Every SDK block that reports the result of a tool use. */
