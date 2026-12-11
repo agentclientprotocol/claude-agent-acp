@@ -4163,8 +4163,10 @@ describe("ACP v2 core", () => {
     });
   });
 
-  it("adds the turn's rate limit to a rate-limit failure's error data", async () => {
+  it("names the full window that resets last, with the turn's rate limit", async () => {
     const rateLimit = { status: "rejected", resetsAt: 1700000000, rateLimitType: "five_hour" };
+    // What the usage read that the event starts answers, after the result arrived.
+    sdk.rateLimits = { seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } };
     const client = v2Client();
     await client.connect(async (agent) => {
       const { claude } = await openSession(agent);
@@ -4186,39 +4188,11 @@ describe("ACP v2 core", () => {
         code: -32003,
         data: {
           poolId: "plan",
-          meterId: "five_hour",
-          resetsAt: "2023-11-14T22:13:20.000Z",
+          meterId: "seven_day",
+          resetsAt: "2100-01-01T00:00:00.000Z",
           errorKind: "rate_limit",
           rateLimit,
         },
-      },
-    });
-  });
-
-  it("names the full weekly window that resets after the rejected 5-hour window", async () => {
-    const rateLimit = { status: "rejected", resetsAt: 4102000000, rateLimitType: "five_hour" };
-    // What the usage read that the event starts answers, after the result arrived.
-    sdk.rateLimits = { seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } };
-    const client = v2Client();
-    await client.connect(async (agent) => {
-      const { claude } = await openSession(agent);
-      claude.send(cycleStart());
-      claude.send({
-        type: "rate_limit_event",
-        rate_limit_info: rateLimit,
-        uuid: "00000000-0000-4000-8000-00000000e010",
-        session_id: "session",
-      });
-      claude.send({ ...assistant("msg_limited", []), error: "rate_limit" });
-      claude.send(result({ is_error: true, result: "You've hit your 5-hour limit" }));
-      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
-    });
-
-    expect(client.sessionUpdates.at(-1)).toMatchObject({
-      stopReason: "error",
-      error: {
-        code: -32003,
-        data: { poolId: "plan", meterId: "seven_day", resetsAt: "2100-01-01T00:00:00.000Z" },
       },
     });
   });

@@ -326,15 +326,6 @@ describe("QuotaStatusReporter", () => {
       meters,
     });
   });
-});
-
-describe("QuotaStatusReporter.exceededError", () => {
-  beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"], now: NOW * 1000 });
-  });
-  afterEach(() => {
-    vi.useRealTimers();
-  });
 
   /** Unix seconds of a reset, and of a later one. */
   const EARLY = 1700000000;

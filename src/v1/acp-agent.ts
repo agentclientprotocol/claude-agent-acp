@@ -7807,7 +7807,9 @@ export class ClaudeAcpAgent {
           }
           case "rate_limit_event": {
             session.idleCompaction?.noteRateLimit(message.rate_limit_info);
-            const usageRead = this.quotaStatus.noteRateLimit(message.rate_limit_info);
+            // Before the turn's result, whose `-32003` reads the usage (see
+            // `QuotaStatusReporter.noteRateLimit`).
+            await this.quotaStatus.noteRateLimit(message.rate_limit_info);
             turnRateLimit = message.rate_limit_info;
             // With partial messages on, the SDK sends this before the turn's
             // first assistant frame, while there is no usage yet to send it with.
@@ -7824,9 +7826,6 @@ export class ClaudeAcpAgent {
                 }),
               });
             }
-            // Before the turn's result, whose `-32003` reads the usage (see
-            // `QuotaStatusReporter.noteRateLimit`).
-            await usageRead;
             break;
           }
           case "conversation_reset": {
