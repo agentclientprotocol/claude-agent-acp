@@ -2298,7 +2298,7 @@ export class ClaudeAcpAgent {
       // As after a restart (`restoreSessionChoices`): plan mode returns to
       // the mode that the source left for it.
       const fork = this.sessions[sessionId];
-      if (source && fork?.modes.currentModeId === "plan") fork.prePlanMode = sourcePrePlanMode;
+      if (fork?.modes.currentModeId === "plan") fork.prePlanMode = sourcePrePlanMode;
       const { modes, configOptions } = await this.withInitialConfigOptions(created, initial);
       this.afterSetupResponse(sessionId, params.mcpServers ?? []);
       return { sessionId, modes, configOptions };

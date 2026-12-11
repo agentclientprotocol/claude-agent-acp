@@ -638,7 +638,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const session = await this.startSession(sessionId, params, sessionId, undefined, {
       permissionMode,
     });
-    if (source) session.config.keepPrePlanMode(prePlanMode);
+    session.config.keepPrePlanMode(prePlanMode);
     // The entries are the fork's: only the copy gave it its id.
     await session.setInitialConfigOptions(initial.map((entry) => ({ ...entry, sessionId })));
     const response = { sessionId, ...(await this.setupFields(session)) };

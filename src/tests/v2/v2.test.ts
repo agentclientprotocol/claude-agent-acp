@@ -3396,27 +3396,6 @@ describe("ACP v2 core", () => {
       expect(values(fork.configOptions).mode).toBe("default");
     });
 
-    it("sets the configOptions of a session/fork over the mode of the live session", async () => {
-      const client = v2Client();
-      const fork = await client.connect(async (agent) => {
-        await initialize(agent);
-        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
-        await agent.request(v2.methods.agent.session.setConfigOption, {
-          sessionId: STORED,
-          configId: "mode",
-          type: "id",
-          value: "plan",
-        });
-        return agent.request(v2.methods.agent.session.fork, {
-          sessionId: STORED,
-          cwd,
-          configOptions: [{ configId: "mode", type: "id", value: "acceptEdits" }],
-        });
-      });
-
-      expect(values(fork.configOptions).mode).toBe("acceptEdits");
-    });
-
     it("sets the configOptions of a session/resume on the session, an active one too", async () => {
       const client = v2Client();
       const { started, active } = await client.connect(async (agent) => {

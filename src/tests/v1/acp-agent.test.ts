@@ -15955,10 +15955,11 @@ describe("session/fork", () => {
       mcpServers: [],
     });
 
-    // It starts like a resumed session, from the copied transcript.
+    // It starts like a resumed session: from the copied transcript, in the
+    // mode the transcript records, since the source is not live here.
     expect(createSession).toHaveBeenCalledWith(
       expect.objectContaining({ cwd: "/workspace", mcpServers: [] }),
-      expect.objectContaining({ resume: "fork-id" }),
+      expect.objectContaining({ resume: "fork-id", permissionMode: undefined }),
     );
     expect(response).toEqual({ sessionId: "fork-id", modes, configOptions: [] });
     await expect(
@@ -16096,18 +16097,6 @@ describe("session/fork", () => {
     expect(createSession).toHaveBeenCalledWith(
       expect.objectContaining({ cwd: "/workspace", additionalDirectories: ["/workspace/extra"] }),
       expect.objectContaining({ resume: "fork-id" }),
-    );
-  });
-
-  it("starts the fork of a session that is not live in the transcript's mode", async () => {
-    const { agent, createSession } = forkingAgent();
-    vi.mocked(forkSession).mockResolvedValueOnce({ sessionId: "fork-id" });
-
-    await agent.unstable_forkSession({ sessionId: "source-id", cwd: "/workspace", mcpServers: [] });
-
-    expect(createSession).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ resume: "fork-id", permissionMode: undefined }),
     );
   });
 
