@@ -3567,6 +3567,8 @@ describe("usage-limit failure replay", () => {
         revision: 1,
       }),
     );
+    // The transcript keeps no rate_limit_event to take the reset time from.
+    expect(failure).not.toHaveProperty("resetsAt");
     expect(
       updates.some(
         (update) =>
@@ -14359,6 +14361,48 @@ describe("stop reason propagation", () => {
       },
     });
   });
+
+  it.each([
+    { rejected: true, resetsAt: "2100-01-01T00:00:00.000Z" },
+    { rejected: false, resetsAt: undefined },
+  ])(
+    "gives a usage-limit failure record the -32003 reset time (rejected: $rejected)",
+    async ({ rejected, resetsAt }) => {
+      const agent = createMockAgent();
+      await initializeClient(agent, airSessionFailureCapabilities);
+      const rateLimit = { status: "rejected", resetsAt: 1700000000, rateLimitType: "five_hour" };
+      injectSession(agent, [
+        ...(rejected
+          ? [
+              {
+                type: "rate_limit_event",
+                rate_limit_info: rateLimit,
+                uuid: randomUUID(),
+                session_id: "test-session",
+              },
+            ]
+          : []),
+        createUsageLimitAssistantError(),
+        createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "You've hit your individual spend limit",
+        }),
+      ]);
+      agent.sessions[
+        "test-session"
+      ].query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+        usageRead({ seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } });
+
+      const response = await agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "test" }],
+      });
+
+      expect(sessionFailureFromResponse(response).resetsAt).toBe(resetsAt);
+    },
+  );
 
   it.each(
     [false, true].flatMap((typedFailures) =>

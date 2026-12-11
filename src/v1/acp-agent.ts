@@ -3959,6 +3959,7 @@ export class ClaudeAcpAgent {
         title?: string;
         details?: string;
         severity?: "warning" | "error";
+        resetsAt?: string;
       } = {},
     ): Promise<PublishedSessionFailure | undefined> => {
       const turnId = options.turnScoped === false ? undefined : session.activeTurn?.promptUuid;
@@ -3968,6 +3969,7 @@ export class ClaudeAcpAgent {
         title: options.title,
         details: options.details,
         severity: options.severity,
+        resetsAt: options.resetsAt,
       });
     };
 
@@ -3980,6 +3982,7 @@ export class ClaudeAcpAgent {
         title?: string;
         details?: string;
         severity?: "warning" | "error";
+        resetsAt?: string;
       } = {},
     ) => {
       const turnId =
@@ -3992,6 +3995,7 @@ export class ClaudeAcpAgent {
         title: options.title,
         details: options.details,
         severity: options.severity,
+        resetsAt: options.resetsAt,
       });
     };
 
@@ -4051,6 +4055,12 @@ export class ClaudeAcpAgent {
             supportsAirSessionFailures(this.clientCapabilities) ? undefined : rawDetail,
           )
         : internalErrorForClient(turnErrorData(errorKind, rateLimit), rawDetail);
+
+    /** The `resetsAt` of the turn's `-32003` (see `turnFailureErrorForClient`), for its failure record. */
+    const turnQuotaResetsAt = () =>
+      isQuotaExceeded(lastAssistantError, turnRateLimit)
+        ? this.quotaStatus.exceededReset(turnRateLimit).resetsAt
+        : undefined;
 
     const ensureLocalCommandMarkdown = (
       turn: Turn,
@@ -4906,6 +4916,7 @@ export class ClaudeAcpAgent {
       kind: ClaudeFailureKind,
       error: unknown,
       title?: string,
+      resetsAt?: string,
     ) => {
       if (!session.cancelled) {
         // The turn ends with an error: its list row shows `error`.
@@ -4931,10 +4942,10 @@ export class ClaudeAcpAgent {
         this.logger.error(
           `Session ${params.sessionId}: cannot attach ${kind} to a prompt response because no active turn exists; publishing a session-scoped failure`,
         );
-        await publishSessionFailure(kind, { turnScoped: false, title });
+        await publishSessionFailure(kind, { turnScoped: false, title, resetsAt });
         return;
       }
-      const failure = await createSessionFailure(kind, { title });
+      const failure = await createSessionFailure(kind, { title, resetsAt });
       if (!failure) {
         failActive(error);
         return;
@@ -6737,6 +6748,7 @@ export class ClaudeAcpAgent {
                       }),
                       turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
                       lastAssistantFailureTitle ?? ended.error,
+                      turnQuotaResetsAt(),
                     );
                     break;
                   }
@@ -6797,6 +6809,7 @@ export class ClaudeAcpAgent {
                       providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
                       turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
                       lastAssistantFailureTitle ?? ended.error,
+                      turnQuotaResetsAt(),
                     );
                     break;
                   }

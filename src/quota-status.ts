@@ -234,14 +234,32 @@ export class QuotaStatusReporter {
 
   /**
    * The `-32003` error of a turn that {@link isQuotaExceeded}. Its data names
-   * the pool of the rejected window, when the event named one, and keeps the
-   * `errorKind` and `rateLimit` keys of the internal error it replaces. The
-   * meter is the exceeded meter of that pool that resets last, e.g. a full
+   * the pool of the rejected window, when the event named one, the
+   * {@link exceededReset} meter and time, and keeps the `errorKind` and
+   * `rateLimit` keys of the internal error it replaces.
+   */
+  exceededError(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+    const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
+    const { meterId, resetsAt } = this.exceededReset(rateLimit);
+    // ACP's Quota exceeded.
+    return new RequestError(-32003, message || "Quota exceeded", {
+      ...(window ? { poolId: window.pool.poolId, meterId } : {}),
+      ...(resetsAt ? { resetsAt } : {}),
+      errorKind: "rate_limit",
+      rateLimit,
+    });
+  }
+
+  /**
+   * The earliest time a retry of a turn that {@link isQuotaExceeded} can
+   * pass, as RFC 3339: the exceeded meter of the rejected window's pool that
+   * resets last, e.g. a full
    * weekly window after the 5-hour window that Claude Code named: a retry
    * fails until each of them resets. Other pools, such as a model's weekly
    * window, are left out: the snapshot does not say which model they limit.
+   * Undefined when Claude Code sent no reset time.
    */
-  exceededError(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+  exceededReset(rateLimit: SDKRateLimitInfo): { meterId?: string; resetsAt?: string } {
     const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
     let meterId = window?.meterId;
     let resetsAt = isoTime(rateLimit.resetsAt);
@@ -252,13 +270,7 @@ export class QuotaStatusReporter {
         resetsAt = meter.resetsAt;
       }
     }
-    // ACP's Quota exceeded.
-    return new RequestError(-32003, message || "Quota exceeded", {
-      ...(window ? { poolId: window.pool.poolId, meterId } : {}),
-      ...(resetsAt ? { resetsAt } : {}),
-      errorKind: "rate_limit",
-      rateLimit,
-    });
+    return { meterId, resetsAt };
   }
 
   /** The traffic bills another account: the snapshot starts over. */

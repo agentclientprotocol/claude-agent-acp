@@ -1501,7 +1501,14 @@ Without it, the existing JSON-RPC errors and transcript text stay unchanged.
 | `title`    |      yes | string               | The complete user-facing text.                     |
 | `details`  |       no | string               | Long text that does not fit in `title`.            |
 | `reason`   |       no | string               | A machine-readable refinement of the failure kind. |
+| `resetsAt` |       no | RFC 3339 string      | When the quota that refused the turn resets.       |
 | `actions`  |      yes | ordered string array | Recovery actions that the adapter recommends.      |
+
+`resetsAt` comes only on a live turn failure whose prompt would get the ACP `-32003` (Quota exceeded) without the extension: Claude Code reported `rate_limit` and the turn's `rate_limit_event` rejected the request.
+It is the `resetsAt` of that `-32003`: the exceeded window of the rejected window's pool that resets last, such as a full weekly window after the 5-hour one.
+A prompt sent before that time fails again, so a client can offer to continue the session then.
+It is not a promise that the next prompt runs: another full pool, such as a model's weekly window, can still refuse it.
+A replayed usage-limit failure has no `resetsAt`: the transcript keeps no `rate_limit_event`.
 
 The record has no `phase`, `source`, `safeMessage`, `retryable`, `retryAfterMs`, `turnId`, retry counter, or provider code.
 Retry progress goes in `title` when Claude supplies it.
