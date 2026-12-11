@@ -156,11 +156,8 @@ export class SessionWriters {
   /**
    * Refuses a second writer of `sessionId`: a live record of the session of
    * a process that this agent did not spawn. A Claude Code version that
-   * writes no record is never refused.
-   *
-   * `claudeSessionId` is the Claude Code session that the processes record:
-   * after a clear-context restart it is not `sessionId`. The refusal names
-   * `sessionId`, the session of the client, and the newest other record.
+   * writes no record is never refused. The refusal names the newest other
+   * record.
    */
   async held(
     sessionId: string,

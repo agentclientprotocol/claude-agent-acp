@@ -7,6 +7,7 @@ export type QuerySettings = {
   sources?: Array<{ source?: unknown; settings?: Settings }>;
   applied?: {
     model?: unknown;
+    effort?: unknown;
     ultracodeAvailable?: unknown;
     ultracodeRequested?: unknown;
   };
@@ -15,7 +16,7 @@ export type QuerySettings = {
 
 // Query.getSettings exists at runtime but is missing from the SDK's types
 // as of 0.3.333. Older SDKs/CLIs may not serve it.
-type SettingsQuery = Query & { getSettings?: () => Promise<QuerySettings | undefined> };
+type SettingsQuery = { getSettings?: () => Promise<QuerySettings | undefined> };
 
 /**
  * Claude Code's answer to `get_settings`. Undefined when the SDK has no
@@ -23,7 +24,7 @@ type SettingsQuery = Query & { getSettings?: () => Promise<QuerySettings | undef
  * given.
  */
 export async function readQuerySettings(
-  query: Query,
+  query: object,
   logger?: { error: (...args: unknown[]) => void },
 ): Promise<QuerySettings | undefined> {
   const getSettings = (query as SettingsQuery).getSettings;

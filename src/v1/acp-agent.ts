@@ -99,7 +99,7 @@ import {
   toGoalSnapshot,
 } from "./goal-extension.js";
 import { checklistPlanUpdate, resetPlanUpdates, type SubagentChecklists } from "../plans.js";
-import { isQuotaExceeded, QuotaStatusReporter, quotaExceededError } from "../quota-status.js";
+import { isQuotaExceeded, QuotaStatusReporter } from "../quota-status.js";
 import {
   clientTakesPromptSuggestions,
   promptSuggestionOptions,
@@ -301,7 +301,7 @@ import {
   type ResumedSessionSnapshot,
 } from "../resumed-session.js";
 import { SessionTiming } from "../session-timing.js";
-import { ALLOW_BYPASS, autoModeDisabled } from "../permissions/modes.js";
+import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
 import { normalizeDurablePermissionChangeSet } from "../permissions/normalization.js";
 import { buildClaudePermissionOptions } from "../permissions/options.js";
 import {
@@ -417,12 +417,7 @@ import {
 } from "../tool-calls/renderer.js";
 import { messageLoopYielder, Pushable, raceTimeoutAndAbort, unreachable } from "../utils.js";
 import { UnansweredServerToolCalls } from "../tool-calls/server-tool-calls.js";
-import {
-  acceptedPlanToolResult,
-  ExitPlanCoordinator,
-  isExitPlanInterruptionResult,
-  observeExitPlanToolResults,
-} from "../exit-plan.js";
+import { isExitPlanInterruptionResult, observeExitPlanToolResults } from "../exit-plan.js";
 import { AGENT_CONFIG_ID, DEFAULT_AGENT_ID } from "../session-config-ids.js";
 import { type PersistedTaskNotification, taskNotificationsOf } from "../task-notifications.js";
 import { formatUsageResponse, isUsageCommandText, parseUsageResponse } from "../usage-markdown.js";
@@ -480,6 +475,7 @@ import {
   mergeEffortSettings,
   settleEffortAfterModelSwitch,
   settingsEffortForModel,
+  withEffortInEffect,
   withoutEffort,
 } from "../session-effort.js";
 import {
@@ -714,9 +710,8 @@ type Turn = {
   promptUuid: string;
   /** Where the turn reports how its prompt is answered (see {@link TurnEvents}). */
   events: TurnEvents;
-  /** Set once `events.inserted` has been reported. A clear-context restart
-   *  activates the same turn again in the fresh session, which must not report
-   *  it twice. */
+  /** Set once `events.inserted` has been reported: both a `started` frame
+   *  and the turn's activation report it. */
   insertedReported?: boolean;
   /** Tools surfaced during this turn, awaiting completion or an explicit
    *  background handoff. Intersect with emittedToolCalls at settlement so
@@ -865,15 +860,15 @@ type Turn = {
   deferredSettle?: TurnOutcome;
   /** Uuids of `steer()`-injected messages the SDK has not replayed back yet.
    *
-   *  A steer is normally delivered at priority `now`. When it lands during
-   *  generation the CLI ABORTS the running cycle: it emits its own human-origin
-   *  `result` — indistinguishable from a turn's terminal one — and the steered
-   *  message runs as a SECOND cycle. When it lands during a foreground tool call
-   *  (CLI 2.1.286) the CLI moves the tool to the background instead and either
-   *  joins the steer into the running cycle (ONE result stamped with both
-   *  uuids) or still ends that cycle early and runs the steer as a second one.
-   *  Settling at an interrupted cycle's result would answer `session/prompt`
-   *  mid-work, so a steered turn's results only RECORD their outcome
+   *  A steer is normally delivered at priority `next` (see `steer()`). The
+   *  CLI either joins it into the running cycle at a tool boundary (ONE result
+   *  stamped with both uuids) or runs it as a SECOND cycle after that cycle's
+   *  human-origin `result` — indistinguishable from a turn's terminal one. A
+   *  `now` steer (the goal control) ABORTS the running cycle into the same
+   *  two-cycle shape, or, during a foreground tool call (CLI 2.1.286), moves
+   *  the tool to the background and takes either shape. Settling at the first
+   *  cycle's result would answer `session/prompt` mid-work, so a steered
+   *  turn's results only RECORD their outcome
    *  (`steeredSettle`) until one provably answers the steer.
    *
    *  Two signals prove it. Exact: a result whose `user_message_uuids` names
@@ -907,10 +902,6 @@ type Turn = {
   /** What a steered turn settles with once its steered work has run: the outcome
    *  of its latest result, so its usage covers every cycle the turn ran. */
   steeredSettle?: TurnOutcome;
-  carriedUsage?: AccumulatedUsage;
-  /** `carriedUsage`'s per-model counterpart, so a turn that survives a
-   *  clear-context restart keeps the `_meta.quota` rows it earned pre-restart. */
-  carriedModelUsage?: ModelTokenTally;
   resolve: (outcome: TurnOutcome) => void;
   reject: (error: unknown) => void;
   /** Settles once the turn has ended or failed. */
@@ -1213,8 +1204,9 @@ export type Session = {
    *  Enabled by either the ACP capability or the pre-existing SDK option. */
   forwardSubagentText: boolean;
   /** The ACP permission and elicitation requests that await user input.
-   *  Parallel subagents can ask concurrently. Steering stays non-interrupting
-   *  while any request is open, and the idle compaction waits until none is. */
+   *  Parallel subagents can ask concurrently. A steer waits for the running
+   *  cycle (`later`) while any request is open, and the idle compaction waits
+   *  until none is. */
   openUserInputs?: Set<OpenUserInput>;
   /** Context window size of the session's current model, carried across
    *  prompts so mid-stream usage_update notifications report a correct `size`
@@ -1310,11 +1302,6 @@ export type Session = {
   pendingExitPlanModeInterruption?: {
     toolUseId: string;
     toolResultSeen: boolean;
-  };
-  pendingExitPlanContextReset?: {
-    toolUseId: string;
-    plan: string;
-    mode: PermissionMode;
   };
   /** Registry of live background tasks, keyed by task id: populated at
    *  `task_started`, pruned when the task settles (a `task_notification` or
@@ -1535,9 +1522,6 @@ export type Session = {
    *  `initialize` now describes a credential that no longer works, so the next
    *  turn recreates the query before it runs. */
   needsSignOutRespawn?: boolean;
-  /** The Claude Code session the query runs, when it is not the ACP session
-   *  id: a cleared context continues in a new Claude session under the old id. */
-  claudeSessionId?: string;
   /** The in-flight recreation, so turns that arrive together share one. */
   signOutRespawn?: Promise<void>;
 } & sessionIndex.SessionIndexFields;
@@ -1739,7 +1723,6 @@ function startMcpServerAuthentication(
 type SessionCreation = {
   resume?: string;
   forkSession?: boolean;
-  publicSessionId?: string;
   permissionMode?: PermissionMode;
   /** Start a NEW conversation, but under this id instead of a random one.
    *  `resume` continues a stored conversation and fails when the CLI never
@@ -1791,7 +1774,6 @@ export class ClaudeAcpAgent {
   private readonly sessionRewinds = new Map<string, Promise<void>>();
   /** The session a finished rewind left in place of the one it closed, so a prompt that still holds the old one can follow it. */
   private readonly rewoundSessions = new WeakMap<Session, Session>();
-  private readonly exitPlan: ExitPlanCoordinator<Session, Turn>;
   /** The connection's `authStatus` state and pushes, connection-scoped like
    *  `authenticate`/`logout`. */
   private readonly authStatus = new AuthStatusReporter({
@@ -1868,10 +1850,7 @@ export class ClaudeAcpAgent {
   private readonly cancelledThrough = new Map<string, number>();
   /**
    * The owner of the foreground work of each session while it runs (see
-   * {@link ForegroundOwner}), by the session id that the client knows. A
-   * clear-context restart replaces the Claude Code session behind that id and
-   * moves the running turn to it, so the work belongs to the id, not to a
-   * {@link Session}.
+   * {@link ForegroundOwner}), by the session id that the client knows.
    */
   private readonly foregroundWork = new Map<string, ForegroundOwner>();
   /** What waits for the end of the foreground work of each session (see {@link whenClaudeIdle}). */
@@ -1926,60 +1905,6 @@ export class ClaudeAcpAgent {
       },
     );
     this.logger = logger ?? console;
-    this.exitPlan = new ExitPlanCoordinator<Session, Turn>({
-      currentSession: (id) => this.sessions[id],
-      closeQueryStream: (session) => this.closeQueryStream(session),
-      restartSession: async (params, options) => {
-        const previous = this.sessions[options.publicSessionId];
-        await this.createSession(params, options);
-        const session = this.sessions[options.publicSessionId];
-        if (!session) throw new Error("Fresh Claude context was not created");
-        // Remote Control that the user turned off stays off on the fresh query,
-        // and so through a later restart of it.
-        session.remoteControlAtStartup?.restartedFrom(previous?.remoteControlAtStartup);
-        return session;
-      },
-      applyFastMode: (session, enabled) => this.applyFastMode(session, enabled),
-      applyUltracode: (session, enabled) => this.applyUltracode(session, enabled),
-      sessionUpdate: (notification) => this.client.sessionUpdate(notification),
-      supportsPlanOperations: () => this.clientCapabilities?.plan != null,
-      isAirClient: () => this.toolCallCapabilities.air.client,
-      // The last step of the restart, once the fresh query carries the turn.
-      ensureConsumer: (session, id) => {
-        this.ensureConsumer(session, id);
-        // Closing the old query ended its Remote Control. The plan goes on in
-        // the fresh query as the turn's work, so this starts nothing, but it
-        // spends the query's request, which a later load or resume of the live
-        // session would otherwise start.
-        void this.connectRemoteControlAtStartup(id);
-      },
-      logError: (message, error) => this.logger.error(message, error),
-      destroyReplacement: (id, session) => {
-        disarmForceCancel(session);
-        session.cancelController?.abort();
-        this.closeQueryStream(session);
-        session.abortController.abort();
-        session.eagerToolCallSessions?.clear();
-        session.toolCallFields?.clear();
-        clearHookCallbacks(id);
-        session.nativeSubagentRuntime?.clear();
-        session.asyncTaskRuntime?.clear();
-        this.replayedChildModels.delete(id);
-        if (this.sessions[id] === session) delete this.sessions[id];
-      },
-      settleCancelledTurn: (original, session, turn) => {
-        disarmForceCancel(session);
-        session.fileChangeReporter?.finish(turn.fileChangeReport, "cancelled");
-        turn.settled = true;
-        turn.resolve({ stopReason: "cancelled", usage: sessionUsage(original) });
-      },
-      settleFailedTurn: (session, turn, error) => {
-        disarmForceCancel(session);
-        session.fileChangeReporter?.finish(turn.fileChangeReport, "providerError");
-        turn.settled = true;
-        turn.reject(error);
-      },
-    });
     this.sessionModes = new SessionModeManager({
       getSession: (sessionId) => this.sessions[sessionId],
       airClient: () => this.toolCallCapabilities.air.client,
@@ -2283,7 +2208,9 @@ export class ClaudeAcpAgent {
    * Copies the session's transcript into a new session, then starts that
    * session, so the client can prompt it as soon as the response arrives, as
    * the schema requires of a fork. It starts like a resumed session: from the
-   * copied transcript, with the model and the permission mode it records,
+   * copied transcript, with the model it records, in the permission mode of
+   * the source session when that session is live here (a mode the fork cannot
+   * run falls back as at any start), else in the mode the transcript records,
    * and then the request's `configOptions`. A later load or resume with the
    * same settings reuses it.
    */
@@ -2294,8 +2221,13 @@ export class ClaudeAcpAgent {
     // Reject a bad `cwd` or prompt before copying the transcript.
     await this.validateCwd(params.cwd, params.additionalDirectories);
     clientSystemPrompt(params.systemPrompt);
+    const source = this.sessions[params.sessionId];
+    // `session/set_mode` and the `mode` option reach the transcript only with
+    // the next prompt, so the copy can record a mode that the user has left.
+    const sourcePermissionMode = source?.modes.currentModeId as PermissionMode | undefined;
+    const sourcePrePlanMode = source?.prePlanMode;
     const { sessionId } = await forkSession(params, {
-      liveMessageIdToUuid: this.sessions[params.sessionId]?.messageIdToUuid,
+      liveMessageIdToUuid: source?.messageIdToUuid,
       logger: this.logger,
       messageIdForGrouping,
     });
@@ -2303,17 +2235,22 @@ export class ClaudeAcpAgent {
     // 64 KB of the transcript only. So the fork is held back by its id too.
     this.sessionIndex.onForkCreated(params.sessionId, sessionId);
     return this.sessionReads.transition(sessionId, "open", async () => {
-      const { modes, configOptions } = await this.withInitialConfigOptions(
-        await this.getOrCreateSession({
+      const created = await this.getOrCreateSession(
+        {
           sessionId,
           cwd: params.cwd,
           mcpServers: params.mcpServers,
           additionalDirectories: params.additionalDirectories,
           systemPrompt: params.systemPrompt,
           _meta: params._meta,
-        }),
-        initial,
+        },
+        { sourcePermissionMode },
       );
+      // As after a restart (`restoreSessionChoices`): plan mode returns to
+      // the mode that the source left for it.
+      const fork = this.sessions[sessionId];
+      if (fork?.modes.currentModeId === "plan") fork.prePlanMode = sourcePrePlanMode;
+      const { modes, configOptions } = await this.withInitialConfigOptions(created, initial);
       this.afterSetupResponse(sessionId, params.mcpServers ?? []);
       return { sessionId, modes, configOptions };
     });
@@ -2374,7 +2311,6 @@ export class ClaudeAcpAgent {
     const { sessionId } = params;
     return rewindSession(params, {
       logger: this.logger,
-      clearedContext: session.claudeSessionId !== undefined,
       // An adapter command in flight answers into the session's output
       // after the query that the rewind closes was asked for it.
       claudeIsWorking: () =>
@@ -2568,10 +2504,7 @@ export class ClaudeAcpAgent {
       () =>
         this.sessionStarts.has(params.sessionId) || this.runsQueryOf(params.sessionId)
           ? Promise.resolve(undefined)
-          : this.sessionWriters.held(
-              params.sessionId,
-              this.writtenClaudeSessionOf(params.sessionId),
-            ),
+          : this.sessionWriters.held(params.sessionId),
     );
     this.logger.log(
       `[session/history_tail] sessionId=${params.sessionId}${params.child !== undefined ? " child=true" : source.lazy ? " lazy=true" : ""} status=${answer.status} updates=${answer.updates.length}${answer.status === "ok" && answer.more ? " more=true" : ""} durationMs=${Math.round(performance.now() - startedAt)}`,
@@ -2588,19 +2521,7 @@ export class ClaudeAcpAgent {
   private async assertSoleWriter(sessionId: string): Promise<void> {
     if (!this.guardsWriters()) return;
     for (let start; (start = this.sessionStarts.get(sessionId));) await start;
-    await this.sessionWriters.assertWritable(sessionId, this.writtenClaudeSessionOf(sessionId));
-  }
-
-  /**
-   * The Claude Code session that the query of `sessionId` writes, by its id
-   * in the live registry. An open query writes its `claudeSessionId`. A
-   * closed query, or a session that is not here, starts again with a resume
-   * of `sessionId` itself (`recreateLiveSession`): a sign-out respawn and a
-   * load do not keep a cleared context.
-   */
-  private writtenClaudeSessionOf(sessionId: string): string {
-    if (!this.runsQueryOf(sessionId)) return sessionId;
-    return this.sessions[sessionId]?.claudeSessionId ?? sessionId;
+    await this.sessionWriters.assertWritable(sessionId);
   }
 
   /**
@@ -3249,8 +3170,7 @@ export class ClaudeAcpAgent {
    * `before` is the entity that this client holds right before the cursor.
    *
    * It carries `rewind` only where `_session/rewind` can act: not for a cursor
-   * that is `beforeCompaction` (`rewindable` false), and not in a session whose
-   * context was cleared (`clearedContext`).
+   * that is `beforeCompaction` (`rewindable` false).
    */
   private announceCursor(
     sessionId: string,
@@ -3260,10 +3180,7 @@ export class ClaudeAcpAgent {
   ): void {
     if (this.clientCapabilities?.session?.cursors == null) return;
     this.lastEntities.recordCursor(sessionId, update.cursorId, before);
-    const rewindable =
-      inChain &&
-      this.supportsSessionRewind() &&
-      this.sessions[sessionId]?.claudeSessionId === undefined;
+    const rewindable = inChain && this.supportsSessionRewind();
     this.client
       .sessionUpdate({
         sessionId,
@@ -3349,8 +3266,7 @@ export class ClaudeAcpAgent {
    * keeps the live session's query starts nothing; one that changes its
    * parameters restarts the query (see `getOrCreateSession`). A restart after
    * the user turned Remote Control off starts nothing either (see
-   * `RemoteControlAtStartup.restartedFrom`). The restart for a fresh context
-   * after a plan approval comes while Claude works, so it starts nothing then.
+   * `RemoteControlAtStartup.restartedFrom`).
    */
   async connectRemoteControlAtStartup(sessionId: string): Promise<void> {
     const session = this.sessions[sessionId];
@@ -3612,11 +3528,16 @@ export class ClaudeAcpAgent {
   async goal(params: GoalRequest): Promise<GoalControlResponse> {
     const command = params.action === "set" ? `/goal ${params.objective}` : "/goal clear";
     const prompt = [{ type: "text" as const, text: command }];
-    const steering = await this.steer({
-      sessionId: params.sessionId,
-      prompt,
-      _meta: { steering: { idleBehavior: "promptRequired" } },
-    });
+    // At `now`: while a goal keeps the turn going, a `/goal` command at the
+    // default `next` could wait behind its Stop-hook workflow.
+    const steering = await this.steer(
+      {
+        sessionId: params.sessionId,
+        prompt,
+        _meta: { steering: { idleBehavior: "promptRequired" } },
+      },
+      { interrupt: true },
+    );
     if (steering.outcome === "promptRequired") {
       await this.prompt({ sessionId: params.sessionId, prompt });
     }
@@ -3707,27 +3628,25 @@ export class ClaudeAcpAgent {
    *  an `SDKUserMessage` onto the same streaming input, which the SDK routes
    *  into the in-flight turn. The injected message's echo carries a uuid that
    *  matches no queued turn, so the consumer drops it as an unrelated replay
-   *  without promoting/settling anything. It is normally delivered at priority
-   *  `now` so it pre-empts the current generation (interrupting a single-shot
-   *  response, or slotting in between a multi-step turn's tool calls). While a
-   *  permission or elicitation is awaiting user input it uses `later`, because
+   *  without promoting/settling anything. It is delivered at priority `next`:
+   *  Claude Code takes it in at a tool boundary of the running cycle, or runs
+   *  it as a cycle of its own after that cycle's `result`. While a permission
+   *  or elicitation is awaiting user input it uses `later`, because
    *  interrupting that SDK callback cancels the ACP request and can strand the
-   *  prompt (IJAI-1191). The steered message's own output streams via
-   *  `session/update`, not this response.
+   *  prompt (IJAI-1191). `interrupt` (the goal control) uses `now`, which
+   *  aborts the running generation, or moves a foreground tool call (Bash,
+   *  Agent, MCP) to the background (CLI 2.1.286). The steered message's own
+   *  output streams via `session/update`, not this response.
    *
-   *  Pre-empting generation means ABORTING: the interrupted cycle emits a
-   *  `result` of its own and the steered message runs as a second one. A steer
-   *  during a foreground tool call moves that tool (Bash, Agent, MCP) to the
-   *  background instead, and may join the running cycle (CLI 2.1.286). Either
-   *  way the turn is marked (`Turn.steeredEchoes`) to settle only once a result
-   *  answers the steer.
+   *  At every priority the turn is marked (`Turn.steeredEchoes`) to settle
+   *  only once a result answers the steer.
    *
    *  When the session is idle, the opt-in path returns `promptRequired` WITHOUT
    *  calling `prompt()`, pushing SDK input, or mutating `turnQueue`: the content
    *  stays Host-owned so the Host can submit it through a standard
    *  `session/prompt`. Without the opt-in, the existing detached `prompt()` and
    *  `startedNewTurn` result are preserved for compatibility. */
-  async steer(params: SteerRequest): Promise<SteerResponse> {
+  async steer(params: SteerRequest, options: { interrupt?: boolean } = {}): Promise<SteerResponse> {
     const sessionId = params.sessionId;
     let session = this.sessions[sessionId];
     if (!session) {
@@ -3825,7 +3744,10 @@ export class ClaudeAcpAgent {
     userMessage.uuid = steeredUuid;
     // Deliver into the running turn rather than queuing behind it as a fresh
     // prompt would.
-    userMessage.priority = steeringPriority((session.openUserInputs?.size ?? 0) > 0);
+    userMessage.priority = steeringPriority(
+      (session.openUserInputs?.size ?? 0) > 0,
+      options.interrupt,
+    );
     // Mark before the push and in the same synchronous section as the in-flight
     // check: the interrupt can have the CLI finalizing the aborted cycle by the
     // time the consumer next runs, and an unmarked result would settle the turn
@@ -4272,7 +4194,7 @@ export class ClaudeAcpAgent {
       rawDetail?: string,
     ) =>
       isQuotaExceeded(errorKind, rateLimit)
-        ? quotaExceededError(
+        ? this.quotaStatus.exceededError(
             rateLimit,
             supportsAirSessionFailures(this.clientCapabilities) ? undefined : rawDetail,
           )
@@ -4309,17 +4231,13 @@ export class ClaudeAcpAgent {
       // cleared when each consolidated message consumes it. #785 stopped
       // resetting the streamed-content tracking here but left this line.
       stopReason = "end_turn";
-      session.accumulatedUsage = session.activeTurn?.carriedUsage ?? {
+      session.accumulatedUsage = {
         inputTokens: 0,
         outputTokens: 0,
         cachedReadTokens: 0,
         cachedWriteTokens: 0,
       };
-      session.accumulatedModelUsage = session.activeTurn?.carriedModelUsage ?? {};
-      if (session.activeTurn) {
-        session.activeTurn.carriedUsage = undefined;
-        session.activeTurn.carriedModelUsage = undefined;
-      }
+      session.accumulatedModelUsage = {};
     };
 
     /** Promote a queued turn to active: it becomes the one output is attributed
@@ -6300,13 +6218,20 @@ export class ClaudeAcpAgent {
                 const kind =
                   message.error_status === null
                     ? "transport_lost"
-                    : providerFailureCategory(message.error);
-                // A 401 retry is the CLI's credential re-check: it gives up on
-                // the first attempt and reports the sign-out, which is the real
-                // signal and carries the `login` action. A "Retrying" warning
-                // here would outlive the `auth_required` rejection with no
-                // action to clear it (issue #1072).
-                if (kind === "auth_required") break;
+                    : providerFailureCategory(message.error, false, {
+                        status: message.error_status,
+                      });
+                // Signed in with an account, the CLI re-checks the credential
+                // after a 401, gives up on the first attempt and reports the
+                // sign-out, which is the real signal and carries the `login`
+                // action. A "Retrying" warning here would outlive the
+                // `auth_required` rejection with no action to clear it (issue
+                // #1072). Later attempts are not that re-check: the CLI sends a
+                // refused API key or auth token again up to `max_retries`
+                // times, which takes minutes. A retry after a 403 does not say
+                // whether the token was revoked, so a sign-out may follow it too.
+                if ((kind === "auth_required" || kind === "forbidden") && message.attempt <= 1)
+                  break;
                 // The CLI holds the echo of a prompt back until the first
                 // assistant frame or stream event of the turn, so the retries
                 // of a request that gets no response come before the echo
@@ -6487,7 +6412,6 @@ export class ClaudeAcpAgent {
               );
             }
             const pendingExitPlanModeInterruption = session.pendingExitPlanModeInterruption;
-            const pendingExitPlanContextReset = session.pendingExitPlanContextReset;
             try {
               // Reconcile the Fast mode toggle with the SDK's reported state,
               // unless the result repeats its turn's init (see
@@ -6714,27 +6638,14 @@ export class ClaudeAcpAgent {
               // still runs owns this result, whatever its origin says. A
               // placeholder result (`num_turns: 0`, see the autonomous lane
               // below) comes before the shared followup runs, so it ends
-              // nothing. The diagnostic of an ExitPlanMode answer that
-              // interrupted the cycle ends it `cancelled`, as it ends a turn,
-              // unless a held turn continues the accepted plan in a fresh
-              // context: that turn takes the cycle over (see the autonomous
-              // lane below).
-              const exitPlanInterruption =
-                pendingExitPlanModeInterruption !== undefined &&
-                isExitPlanInterruptionResult(message, pendingExitPlanModeInterruption);
-              const continuesPlan =
-                exitPlanInterruption &&
-                isHeldOpen(session.activeTurn) &&
-                pendingExitPlanContextReset?.toolUseId ===
-                  pendingExitPlanModeInterruption?.toolUseId;
-              if (!continuesPlan && !(isAutonomousResult && message.num_turns === 0)) {
+              // nothing.
+              if (!(isAutonomousResult && message.num_turns === 0)) {
                 await closeCycleToolCalls();
                 this.endAutonomousCycle(params.sessionId);
               }
 
               if (session.cancelled) {
                 session.pendingExitPlanModeInterruption = undefined;
-                session.pendingExitPlanContextReset = undefined;
                 if (!isAutonomousResult) {
                   await clearFailuresFromEarlierTurns();
                   stopReason = "cancelled";
@@ -6779,78 +6690,20 @@ export class ClaudeAcpAgent {
                 // inside the task-notification cycle, and the user answers it
                 // within the still-open turn. The interrupted cycle's
                 // diagnostic then carries that cycle's origin, so it lands
-                // here rather than in the user-lane check below — and settling
-                // the hold at it would end the turn with `end_turn`, silently
-                // dropping an accepted clear-context plan (issue #1167).
-                const heldTurn = session.activeTurn;
+                // here rather than in the user-lane check below.
                 if (
-                  isHeldOpen(heldTurn) &&
                   pendingExitPlanModeInterruption &&
                   isExitPlanInterruptionResult(message, pendingExitPlanModeInterruption)
                 ) {
                   session.pendingExitPlanModeInterruption = undefined;
-                  if (
-                    pendingExitPlanContextReset &&
-                    pendingExitPlanContextReset.toolUseId ===
-                      pendingExitPlanModeInterruption.toolUseId
-                  ) {
-                    // The fresh query has none of this one's background
-                    // tasks, so the hold can never drain there: drop it, and
-                    // let the continuation's own result settle the turn. The
-                    // continuation is the turn's work again, which takes
-                    // over the follow-up cycle that planned it.
-                    (heldTurn as Turn).deferredSettle = undefined;
-                    this.startForeground(params.sessionId, heldTurn as Turn);
-                    await this.exitPlan.restart(
-                      params.sessionId,
-                      session,
-                      pendingExitPlanContextReset,
-                    );
-                    return;
-                  }
-                  // "No, keep planning": the turn ends cancelled, with the
+                  // "No, keep planning": a held turn ends cancelled, with the
                   // usage its own result recorded — still held while other
-                  // subagents it spawned are live.
-                  session.pendingExitPlanContextReset = undefined;
-                  await settleOrDefer({ ...heldTurn.deferredSettle, stopReason: "cancelled" });
-                  break;
-                }
-                // The same followup with no held turn: the client gets no
-                // hold (see `endsTurnsWithLiveSubagents`), or the hold already
-                // ended. A user
-                // turn that took the cycle over owns the request (see
-                // `requestOwnerTurn`), so it continues the accepted plan in a
-                // fresh context, as the user lane does. With no such turn
-                // the user answered out of a turn, and the interrupt only
-                // stops this autonomous cycle. Drop the markers, so that a
-                // later user-turn result is not read as this interruption.
-                // `canUseTool` offers no clear-context option to a request
-                // without an owner turn, so a reset here is only a race with
-                // the end of a turn.
-                if (
-                  pendingExitPlanModeInterruption &&
-                  isExitPlanInterruptionResult(message, pendingExitPlanModeInterruption)
-                ) {
-                  session.pendingExitPlanModeInterruption = undefined;
-                  const ownerTurn = this.requestOwnerTurn(params.sessionId, session);
-                  if (
-                    pendingExitPlanContextReset?.toolUseId ===
-                      pendingExitPlanModeInterruption.toolUseId &&
-                    ownerTurn !== undefined &&
-                    ownerTurn === session.activeTurn
-                  ) {
-                    await this.exitPlan.restart(
-                      params.sessionId,
-                      session,
-                      pendingExitPlanContextReset,
-                    );
-                    return;
-                  }
-                  if (pendingExitPlanContextReset) {
-                    session.pendingExitPlanContextReset = undefined;
-                    this.logger.error(
-                      `Session ${params.sessionId}: no turn to continue the accepted plan in a fresh context`,
-                    );
+                  // subagents it spawned are live. With no held turn the
+                  // interrupt only stops this autonomous cycle.
+                  const heldTurn = session.activeTurn;
+                  if (isHeldOpen(heldTurn)) {
+                    await settleOrDefer({ ...heldTurn.deferredSettle, stopReason: "cancelled" });
+                    break;
                   }
                 }
                 // CLI 2.1.274+ answers background-task completions that were
@@ -6936,18 +6789,6 @@ export class ClaudeAcpAgent {
                 isExitPlanInterruptionResult(message, pendingExitPlanModeInterruption)
               ) {
                 session.pendingExitPlanModeInterruption = undefined;
-                if (
-                  pendingExitPlanContextReset &&
-                  pendingExitPlanContextReset.toolUseId ===
-                    pendingExitPlanModeInterruption.toolUseId
-                ) {
-                  await this.exitPlan.restart(
-                    params.sessionId,
-                    session,
-                    pendingExitPlanContextReset,
-                  );
-                  return;
-                }
                 stopReason = "cancelled";
                 await settleOrDefer(turnOutcome(session, "cancelled"));
                 break;
@@ -6957,7 +6798,6 @@ export class ClaudeAcpAgent {
                 // correlated cancellation shape. Never carry its marker into
                 // a later turn, whether or not the tool result was observed.
                 session.pendingExitPlanModeInterruption = undefined;
-                session.pendingExitPlanContextReset = undefined;
               }
 
               // A refusal can arrive on any result subtype (and may even set
@@ -7039,7 +6879,10 @@ export class ClaudeAcpAgent {
                       break;
                     }
                     await failActiveWithSessionFailure(
-                      providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
+                      providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit, {
+                        status: message.api_error_status,
+                        text: ended.error,
+                      }),
                       turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
                       lastAssistantFailureTitle ?? ended.error,
                     );
@@ -7779,7 +7622,7 @@ export class ClaudeAcpAgent {
               content = message.message.content;
             }
 
-            const acceptedPlanToolUseId = observeExitPlanToolResults(message, content, session);
+            observeExitPlanToolResults(message, content, session);
             let backgroundedToolCalls: ReadonlySet<string> = new Set();
             let runningTerminal: string | undefined;
             let streamedTerminals: StreamedTerminals = new Map();
@@ -7899,7 +7742,7 @@ export class ClaudeAcpAgent {
                 withRunningTerminal(
                   withStreamedTerminal(
                     backgroundedBashToolCall(
-                      acceptedPlanToolResult(notification, acceptedPlanToolUseId),
+                      notification,
                       backgroundedToolCalls,
                       asyncTasks.enabled,
                     ),
@@ -7948,7 +7791,9 @@ export class ClaudeAcpAgent {
           }
           case "rate_limit_event": {
             session.idleCompaction?.noteRateLimit(message.rate_limit_info);
-            this.quotaStatus.noteRateLimit(message.rate_limit_info);
+            // Before the turn's result, whose `-32003` reads the usage (see
+            // `QuotaStatusReporter.noteRateLimit`).
+            await this.quotaStatus.noteRateLimit(message.rate_limit_info);
             turnRateLimit = message.rate_limit_info;
             // With partial messages on, the SDK sends this before the turn's
             // first assistant frame, while there is no usage yet to send it with.
@@ -8244,7 +8089,6 @@ export class ClaudeAcpAgent {
     params: CancelNotification,
     options: { awaitInterrupt: boolean },
   ): Promise<void> {
-    this.exitPlan.cancel(params.sessionId);
     const session = this.sessions[params.sessionId];
     if (!session) {
       return;
@@ -8268,7 +8112,6 @@ export class ClaudeAcpAgent {
     }
     for (const turn of session.turnQueue ?? []) turn.localCommandAbort?.abort();
     session.pendingExitPlanModeInterruption = undefined;
-    session.pendingExitPlanContextReset = undefined;
     // The stream already ended (see closeQueryStream): every in-flight turn was
     // settled when it closed, and there is no live query to interrupt. Calling
     // query.interrupt() on a finished iterator could reject and surface from
@@ -9909,20 +9752,6 @@ export class ClaudeAcpAgent {
     return this.foregroundWork.get(sessionId) === AUTONOMOUS_CYCLE;
   }
 
-  /** The ACP turn that owns a root request of the session now, if any. A
-   *  model cycle that Claude Code started on its own owns no turn. A turn that
-   *  took a cycle over owns it. A queued turn owns the request too, because
-   *  Claude Code can ask for a queued prompt before the consumer reaches its
-   *  echo (see `recordForegroundToolCall`). The ExitPlanMode request and the
-   *  result of its interruption use this one rule, so an offered
-   *  clear-context option always has a turn to continue. */
-  private requestOwnerTurn(sessionId: string, session: Session): Turn | undefined {
-    if (this.runsAutonomousCycle(sessionId)) return undefined;
-    const active = session.activeTurn;
-    if (active && !active.settled) return active;
-    return session.turnQueue?.find((queued) => !queued.settled);
-  }
-
   /** Forward a permission request to the client, wiring the tool call's
    *  `signal` through as a `cancellationSignal`. When the turn is cancelled
    *  while the client's prompt is still open the signal aborts, the SDK sends
@@ -10365,26 +10194,6 @@ export class ClaudeAcpAgent {
         defaultToNo,
         availableModes: this.sessionModes.availableModeIds(session.modes),
         prePlanMode: session.prePlanMode,
-        // A fresh context continues the ACP turn that owns the request. For
-        // a client that gets no hold (see `endsTurnsWithLiveSubagents`) a
-        // followup cycle can ask out of a turn, and then there is no turn to
-        // continue.
-        allowContextReset:
-          !this.endsTurnsWithLiveSubagents() ||
-          this.requestOwnerTurn(sessionId, session) !== undefined,
-        showClearContextOnPlanAccept: session.settingsManager.getShowClearContextOnPlanAccept(
-          session.effortSettingsOverride,
-        ),
-        contextUsedPercent:
-          session.contextUsedTokens === undefined || session.contextWindowSize <= 0
-            ? undefined
-            : Math.max(
-                0,
-                Math.min(
-                  100,
-                  Math.round((session.contextUsedTokens / session.contextWindowSize) * 100),
-                ),
-              ),
       });
 
       const response = await this.requestPermissionFromClient(
@@ -10419,17 +10228,18 @@ export class ClaudeAcpAgent {
           decisionClassification: "user_reject",
         };
       }
-      const decodedPermission = decodeClaudePermissionResponse(
-        response,
-        toolName,
-        toolInput,
-        toolUseID,
-        permissionOptions,
-        durableChangeSet,
+      const autoFallback = this.sessionModes.applyPermissionFallback(
+        session,
+        decodeClaudePermissionResponse(
+          response,
+          toolName,
+          toolInput,
+          toolUseID,
+          permissionOptions,
+          durableChangeSet,
+        ),
       );
-      let permissionResult = decodedPermission.permissionResult;
-      const autoFallback = this.sessionModes.applyPermissionFallback(session, permissionResult);
-      permissionResult = autoFallback.permissionResult;
+      const permissionResult = autoFallback.permissionResult;
       if (toolName === "SandboxNetworkAccess") {
         await this.settlePermissionOnlyCall(
           sessionId,
@@ -10455,18 +10265,6 @@ export class ClaudeAcpAgent {
             this.logger.error("Failed to publish mode after plan approval:", error);
           }
         }
-      }
-      const clearContextMode = decodedPermission.contextResetMode
-        ? this.sessionModes.effectiveMode(session, decodedPermission.contextResetMode)
-        : undefined;
-      if (toolName === "ExitPlanMode" && clearContextMode) {
-        const plan = typeof toolInput.plan === "string" ? toolInput.plan.trim() : "";
-        if (!plan) throw new Error("ExitPlanMode clear-context selection requires a plan");
-        session.pendingExitPlanContextReset = {
-          toolUseId: toolUseID,
-          plan,
-          mode: clearContextMode,
-        };
       }
       if (
         toolName === "ExitPlanMode" &&
@@ -10877,8 +10675,11 @@ export class ClaudeAcpAgent {
       );
       session.effortPinnedLevel = effort.state.pinned;
       session.appliedEffortLevel = effort.state.applied;
-      session.configOptions = session.configOptions.flatMap((option) =>
-        option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+      session.configOptions = await withEffortInEffect(
+        session.query,
+        session.configOptions.flatMap((option) =>
+          option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+        ),
       );
       if ("error" in effort) {
         this.logger.error(
@@ -11076,14 +10877,26 @@ export class ClaudeAcpAgent {
     {
       resumedSession,
       optionsOnly,
-    }: { resumedSession?: ResumedSessionSnapshot; optionsOnly?: boolean } = {},
+      sourcePermissionMode,
+    }: {
+      resumedSession?: ResumedSessionSnapshot;
+      optionsOnly?: boolean;
+      /**
+       * A fork's: the mode of its live source session (see
+       * `unstable_forkSession`). A fork's new id has no live session here, so
+       * this is the only live mode it can have.
+       */
+      sourcePermissionMode?: PermissionMode;
+    } = {},
   ): Promise<NewSessionResponse> {
     // Reject a bad `cwd` or prompt before reusing or tearing down a live session.
     await this.validateCwd(params.cwd, params.additionalDirectories);
     clientSystemPrompt(params.systemPrompt);
     const existingSession = this.sessions[params.sessionId];
     // A recreated live session keeps its mode, not the mode of the transcript.
-    const livePermissionMode = existingSession?.modes.currentModeId as PermissionMode | undefined;
+    // So does the fork of a live session.
+    const livePermissionMode =
+      (existingSession?.modes.currentModeId as PermissionMode | undefined) ?? sourcePermissionMode;
     if (existingSession) {
       // `session/options` cannot supply MCP servers or a system prompt. Their
       // absence in a probe is not a request to replace the held session's.
@@ -11209,7 +11022,7 @@ export class ClaudeAcpAgent {
     const knownId =
       creationOpts.optionsOnly || creationOpts.forkSession
         ? undefined
-        : (creationOpts.publicSessionId ?? creationOpts.resume ?? creationOpts.reuseSessionId);
+        : (creationOpts.resume ?? creationOpts.reuseSessionId);
     if (knownId) {
       const settled = start.then(
         () => undefined,
@@ -11267,8 +11080,6 @@ export class ClaudeAcpAgent {
     if (creationOpts.optionsOnly) {
       // The transcript to read is `resume`. No callback from this query owns that session.
       sessionId = randomUUID();
-    } else if (creationOpts.publicSessionId) {
-      sessionId = creationOpts.publicSessionId;
     } else if (creationOpts.forkSession) {
       sessionId = randomUUID();
     } else if (creationOpts.resume) {
@@ -11517,6 +11328,8 @@ export class ClaudeAcpAgent {
       // Before `userProvidedOptions`, so a client's own `mcpServersDelivery`
       // and `settingsDelivery` win.
       ...cliDelivery(userProvidedOptions?.extraArgs),
+      // Before `userProvidedOptions`, so a client's `false` wins.
+      ...AUTO_MODE_ASKS,
       ...userProvidedOptions,
       // Claude Code uses the same checkpoint store for /rewind. Enable it only
       // for clients that negotiated per-turn file-change reports; this avoids
@@ -11717,7 +11530,7 @@ export class ClaudeAcpAgent {
 
     if (creationOpts?.resume === undefined || creationOpts?.forkSession) {
       // Set our own session id if not resuming an existing session.
-      options.sessionId = creationOpts.publicSessionId ? randomUUID() : sessionId;
+      options.sessionId = sessionId;
     }
 
     // Each Claude Code process of this agent, a `session/options` probe too,
@@ -11939,7 +11752,7 @@ export class ClaudeAcpAgent {
         useBooleanOption: clientSupportsBooleanConfigOptions(this.clientCapabilities),
       };
 
-      const configOptions = buildConfigOptions(
+      let configOptions = buildConfigOptions(
         modes,
         models,
         modelInfos,
@@ -11954,13 +11767,15 @@ export class ClaudeAcpAgent {
         ultracode,
       );
       rejectSkippedSettings(settingsErrors);
-      if (creationOpts.optionsOnly) {
-        this.discardUnregisteredQuery(q, input, settingsManager);
-        return { sessionId, modes, configOptions };
-      }
       const initialEffort = configOptions.find((option) => option.id === EFFORT_CONFIG_ID);
       if (useRecommendedValue && typeof initialEffort?.currentValue === "string") {
         await q.applyFlagSettings(effortFlagSettings(initialEffort.currentValue, ultracodeEnabled));
+      }
+      // After the apply, and before the answer to `session/options`.
+      configOptions = await withEffortInEffect(q, configOptions);
+      if (creationOpts.optionsOnly) {
+        this.discardUnregisteredQuery(q, input, settingsManager);
+        return { sessionId, modes, configOptions };
       }
       // Seed the context window without awaited IPC. The cached authoritative
       // window from a prior turn wins (`result.modelUsage`, cross-session),
@@ -11990,9 +11805,6 @@ export class ClaudeAcpAgent {
         resumedFromHistory: creationOpts.resume !== undefined,
         cwd: params.cwd,
         sessionFingerprint: computeSessionFingerprint(params),
-        ...(creationOpts.publicSessionId && options.sessionId
-          ? { claudeSessionId: options.sessionId }
-          : {}),
         creationParams: params,
         unservedMcpServers,
         settingsManager,
@@ -12583,11 +12395,15 @@ function recordDispatchedToolCall(session: Session, toolCallId: string): void {
   }
 }
 
-/** Records the tool_use blocks of a complete assistant message. */
+/** Records the tool_use blocks of a complete assistant message. Server tools
+ *  (e.g. `advisor`) run at Anthropic, never reach the tool runner, and must
+ *  stay out of the dispatched set: an unanswered one would otherwise be
+ *  misclassified as stuck at `end_turn` and fail the turn (#1486). */
 function recordDispatchedToolUses(session: Session, content: unknown): void {
   if (!Array.isArray(content)) return;
   for (const block of content) {
-    if (isToolUseBlock(block)) recordDispatchedToolCall(session, block.id);
+    if (isToolUseBlock(block) && block.type !== "server_tool_use")
+      recordDispatchedToolCall(session, block.id);
   }
 }
 

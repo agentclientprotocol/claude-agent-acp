@@ -15,8 +15,8 @@ import type { SlashCommand } from "@anthropic-ai/claude-agent-sdk";
  */
 const HIDDEN_BUILT_IN_COMMANDS: ReadonlySet<string> = new Set([
   // Starts a new Claude Code session ("the old one stays in /resume"), so the
-  // ACP session ID no longer names the conversation (#705). A client opens a
-  // new session instead.
+  // ACP session ID no longer names the conversation (#705, #906). A client
+  // opens a new session instead; `adapterCommand` refuses a typed `/clear`.
   "clear",
   // Hidden from Claude Code's own menu, but `supportedCommands()` returns them:
   // the removed `/agents` wizard, two workflow handoffs of server-launched

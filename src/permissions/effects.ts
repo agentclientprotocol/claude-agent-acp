@@ -9,7 +9,6 @@ import { PERMISSION_OPTION_ID } from "./options.js";
 
 export interface ClaudePermissionSelection {
   optionId: string;
-  contextResetMode?: PermissionMode;
 }
 
 export interface ClaudePermissionEffectContext {
@@ -22,13 +21,9 @@ export interface ClaudePermissionEffectContext {
 /** Parse the ACP envelope once before dispatching to a tool-specific effect. */
 export function parseClaudePermissionSelection(
   response: RequestPermissionResponse,
-  toolName: string,
 ): ClaudePermissionSelection {
   if (response.outcome?.outcome !== "selected") throw new Error("Tool use aborted");
-  const optionId = response.outcome.optionId;
-  const contextResetMode =
-    toolName === "ExitPlanMode" ? exitPlanClearContextMode(optionId) : undefined;
-  return { optionId, ...(contextResetMode ? { contextResetMode } : {}) };
+  return { optionId: response.outcome.optionId };
 }
 
 function allow(
@@ -122,29 +117,10 @@ function exitPlanMode(optionId: string): PermissionMode | undefined {
   }
 }
 
-export function exitPlanClearContextMode(optionId: string): PermissionMode | undefined {
-  switch (optionId) {
-    case PERMISSION_OPTION_ID.exitPlanClearAuto:
-      return "auto";
-    case PERMISSION_OPTION_ID.exitPlanClearBypass:
-      return "bypassPermissions";
-    case PERMISSION_OPTION_ID.exitPlanClearAcceptEdits:
-      return "acceptEdits";
-    default:
-      return undefined;
-  }
-}
-
 function applyExitPlanModeSelection(
   selection: ClaudePermissionSelection,
   context: ClaudePermissionEffectContext,
 ): PermissionResult {
-  if (selection.contextResetMode) {
-    // The adapter consumes this interrupt and continues the same ACP turn on a
-    // fresh Claude query. Returning allow here would execute ExitPlanMode in
-    // the old context before the handoff.
-    return deny(context, "User accepted the plan and requested a fresh context", true);
-  }
   const mode = exitPlanMode(selection.optionId);
   if (mode) {
     return allow(context, [{ type: "setMode", mode, destination: "session" }], mode !== "default");

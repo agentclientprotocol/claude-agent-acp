@@ -5,6 +5,7 @@ import type {
   TaskUpdateInput,
   TodoWriteInput,
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools.js";
+import type { ToolCallContent } from "@agentclientprotocol/sdk/unstable";
 import {
   closeSync,
   existsSync,
@@ -178,17 +179,28 @@ export class ReportFindingsReporter implements ToolReporter {
           ? "Report findings: none found"
           : `Report ${findings.length} finding${findings.length === 1 ? "" : "s"}`,
       kind: "think",
-      ...(findings.length > 0
-        ? {
-            display: findings.map((finding) =>
-              textContent(
-                `**${finding.file}${finding.line ? `:${finding.line}` : ""}** — ${finding.summary}`,
-              ),
-            ),
-          }
-        : {}),
+      ...(findings.length > 0 ? { display: reportFindingsDisplay(findings) } : {}),
     };
   }
+
+  /**
+   * The result is only an acknowledgement ("N findings reported."), which
+   * would otherwise replace the findings list the tool use showed. The
+   * completed call keeps the same list as its content instead.
+   */
+  toolResult({ toolUse }: ToolResultContext): ToolResultFacts {
+    const findings = (toolUse.input as ReportFindingsInput | undefined)?.findings ?? [];
+    return findings.length > 0 ? { content: reportFindingsDisplay(findings) } : {};
+  }
+}
+
+/** The findings of a ReportFindings input, as the user reads them. */
+function reportFindingsDisplay(findings: ReportFindingsInput["findings"]): ToolCallContent[] {
+  return findings.map((finding) =>
+    textContent(
+      `**${finding.file}${finding.line ? `:${finding.line}` : ""}** — ${finding.summary}`,
+    ),
+  );
 }
 
 /** Every other tool, MCP tools too: the result text is the result to show. */
@@ -376,7 +388,9 @@ function cachedDeclaredName(skillMdPath: string, stats: Stats): string | null | 
  * The container scans of one resolution, so that a list of commands lists each container once.
  *
  * A list of slash commands is resolved in one synchronous pass, and nothing on disk changes within it. The cache
- * therefore lives exactly as long as that pass: every later pass sees the directories as they are.
+ * therefore lives exactly as long as that pass: every later pass sees the directories as they are. The
+ * marketplaces listing rides the same cache, keyed by the marketplaces directory: a marketplaces directory is
+ * never a container, so no container scan ever reads that entry.
  */
 export type SkillScanCache = Map<string, Map<string, string>>;
 
@@ -421,6 +435,30 @@ function escapesContainer(segment: string): boolean {
 }
 
 /**
+ * The marketplaces installed under [base], listed once per pass.
+ *
+ * The listing is loop-invariant for one command list, so it rides the same
+ * per-pass cache as the container scans instead of being listed once per
+ * scoped command. A missing marketplaces directory caches as empty, like a
+ * container scan that finds nothing.
+ */
+function installedMarketplaces(base: string, scans?: SkillScanCache): string[] {
+  const marketplaces = path.join(base, ".claude/plugins/marketplaces");
+  const cached = scans?.get(marketplaces);
+  if (cached) {
+    return [...cached.keys()];
+  }
+  let installed: string[];
+  try {
+    installed = readdirSync(marketplaces).sort();
+  } catch {
+    installed = [];
+  }
+  scans?.set(marketplaces, new Map(installed.map((name) => [name, path.join(marketplaces, name)])));
+  return installed;
+}
+
+/**
  * Absolute path of a skill's `SKILL.md`, or `undefined` when none of the known layouts holds one.
  *
  * The `Skill` tool reports only the skill's name, so the file has to be located by probing the layouts skills
@@ -433,6 +471,9 @@ function escapesContainer(segment: string): boolean {
  * directory, or of the symlink, that holds the file. A directory that carries the name therefore counts only
  * while the file in it declares that name or declares none; otherwise the same containers are scanned, in the
  * same order, for the `SKILL.md` that does declare it.
+ *
+ * A scoped name is only ever looked up in scoped containers: an unscoped skill with the same trailing name
+ * is a different skill, so `plugin:foo` never resolves to the unscoped `foo`.
  *
  * [scans] holds the container listings of one resolution pass. Pass the same cache for every command of one
  * list, and each container is listed once instead of once per command.
@@ -472,21 +513,19 @@ export function resolveSkillPath(
     containers.push(path.join(base, ".claude/plugins", scope, "skills"));
     // An installed plugin lives under the marketplace it came from, which its `<prefix>` does not name.
     const marketplaces = path.join(base, ".claude/plugins/marketplaces");
-    let installed: string[];
-    try {
-      installed = readdirSync(marketplaces).sort();
-    } catch {
-      return;
-    }
-    for (const marketplace of installed) {
+    for (const marketplace of installedMarketplaces(base, scans)) {
       containers.push(path.join(marketplaces, marketplace, "plugins", scope, "skills"));
     }
   };
   addScopedContainers(cwd);
   addScopedContainers(os.homedir());
+  // A scoped name only ever lives in a scoped container, so the unscoped containers below are not searched
+  // for one: falling through would resolve `plugin:foo` to an unrelated unscoped `foo` skill.
+  const scopedContainers = containers.length;
   addContainers(cwd);
   addContainers(os.homedir());
-  for (const container of containers) {
+  const searchable = scope === undefined ? containers : containers.slice(0, scopedContainers);
+  for (const container of searchable) {
     const candidate = path.join(container, name, "SKILL.md");
     let stats: Stats;
     try {
@@ -512,7 +551,7 @@ export function resolveSkillPath(
   ) {
     return undefined;
   }
-  for (const container of containers) {
+  for (const container of searchable) {
     const declared = skillsByDeclaredName(container, scans).get(name);
     if (declared) {
       return declared;

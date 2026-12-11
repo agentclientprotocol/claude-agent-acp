@@ -640,10 +640,7 @@ export function toAcpNotifications(
             output.push({ sessionId, update: outputUpdate });
           }
           // An approved plan of the main conversation becomes the session's
-          // markdown plan, after the tool call's result. An approval that
-          // clears the context ends the tool with an error result instead, and
-          // the restart into the fresh context publishes that plan (see
-          // ExitPlanCoordinator.restart).
+          // markdown plan, after the tool call's result.
           if (
             toolUse.name === "ExitPlanMode" &&
             options?.clientCapabilities?.plan &&

@@ -83,10 +83,7 @@ export interface ReportsHost {
 /** What the session's query was started with (see {@link SessionReports.configure}). */
 export interface ReportsSetup {
   /** The session's live Claude Code settings, disposed with the reports. */
-  settings: Pick<
-    SettingsManager,
-    "getCompactionSettings" | "getShowClearContextOnPlanAccept" | "dispose"
-  >;
+  settings: Pick<SettingsManager, "getCompactionSettings" | "dispose">;
   /** The client's `settings` option, which the query got as `--settings`. */
   configuredSettings: Settings | undefined;
   /** The query's environment. */
@@ -117,7 +114,6 @@ export class SessionReports {
   private readonly compaction: ContextCompactionLifecycle;
   private idleCompaction: IdleCompaction | undefined;
   private settings: ReportsSetup["settings"] | undefined;
-  private configuredSettings: Settings | undefined;
   private clientMcpServers = new Set<string>();
   private unservedMcpServers: readonly UnservedMcpServer[] = [];
   private mcpOAuth = false;
@@ -182,7 +178,6 @@ export class SessionReports {
     this.unservedMcpServers = setup.unservedMcpServers;
     this.mcpOAuth = setup.mcpOAuth;
     this.settings = setup.settings;
-    this.configuredSettings = setup.configuredSettings;
     this.query = setup.query;
     // From the same env the query got.
     this.providerCacheKey = providerCacheKeyFor(setup.env);
@@ -363,28 +358,6 @@ export class SessionReports {
     this.idleCompaction?.reset();
     // The prediction came from the transcript that the reset dropped.
     this.sendSuggestions(this.suggestions?.clear());
-  }
-
-  /** Sends the usage of an empty context, as a fresh context for an approved plan starts. */
-  emptyContext(): void {
-    this.host.emit([
-      {
-        sessionId: this.host.sessionId,
-        update: { sessionUpdate: "usage_update", used: 0, size: this.contextWindow },
-      },
-    ]);
-  }
-
-  /** Claude Code's `showClearContextOnPlanAccept` for this session's query;
-   *  false before {@link configure}. */
-  showClearContextOnPlanAccept(): boolean {
-    return this.settings?.getShowClearContextOnPlanAccept(this.configuredSettings) ?? false;
-  }
-
-  /** The share of the context window in use, in percent, once a request reported it. */
-  contextUsedPercent(): number | undefined {
-    if (this.contextUsed === undefined || this.contextWindow <= 0) return undefined;
-    return Math.max(0, Math.min(100, Math.round((this.contextUsed / this.contextWindow) * 100)));
   }
 
   dispose(): void {

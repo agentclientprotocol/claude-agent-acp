@@ -62,6 +62,7 @@ import {
   effortForModelSwitch,
   settleEffortAfterModelSwitch,
   settingsEffortForModel,
+  withEffortInEffect,
   type EffortState,
 } from "../session-effort.js";
 import {
@@ -332,7 +333,8 @@ export class SessionConfig {
         fastModeDisabledReason,
         ultracodeEnabled,
         ultracodeWorkflowsEnabled: workflowsEnabled,
-        configOptions,
+        // After the apply above.
+        configOptions: await withEffortInEffect(query, configOptions),
       },
       setup.effortSettings,
       setup.modelSelection,
@@ -362,6 +364,10 @@ export class SessionConfig {
   currentModel(): { id: string; info: ModelInfo | undefined } {
     const id = this.session.models.currentModelId;
     return { id, info: this.modelInfos.find((model) => model.value === id) };
+  }
+
+  currentMode(): string {
+    return this.session.modes.currentModeId;
   }
 
   availableModeIds(): string[] {
@@ -440,9 +446,7 @@ export class SessionConfig {
           this.session.autoModeFallbackWarningPending = false;
         }
       }
-      if (this.session.modes.currentModeId === "plan") {
-        this.session.prePlanMode = previous.session.prePlanMode;
-      }
+      this.keepPrePlanMode(previous.prePlanMode());
       // The user's intent, not the option: a model without support hides it.
       if (this.ultracodeEnabled !== previous.ultracodeEnabled) {
         await restore("ultracode", () => this.setUltracode(previous.ultracodeEnabled));
@@ -463,6 +467,17 @@ export class SessionConfig {
         }
       }
     });
+  }
+
+  /**
+   * In plan mode, the session returns to `prePlanMode`: the mode that the
+   * session it continues left for plan mode (a restart's old query, or a
+   * fork's source). Outside plan mode there is nothing to return to.
+   */
+  keepPrePlanMode(prePlanMode: string | undefined): void {
+    if (this.session.modes.currentModeId === "plan") {
+      this.session.prePlanMode = prePlanMode;
+    }
   }
 
   /**
@@ -564,20 +579,6 @@ export class SessionConfig {
           `Unknown config option: ${request.configId}`,
         );
     }
-  }
-
-  /**
-   * Sets the mode `requested` on the query, and records the mode that Claude
-   * Code then names as in effect (see `SessionModeManager.setQueryMode`):
-   * `auto` that the model cannot serve runs as its fallback, with a notice.
-   */
-  enterMode(requested: PermissionMode): Promise<void> {
-    return this.serialized(() => this.applyMode(requested));
-  }
-
-  /** The mode that `requested` runs as on the current model (see the module doc). */
-  effectiveMode(requested: PermissionMode): PermissionMode {
-    return this.rules.effectiveMode(this.session, requested);
   }
 
   private async applyMode(requested: PermissionMode, duringSetup = false): Promise<void> {
@@ -777,8 +778,11 @@ export class SessionConfig {
       (settings) => this.session.query.applyFlagSettings(settings),
     );
     this.effort = effort.state;
-    this.session.configOptions = options.flatMap((option) =>
-      option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+    this.session.configOptions = await withEffortInEffect(
+      this.session.query,
+      options.flatMap((option) =>
+        option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+      ),
     );
     // The model switch already happened: a failed effort sync only logs.
     if ("error" in effort) {
