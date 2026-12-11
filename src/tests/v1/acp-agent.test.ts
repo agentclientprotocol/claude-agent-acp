@@ -14340,17 +14340,16 @@ describe("stop reason propagation", () => {
     });
   });
 
-  it("names the plan window that resets last when two plan windows are exceeded", async () => {
+  it("names the full weekly window that resets after the rejected 5-hour window", async () => {
     const agent = createMockAgent();
-    const weekly = { status: "rejected", resetsAt: 4102444800, rateLimitType: "seven_day" };
     const rateLimit = { status: "rejected", resetsAt: 4102000000, rateLimitType: "five_hour" };
     injectSession(agent, [
-      ...[weekly, rateLimit].map((info) => ({
+      {
         type: "rate_limit_event",
-        rate_limit_info: info,
+        rate_limit_info: rateLimit,
         uuid: randomUUID(),
         session_id: "test-session",
-      })),
+      },
       createAssistantError("rate_limit"),
       createResultMessage({
         subtype: "success",
@@ -14359,6 +14358,13 @@ describe("stop reason propagation", () => {
         result: "You've hit your 5-hour limit",
       }),
     ]);
+    // The read that the event starts answers after the result arrived, as
+    // Claude Code's control round trip does.
+    agent.sessions["test-session"].query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET =
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return usageRead({ seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } });
+      };
 
     await expect(
       agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),

@@ -4195,21 +4195,20 @@ describe("ACP v2 core", () => {
     });
   });
 
-  it("names the plan window that resets last when two plan windows are exceeded", async () => {
-    const weekly = { status: "rejected", resetsAt: 4102444800, rateLimitType: "seven_day" };
+  it("names the full weekly window that resets after the rejected 5-hour window", async () => {
     const rateLimit = { status: "rejected", resetsAt: 4102000000, rateLimitType: "five_hour" };
+    // What the usage read that the event starts answers, after the result arrived.
+    sdk.rateLimits = { seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } };
     const client = v2Client();
     await client.connect(async (agent) => {
       const { claude } = await openSession(agent);
       claude.send(cycleStart());
-      for (const [index, info] of [weekly, rateLimit].entries()) {
-        claude.send({
-          type: "rate_limit_event",
-          rate_limit_info: info,
-          uuid: `00000000-0000-4000-8000-00000000e01${index}`,
-          session_id: "session",
-        });
-      }
+      claude.send({
+        type: "rate_limit_event",
+        rate_limit_info: rateLimit,
+        uuid: "00000000-0000-4000-8000-00000000e010",
+        session_id: "session",
+      });
       claude.send({ ...assistant("msg_limited", []), error: "rate_limit" });
       claude.send(result({ is_error: true, result: "You've hit your 5-hour limit" }));
       await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));

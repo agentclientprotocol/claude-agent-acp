@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { QuotaStatusUpdateNotification } from "@agentclientprotocol/sdk/unstable";
 import type { Query } from "@anthropic-ai/claude-agent-sdk";
-import { QuotaStatusReporter, isQuotaExceeded, quotaExceededError } from "../quota-status.js";
+import { QuotaStatusReporter, isQuotaExceeded } from "../quota-status.js";
 import { usageRead } from "./helpers.js";
 
 /** Unix seconds of the fake clock: before every reset below. */
@@ -336,48 +336,82 @@ describe("QuotaStatusReporter.exceededError", () => {
     vi.useRealTimers();
   });
 
-  const weeklyFull = { utilization: 100, resets_at: "2023-11-20T00:00:00Z" };
+  /** Unix seconds of a reset, and of a later one. */
+  const EARLY = 1700000000;
+  const LATE = 1700438400;
+  const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
+  const usage = (utilization: number, resetsAt: number) => ({
+    utilization,
+    resets_at: iso(resetsAt),
+  });
   it.each([
     [
-      "the plan's full weekly window, which resets last",
-      { seven_day: weeklyFull },
-      { meterId: "seven_day", resetsAt: "2023-11-20T00:00:00.000Z" },
+      "a full weekly window that resets after the rejected one",
+      "five_hour",
+      EARLY,
+      { seven_day: usage(100, LATE) },
+      "seven_day",
+      LATE,
+    ],
+    [
+      "a full 5-hour window that resets after the rejected one",
+      "seven_day",
+      EARLY,
+      { five_hour: usage(100, LATE) },
+      "five_hour",
+      LATE,
+    ],
+    [
+      "the rejected window when the other full window resets first",
+      "seven_day",
+      LATE,
+      { five_hour: usage(100, EARLY) },
+      "seven_day",
+      LATE,
+    ],
+    [
+      "the rejected window when the window that resets later is not full",
+      "five_hour",
+      EARLY,
+      { seven_day: usage(80, LATE) },
+      "five_hour",
+      EARLY,
     ],
     [
       "the rejected window when only another pool is full",
-      { model_scoped: [{ display_name: "Fable", ...weeklyFull }] },
-      { meterId: "five_hour", resetsAt: "2023-11-14T22:13:20.000Z" },
+      "five_hour",
+      EARLY,
+      { model_scoped: [{ display_name: "Fable", ...usage(100, LATE) }] },
+      "five_hour",
+      EARLY,
     ],
-  ])("names %s", async (_, limits, meter) => {
+  ] as const)("names %s", async (_, rejected, resetsAt, limits, meterId, namedReset) => {
     const { query } = usageQuery(async () => usageRead(limits));
     const { quota } = reporter(() => query);
-    const rateLimit = {
-      status: "rejected" as const,
-      rateLimitType: "five_hour" as const,
-      resetsAt: 1700000000,
-    };
-    await quota.status();
-    quota.noteRateLimit(rateLimit);
+    const rateLimit = { status: "rejected" as const, rateLimitType: rejected, resetsAt };
+    // The usage read that the rejected event started.
+    await quota.noteRateLimit(rateLimit);
 
     expect(quota.exceededError(rateLimit).data).toEqual({
       poolId: "plan",
-      ...meter,
+      meterId,
+      resetsAt: iso(namedReset),
       errorKind: "rate_limit",
       rateLimit,
     });
+  });
+
+  it("names no pool or meter without a window", () => {
+    const rateLimit = { status: "rejected" as const };
+    const error = reporter().quota.exceededError(rateLimit);
+    expect([error.code, error.message]).toEqual([-32003, "Quota exceeded"]);
+    expect(error.data).toEqual({ errorKind: "rate_limit", rateLimit });
   });
 });
 
 // The v1 and v2 turn tests cover the `-32003` of a rejected window and the
 // `-32603` of a 429 without a `rate_limit_event`.
-describe("quotaExceededError", () => {
-  it("names no pool or meter without a window", () => {
-    const rateLimit = { status: "rejected" as const };
-    const error = quotaExceededError(rateLimit);
-    expect([error.code, error.message]).toEqual([-32003, "Quota exceeded"]);
-    expect(error.data).toEqual({ errorKind: "rate_limit", rateLimit });
-  });
-
+describe("isQuotaExceeded", () => {
   it.each([
     ["a 429 while the window still allows requests", "rate_limit", "allowed_warning"],
     ["another failure after a rejected window", "server_error", "rejected"],

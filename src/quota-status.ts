@@ -171,38 +171,6 @@ export function isQuotaExceeded(
   return errorKind === "rate_limit" && rateLimit?.status === "rejected";
 }
 
-/**
- * The `-32003` error of a turn that {@link isQuotaExceeded}. Its data names the
- * pool of the rejected window, when the event named one, and keeps the
- * `errorKind` and `rateLimit` keys of the internal error it replaces. The
- * meter is the rejected window, or another exceeded meter of `pool` (the
- * snapshot's pool of that window) that resets later: a retry fails until
- * every exceeded window of the pool resets, e.g. a full weekly window after
- * the 5-hour window that Claude Code named.
- */
-export function quotaExceededError(
-  rateLimit: SDKRateLimitInfo,
-  message?: string,
-  pool?: QuotaPool,
-): RequestError {
-  const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
-  let meterId = window ? window.meterId : undefined;
-  let resetsAt = isoTime(rateLimit.resetsAt);
-  for (const meter of pool?.meters ?? []) {
-    if (meter.status === "exceeded" && resetsAt && meter.resetsAt && meter.resetsAt > resetsAt) {
-      meterId = meter.meterId;
-      resetsAt = meter.resetsAt;
-    }
-  }
-  // ACP's Quota exceeded.
-  return new RequestError(-32003, message || "Quota exceeded", {
-    ...(window ? { poolId: window.pool.poolId, meterId } : {}),
-    ...(resetsAt ? { resetsAt } : {}),
-    errorKind: "rate_limit",
-    rateLimit,
-  });
-}
-
 /** The connection's quota snapshot (see the module comment). */
 export class QuotaStatusReporter {
   /** The latest event of each window. */
@@ -237,9 +205,13 @@ export class QuotaStatusReporter {
 
   /**
    * Takes in a `rate_limit_event`, pushes the snapshot if it changed, and reads
-   * the usage that the limits moved to.
+   * the usage that the limits moved to. For an event that rejected a request,
+   * returns that read: the session waits for it before it handles the next
+   * message. Claude Code sends the turn's result right after the event, before
+   * the read answers, and the read can show another full window that
+   * {@link exceededError} names, such as the weekly one.
    */
-  noteRateLimit(info: SDKRateLimitInfo): void {
+  noteRateLimit(info: SDKRateLimitInfo): Promise<void> | undefined {
     // An event without a window only reports on extra usage.
     if (info.rateLimitType) this.windows.set(info.rateLimitType, info);
     if (
@@ -256,17 +228,37 @@ export class QuotaStatusReporter {
     // Before the read, so that the status reaches the client ahead of a
     // `-32003` for the same event.
     this.push();
-    void this.readUsage();
+    const read = this.readUsage();
+    return info.status === "rejected" ? read : undefined;
   }
 
   /**
-   * The `-32003` error of a turn that {@link isQuotaExceeded}, checked against
-   * the snapshot (see {@link quotaExceededError}).
+   * The `-32003` error of a turn that {@link isQuotaExceeded}. Its data names
+   * the pool of the rejected window, when the event named one, and keeps the
+   * `errorKind` and `rateLimit` keys of the internal error it replaces. The
+   * meter is the exceeded meter of that pool that resets last, e.g. a full
+   * weekly window after the 5-hour window that Claude Code named: a retry
+   * fails until each of them resets. Other pools, such as a model's weekly
+   * window, are left out: the snapshot does not say which model they limit.
    */
   exceededError(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
-    const poolId = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType].pool.poolId;
-    const pool = this.snapshot().pools.find((candidate) => candidate.poolId === poolId);
-    return quotaExceededError(rateLimit, message, pool);
+    const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
+    let meterId = window?.meterId;
+    let resetsAt = isoTime(rateLimit.resetsAt);
+    const pool = window && this.snapshot().pools.find((p) => p.poolId === window.pool.poolId);
+    for (const meter of pool?.meters ?? []) {
+      if (meter.status === "exceeded" && resetsAt && meter.resetsAt && meter.resetsAt > resetsAt) {
+        meterId = meter.meterId;
+        resetsAt = meter.resetsAt;
+      }
+    }
+    // ACP's Quota exceeded.
+    return new RequestError(-32003, message || "Quota exceeded", {
+      ...(window ? { poolId: window.pool.poolId, meterId } : {}),
+      ...(resetsAt ? { resetsAt } : {}),
+      errorKind: "rate_limit",
+      rateLimit,
+    });
   }
 
   /** The traffic bills another account: the snapshot starts over. */

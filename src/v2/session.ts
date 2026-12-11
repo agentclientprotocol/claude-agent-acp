@@ -139,8 +139,12 @@ export interface SessionConnection {
   ended(session: V2Session, cancelled: boolean): void;
   /** A turn of the session failed for a missing login (`authRequired`). */
   signedOut(sessionId: string): void;
-  /** Account rate-limit info arrived on a session's SDK stream. */
-  rateLimit(info: SDKRateLimitInfo): void;
+  /**
+   * Account rate-limit info arrived on a session's SDK stream. Returns the
+   * usage read to wait for before the next message, if any (see
+   * `QuotaStatusReporter.noteRateLimit`).
+   */
+  rateLimit(info: SDKRateLimitInfo): Promise<void> | undefined;
   /** The `-32003` error of a turn whose rate limit rejected it (see `QuotaStatusReporter`). */
   quotaExceeded(rateLimit: SDKRateLimitInfo, message?: string): RequestError;
 }
@@ -1234,8 +1238,10 @@ export class V2Session implements RequestTarget {
 
   /**
    * Handles one message. Only a `/mcp` turn's result, a result whose turn
-   * reads file-change reports, and a subagent's restore from the history are
-   * awaited (see {@link result}, {@link endTurn} and `SessionTasks.restored`).
+   * reads file-change reports, a subagent's restore from the history and the
+   * usage read of a rejected rate limit are awaited (see {@link result},
+   * {@link endTurn}, `SessionTasks.restored` and
+   * `QuotaStatusReporter.noteRateLimit`).
    */
   private handle(message: SDKMessage): void | Promise<void> {
     if ((message as { type: string }).type === "command_lifecycle") {
@@ -1360,6 +1366,12 @@ export class V2Session implements RequestTarget {
             this.report(message);
             return;
         }
+      case "rate_limit_event": {
+        this.turnReport.rateLimit = message.rate_limit_info;
+        const usageRead = this.connection.rateLimit(message.rate_limit_info);
+        this.reports.handle(message);
+        return usageRead;
+      }
       default:
         this.report(message);
         return;
@@ -1371,10 +1383,6 @@ export class V2Session implements RequestTarget {
    * output (see {@link SessionReports}).
    */
   private report(message: SDKMessage): void {
-    if (message.type === "rate_limit_event") {
-      this.turnReport.rateLimit = message.rate_limit_info;
-      this.connection.rateLimit(message.rate_limit_info);
-    }
     if (message.type === "tool_progress") {
       this.output.toolProgress(message);
       return;
