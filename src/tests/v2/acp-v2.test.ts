@@ -157,6 +157,9 @@ const sdk = vi.hoisted(() => ({
   setModel: async (_model?: string): Promise<void> => {},
   /** Claude Code stores a session title (`rename_session`). */
   renameSession: async (_title: string, _sessionId?: string): Promise<void> => {},
+  /** Set to generate session titles (`generate_session_title`). */
+  generateSessionTitle: undefined as
+    ((description: string, options?: { persist?: boolean }) => Promise<string | null>) | undefined,
   /** Set to serve Remote Control, as a query of a CLI that supports it does. */
   enableRemoteControl: undefined as
     ((enabled: boolean, name?: string) => Promise<{ session_url?: string }>) | undefined,
@@ -199,6 +202,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         setModel: (model?: string) => sdk.setModel(model),
         renameSession: (title: string, sessionId?: string) => sdk.renameSession(title, sessionId),
         ...(sdk.enableRemoteControl ? { enableRemoteControl: sdk.enableRemoteControl } : {}),
+        ...(sdk.generateSessionTitle ? { generateSessionTitle: sdk.generateSessionTitle } : {}),
       });
       return Object.assign(messages, controls);
     },
@@ -5783,6 +5787,59 @@ describe("ACP v2 prompts", () => {
     expect(client.updates("session_info_update")).toEqual([
       { sessionUpdate: "session_info_update", title: "aaa" },
     ]);
+  });
+
+  it("titles a fork from its own prompt instead of the title it inherited", async () => {
+    // A fork's transcript as `forkSession` and a resume of it write it.
+    const sessionId = randomUUID();
+    const dir = path.join(tempDir, "claude", "projects", encodeProjectPath(cwd));
+    await mkdir(dir, { recursive: true });
+    const forkedFrom = { forkedFrom: { sessionId: randomUUID(), messageUuid: randomUUID() } };
+    const records = [
+      { type: "user", sessionId, cwd, message: { role: "user", content: "hi" }, ...forkedFrom },
+      { type: "custom-title", sessionId, customTitle: "Parent (fork)", uuid: randomUUID() },
+      { type: "custom-title", customTitle: "Parent (fork)", sessionId },
+    ];
+    await writeFile(
+      path.join(dir, `${sessionId}.jsonl`),
+      records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+    );
+    vi.mocked(getSessionInfo).mockResolvedValue({
+      sessionId,
+      summary: "Parent (fork)",
+      customTitle: "Parent (fork)",
+      lastModified: Date.UTC(2026, 9, 2),
+    } as Awaited<ReturnType<typeof getSessionInfo>>);
+    sdk.generateSessionTitle = async () => "Set up TestFlight";
+    // Claude Code reports the inherited title as the fork resumes.
+    scriptTurns(async function* (options) {
+      yield {
+        type: "system",
+        subtype: "session_title_changed",
+        title: "Parent (fork)",
+        uuid: randomUUID(),
+        session_id: options.sessionId,
+        written_at: new Date().toISOString(),
+      };
+      yield result(options);
+      yield idleState(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
+      await agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: text("Set up TestFlight code signing for the iOS app"),
+      });
+      await vi.waitFor(() =>
+        expect(client.updates("session_info_update").map(({ title }) => title)).toEqual([
+          "Parent (fork)",
+          "Set up TestFlight",
+        ]),
+      );
+      await client.authUpdate(1);
+    });
   });
 
   it("reports the running turn of a live session it resumes, before the response", async () => {
