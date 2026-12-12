@@ -2776,6 +2776,55 @@ describe("ACP v2 core", () => {
     expect(origins).toEqual([{ kind: "task-notification" }, null]);
   });
 
+  it.each([true, false])(
+    "reports each model request to a client that declares requestUsage: %s",
+    async (declared) => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { claude } = await openSession(agent, {
+          _meta: {
+            jetbrains: { air: { version: 1, capabilities: declared ? ["requestUsage"] : [] } },
+          },
+        });
+        const root = { type: "stream_event", parent_tool_use_id: null, uuid: randomUUID() };
+        for (const cacheRead of [1000, 2000]) {
+          const usage = { input_tokens: 2, output_tokens: 1, cache_read_input_tokens: cacheRead };
+          const message = { id: `msg_${cacheRead}`, model: "claude-opus-5-5", usage };
+          claude.send({ ...root, event: { type: "message_start", message } });
+          claude.send({ ...root, event: { type: "message_delta", usage: { output_tokens: 50 } } });
+          claude.send({ ...root, event: { type: "message_stop" } });
+        }
+        claude.send(result());
+        claude.send(sessionState("idle"));
+        await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+      });
+
+      const usage = client.sessionUpdates.flatMap((update) =>
+        update.sessionUpdate === "usage_update"
+          ? [[update.used, (update._meta as any).quota] as const]
+          : [],
+      );
+      const request = (cachedInputTokens: number) => ({
+        token_count: expect.objectContaining({ cachedInputTokens, outputTokens: 50 }),
+        model_usage: [expect.objectContaining({ model: "claude-opus-5-5" })],
+      });
+      expect(usage).toEqual(
+        declared
+          ? [
+              [1003, undefined],
+              [1052, undefined],
+              [1052, request(1000)],
+              // A v2 client keeps a `_meta` key of a `usage_update` until `null` removes it.
+              [2003, null],
+              [2052, undefined],
+              [2052, request(2000)],
+              [2052, null],
+            ]
+          : [1003, 1052, 2003, 2052, 2052].map((used) => [used, undefined]),
+      );
+    },
+  );
+
   it.each([
     ["the turn of another prompt", true],
     ["a cycle that Claude Code started on its own", false],

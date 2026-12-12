@@ -148,6 +148,7 @@ import {
   AIR_SESSION_REWIND_CAPABILITY,
   AIR_GOAL_KEY,
   AIR_LOAD_REPLAY_END_CAPABILITY,
+  AIR_REQUEST_USAGE_CAPABILITY,
   AIR_LOAD_REPLAY_END_KEY,
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
   AIR_SESSION_WRITER_GUARD_CAPABILITY,
@@ -371,6 +372,7 @@ import {
   modelUsageIncrement,
   normalizeModelUsage,
   quotaMeta,
+  requestQuotaMeta,
   resumedFirstResultModelUsage,
   snapshotFromUsage,
   tallyTotal,
@@ -6967,6 +6969,26 @@ export class ClaudeAcpAgent {
                   }),
                 });
               }
+            }
+            // Claude Code also sends `message_stop` for a response that it
+            // stopped reading, such as one whose connection broke. The turn's
+            // usage counts that one too.
+            if (
+              message.parent_tool_use_id === null &&
+              message.event.type === "message_stop" &&
+              lastAssistantUsage &&
+              lastAssistantModel &&
+              clientSupportsAirCapability(this.clientCapabilities, AIR_REQUEST_USAGE_CAPABILITY)
+            ) {
+              await sendUpdate({
+                sessionId: params.sessionId,
+                update: attachUsageModel({
+                  sessionUpdate: "usage_update",
+                  used: totalTokens(lastAssistantUsage),
+                  size: session.contextWindowSize,
+                  _meta: requestQuotaMeta(lastAssistantUsage, lastAssistantModel),
+                }),
+              });
             }
             // After a cancel, output streams to the client until the client is
             // told that the stopped work ended (see workEndReported), so what
