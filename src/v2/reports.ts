@@ -56,6 +56,7 @@ import {
 import { SessionTitles, titleChangedTo, type TitledSession } from "../session-titles.js";
 import type { RetitledSession } from "../session-index/rename.js";
 import type { SettingsManager } from "../settings.js";
+import { THINKING_TOKENS_META_KEY, thinkingUsageUpdate } from "../thinking-tokens.js";
 import { createTaskHook } from "../tools.js";
 import type { SessionOutput } from "./stream.js";
 
@@ -129,6 +130,8 @@ export class SessionReports {
   private pendingRateLimit: unknown = null;
   /** The last result's `usage_update` carried `_claude/origin`, so the client holds it. */
   private originReported = false;
+  /** The last `usage_update` carried a thinking estimate, so the client holds it. */
+  private thinkingReported = false;
   /** The normalized texts of the turn's notices (see {@link repeats}). */
   private noticeTexts: string[] = [];
 
@@ -512,6 +515,11 @@ export class SessionReports {
           });
         }
         return true;
+      case "thinking_tokens": {
+        const update = thinkingUsageUpdate(message, this.lastTotal, this.contextWindow);
+        if (update) this.sendUsage(update);
+        return true;
+      }
       case "compact_boundary": {
         const metadata = message.compact_metadata;
         void this.compaction.finish(
@@ -621,7 +629,8 @@ export class SessionReports {
    * Sends a `usage_update` with the model the usage belongs to and any
    * pending rate limit in `_meta`, as ACP's usage_update has no field for them.
    * A v2 client keeps each `_meta` key until an update replaces or removes it,
-   * so `_claude/model` and `_claude/rateLimit` are the last ones reported.
+   * so `_claude/model` and `_claude/rateLimit` are the last ones reported. A
+   * thinking estimate is removed by the next usage that is not one.
    */
   private sendUsage(update: UsageUpdate): void {
     let meta: Record<string, unknown> = { ...(update._meta ?? {}) };
@@ -630,6 +639,9 @@ export class SessionReports {
       this.pendingRateLimit = null;
     }
     if (this.lastModel) meta["_claude/model"] = this.lastModel;
+    const thinking = THINKING_TOKENS_META_KEY in meta;
+    if (this.thinkingReported && !thinking) meta[THINKING_TOKENS_META_KEY] = null;
+    this.thinkingReported = thinking;
     this.host.emit([
       {
         sessionId: this.host.sessionId,

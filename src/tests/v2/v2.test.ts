@@ -2776,6 +2776,39 @@ describe("ACP v2 core", () => {
     expect(origins).toEqual([{ kind: "task-notification" }, null]);
   });
 
+  it("reports the estimate of the tokens the model thought, and removes it with the next usage", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude } = await openSession(agent);
+      const [start, ...rest] = textDelta(`msg_${randomUUID()}`, "Done");
+      claude.send(start);
+      for (const estimated_tokens of [150, 400]) {
+        claude.send({
+          type: "system",
+          subtype: "thinking_tokens",
+          estimated_tokens,
+          estimated_tokens_delta: 50,
+        });
+      }
+      for (const event of rest) claude.send(event);
+      claude.send(result());
+      claude.send(sessionState("idle"));
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+    });
+
+    const usages = client.sessionUpdates.flatMap((update) =>
+      update.sessionUpdate === "usage_update"
+        ? [[update.used, (update._meta as Record<string, unknown>)?.["_claude/thinkingTokens"]]]
+        : [],
+    );
+    expect(usages).toEqual([
+      [0, undefined],
+      [150, 150],
+      [400, 400],
+      [0, null],
+    ]);
+  });
+
   it.each([
     ["the turn of another prompt", true],
     ["a cycle that Claude Code started on its own", false],

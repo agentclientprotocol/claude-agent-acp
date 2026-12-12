@@ -112,6 +112,7 @@ import {
   SESSION_OPTIONS_CAPABILITY,
 } from "../initial-config-options.js";
 import { sanitizeTitle, SessionTitles, titleChangedTo } from "../session-titles.js";
+import { thinkingUsageUpdate } from "../thinking-tokens.js";
 import {
   AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY,
   AcpSessionNotification,
@@ -6063,9 +6064,23 @@ export class ClaudeAcpAgent {
               }
               case "plugin_install":
               case "notification":
-              case "thinking_tokens":
                 // Todo: process via status api: https://docs.claude.com/en/docs/claude-code/hooks#hook-output
                 break;
+              case "thinking_tokens": {
+                if (this.dropsStoppedWorkOutput(params.sessionId, session)) break;
+                const update = thinkingUsageUpdate(
+                  message,
+                  lastAssistantTotalUsage,
+                  session.contextWindowSize,
+                );
+                if (update) {
+                  await sendUpdate({
+                    sessionId: params.sessionId,
+                    update: attachUsageModel(update),
+                  });
+                }
+                break;
+              }
               case "api_retry": {
                 const kind =
                   message.error_status === null
