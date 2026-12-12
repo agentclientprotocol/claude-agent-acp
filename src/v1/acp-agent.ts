@@ -4080,7 +4080,11 @@ export class ClaudeAcpAgent {
       lastAssistantUsage = null;
       lastAssistantModel = null;
       lastAssistantError = undefined;
-      turnRateLimit = undefined;
+      // Do NOT reset turnRateLimit here. With --replay-user-messages, Claude
+      // Code emits `rate_limit_event` before the replayed `user` echo when a
+      // turn hits a quota limit, so clearing it on activation drops `-32003`
+      // and `resetsAt`. It is cleared when a turn ends instead (result
+      // `finally`, `failActive`, and the cancelled-on-idle settle).
       lastAssistantWasUsageLimit = false;
       lastAssistantFailureTitle = undefined;
       lastRefusalExplanation = null;
@@ -4900,6 +4904,7 @@ export class ClaudeAcpAgent {
       // start the next stretch clean, or its stale delivery record would
       // suppress the next turn's issue-#453 result-text fallback.
       session.emittedAssistantText = false;
+      turnRateLimit = undefined;
       turn.reject(error);
     };
 
@@ -5611,6 +5616,7 @@ export class ClaudeAcpAgent {
                     // turn-over signal, and stale partial-text state would
                     // suppress the next turn's issue-#453 fallback.
                     session.emittedAssistantText = false;
+                    turnRateLimit = undefined;
                   } else if (isHeldOpen(session.activeTurn)) {
                     // A turn held open for its background subagents (see
                     // Turn.deferredSettle). Idle cadence during the hold
@@ -6593,6 +6599,7 @@ export class ClaudeAcpAgent {
                 // the duplicate direction the flag's doc forbids.
                 if (!session.activeTurn && !firstUnsettledQueuedTurn()) {
                   session.emittedAssistantText = false;
+                  turnRateLimit = undefined;
                 }
                 break;
               }
@@ -6880,6 +6887,7 @@ export class ClaudeAcpAgent {
             } finally {
               if (!isAutonomousResult) {
                 session.emittedAssistantText = false;
+                turnRateLimit = undefined;
                 // The early exits above (cancelled guard, refusal) skip the
                 // pre-settle reset; idempotent, so a no-op on the normal path.
                 await compaction.reset();

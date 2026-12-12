@@ -14404,6 +14404,77 @@ describe("stop reason propagation", () => {
     },
   );
 
+  it("keeps a rate_limit_event that arrived before the replayed user echo, and clears it after the turn", async () => {
+    const agent = createMockAgent();
+    await initializeClient(agent, airSessionFailureCapabilities);
+    const rateLimit = { status: "rejected", resetsAt: 1797067800, rateLimitType: "five_hour" };
+    const input = new Pushable<any>();
+    async function* messageGenerator() {
+      const iter = input[Symbol.asyncIterator]();
+      const first = await iter.next();
+      if (!first.done && first.value) {
+        // Real Claude Code CLI emits rate_limit_event before the replayed user echo.
+        yield {
+          type: "rate_limit_event",
+          rate_limit_info: rateLimit,
+          uuid: randomUUID(),
+          session_id: "test-session",
+        };
+        yield {
+          type: "user",
+          message: first.value.message,
+          parent_tool_use_id: null,
+          uuid: first.value.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+        yield createUsageLimitAssistantError();
+        yield createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "You've hit your 5-hour limit · resets 1:30pm (Asia/Yerevan)",
+        });
+      }
+      const second = await iter.next();
+      if (!second.done && second.value) {
+        yield {
+          type: "user",
+          message: second.value.message,
+          parent_tool_use_id: null,
+          uuid: second.value.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+        yield createUsageLimitAssistantError();
+        yield createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "You've hit your individual spend limit",
+        });
+      }
+    }
+    agent.sessions["test-session"] = mockSessionState({
+      query: wrapQuery(messageGenerator()),
+      input,
+    });
+
+    const firstResponse = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "first" }],
+    });
+    expect(sessionFailureFromResponse(firstResponse).resetsAt).toBe(
+      new Date(1797067800 * 1000).toISOString(),
+    );
+
+    const secondResponse = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "second" }],
+    });
+    expect(sessionFailureFromResponse(secondResponse).resetsAt).toBeUndefined();
+  });
+
   it.each(
     [false, true].flatMap((typedFailures) =>
       [undefined, "authentication_failed" as const].map((staleError) => ({
