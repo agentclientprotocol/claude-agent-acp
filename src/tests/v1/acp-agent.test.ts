@@ -3567,6 +3567,8 @@ describe("usage-limit failure replay", () => {
         revision: 1,
       }),
     );
+    // The transcript keeps no rate_limit_event to take the reset time from.
+    expect(failure).not.toHaveProperty("resetsAt");
     expect(
       updates.some(
         (update) =>
@@ -14358,6 +14360,119 @@ describe("stop reason propagation", () => {
         rateLimit,
       },
     });
+  });
+
+  it.each([
+    { rejected: true, resetsAt: "2100-01-01T00:00:00.000Z" },
+    { rejected: false, resetsAt: undefined },
+  ])(
+    "gives a usage-limit failure record the -32003 reset time (rejected: $rejected)",
+    async ({ rejected, resetsAt }) => {
+      const agent = createMockAgent();
+      await initializeClient(agent, airSessionFailureCapabilities);
+      const rateLimit = { status: "rejected", resetsAt: 1700000000, rateLimitType: "five_hour" };
+      injectSession(agent, [
+        ...(rejected
+          ? [
+              {
+                type: "rate_limit_event",
+                rate_limit_info: rateLimit,
+                uuid: randomUUID(),
+                session_id: "test-session",
+              },
+            ]
+          : []),
+        createUsageLimitAssistantError(),
+        createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "You've hit your individual spend limit",
+        }),
+      ]);
+      agent.sessions[
+        "test-session"
+      ].query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+        usageRead({ seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } });
+
+      const response = await agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "test" }],
+      });
+
+      expect(sessionFailureFromResponse(response).resetsAt).toBe(resetsAt);
+    },
+  );
+
+  it("keeps a rate_limit_event that arrived before the replayed user echo, and clears it after the turn", async () => {
+    const agent = createMockAgent();
+    await initializeClient(agent, airSessionFailureCapabilities);
+    const rateLimit = { status: "rejected", resetsAt: 1797067800, rateLimitType: "five_hour" };
+    const input = new Pushable<any>();
+    async function* messageGenerator() {
+      const iter = input[Symbol.asyncIterator]();
+      const first = await iter.next();
+      if (!first.done && first.value) {
+        // Real Claude Code CLI emits rate_limit_event before the replayed user echo.
+        yield {
+          type: "rate_limit_event",
+          rate_limit_info: rateLimit,
+          uuid: randomUUID(),
+          session_id: "test-session",
+        };
+        yield {
+          type: "user",
+          message: first.value.message,
+          parent_tool_use_id: null,
+          uuid: first.value.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+        yield createUsageLimitAssistantError();
+        yield createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "You've hit your 5-hour limit · resets 1:30pm (Asia/Yerevan)",
+        });
+      }
+      const second = await iter.next();
+      if (!second.done && second.value) {
+        yield {
+          type: "user",
+          message: second.value.message,
+          parent_tool_use_id: null,
+          uuid: second.value.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+        yield createUsageLimitAssistantError();
+        yield createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "You've hit your individual spend limit",
+        });
+      }
+    }
+    agent.sessions["test-session"] = mockSessionState({
+      query: wrapQuery(messageGenerator()),
+      input,
+    });
+
+    const firstResponse = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "first" }],
+    });
+    expect(sessionFailureFromResponse(firstResponse).resetsAt).toBe(
+      new Date(1797067800 * 1000).toISOString(),
+    );
+
+    const secondResponse = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "second" }],
+    });
+    expect(sessionFailureFromResponse(secondResponse).resetsAt).toBeUndefined();
   });
 
   it.each(

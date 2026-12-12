@@ -55,6 +55,10 @@ export type PublishedSessionFailure = {
    *  subscription guard's reason on an `auth_required` failure. Absent for a
    *  plain sign-out. */
   reason?: string;
+  /** When the quota that refused the turn resets, as RFC 3339, e.g.
+   *  "2026-12-12T02:10:00.000Z": the earliest time a retry can pass. Only on a
+   *  turn that got `-32003` (see `QuotaStatusReporter.exceededReset`). */
+  resetsAt?: string;
   actions: AirSessionFailureAction[];
   recoveryPolicy: SessionFailureRecoveryPolicy;
 };
@@ -66,6 +70,7 @@ type SessionFailureOptions = {
   details?: string;
   severity?: AirSessionFailureSeverity;
   reason?: string;
+  resetsAt?: string;
 };
 
 export type SessionFailureState = {
@@ -185,6 +190,7 @@ export function sessionFailureMeta(failure: PublishedSessionFailure) {
     title: failure.title,
     ...(failure.details ? { details: failure.details } : {}),
     ...(failure.reason ? { reason: failure.reason } : {}),
+    ...(failure.resetsAt ? { resetsAt: failure.resetsAt } : {}),
     actions: failure.actions,
   });
 }
@@ -410,6 +416,7 @@ export class SessionFailureController {
       title,
       ...(failureOptions.details ? { details: failureOptions.details } : {}),
       ...(reason ? { reason } : {}),
+      ...(failureOptions.resetsAt ? { resetsAt: failureOptions.resetsAt } : {}),
       actions: failureOptions.severity === "warning" ? [] : policy.actions,
       recoveryPolicy: sessionFailureRecoveryPolicy(
         kind,
