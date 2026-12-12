@@ -121,7 +121,6 @@ import {
   restrictedChild,
   SubagentAwareSessionCapabilities,
   subagentForm,
-  type SubagentState,
 } from "../acp-subagents.js";
 import {
   childModelOption,
@@ -129,7 +128,6 @@ import {
   isNativeSubagentControlUpdate,
   NativeSubagent,
   NativeSubagentRuntime,
-  nativeSubagentState,
   type ModelEntry,
   responseModelEntry,
   resumedNativeSubagentId,
@@ -273,9 +271,9 @@ import {
 import {
   type ReplayChild,
   RfdSubagentReplay,
+  NativeReplayEnds,
+  type NativeReplayChild,
   ReplayTranscript,
-  isBackgroundLaunchResult,
-  replaySubagentTerminalState,
 } from "../subagent-replay.js";
 import {
   readHistoryAcrossCompactions,
@@ -8643,27 +8641,11 @@ export class ClaudeAcpAgent {
     const form = subagentForm(this.clientCapabilities);
     const nativeReplayEnabled = form === "air";
     const replayCompactionUpdates = clientSupportsCompactionUpdates(this.clientCapabilities);
-    const replayTerminalStates = new Map<string, "completed" | "failed" | "cancelled">();
-    // The launches whose tool_result only tells that a background child started.
-    const replayBackgroundLaunches = new Set<string>();
     const replayChildren = new Map<
       string,
-      {
-        sessionId: string;
-        parentToolUseId?: string;
+      NativeReplayChild & {
         name: string;
         task: string;
-        reconstructable: boolean;
-        announced: boolean;
-        terminalState?: "completed" | "failed" | "cancelled";
-        /** Whether the child runs in the background: only its task
-         *  notification tells its end. */
-        background?: boolean;
-        /** The state of the last persisted task notification of the child.
-         *  It comes after the launch tool_result, so it wins. */
-        notifiedState?: SubagentState;
-        /** The state that the replay sent at the position of a task notification. */
-        sentState?: SubagentState;
         /** The model id of the child's latest response in its transcript. */
         responseModel?: string;
         /** The `model` option entry that the replay sent to the child. */
@@ -8675,6 +8657,7 @@ export class ClaudeAcpAgent {
     // no model to the list, and each child's model is its id until the load
     // response refines it (see `publishCurrentSubagentStates`).
     const replayModels = pending ? undefined : this.subagentModels(sessionId);
+    const replayEnds = new NativeReplayEnds(replayChildren, sessionId);
     const readSubagentHistory = async () =>
       detached
         ? (detached.child?.history ??
@@ -8694,12 +8677,19 @@ export class ClaudeAcpAgent {
       return read;
     };
 
-    // Registers the Agent and Task launches of `list`, and the terminal state
-    // of each launch from its tool_result.
+    // Registers the Agent and Task launches of `list`, and the tool results
+    // and the task notifications that can end them. The replay reads the
+    // notifications of the same messages (see `restoreTaskNotification`).
     const registerLaunches = (list: SessionMessage[]): void => {
       for (const message of list) {
-        const content = (message as unknown as { message?: { content?: unknown } }).message
-          ?.content;
+        const inner = (message as unknown as { message?: { role?: unknown; content?: unknown } })
+          .message;
+        const content = inner?.content;
+        if (inner?.role === "user" && !isReplayHiddenMetaMessage(message)) {
+          for (const notification of taskNotificationsOf(content)) {
+            replayEnds.takeNotification(notification);
+          }
+        }
         if (!Array.isArray(content)) continue;
         const ownerToolUseId = parentToolUseIdOf(message);
         for (const block of content) {
@@ -8711,8 +8701,7 @@ export class ClaudeAcpAgent {
             "tool_use_id" in block &&
             typeof block.tool_use_id === "string"
           ) {
-            if (isBackgroundLaunchResult(block)) replayBackgroundLaunches.add(block.tool_use_id);
-            else replayTerminalStates.set(block.tool_use_id, replaySubagentTerminalState(block));
+            replayEnds.takeResult(block.tool_use_id, block);
           }
           if (
             typeof block !== "object" ||
@@ -8749,18 +8738,9 @@ export class ClaudeAcpAgent {
             task,
             reconstructable: true,
             announced: false,
-            terminalState: replayTerminalStates.get(block.id),
-            background: input.run_in_background === true,
+            input,
           });
         }
-      }
-      for (const [toolUseId, terminalState] of replayTerminalStates) {
-        const child = replayChildren.get(toolUseId);
-        if (child) child.terminalState = terminalState;
-      }
-      for (const toolUseId of replayBackgroundLaunches) {
-        const child = replayChildren.get(toolUseId);
-        if (child) child.background = true;
       }
     };
     if (nativeReplayEnabled) registerLaunches(messages);
@@ -8782,7 +8762,6 @@ export class ClaudeAcpAgent {
       }
       if (ancestors.has(parentToolUseId)) {
         child.reconstructable = false;
-        child.terminalState = undefined;
         child.parentToolUseId = undefined;
       }
       if (child.parentToolUseId) {
@@ -8791,12 +8770,9 @@ export class ClaudeAcpAgent {
         await announceReplayChild(child.parentToolUseId, nextAncestors);
       }
       if (!child.announced) {
-        const parentSessionId = child.parentToolUseId
-          ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
-          : sessionId;
         await publish(
           asSdkSessionNotification({
-            sessionId: parentSessionId,
+            sessionId: replayEnds.parentSessionId(child),
             update: {
               sessionUpdate: "subagent_spawned",
               subagentSessionId: child.sessionId,
@@ -8816,6 +8792,7 @@ export class ClaudeAcpAgent {
       nativeReplayEnabled && replayChildren.size > 0
         ? await readSubagentHistory()
         : { agents: new Map() };
+    replayEnds.setRecords(subagents.agents);
     const airReplay = nativeReplayEnabled ? new ReplayTranscript(subagents) : undefined;
     airReplay?.scan(messages, sessionId);
     const replayedSubagents = new Set<string>();
@@ -8865,37 +8842,14 @@ export class ClaudeAcpAgent {
       notification: PersistedTaskNotification,
     ): Promise<void> => {
       if (rfdReplay?.taskNotification(notification.task_id, notification.status)) return;
-      const toolUseId = notification.tool_use_id;
+      const toolUseId = replayEnds.launchIdOf(notification);
       if (!toolUseId) return;
       const child = replayChildren.get(toolUseId);
       const toolUse = replayToolUses.get(toolUseId);
       if (child || (toolUse && isNativeSubagentControlTool(toolUse.name))) {
-        const state = nativeSubagentState(notification.status);
-        if (!child || !state) return;
-        child.notifiedState = state;
-        // The end goes at the position of the notification, as the live frame
-        // sends it. A follow of a big history then ends each child in order,
-        // and a tail after the cursor gives the end of a background child.
-        // A status read reports the states in its status update, outside the cursor.
-        if (
-          !detached?.subagentStatus &&
-          child.announced &&
-          child.reconstructable &&
-          child.sentState !== state
-        ) {
-          child.sentState = state;
-          await publish(
-            asSdkSessionNotification({
-              sessionId: child.parentToolUseId
-                ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
-                : sessionId,
-              update: {
-                sessionUpdate: "subagent_state_update",
-                subagentSessionId: child.sessionId,
-                state,
-              },
-            }),
-          );
+        // The end goes at the position of the notification, as the live frame sends it.
+        for (const end of replayEnds.atNotification(notification)) {
+          if (!detached?.subagentStatus) await publish(asSdkSessionNotification(end));
         }
         return;
       }
@@ -9215,40 +9169,25 @@ export class ClaudeAcpAgent {
           .map(([launchId, child]) =>
             status.airEntry(
               launchId,
-              child,
+              { ...child, ...replayEnds.statusStates(launchId) },
               child.parentToolUseId && replayChildren.get(child.parentToolUseId)?.sessionId,
             ),
           ),
       );
       // Claude history persists sidechain messages and Agent/Task tool uses,
-      // but not task_started/task_updated lifecycle frames. Recover terminal
-      // state from the launch tool_result. Missing results and malformed or
-      // orphan lineage use the draft protocol's deterministic disconnected state.
-      // A status read reports the states in its status update, outside the cursor.
-      // A background child ends only on its task notification. A detached
-      // replay (a `_session/read`) reads a session that another process can
-      // still run, so such a child without a notification gets no state.
-      for (const child of status ? [] : [...replayChildren.values()].reverse()) {
-        if (!child.announced) continue;
-        const state = child.reconstructable
-          ? (child.notifiedState ??
-            child.terminalState ??
-            (child.background && detached ? undefined : "disconnected"))
-          : "disconnected";
-        if (!state) continue;
-        const parentSessionId = child.parentToolUseId
-          ? (replayChildren.get(child.parentToolUseId)?.sessionId ?? sessionId)
-          : sessionId;
-        await publish(
-          asSdkSessionNotification({
-            sessionId: parentSessionId,
-            update: {
-              sessionUpdate: "subagent_state_update",
-              subagentSessionId: child.sessionId,
-              state,
-            },
-          }),
-        );
+      // but not task_started/task_updated lifecycle frames. A child that no
+      // task notification ended gets its end from its launch result:
+      // `completed`, or `failed` (`cancelled` for a stop) for an error. A
+      // background launch, a missing result, and malformed or orphan lineage
+      // give the draft protocol's deterministic `disconnected` state.
+      // A load of a session that runs in this process also ends a child that
+      // still runs. AIR's draft allows no update after a child's end, and the
+      // live stream reports the child under its live session id, not its
+      // replay id. So nothing corrects this replayed end.
+      if (!status) {
+        for (const end of replayEnds.afterHistory(detached !== undefined)) {
+          await publish(asSdkSessionNotification(end));
+        }
       }
     }
     const replayFinishedAt = performance.now();
