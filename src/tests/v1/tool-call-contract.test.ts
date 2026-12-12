@@ -391,8 +391,12 @@ describe("the ACP tool call contract", () => {
     });
 
     it("keeps the fenced error result for a client that is not AIR", () => {
-      const { updates } = report({}, "Monitor", {}, { content: "Denied", is_error: true });
-      expect(updates[0]).toMatchObject({ status: "failed", content: text("```\nDenied\n```") });
+      const error = "Invalid Markdown:\n```js\nx\n```\nTry again.";
+      const { updates } = report({}, "Monitor", {}, { content: error, is_error: true });
+      expect(updates[0]).toMatchObject({
+        status: "failed",
+        content: text("````\n" + error + "\n````"),
+      });
     });
   });
 

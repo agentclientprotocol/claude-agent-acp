@@ -27,6 +27,7 @@ import { clearContextWindowCache } from "../../context-window.js";
 import { v2DiffContent } from "../../diff.js";
 import { forgetKnownModels } from "../../known-models.js";
 import { type AcpProtocols, acpProtocolRouter, acpProtocolsFromEnv } from "../../serve.js";
+import { toAcpContentUpdate } from "../../tool-calls/content.js";
 import { v1PermissionResponse, v2PermissionRequest } from "../../v2/permissions.js";
 import { v1PromptRequest } from "../../v2/prompt.js";
 import { SessionConfig } from "../../v2/config.js";
@@ -13694,6 +13695,24 @@ describe("ACP v2 session translation", () => {
     );
     expect(update({ type: "terminal", terminalId: "term" })).toMatchObject({
       content: [{ type: "terminal", terminalId: "term" }],
+    });
+  });
+
+  it("keeps a fence in one tool error block from closing it before the next block", () => {
+    const update = toAcpContentUpdate(
+      [
+        { type: "text", text: "Excerpt:\n  ```\nmore" },
+        { type: "text", text: "Failed" },
+      ],
+      true,
+    );
+    expect(
+      v2SessionUpdate({ sessionUpdate: "tool_call_update", toolCallId: "t", ...update }),
+    ).toMatchObject({
+      content: [
+        { content: { text: "````\nExcerpt:\n  ```\nmore\n````\n\n" } },
+        { content: { text: "```\nFailed\n```" } },
+      ],
     });
   });
 
