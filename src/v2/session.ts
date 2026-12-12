@@ -1247,6 +1247,9 @@ export class V2Session implements RequestTarget {
             }
             this.report(message);
             return;
+          case "api_retry":
+            this.output.retried();
+            return;
           case "local_command_output":
             // The output of a local command, such as `/cost`.
             if (this.stopped.drops(message)) return;
@@ -1414,6 +1417,7 @@ export class V2Session implements RequestTarget {
   private result(message: SDKResultMessage): void | Promise<void> {
     // Every result moves the usage reading on, also one that ends nothing.
     const end = this.usage.record(message);
+    this.output.turnEnded();
     if (isPlaceholderResult(message)) return;
     this.idleOwed = true;
     const served =

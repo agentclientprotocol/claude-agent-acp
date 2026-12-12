@@ -13661,6 +13661,87 @@ describe("stop reason propagation", () => {
     expect(sessionFailuresFromUpdates(updates)).toEqual([]);
   });
 
+  it.each([true, false])(
+    "ends each message for a client that declares messageEnd: %s",
+    async (declared) => {
+      const updates: SessionNotification[] = [];
+      const agent = new ClaudeAcpAgent(
+        {
+          sessionUpdate: async (update: SessionNotification) => {
+            updates.push(update);
+          },
+        } as unknown as AcpClient,
+        { log: () => {}, error: () => {} },
+      );
+      const capabilities = ["sessionFailure", ...(declared ? ["messageEnd"] : [])];
+      const response = await agent.initialize({
+        protocolVersion: 1,
+        clientCapabilities: { _meta: { jetbrains: { air: { version: 1, capabilities } } } },
+      });
+      expect((response._meta as any).jetbrains.air.capabilities.includes("messageEnd")).toBe(
+        declared,
+      );
+      const event = (event: unknown, fields: object = {}) => ({
+        type: "stream_event",
+        event,
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        ...fields,
+      });
+      const streamed = (id: string, text: string) => [
+        event({ type: "message_start", message: { id, model: "claude-opus-5-5", usage: {} } }),
+        event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }),
+      ];
+      const whole = createAssistantError(undefined, "Whole");
+      whole.message.id = "msg_whole";
+      injectSession(agent, [
+        ...streamed("msg_cut", "Half"),
+        event(
+          { type: "message_stop" },
+          { abandoned_blocks: { api_message_id: "msg_cut", from_block_index: 0 } },
+        ),
+        {
+          type: "system",
+          subtype: "api_retry",
+          attempt: 1,
+          max_retries: 10,
+          retry_delay_ms: 600,
+          error_status: null,
+          error: "unknown",
+          uuid: randomUUID(),
+          session_id: "test-session",
+        },
+        ...streamed("msg_whole", "Whole"),
+        whole,
+        createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: false,
+          result: "Whole",
+        }),
+      ]);
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+
+      const shown = updates.flatMap(({ update }): unknown[] => {
+        const air = (update._meta as any)?.jetbrains?.air;
+        if (update.sessionUpdate === "agent_message_chunk") {
+          return [[update.messageId, (update.content as any).text, air?.messageEnd]];
+        }
+        return air?.sessionFailure ? [air.sessionFailure.details] : [];
+      });
+      const end = (messageId: string, end: string) => (declared ? [[messageId, "", end]] : []);
+      expect(shown).toEqual([
+        ["msg_cut", "Half", undefined],
+        ...end("msg_cut", "dropped"),
+        "Connection lost during the response. Next attempt in 1s.",
+        ["msg_whole", "Whole", undefined],
+        ...end("msg_whole", "completed"),
+      ]);
+    },
+  );
+
   it("publishes no retry warning for the first authentication_failed api_retry", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(

@@ -501,7 +501,7 @@ type ApiRetryWarningInput = Pick<
 /** The cause of a retry. A null `error_status` with a kind is not always a
  *  lost connection: the CLI maps an SSE `overloaded_error` event after HTTP 200
  *  to `overloaded` with no status. */
-function apiRetryCause(message: ApiRetryWarningInput): string {
+function apiRetryCause(message: ApiRetryWarningInput, responseCut: boolean): string {
   const kind = message.error ?? "unknown";
   const label =
     kind === "unknown"
@@ -510,15 +510,22 @@ function apiRetryCause(message: ApiRetryWarningInput): string {
   if (message.error_status !== null) {
     return `HTTP ${message.error_status}${label ? ` (${label})` : ""}.`;
   }
-  return label ? `No HTTP status (${label}).` : "Connection error: no HTTP response.";
+  if (label) return `No HTTP status (${label}).`;
+  return responseCut
+    ? "Connection lost during the response."
+    : "Connection error: no HTTP response.";
 }
 
 /** The title and the `details` of an `api_retry` warning. The title says the
  *  attempt and, for a `no_response` retry, how long the CLI waited and will
  *  wait. The details say the cause and the wait before the next attempt, e.g.
  *  "HTTP 529 (overloaded). Next attempt in 8s." The details do not repeat the
- *  `no_response` wait. */
-export function apiRetryWarning(message: ApiRetryWarningInput): {
+ *  `no_response` wait. `responseCut`: the response had begun, which the
+ *  message does not say (see `MessageEnds`). */
+export function apiRetryWarning(
+  message: ApiRetryWarningInput,
+  responseCut = false,
+): {
   title: string;
   details: string;
 } {
@@ -534,7 +541,7 @@ export function apiRetryWarning(message: ApiRetryWarningInput): {
       ? `Reconnecting to Claude, attempt ${message.attempt} of ${message.max_retries}.${noResponse}`
       : `Retrying Claude, attempt ${message.attempt} of ${message.max_retries}.${noResponse}`;
   const delay = nextAttemptDelay(message.retry_delay_ms);
-  return { title, details: `${apiRetryCause(message)} Next attempt ${delay}.` };
+  return { title, details: `${apiRetryCause(message, responseCut)} Next attempt ${delay}.` };
 }
 
 /** How a failed request was answered: its HTTP status, and Claude Code's text for the failure. */

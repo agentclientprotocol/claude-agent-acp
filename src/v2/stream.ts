@@ -38,6 +38,7 @@ import {
 import type { AcpClient } from "../acp-client.js";
 import type { Logger } from "../logger.js";
 import type { AcpSessionNotification } from "../acp-subagents.js";
+import { MessageEnds, type MessageEnd } from "../message-ends.js";
 import { isCompactSummaryMessage, replayCompactSummary } from "../context-compaction.js";
 import { ClientCapabilities } from "../tool-calls/client-capabilities.js";
 import { ToolCallFieldTracker } from "../tool-calls/field-tracker.js";
@@ -96,6 +97,8 @@ export class SessionOutput {
   readonly taskState: TaskState = new Map();
   /** The text and thinking that streamed as deltas since the last message started or ended. */
   private readonly streamedBlocks: StreamedBlock[] = [];
+  /** Where the messages of the root session end, for {@link messageEnd}. */
+  private readonly messageEnds = new MessageEnds();
   /** The id of the assistant message that is streaming. */
   private streamingMessageId: string | undefined;
   /** Whether any agent text went out since {@link resetAgentText}. */
@@ -166,6 +169,7 @@ export class SessionOutput {
       // interrupt cut short, leaves its record behind.
       this.streamedBlocks.length = 0;
     }
+    this.messageEnd(this.messageEnds.streamEvent(message));
     recordStreamedDelta(this.streamedBlocks, message.event);
     this.emit(
       streamEventToAcpNotifications(
@@ -215,10 +219,34 @@ export class SessionOutput {
         );
     if (ownText) this.streamedBlocks.length = 0;
     if (this.stoppedWork(message)) return;
+    this.messageEnd(this.messageEnds.assistant(message));
     for (const block of message.message.content) {
       this.closeUnanswered(message.parent_tool_use_id, block, message.message.id || undefined);
     }
     this.content(content, "assistant", message.parent_tool_use_id, { messageId });
+    this.messageEnd(this.messageEnds.completed(message));
+  }
+
+  /** Claude Code reports that it asks for a response again (`api_retry`). */
+  retried(): void {
+    this.messageEnd(this.messageEnds.retried());
+  }
+
+  /** Claude Code's result ends the turn. */
+  turnEnded(): void {
+    this.messageEnds.turnEnded();
+  }
+
+  /** Takes back what Claude Code dropped: the message is now the text that it keeps. */
+  private messageEnd(ended: MessageEnd | undefined): void {
+    if (ended?.end !== "dropped") return;
+    const { messageId, keptText } = ended;
+    const content: v2.ContentBlock[] = keptText ? [{ type: "text", text: keptText }] : [];
+    this.send(
+      ended.sessionUpdate === "agent_message_chunk"
+        ? { sessionUpdate: "agent_message", messageId, content }
+        : { sessionUpdate: "agent_thought", messageId, content },
+    );
   }
 
   /**

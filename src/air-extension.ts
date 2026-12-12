@@ -66,6 +66,12 @@ export const AIR_SESSION_REWIND_CAPABILITY = "sessionRewind";
  */
 export const AIR_LOAD_REPLAY_END_CAPABILITY = "loadReplayEnd";
 /**
+ * The agent says where each message and thought ends, and whether Claude Code
+ * kept it (see {@link AIR_MESSAGE_END_KEY}). Advertised only to a client that
+ * declares it. ACP v1 only: on v2 the agent replaces what was dropped.
+ */
+export const AIR_MESSAGE_END_CAPABILITY = "messageEnd";
+/**
  * The agent refuses a second writer of a session: `session/load`,
  * `session/resume` and `session/prompt` fail with `data.reason`
  * `thread_active_writer` when another live Claude Code process holds the
@@ -94,6 +100,11 @@ export const AIR_CUSTOM_ANSWER_KEY = "customAnswer";
 export const AIR_REASONING_EFFORTS_KEY = "reasoningEfforts";
 /** The companion field keys in an ACP form elicitation request. */
 export const AIR_CUSTOM_ANSWER_FIELDS_KEY = "customAnswerFields";
+/**
+ * The `_meta.jetbrains.air` key of the chunk without text that ends a message
+ * or a thought: `completed`, or `dropped` for one that Claude writes again.
+ */
+export const AIR_MESSAGE_END_KEY = "messageEnd";
 /** The `_meta.jetbrains.air` key of the update that ends a whole history replay. */
 export const AIR_LOAD_REPLAY_END_KEY = "loadReplayEnd";
 /**
