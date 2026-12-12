@@ -39,6 +39,10 @@ import { raceTimeoutAndAbort } from "./utils.js";
 const USAGE_READ_TIMEOUT_MS = 5_000;
 
 type RateLimitType = NonNullable<SDKRateLimitInfo["rateLimitType"]>;
+type WindowEvent = SDKRateLimitInfo & {
+  /** Number of usage reads started before this event arrived. */
+  afterRead: number;
+};
 type RateLimits = NonNullable<SDKControlGetUsageResponse["rate_limits"]>;
 type UsageWindow = NonNullable<RateLimits["five_hour"]>;
 type Pool = { poolId: string; label: string };
@@ -127,14 +131,19 @@ function minorDigits(currency: string): number | undefined {
 /** The meter of a window, from its latest event and its last usage read. */
 function quotaMeter(
   meter: Meter,
-  event: SDKRateLimitInfo | undefined,
+  event: WindowEvent | undefined,
   usage: UsageWindow | undefined,
+  storedRead: number,
 ): QuotaMeter {
   // Usage reads give a percentage, events a fraction: 0.9 is 90%.
+  const eventPercent = event?.utilization !== undefined ? event.utilization * 100 : undefined;
+  const readPercent = usage?.utilization_precise ?? usage?.utilization;
+  // A warning supersedes reads already in flight. The next successful
+  // read can supply a more precise percentage for the same window.
   const percent =
-    usage?.utilization_precise ??
-    usage?.utilization ??
-    (event?.utilization !== undefined ? event.utilization * 100 : undefined);
+    event && event.afterRead >= storedRead && eventPercent !== undefined
+      ? eventPercent
+      : (readPercent ?? eventPercent);
   // The usage read's reset times move by under a second between reads
   // (09:59:59.780, then 10:00:00.066). Whole seconds match the events and keep
   // a repeated read from pushing a new snapshot.
@@ -174,7 +183,7 @@ export function isQuotaExceeded(
 /** The connection's quota snapshot (see the module comment). */
 export class QuotaStatusReporter {
   /** The latest event of each window. */
-  private readonly windows = new Map<RateLimitType, SDKRateLimitInfo>();
+  private readonly windows = new Map<RateLimitType, WindowEvent>();
   /** The latest event that reported on extra usage. */
   private overage?: SDKRateLimitInfo;
   /** The rate limits of the last good usage read. */
@@ -213,7 +222,9 @@ export class QuotaStatusReporter {
    */
   noteRateLimit(info: SDKRateLimitInfo): Promise<void> | undefined {
     // An event without a window only reports on extra usage.
-    if (info.rateLimitType) this.windows.set(info.rateLimitType, info);
+    if (info.rateLimitType) {
+      this.windows.set(info.rateLimitType, { ...info, afterRead: this.reads });
+    }
     if (
       info.overageStatus !== undefined ||
       info.overageDisabledReason !== undefined ||
@@ -222,7 +233,11 @@ export class QuotaStatusReporter {
       this.overage = info;
       // Any event can carry the status and reset of the extra usage window.
       if (info.rateLimitType !== "overage" && info.overageStatus !== undefined) {
-        this.windows.set("overage", { status: info.overageStatus, resetsAt: info.overageResetsAt });
+        this.windows.set("overage", {
+          status: info.overageStatus,
+          resetsAt: info.overageResetsAt,
+          afterRead: this.reads,
+        });
       }
     }
     // Before the read, so that the status reaches the client ahead of a
@@ -314,7 +329,7 @@ export class QuotaStatusReporter {
 
   private snapshot(): QuotaStatusResponse {
     const now = Date.now();
-    const rows = new Map<string, { meter: Meter; event?: SDKRateLimitInfo; usage?: UsageWindow }>();
+    const rows = new Map<string, { meter: Meter; event?: WindowEvent; usage?: UsageWindow }>();
     const row = (meter: Meter) => {
       const key = `${meter.pool.poolId} ${meter.meterId}`;
       let found = rows.get(key);
@@ -354,7 +369,7 @@ export class QuotaStatusReporter {
         pool = { ...meter.pool, state: "available", meters: [] };
         pools.set(pool.poolId, pool);
       }
-      const quota = quotaMeter(meter, event, usage);
+      const quota = quotaMeter(meter, event, usage, this.storedRead);
       pool.meters.push(quota);
       if (quota.status === "exceeded") pool.state = "exhausted";
     }
@@ -386,6 +401,7 @@ export class QuotaStatusReporter {
         WINDOWS.overage,
         event,
         credits && { utilization: credits.utilization, resets_at: null },
+        this.storedRead,
       );
       // The credits are in the currency's minor unit: 1240 is 12.40 USD.
       const currency = credits?.currency ?? undefined;
