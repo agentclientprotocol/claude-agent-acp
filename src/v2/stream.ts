@@ -192,11 +192,9 @@ export class SessionOutput {
   }
 
   /**
-   * A consolidated assistant message. Of its text and thinking, only what did
-   * not stream as deltas goes out (`unstreamedRemainder`):
-   * the tail of a block whose stream was cut short, or the whole message when
-   * it never streamed (a gateway without streaming). Its tool uses then get
-   * their complete input. A subagent's message on the root session goes
+   * A consolidated assistant message. Reconcile its text and thinking with
+   * the stream (see {@link unstreamedRemainder}). Its tool uses get their
+   * complete input. A subagent's message on the root session goes
    * without its text, which belongs to the subagent's own session. After a
    * cancel, the stopped work's message is dropped (see {@link cancelled}).
    */
@@ -209,7 +207,7 @@ export class SessionOutput {
     }
     const ownText = message.parent_tool_use_id === null || this.subagent;
     const content = ownText
-      ? unstreamedRemainder(message.message.content, this.streamedBlocks)
+      ? unstreamedRemainder(message, this.streamedBlocks)
       : message.message.content.filter(
           (block) => block.type !== "text" && block.type !== "thinking",
         );

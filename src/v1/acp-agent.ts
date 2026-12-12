@@ -6986,9 +6986,9 @@ export class ClaudeAcpAgent {
             // message, or when a consolidated message consumes the record. If
             // the next prompt's echo ends the window mid-block, the record then
             // stays empty and the consolidated message delivers the block's
-            // whole text once. A record holding only the block's tail is not a
-            // prefix of the text, so the text would be sent again (see
-            // unstreamedRemainder).
+            // whole text once. If the top-level text record held only the tail,
+            // the suffix check in unstreamedRemainder could drop the start as
+            // if it came from a MessageDisplay hook.
             const streamKey = message.parent_tool_use_id ?? "";
             const stoppedWorkOutput =
               this.dropsStoppedWorkOutput(params.sessionId, session) &&
@@ -7445,7 +7445,7 @@ export class ClaudeAcpAgent {
               // reset the record of the stream so the next message starts
               // fresh.
               const streamed = streamedBlocksOf(message.parent_tool_use_id);
-              content = unstreamedRemainder(message.message.content, streamed);
+              content = unstreamedRemainder(message, streamed);
               streamed.length = 0;
               droppedStreams.delete(message.parent_tool_use_id ?? "");
             } else if (message.type === "assistant") {
