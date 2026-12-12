@@ -34,6 +34,7 @@ import {
   immediateContextWindow,
   providerCacheKeyFor,
   readContextWindow,
+  type AutoCompactInfo,
 } from "../context-window.js";
 import { IdleCompaction } from "../idle-compaction.js";
 import type { UnservedMcpServer } from "../mcp-servers.js";
@@ -136,6 +137,13 @@ export class SessionReports {
   private contextWindow = DEFAULT_CONTEXT_WINDOW;
   /** Whether {@link contextWindow} came from Claude Code, not from a guess. */
   private contextWindowAuthoritative = false;
+  /** The auto-compact point of the session's current model, from the same
+   *  background `getContextUsage` that refines {@link contextWindow}: the
+   *  token count at which Claude Code compacts, and whether auto-compact is
+   *  on. Undefined until that read lands, or when Claude Code reports no
+   *  threshold. Every `usage_update` carries it in
+   *  `_meta.claudeCode.autoCompact` while set (issue #1402). */
+  private autoCompact: AutoCompactInfo | undefined;
   /** The model that {@link contextWindow} is of. */
   private modelId: string | undefined;
   /** Scopes the cross-session window cache to the query's backend. */
@@ -571,6 +579,9 @@ export class SessionReports {
     const seeded = immediateContextWindow(this.providerCacheKey, id, info);
     this.contextWindow = seeded.size;
     this.contextWindowAuthoritative = seeded.authoritative;
+    // The threshold belongs to the model just left; the background read
+    // refreshes it for the new one.
+    this.autoCompact = undefined;
     const query = this.query;
     if (seeded.authoritative || !query) return;
     const current = () => !this.disposed && this.modelId === id;
@@ -578,10 +589,13 @@ export class SessionReports {
     Promise.resolve()
       .then(() => readContextWindow(query))
       .then(
-        (window) => {
-          if (!current() || this.contextWindowAuthoritative || window === undefined) return;
-          this.contextWindow = window;
-          this.contextWindowAuthoritative = true;
+        (reading) => {
+          if (!current() || this.contextWindowAuthoritative) return;
+          if (reading.window !== undefined) {
+            this.contextWindow = reading.window;
+            this.contextWindowAuthoritative = true;
+          }
+          this.autoCompact = reading.autoCompact;
         },
         (error: unknown) => {
           if (current()) {
@@ -622,6 +636,8 @@ export class SessionReports {
    * pending rate limit in `_meta`, as ACP's usage_update has no field for them.
    * A v2 client keeps each `_meta` key until an update replaces or removes it,
    * so `_claude/model` and `_claude/rateLimit` are the last ones reported.
+   * The auto-compact point rides along under `_meta.claudeCode.autoCompact`
+   * while the background `getContextUsage` has reported one (issue #1402).
    */
   private sendUsage(update: UsageUpdate): void {
     let meta: Record<string, unknown> = { ...(update._meta ?? {}) };
@@ -630,6 +646,15 @@ export class SessionReports {
       this.pendingRateLimit = null;
     }
     if (this.lastModel) meta["_claude/model"] = this.lastModel;
+    if (this.autoCompact) {
+      meta = {
+        ...meta,
+        claudeCode: {
+          ...((meta.claudeCode as Record<string, unknown> | undefined) ?? {}),
+          autoCompact: this.autoCompact,
+        },
+      };
+    }
     this.host.emit([
       {
         sessionId: this.host.sessionId,
