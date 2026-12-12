@@ -16,12 +16,40 @@ export function shellDescription(input: unknown): string | undefined {
   return typeof raw.command_description === "string" ? raw.command_description : undefined;
 }
 
+/** Longest title that `CLAUDE_ACP_SHORT_COMMAND_TITLES` keeps from a command
+ *  that has no description. */
+const SHORT_TITLE_CHARS = 80;
+
+/** Whether `CLAUDE_ACP_SHORT_COMMAND_TITLES` is `1` or `true`. Read on every
+ *  tool use so a changed env var takes effect without a restart. */
+export function shortCommandTitles(raw = process.env.CLAUDE_ACP_SHORT_COMMAND_TITLES): boolean {
+  return raw === "1" || raw?.toLowerCase() === "true";
+}
+
+/** A short title for a command: the first line, cut to SHORT_TITLE_CHARS with "…".
+ *  e.g. "rm -rf /tmp/x && mkdir …" */
+function shortCommand(command: string): string {
+  const [first = "", ...rest] = command.split("\n");
+  const cut = first.length > SHORT_TITLE_CHARS || rest.length > 0;
+  return cut ? first.slice(0, SHORT_TITLE_CHARS).trimEnd() + " …" : first;
+}
+
 /** Bash and PowerShell: a command whose output goes to the terminal channel. */
 export class BashReporter implements ToolReporter {
   toolUse(input: unknown): ToolUseFacts {
     const description = shellDescription(input);
+    const command = inputString(input, "command");
+    if (shortCommandTitles() && command !== undefined) {
+      // The description replaces the command as the title, so it is not
+      // repeated as display content.
+      return {
+        title: description || shortCommand(command),
+        kind: "execute",
+        command: true,
+      };
+    }
     return {
-      title: inputString(input, "command") ?? "Terminal",
+      title: command ?? "Terminal",
       kind: "execute",
       command: true,
       ...(description ? { display: [textContent(description)] } : {}),
