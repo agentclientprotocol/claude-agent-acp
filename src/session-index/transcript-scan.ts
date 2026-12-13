@@ -67,8 +67,8 @@ export type TranscriptFacts = {
   /** The background tasks that did not end. From the tail, on top of what
    *  an earlier scan found when the file only grew within the tail. */
   backgroundTasks?: BackgroundTasks;
-  /** Whether the head or the tail holds a user or an assistant message. A
-   *  transcript without one is a metadata-only stub. */
+  /** Whether the head or the scanned tail holds a user or assistant message.
+   *  A transcript without one is a metadata-only stub. */
   hasMessages: boolean;
 };
 
@@ -184,7 +184,9 @@ export async function scanTranscriptFile(
   }
   const complete = (found: TranscriptFacts) =>
     found.lastMessageAt !== undefined && found.promptSearched === true;
-  if (!facts.hasMessages || complete(facts) || size <= CHUNK_SIZE) return facts;
+  // A large attachment before the first prompt and a long reply can leave
+  // both initial windows without a message. Check the wider tail for one.
+  if (complete(facts) || size <= CHUNK_SIZE) return facts;
   const key = `${filePath}\0${size}\0${identity ?? ""}`;
   const searched = fullySearched.get(key);
   // The tasks can differ by the earlier scan.
@@ -233,7 +235,9 @@ export async function scanTranscriptFile(
         // narrow scan inherited it from an earlier scan of this file.
         lastTurnEndedAt: wider.lastTurnEndedAt ?? facts.lastTurnEndedAt,
         backgroundTasks: facts.backgroundTasks,
-        hasMessages: facts.hasMessages,
+        // A marker in attachment data is not a message. Only promote a
+        // suspected stub on a parsed, timestamped user or assistant record.
+        hasMessages: facts.hasMessages || wider.lastMessageAt !== undefined,
         lastPromptAt,
         // Searched to the start of the file, or found.
         promptSearched: facts.promptSearched || lastPromptAt !== undefined || start === 0,
