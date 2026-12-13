@@ -125,11 +125,9 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("session rewind against the 
     const mark = updates.length;
     await agent.prompt({ sessionId, prompt: [{ type: "text", text }] });
     const mine = updates.slice(mark);
-    const cursors = cursorsOf(mine);
-    return {
-      reply: textOf(mine, "agent_message_chunk"),
-      cursor: cursors.at(-1) as Record<string, any> | undefined,
-    };
+    // Not the end cursor that the turn's end announces, which takes no rewind.
+    const cursor = cursorsOf(mine).findLast((update) => update.capabilities?.rewind);
+    return { reply: textOf(mine, "agent_message_chunk"), cursor };
   }
 
   const say = (word: string) => `Remember the word ${word}. Reply with exactly: ${word}`;

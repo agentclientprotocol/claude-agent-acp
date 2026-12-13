@@ -734,19 +734,30 @@ describe("createSession options merging", () => {
     });
   });
 
-  it.each([
+  it.each<{ name: string; option: string; own?: unknown; byDefault?: unknown }>([
     { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
     { name: "lets a caller choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },
     { name: "sends settings over stdin", option: "settingsDelivery" },
     { name: "lets a caller choose settings delivery", option: "settingsDelivery", own: "argv" },
-  ])("$name", async ({ option, own }) => {
+    {
+      name: "asks where auto mode cannot check",
+      option: "askWhenAutoModeCannotCheck",
+      byDefault: true,
+    },
+    {
+      name: "lets a caller keep such actions refused",
+      option: "askWhenAutoModeCannotCheck",
+      byDefault: true,
+      own: false,
+    },
+  ])("$name", async ({ option, own, byDefault = "initialize" }) => {
     await agent.newSession({
       cwd: process.cwd(),
       mcpServers: [],
-      ...(own && { _meta: { claudeCode: { options: { [option]: own } } } }),
+      ...(own !== undefined && { _meta: { claudeCode: { options: { [option]: own } } } }),
     });
 
-    expect((capturedOptions as Record<string, unknown>)[option]).toBe(own ?? "initialize");
+    expect((capturedOptions as Record<string, unknown>)[option]).toBe(own ?? byDefault);
   });
 
   it("defaults tools to claude_code preset when not provided", async () => {

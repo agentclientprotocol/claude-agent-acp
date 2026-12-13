@@ -5,7 +5,7 @@ import {
   type SessionStore,
   type SessionStoreEntry,
 } from "@anthropic-ai/claude-agent-sdk";
-import { access, open, readdir, type FileHandle } from "node:fs/promises";
+import { open, readdir, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { isCompactSummaryMessage } from "./context-compaction.js";
 import { projectsRoot } from "./paths.js";
@@ -88,12 +88,18 @@ export async function readResumedSession(
  * boundary to that message and reads the transcript through
  * `getSessionMessages` again. For a session compacted twice, the result has
  * both summaries and the messages before, between and after them. The result
- * ends at the last message of `messages`. Any other chain is returned as it
- * is, and so is the chain when the read fails or when its result does not
- * reach that last message (e.g. the transcript changed between the reads).
+ * ends at the last message of `messages`. A chain not starting at a summary
+ * is returned unchanged. In lenient mode a failed read or a result missing
+ * that last message also returns the supplied chain.
  *
  * `dir` is the project directory of the first read: both reads then resolve
  * the same transcript file. Without it, all project directories are searched.
+ *
+ * `options.records` supplies already-read records; otherwise they are loaded
+ * from `dir`. `strict` rethrows read/link failures and includes reply branches.
+ * Without it, failures are logged and only the supplied post-compaction chain
+ * is returned. `onIncomplete` explicitly signals missing history; a caught
+ * read/link exception is passed to it, while an unavailable prefix has no error.
  *
  * The preserved-message metadata of each boundary is dropped. With it,
  * `getSessionMessages` moves the messages that a compaction kept to after the
@@ -106,14 +112,18 @@ export async function readHistoryAcrossCompactions(
   messages: SessionMessage[],
   logger?: ResumeLogger,
   dir?: string,
-  snapshot?: SessionStoreEntry[],
+  options: {
+    records?: SessionStoreEntry[];
+    strict?: boolean;
+    onIncomplete?(error?: unknown): void;
+  } = {},
 ): Promise<SessionMessage[]> {
   if (!isCompactSummaryMessage(messages[0])) return messages;
   try {
-    const records = snapshot ?? (await loadFullSessionHistory(sessionId, dir));
+    const records = options.records ?? (await loadFullSessionHistory(sessionId, dir));
     const positions = recordPositions(records);
     const entries = records.map((entry) =>
-      linkCompactBoundary(entry, positions, sessionId, logger),
+      linkCompactBoundary(entry, positions, sessionId, logger, options.onIncomplete),
     );
     const read = (records: SessionStoreEntry[]) =>
       getSessionMessages(sessionId, {
@@ -122,13 +132,14 @@ export async function readHistoryAcrossCompactions(
       });
     // `_session/read` gives `messages` with the branches of each model reply,
     // and passes its records: the history before it gets them too.
-    const history = snapshot
+    const history = options.strict
       ? await withReplyBranches(entries, await read(entries), read)
       : await read(entries);
     const leaf = messages.at(-1)?.uuid;
     const end = history.findIndex((message) => message.uuid === leaf);
     if (end < 0) {
-      if (snapshot) throw new Error("Compacted history does not reach the active branch");
+      if (options.strict) throw new Error("Compacted history does not reach the active branch");
+      options.onIncomplete?.();
       logger?.error(
         `The history before the last compaction of session ${sessionId} does not reach message ${leaf}: replaying the messages after it`,
       );
@@ -136,7 +147,8 @@ export async function readHistoryAcrossCompactions(
     }
     return history.slice(0, end + 1);
   } catch (error) {
-    if (snapshot) throw error;
+    if (options.strict) throw error;
+    options.onIncomplete?.(error);
     logger?.error(
       `Failed to read the history before the last compaction of session ${sessionId}:`,
       error,
@@ -215,6 +227,7 @@ function linkCompactBoundary(
   positions: ReadonlyMap<unknown, number>,
   sessionId: string,
   logger?: ResumeLogger,
+  onIncomplete?: () => void,
 ): SessionStoreEntry {
   if (
     entry.type !== "system" ||
@@ -230,6 +243,7 @@ function linkCompactBoundary(
       `The compaction ${entry.uuid} of session ${sessionId} follows message ${logical}, which is not in the transcript: linking it to the last preserved message ${parentUuid}`,
     );
   } else if (!positions.has(logical) && !positions.has(preservedTail(entry))) {
+    onIncomplete?.();
     logger?.error(
       `The compaction ${entry.uuid} of session ${sessionId} follows message ${logical}, which is not in the transcript: leaving out the history before it`,
     );
@@ -285,7 +299,7 @@ export async function readResumedTail(
   return withModel ? { model: (await readResumedSession(sessionId, logger)).model } : {};
 }
 
-/** The local transcript of a session in any project directory, as the SDK looks it up. */
+/** The first non-empty regular transcript file in project-directory order. */
 export async function findTranscript(
   sessionId: string,
   options?: { strict: boolean },
@@ -302,8 +316,8 @@ export async function findTranscript(
   for (const directory of directories) {
     const candidate = path.join(projects, directory, `${sessionId}.jsonl`);
     try {
-      await access(candidate);
-      return candidate;
+      const info = await stat(candidate);
+      if (isStoredTranscript(info)) return candidate;
     } catch (error) {
       if (options?.strict && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR")
         lookupError ??= error;
@@ -312,6 +326,11 @@ export async function findTranscript(
   }
   if (lookupError) throw lookupError;
   return undefined;
+}
+
+/** Whether a candidate can hold a stored conversation. */
+export function isStoredTranscript(stats: { isFile(): boolean; size: number }): boolean {
+  return stats.isFile() && stats.size > 0;
 }
 
 /** Read the records once so the SDK projects the active branch and its compactions
@@ -329,20 +348,41 @@ export async function readTranscriptEntriesOf(
   file: string,
   handle: FileHandle,
   size: number,
+  options: { signal?: AbortSignal; onMalformedLine?(): void } = {},
 ): Promise<SessionStoreEntry[]> {
   if (size === 0) return [];
   try {
     const records: SessionStoreEntry[] = [];
-    for await (const line of handle.readLines({ start: 0, end: size - 1 })) {
+    const readLine = (line: string) => {
+      if (!line.trim()) return;
       try {
         const record = JSON.parse(line);
         if (record && typeof record.type === "string") records.push(record);
       } catch {
         // Claude's transcript reader skips lines that do not parse.
+        options.onMalformedLine?.();
       }
+    };
+    // An already-aborted stream can emit an error after its iterator detaches.
+    options.signal?.throwIfAborted();
+    let pending = "";
+    for await (const chunk of handle.createReadStream({
+      start: 0,
+      end: size - 1,
+      autoClose: false,
+      signal: options.signal,
+      encoding: "utf8",
+    })) {
+      // JSON strings may contain U+2028/U+2029; only LF separates JSONL records.
+      const lines: string[] = chunk.split("\n");
+      lines[0] = pending + lines[0];
+      pending = lines.pop()!;
+      for (const line of lines) readLine(line);
     }
+    readLine(pending);
     return records;
   } catch (error) {
+    options.signal?.throwIfAborted();
     throw Object.assign(new Error(`Could not read ${file}`, { cause: error }), { path: file });
   }
 }

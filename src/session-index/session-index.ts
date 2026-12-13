@@ -20,6 +20,7 @@
  */
 
 import * as fs from "node:fs/promises";
+import { isStoredTranscript } from "../resumed-session.js";
 import * as path from "node:path";
 import { sanitizeTitle } from "../session-titles.js";
 import { effectiveTitle, visibleTitle } from "./archive-title.js";
@@ -111,7 +112,7 @@ async function transcriptCandidates(
   const stats = await statFiles(files.map(({ filePath }) => filePath));
   return files.flatMap((file, i) => {
     const current = stats[i];
-    return current?.isFile() && current.size > 0
+    return current && isStoredTranscript(current)
       ? [{ ...file, mtimeMs: current.mtimeMs, size: current.size, ino: current.ino }]
       : [];
   });
@@ -136,6 +137,7 @@ type TranscriptMetadata = {
 
 export type IndexRow = {
   sessionId: string;
+  filePath: string;
   cwd: string;
   title: string;
   updatedAtMs: number;
@@ -150,6 +152,11 @@ export type IndexRow = {
    *  it: its transcript says so (`facts.agentWorktree`) and `cwd` lies in
    *  a linked worktree. See {@link markAgentWorktrees}. */
   agentWorktree?: true;
+};
+
+/** A known-id lookup row and the transcript whose adjacent rewind point it uses. */
+export type SessionLookupRow = IndexRow & {
+  readonly rewindTranscriptPath: string;
 };
 
 /** A keyset position: the order key and the session id of the last row. */
@@ -207,7 +214,7 @@ async function restat(candidates: readonly TranscriptCandidate[]): Promise<Trans
   const stats = await statFiles(candidates.map(({ filePath }) => filePath));
   return candidates.flatMap((candidate, i) => {
     const now = stats[i];
-    if (!now?.isFile() || now.size === 0) return [];
+    if (!now || !isStoredTranscript(now)) return [];
     if (
       now.mtimeMs === candidate.mtimeMs &&
       now.size === candidate.size &&
@@ -265,6 +272,7 @@ function toRow({ candidate, metadata }: Resolved, cwd: string): IndexRow {
   return {
     archived: metadata.archived,
     sessionId: candidate.sessionId,
+    filePath: candidate.filePath,
     cwd,
     title: metadata.title,
     updatedAtMs: metadata.updatedAtMs,
@@ -574,9 +582,13 @@ export class SessionIndex {
     };
   }
 
-  /** Known ids in request order, using the same rows as the list.
+  /** Known ids in request order. With `requestedCwd`, selects the newest copy
+   *  with that cwd, which may be older than the copy shown by the list.
    *  Addresses exact filenames; only rows without a cwd need sibling discovery. */
-  async getSessions(sessionIds: readonly string[]): Promise<IndexRow[]> {
+  async getSessions(
+    sessionIds: readonly string[],
+    requestedCwd?: string,
+  ): Promise<SessionLookupRow[]> {
     if (sessionIds.length === 0) return [];
     const root = projectsRoot();
     let projectEntries: string[];
@@ -589,11 +601,11 @@ export class SessionIndex {
       throw new SessionStoreUnavailableError("Session store could not be read", { cause });
     }
     const ids = sessionIds.filter(isSessionId);
-    const byId = new Map<string, IndexRow>();
+    const byId = new Map<string, SessionLookupRow>();
     // Paths are project directories × ids: bound them per chunk, not per request.
     for (let start = 0; start < ids.length; start += LOOKUP_CHUNK_SIZE) {
       const chunk = ids.slice(start, start + LOOKUP_CHUNK_SIZE);
-      for (const row of await this.lookupRows(root, projectEntries, chunk)) {
+      for (const row of await this.lookupRows(root, projectEntries, chunk, requestedCwd)) {
         byId.set(row.sessionId, row);
       }
     }
@@ -609,7 +621,8 @@ export class SessionIndex {
     root: string,
     projectEntries: readonly string[],
     ids: readonly string[],
-  ): Promise<IndexRow[]> {
+    requestedCwd?: string,
+  ): Promise<SessionLookupRow[]> {
     let candidates = await transcriptCandidates(
       projectEntries.flatMap((dirName) =>
         ids.map((sessionId) => ({
@@ -619,6 +632,13 @@ export class SessionIndex {
         })),
       ),
     );
+    // The first candidate per id in project-directory order is the copy whose
+    // rewind.json findTranscript reads, before case filtering and mtime sorting.
+    const rewindTranscripts = new Map<string, string>();
+    for (const candidate of candidates) {
+      if (!rewindTranscripts.has(candidate.sessionId))
+        rewindTranscripts.set(candidate.sessionId, candidate.filePath);
+    }
     if (CASE_INSENSITIVE_PATHS) {
       // On a case-insensitive file system, stat of `ABC.jsonl` also finds
       // `abc.jsonl`. Keep a file only when its real name is the requested one,
@@ -637,8 +657,9 @@ export class SessionIndex {
       );
       candidates = candidates.filter((_, i) => exact[i]);
     }
-    return this.collectRows(candidates.sort(byMtimeDescending), {
+    const rows = await this.collectRows(candidates.sort(byMtimeDescending), {
       inScope: scopeOf(undefined),
+      requestedCwd,
       archived: "all",
       wanted: Infinity,
       unread: async (read, dirNames) => {
@@ -656,6 +677,10 @@ export class SessionIndex {
         return (await transcriptCandidates(siblings)).sort(byMtimeDescending);
       },
     });
+    return rows.map((row) => ({
+      ...row,
+      rewindTranscriptPath: rewindTranscripts.get(row.sessionId)!,
+    }));
   }
 
   /** Every transcript file of `sessionId` (see {@link scanSession}). Empty
@@ -863,6 +888,8 @@ export class SessionIndex {
         dirNames: ReadonlySet<string>,
       ) => readonly TranscriptCandidate[] | Promise<readonly TranscriptCandidate[]>;
       restat?: boolean;
+      /** Select the newest copy with this cwd, before deduplicating ids. */
+      requestedCwd?: string;
     },
   ): Promise<IndexRow[]> {
     const { inScope, archived, after, wanted } = options;
@@ -875,6 +902,7 @@ export class SessionIndex {
     // directory may supply it, whichever batch it is read in.
     let pending: Resolved[] = [];
     const accept = async (resolved: Resolved, cwd: string) => {
+      if (options.requestedCwd !== undefined && cwd !== options.requestedCwd) return;
       // The SDK leaves out another path that encodes to the same project
       // directory (see scopeOf).
       if (!(await inScope(resolved.candidate, resolved.metadata))) return;

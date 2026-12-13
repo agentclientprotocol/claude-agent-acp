@@ -67,7 +67,7 @@ describe("ClaudeAcpAgent settings", () => {
     } else {
       delete process.env.CLAUDE_CONFIG_DIR;
     }
-    await fs.promises.rm(tempDir, { recursive: true, force: true });
+    await fs.promises.rm(tempDir, { recursive: true, force: true, maxRetries: 10 });
   });
 
   it("uses permissions.defaultMode for new sessions", async () => {
@@ -602,6 +602,29 @@ describe("ClaudeAcpAgent settings", () => {
       expect(response.modes?.currentModeId).toBe("default");
     });
 
+    it("starts a fork of a live session in its mode", async () => {
+      const { agent, projectDir, getCapturedOptions } = await setup([user("acceptEdits")]);
+      // The SDK copies only a transcript whose id is a UUID.
+      const sourceId = crypto.randomUUID();
+      const transcriptDir = path.join(tempDir, "projects", "-project");
+      await fs.promises.copyFile(
+        path.join(transcriptDir, `${sessionId}.jsonl`),
+        path.join(transcriptDir, `${sourceId}.jsonl`),
+      );
+      const params = { sessionId: sourceId, cwd: projectDir, mcpServers: [] };
+      await agent.resumeSession({ ...params, _meta: { disableBuiltInTools: true } });
+      await agent.setSessionMode({ sessionId: sourceId, modeId: "plan" });
+
+      const response = await agent.unstable_forkSession({
+        ...params,
+        _meta: { disableBuiltInTools: true },
+      });
+
+      expect(getCapturedOptions().permissionMode).toBe("plan");
+      expect(response.modes?.currentModeId).toBe("plan");
+      expect((agent as any).sessions[response.sessionId].prePlanMode).toBe("acceptEdits");
+    });
+
     it("keeps the live mode when a sign-out respawn starts a fresh conversation", async () => {
       const { agent, projectDir, getCapturedOptions } = await setup([user("acceptEdits")]);
       await agent.resumeSession({
@@ -708,6 +731,40 @@ describe("ClaudeAcpAgent settings", () => {
       "sonnet",
     );
     expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("shows the effort that the CLI runs, not the one of the user settings, also after a model switch", async () => {
+    await fs.promises.writeFile(
+      path.join(tempDir, "settings.json"),
+      JSON.stringify({ effortLevel: "high" }),
+    );
+    const model = (value: string) => ({
+      value,
+      displayName: value,
+      description: "",
+      supportsEffort: true,
+      supportedEffortLevels: ["low", "medium", "high"],
+    });
+    querySpy.mockImplementation(() =>
+      makeMockQuery({
+        initializationResult: async () => ({ models: [model("default"), model("sonnet")] }),
+        // Claude Code runs "medium": it does not apply the user's top-level level.
+        getSettings: async () => cliSettingsReport({ user: { effortLevel: "high" } }),
+      }),
+    );
+    const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
+    const agent = new ClaudeAcpAgent(createMockClient());
+    const response = await (agent as any).createSession({ cwd: tempDir, mcpServers: [] });
+    const effort = (options: Array<{ id: string; currentValue?: unknown }>) =>
+      options.find((option) => option.id === "effort")?.currentValue;
+
+    expect(effort(response.configOptions)).toBe("medium");
+    const switched = await agent.setSessionConfigOption({
+      sessionId: response.sessionId,
+      configId: "model",
+      value: "sonnet",
+    });
+    expect(effort(switched.configOptions)).toBe("medium");
   });
 
   it("applies the CLI's managed effort and bypass lock over the user settings", async () => {

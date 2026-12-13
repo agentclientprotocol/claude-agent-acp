@@ -22,10 +22,9 @@ import {
   withAirMeta,
 } from "../air-extension.js";
 import {
-  aliasResumedModelRow,
-  applyAvailableModelsAllowlist,
   getAvailableModels,
   type SessionModelState,
+  sessionModelRows,
   withCurrentModelInfo,
 } from "../session-model.js";
 import type { QuerySettings } from "../query-settings.js";
@@ -53,8 +52,9 @@ export function withClientHooks(
 /**
  * The models of a session, as the v1 core picks them: the SDK's models, with
  * a resumed session's model row under its family alias (`aliasResumedModelRow`),
- * narrowed by the settings' `availableModels` allowlist and then by the
- * provider (`narrow`), with the current model from `ANTHROPIC_MODEL`, the
+ * narrowed by the `availableModels` allowlist of `configuredSettings`, the
+ * settings that the query got, and then by the provider (`narrow`, see
+ * `sessionModelRows`), with the current model from `ANTHROPIC_MODEL`, the
  * settings' `model`, or the transcript of a resumed session
  * (`getAvailableModels`, which sets it on the query when needed), and the
  * current model's capabilities, also for a resumed model outside the
@@ -64,7 +64,7 @@ export async function sessionModels(
   query: Query,
   sdkModels: ModelInfo[],
   settings: SettingsManager,
-  narrow: (models: ModelInfo[]) => ModelInfo[],
+  narrow: (models: ModelInfo[], beforeAllowlist: ModelInfo[] | undefined) => ModelInfo[],
   narrowedByProvider: boolean,
   resumed: { model?: string } | undefined,
   sessionId: string,
@@ -78,19 +78,14 @@ export async function sessionModels(
   currentModelInfo: ModelInfo | undefined;
   allowlistedModelInfo: ModelInfo | undefined;
 }> {
-  const { availableModels, modelOverrides } =
-    settings.getModelSelectionSettings(configuredSettings);
   // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new session does.
-  const listed = aliasResumedModelRow(sdkModels, resumed?.model);
-  const allowed = Array.isArray(availableModels)
-    ? await applyAvailableModelsAllowlist(
-        listed,
-        availableModels,
-        modelOverrides,
-        settings.getManagedDeniedModels(),
-      )
-    : listed;
-  const narrowed = narrow(allowed);
+  const { models: narrowed, sdkModels: listed } = await sessionModelRows(
+    sdkModels,
+    settings,
+    configuredSettings,
+    narrow,
+    resumed?.model,
+  );
   const models = await getAvailableModels(
     query,
     narrowed,

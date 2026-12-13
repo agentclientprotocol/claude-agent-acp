@@ -131,8 +131,6 @@ export class SessionOutput {
   private replayUnfinished: Set<string> | undefined;
   /** Set by the session's tasks: rewrites the live updates (see {@link OutputRoute}). */
   route: OutputRoute | undefined;
-  /** Set by the session around one message: rewrites its updates before {@link route}. */
-  rewrite: ((notification: AcpSessionNotification) => AcpSessionNotification) | undefined;
   /** A subagent's own stream carries the launch call's `parent_tool_use_id`. */
   private readonly subagent: boolean;
   private readonly detached: boolean;
@@ -675,8 +673,7 @@ export class SessionOutput {
     // Each update is routed once the ones before it went out: a route can
     // send updates of its own, such as a child's announcement or a
     // hand-back's two messages, which then keep their place.
-    for (const original of notifications) {
-      const notification = this.rewrite ? this.rewrite(original) : original;
+    for (const notification of notifications) {
       for (const { update } of route ? route(notification) : [notification]) this.sendOne(update);
     }
   }

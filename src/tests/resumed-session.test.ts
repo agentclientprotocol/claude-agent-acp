@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import {
   transcriptAssistant,
   transcriptCompactBoundary,
@@ -66,6 +66,32 @@ describe("resumedModelFromTranscript", () => {
 });
 
 describe("readTranscriptEntriesOf", () => {
+  it("preserves Unicode separators and records spanning UTF-8 chunks without a final LF", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-history-"));
+    try {
+      const file = path.join(directory, "session.jsonl");
+      const records = [
+        { type: "user", text: "before" },
+        { type: "assistant", text: "line\u2028paragraph\u2029" + "🙂".repeat(20_000) },
+      ];
+      await writeFile(file, records.map((record) => JSON.stringify(record)).join("\n"));
+      const handle = await open(file, "r");
+      const onMalformedLine = vi.fn();
+      try {
+        expect(
+          await readTranscriptEntriesOf(file, handle, (await handle.stat()).size, {
+            onMalformedLine,
+          }),
+        ).toEqual(records);
+        expect(onMalformedLine).not.toHaveBeenCalled();
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("defers records appended after the captured size", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-history-"));
     try {
@@ -133,6 +159,17 @@ describe("readResumedTail", () => {
     ...extra,
   });
   const userLine = (text: string) => ({ type: "user", message: { role: "user", content: text } });
+
+  it("skips empty transcript copies in global lookup", async () => {
+    const projects = path.join(configDir, "projects");
+    for (const directory of ["-workspace", "-empty"])
+      await mkdir(path.join(projects, directory), { recursive: true });
+    const [empty, nonempty] = await readdir(projects);
+    await writeFile(path.join(projects, empty!, "copied.jsonl"), "");
+    const selected = path.join(projects, nonempty!, "copied.jsonl");
+    await writeFile(selected, JSON.stringify(record("claude-opus-5")) + "\n");
+    expect(await findTranscript("copied")).toBe(selected);
+  });
 
   it("reads the last real main-thread model across many backward reads", async () => {
     // The model record is followed by about 3 MB of later records.
@@ -382,10 +419,16 @@ describe("readHistoryAcrossCompactions", () => {
     ]);
     const chain = await getSessionMessages(sessionId);
     const error = vi.fn();
+    const onIncomplete = vi.fn();
 
     expect(
-      texts(await readHistoryAcrossCompactions(sessionId, chain, { log: () => {}, error })),
+      texts(
+        await readHistoryAcrossCompactions(sessionId, chain, { log: () => {}, error }, undefined, {
+          onIncomplete,
+        }),
+      ),
     ).toEqual(["Summary s1", "identify yourself"]);
+    expect(onIncomplete).toHaveBeenCalledWith();
     expect(error).toHaveBeenCalledWith(expect.stringContaining("leaving out the history"));
   });
 

@@ -69,34 +69,6 @@ export function buildExitPlanModePermissionOptions(
       ? (["bypassPermissions", "auto"] as const)
       : (["auto", "bypassPermissions"] as const)
   ).filter((mode) => modes.has(mode));
-  const preferredMode = elevatedModes[0] ?? "acceptEdits";
-  if (
-    context.showClearContextOnPlanAccept === true &&
-    context.allowContextReset !== false &&
-    plainString(context.input.plan)
-  ) {
-    const usage =
-      context.contextUsedPercent === undefined ? "" : ` (${context.contextUsedPercent}% used)`;
-    options.push(
-      preferredMode === "auto"
-        ? {
-            optionId: PERMISSION_OPTION_ID.exitPlanClearAuto,
-            name: `Yes, clear context${usage} and use auto mode`,
-            kind: "allow_always",
-          }
-        : preferredMode === "bypassPermissions"
-          ? {
-              optionId: PERMISSION_OPTION_ID.exitPlanClearBypass,
-              name: `Yes, clear context${usage} and bypass permissions`,
-              kind: "allow_always",
-            }
-          : {
-              optionId: PERMISSION_OPTION_ID.exitPlanClearAcceptEdits,
-              name: `Yes, clear context${usage} and auto-accept edits`,
-              kind: "allow_always",
-            },
-    );
-  }
   for (const mode of elevatedModes) {
     options.push(
       mode === "auto"

@@ -541,48 +541,6 @@ describe("session lifecycle serialization", () => {
     }
   });
 
-  it("closes a replacement created by a clear-context restart", async () => {
-    const f = fixture();
-    const original = f.install("s1");
-    const host = (f.agent as any).exitPlan.host;
-    host.closeQueryStream(original);
-    try {
-      const restart = host.restartSession(original.creationParams, {
-        publicSessionId: "s1",
-        permissionMode: "default",
-      });
-      await f.started.promise;
-      const close = f.agent.closeSession({ sessionId: "s1" });
-      f.creation.release();
-      await Promise.all([restart, close]);
-      expect(f.agent.sessions).toEqual({});
-      expect(f.queries).toHaveLength(2);
-      for (const query of f.queries) expect(query.close).toHaveBeenCalledTimes(1);
-    } finally {
-      f.creation.release();
-      await f.agent.dispose();
-    }
-  });
-
-  it("abandons a clear-context restart queued behind a close", async () => {
-    const f = fixture();
-    const original = f.install("s1");
-    const host = (f.agent as any).exitPlan.host;
-    try {
-      const close = f.agent.closeSession({ sessionId: "s1" });
-      const restart = host.restartSession(original.creationParams, {
-        publicSessionId: "s1",
-        permissionMode: "default",
-      });
-      await expect(restart).rejects.toThrow("Clear-context restart aborted");
-      await close;
-      expect(f.create).not.toHaveBeenCalled();
-      expect(f.agent.sessions).toEqual({});
-    } finally {
-      await f.agent.dispose();
-    }
-  });
-
   it("does not respawn a signed-out session queued behind a close", async () => {
     const f = fixture();
     const original = f.install("s1");
@@ -597,40 +555,6 @@ describe("session lifecycle serialization", () => {
       expect(f.create).not.toHaveBeenCalled();
       expect(f.agent.sessions).toEqual({});
     } finally {
-      await f.agent.dispose();
-    }
-  });
-
-  it("does not discard a later resume when a cancelled restart finishes", async () => {
-    const f = fixture();
-    const original = f.install("s1");
-    const turn = {
-      promptUuid: "turn",
-      settled: false,
-      resolve: vi.fn(),
-      reject: vi.fn(),
-    };
-    original.activeTurn = turn as any;
-    original.turnQueue = [turn] as any;
-    vi.spyOn(f.agent as any, "ensureConsumer").mockImplementation(() => {});
-    try {
-      const restart = (f.agent as any).exitPlan.restart("s1", original, {
-        toolUseId: "plan",
-        plan: "Implement it",
-        mode: "default",
-      });
-      await f.started.promise;
-      const close = f.agent.closeSession({ sessionId: "s1" });
-      const resume = f.agent.resumeSession({ sessionId: "s1", cwd: "/next", mcpServers: [] });
-      f.creation.release();
-      await Promise.all([restart, close, resume]);
-      expect(f.agent.sessions.s1.query).toBe(f.queries[2]);
-      expect(f.queries[2].close).not.toHaveBeenCalled();
-      expect(turn.resolve).toHaveBeenCalledWith(
-        expect.objectContaining({ stopReason: "cancelled" }),
-      );
-    } finally {
-      f.creation.release();
       await f.agent.dispose();
     }
   });
