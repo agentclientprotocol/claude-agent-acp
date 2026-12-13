@@ -409,13 +409,28 @@ export const createPostToolUseHook =
  * Populating `taskState` from the hook means a later `TaskUpdate` (which
  * typically only carries `taskId` + `status`) finds an existing entry with
  * a real subject, instead of synthesizing a placeholder with empty content.
+ *
+ * Claude Code keeps one task list for all the agents of a session, so the
+ * hooks also fire for a subagent's tasks (with its `agent_id`). They are
+ * skipped when that subagent has a child session (see `childSession`), whose
+ * own plan shows them, so the parent's plan holds only its own tasks.
  */
 export const createTaskHook =
-  (options: { taskState: TaskState; onChange?: () => Promise<void> }): HookCallback =>
+  (options: {
+    taskState: TaskState;
+    onChange?: () => Promise<void>;
+    /** The child session of the subagent `agentId`, if it has one. */
+    childSession?: (agentId: string) => string | undefined;
+  }): HookCallback =>
   async (input): Promise<{ continue: boolean }> => {
     const taskId =
       "task_id" in input && typeof input.task_id === "string" ? input.task_id : undefined;
     if (!taskId) return { continue: true };
+    // A task of a subagent with a child session is that session's: its
+    // TaskCreate and TaskUpdate results already go to the child's plan. The
+    // child is announced at the subagent's `task_started`, before it runs a
+    // tool; a hook that came before it would still go to the parent's plan.
+    if (input.agent_id && options.childSession?.(input.agent_id)) return { continue: true };
 
     if (input.hook_event_name === "TaskCreated") {
       if (!input.task_subject) return { continue: true };

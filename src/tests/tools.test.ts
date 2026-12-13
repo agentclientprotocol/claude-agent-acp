@@ -3529,6 +3529,73 @@ describe("createTaskHook", () => {
     expect(changes).toBe(1);
   });
 
+  it("leaves the tasks of a subagent with a child session to that session", async () => {
+    const taskState: TaskState = new Map([
+      ["t-1", { subject: "Investigate flaky test", status: "in_progress" as const }],
+    ]);
+    let changes = 0;
+    const hook = createTaskHook({
+      taskState,
+      onChange: async () => {
+        changes++;
+      },
+      childSession: (agentId) => (agentId === "agent-a" ? "agent-a" : undefined),
+    });
+    const signal = { signal: new AbortController().signal };
+
+    await hook(
+      {
+        hook_event_name: "TaskCreated",
+        task_id: "t-2",
+        task_subject: "List files",
+        agent_id: "agent-a",
+      } as any,
+      undefined,
+      signal,
+    );
+    await hook(
+      {
+        hook_event_name: "TaskCompleted",
+        task_id: "t-1",
+        task_subject: "Investigate flaky test",
+        agent_id: "agent-a",
+      } as any,
+      undefined,
+      signal,
+    );
+
+    expect(taskState.has("t-2")).toBe(false);
+    expect(taskState.get("t-1")?.status).toBe("in_progress");
+    expect(changes).toBe(0);
+  });
+
+  it("keeps the tasks of the main conversation and of a subagent without a child session", async () => {
+    const taskState: TaskState = new Map();
+    const hook = createTaskHook({
+      taskState,
+      childSession: (agentId) => (agentId === "agent-a" ? "agent-a" : undefined),
+    });
+    const signal = { signal: new AbortController().signal };
+
+    await hook(
+      { hook_event_name: "TaskCreated", task_id: "t-1", task_subject: "Delegate" } as any,
+      undefined,
+      signal,
+    );
+    await hook(
+      {
+        hook_event_name: "TaskCreated",
+        task_id: "t-2",
+        task_subject: "Plan the workflow",
+        agent_id: "agent-w",
+      } as any,
+      undefined,
+      signal,
+    );
+
+    expect([...taskState.keys()]).toEqual(["t-1", "t-2"]);
+  });
+
   it("is a no-op for unrelated hook events", async () => {
     const taskState: TaskState = new Map();
     let changes = 0;
