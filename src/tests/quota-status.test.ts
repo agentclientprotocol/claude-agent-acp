@@ -261,6 +261,33 @@ describe("QuotaStatusReporter", () => {
     expect(await beforeReset).toEqual({ pools: [] });
   });
 
+  it("keeps a warning's percentage over a read already in flight until a newer read succeeds", async () => {
+    const pending = Promise.withResolvers<unknown>();
+    const limits = (utilization: number) =>
+      usageRead({
+        five_hour: { utilization, resets_at: "2023-11-14T22:13:20Z" },
+        seven_day: MAX_LIMITS.seven_day,
+      });
+    const { query } = usageQuery(
+      () => pending.promise,
+      () => Promise.reject(new Error("usage unavailable")),
+      async () => limits(93),
+    );
+    const { quota } = reporter(() => query);
+
+    const beforeWarning = quota.status();
+    quota.noteRateLimit({
+      status: "allowed_warning",
+      rateLimitType: "five_hour",
+      utilization: 0.9,
+      resetsAt: 1700000000,
+    });
+    pending.resolve(limits(30));
+
+    expect((await beforeWarning).pools[0]?.meters.map((m) => m.usedPercent)).toEqual([90, 44.8]);
+    expect((await quota.status()).pools[0]?.meters[0]?.usedPercent).toBe(93);
+  });
+
   it("drops a window once it resets", async () => {
     const { query } = usageQuery(async () =>
       usageRead({

@@ -31564,10 +31564,11 @@ describe("rate_limit_event", () => {
         yield successfulResultMessage({});
         yield { type: "system", subtype: "session_state_changed", state: "idle" };
       });
-      // The usage read, through the live session's query.
-      agent.sessions[
-        "test-session"
-      ]!.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+      const query = agent.sessions["test-session"]!.query;
+      query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+        usageRead({ five_hour: { utilization: 30, resets_at: "2100-01-01T00:00:00Z" } });
+      await agent.quotaStatusResponse();
+      query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
         usageRead({
           model_scoped: [
             { display_name: "Fable", utilization: 40, resets_at: "2100-01-01T00:00:00Z" },
@@ -31610,6 +31611,8 @@ describe("rate_limit_event", () => {
         ],
       };
       await vi.waitFor(() => expect(quotaUpdates.at(-1)).toEqual(expected));
+      // The warning arrives before the read that adds the Fable pool.
+      expect(quotaUpdates[1]).toEqual({ pools: [expected.pools[0]] });
       expect(await agent.quotaStatusResponse()).toEqual(expected);
 
       await changeAccount(agent);
