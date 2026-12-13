@@ -791,10 +791,37 @@ export async function getAvailableModels(
     currentModel = resumedModelHint ? matchResumedModel(models, resumedModelHint) : currentModel;
   }
 
+  // A fresh session can run a model that effective settings do not show
+  // (e.g. the query's `model` option). Report the listed row the CLI runs;
+  // keep `default` when it resolves to that applied model. No `setModel`:
+  // the CLI already runs it.
+  if (
+    resolvedFromInput === undefined &&
+    !isResumedSession &&
+    appliedModel !== undefined &&
+    currentModel.value === "default"
+  ) {
+    const applied = canonicalizeModelId(appliedModel);
+    const runsDefault =
+      currentModel.resolvedModel != null &&
+      canonicalizeModelId(currentModel.resolvedModel) === applied;
+    const appliedRow = runsDefault
+      ? undefined
+      : models.find(
+          (model) =>
+            model.value !== "default" &&
+            (canonicalizeModelId(model.value) === applied ||
+              (model.resolvedModel != null &&
+                canonicalizeModelId(model.resolvedModel) === applied)),
+        );
+    if (appliedRow) currentModel = appliedRow;
+  }
+
   // Skip the setModel round-trip when we can prove the SDK has already landed
   // on the same model. Three cases qualify:
-  //  (a) No override applied — currentModel is the SDK's own default (or, on
-  //      resume, the live model read back from the SDK above); nothing to sync.
+  //  (a) No override applied — currentModel is the SDK's own default, the row
+  //      that `applied.model` names (fresh sessions), or, on resume, the live
+  //      model read back from the SDK above; nothing to sync.
   //  (b) The resolver returned the user's input verbatim AND that value exists
   //      in the SDK's original model list — meaning no fuzzy match or
   //      allowlist rewrite was involved, and the SDK (which reads the same
