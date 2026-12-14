@@ -77,6 +77,7 @@ import {
 } from "../subagent-replay.js";
 import type { SubagentStatus, SubagentStatusEntry } from "../subagent-status.js";
 import { taskNotificationsOf } from "../task-notifications.js";
+import { childTaskState } from "../tools.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
 import { REPLAY_COMPLETE } from "./setup.js";
 import { SessionOutput, type ReplayHooks } from "./stream.js";
@@ -476,7 +477,12 @@ export class SubagentReplay {
       this.host.translator,
       (update) => this.host.send({ sessionId: child.sessionId, update }),
       this.host.logger,
-      { subagent: true, detached: this.detached },
+      // A child is announced while the root's history replays, which `hooks` started.
+      {
+        subagent: true,
+        detached: this.detached,
+        taskState: childTaskState(this.rootOutput!.taskState),
+      },
     );
   }
 

@@ -361,6 +361,8 @@ import {
   createPostToolUseHook,
   createTaskHook,
   changedTaskPlanEntries,
+  childTaskState,
+  clearTaskState,
   forgetPublishedTaskPlan,
   TaskState,
   unregisterHookCallback,
@@ -4722,7 +4724,7 @@ export class ClaudeAcpAgent {
           toolCallCapabilities: this.toolCallCapabilities,
           parentToolUseId: message.parent_tool_use_id,
           cwd: session.cwd,
-          taskState: session.taskState,
+          taskState: taskStateOf(session, message.parent_tool_use_id),
           subagentChecklists: session.subagentChecklists,
           emittedToolCalls: session.emittedToolCalls,
           toolCallFields: toolCallFieldsOf(session),
@@ -7052,7 +7054,7 @@ export class ClaudeAcpAgent {
                 clientCapabilities: this.clientCapabilities,
                 toolCallCapabilities: this.toolCallCapabilities,
                 cwd: session.cwd,
-                taskState: session.taskState,
+                taskState: taskStateOf(session, message.parent_tool_use_id),
                 subagentChecklists: session.subagentChecklists,
                 emittedToolCalls: session.emittedToolCalls,
                 toolCallFields: toolCallFieldsOf(session),
@@ -7400,7 +7402,7 @@ export class ClaudeAcpAgent {
                     toolCallCapabilities: this.toolCallCapabilities,
                     parentToolUseId: message.parent_tool_use_id,
                     cwd: session.cwd,
-                    taskState: session.taskState,
+                    taskState: taskStateOf(session, message.parent_tool_use_id),
                     subagentChecklists: session.subagentChecklists,
                     messageId: messageIdForGrouping(message),
                   },
@@ -7597,7 +7599,7 @@ export class ClaudeAcpAgent {
                 toolCallCapabilities: this.toolCallCapabilities,
                 parentToolUseId: message.parent_tool_use_id,
                 cwd: session.cwd,
-                taskState: session.taskState,
+                taskState: taskStateOf(session, message.parent_tool_use_id),
                 subagentChecklists: session.subagentChecklists,
                 emittedToolCalls: session.emittedToolCalls,
                 toolCallFields: toolCallFieldsOf(session),
@@ -7703,8 +7705,7 @@ export class ClaudeAcpAgent {
             session.eagerToolCallSessions?.clear();
             session.toolCallFields?.clear();
             clearHookCallbacks(params.sessionId);
-            session.taskState.clear();
-            forgetPublishedTaskPlan(session.taskState);
+            clearTaskState(session.taskState);
             for (const update of resetPlanUpdates(
               this.clientCapabilities?.plan != null,
               this.toolCallCapabilities.air.client,
@@ -8671,6 +8672,7 @@ export class ClaudeAcpAgent {
     const replayTerminalStates = new Map<string, "completed" | "failed" | "cancelled">();
     // The launches whose tool_result only tells that a background child started.
     const replayBackgroundLaunches = new Set<string>();
+    const replayChildTasks = new Map<string, TaskState>();
     const replayChildren = new Map<
       string,
       {
@@ -9084,6 +9086,12 @@ export class ClaudeAcpAgent {
         return;
       }
 
+      // A child session's Task* list is its own, as live (see `taskStateOf`).
+      let taskState = replayState()?.taskState;
+      if (taskState && replayTargetSessionId !== sessionId) {
+        taskState = replayChildTasks.get(replayTargetSessionId) ?? childTaskState(taskState);
+        replayChildTasks.set(replayTargetSessionId, taskState);
+      }
       for (const notification of toAcpNotifications(
         // @ts-expect-error - untyped in SDK but we handle all of these
         content,
@@ -9099,7 +9107,7 @@ export class ClaudeAcpAgent {
           clientCapabilities: this.clientCapabilities,
           toolCallCapabilities: this.toolCallCapabilities,
           cwd: replayState()?.cwd,
-          taskState: replayState()?.taskState,
+          taskState,
           subagentChecklists: replayState()?.subagentChecklists,
           messageId: replayMessageId,
           parentToolUseId,
@@ -9710,6 +9718,16 @@ export class ClaudeAcpAgent {
   }
 
   /**
+   * The child session of the subagent `agentID`: the one announced for it,
+   * when the client has child sessions. Undefined for any other agent.
+   */
+  private announcedChildSession(session: Session, agentID: string): string | undefined {
+    if (!clientSupportsSubagents(this.clientCapabilities)) return undefined;
+    const child = session.nativeSubagentsByTaskId?.get(agentID);
+    return child?.announced ? child.sessionId : undefined;
+  }
+
+  /**
    * The owner of a tool use that Claude Code reports outside the stream, in
    * `canUseTool` or a hook, for the subagent `agentID` or the root session.
    * `parentToolUseId` is the Agent/Task tool call that spawned the subagent,
@@ -9735,9 +9753,7 @@ export class ClaudeAcpAgent {
   ): { parentToolUseId?: string; toolCallSessionId: string; reportingSessionId?: string } {
     const task = agentID ? session.liveBackgroundTasks.get(agentID) : undefined;
     const childSessions = clientSupportsSubagents(this.clientCapabilities);
-    const child =
-      childSessions && agentID ? session.nativeSubagentsByTaskId?.get(agentID) : undefined;
-    const announced = child?.announced ? child.sessionId : undefined;
+    const announced = agentID ? this.announcedChildSession(session, agentID) : undefined;
     const reportingSessionId = !agentID
       ? sessionId
       : childSessions
@@ -10961,6 +10977,14 @@ export class ClaudeAcpAgent {
     // below) so the TaskCreated/TaskCompleted hook callbacks can close over
     // the same Map that the streaming message handler will read from.
     const taskState: TaskState = creationOpts.replayState?.taskState ?? new Map();
+    const taskHook = createTaskHook({
+      taskState,
+      onChange: () => this.publishTaskPlan(sessionId, taskState),
+      childSession: (agentID) => {
+        const session = this.sessions[sessionId];
+        return session ? this.announcedChildSession(session, agentID) : undefined;
+      },
+    });
 
     // Resolve every workspace root once. The native checkpoint report uses
     // this same set for lexical path validation, and the SDK receives it below.
@@ -11236,23 +11260,13 @@ export class ClaudeAcpAgent {
         TaskCreated: [
           ...(userProvidedOptions?.hooks?.TaskCreated || []),
           {
-            hooks: [
-              createTaskHook({
-                taskState,
-                onChange: () => this.publishTaskPlan(sessionId, taskState),
-              }),
-            ],
+            hooks: [taskHook],
           },
         ],
         TaskCompleted: [
           ...(userProvidedOptions?.hooks?.TaskCompleted || []),
           {
-            hooks: [
-              createTaskHook({
-                taskState,
-                onChange: () => this.publishTaskPlan(sessionId, taskState),
-              }),
-            ],
+            hooks: [taskHook],
           },
         ],
       },
@@ -12183,6 +12197,18 @@ function recordForegroundToolCall(session: Session, toolCallId: string): void {
 function forgetForegroundToolCall(session: Session, toolCallId: string): void {
   session.activeTurn?.foregroundToolCallIds?.delete(toolCallId);
   for (const turn of session.turnQueue ?? []) turn.foregroundToolCallIds?.delete(toolCallId);
+}
+
+/**
+ * The Task* list that a message of the agent behind `parentToolUseId` changes:
+ * its announced child session's own (see `NativeSubagentRuntime.taskStateOf`),
+ * else the session's.
+ */
+function taskStateOf(session: Session, parentToolUseId: string | null | undefined): TaskState {
+  return (
+    session.nativeSubagentRuntime?.taskStateOf(parentToolUseId, session.taskState) ??
+    session.taskState
+  );
 }
 
 /** The tool-call field tracker of a session, created on first use. */

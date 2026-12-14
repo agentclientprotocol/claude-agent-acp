@@ -107,6 +107,7 @@ import { SessionOutput } from "./stream.js";
 import type { AdapterCommandContext } from "../adapter-command.js";
 import { SessionAdapterCommands } from "./adapter-commands.js";
 import { RemoteControlAtStartup } from "../remote-control.js";
+import { clearTaskState } from "../tools.js";
 import { SessionTasks, type RequestTarget, type RequestContext } from "./tasks.js";
 
 /** What a session needs of its connection. */
@@ -1098,7 +1099,7 @@ export class V2Session implements RequestTarget {
   private conversationReset(): void {
     // First, the subagents of the dropped conversation end.
     this.tasks.conversationReset();
-    this.output.taskState.clear();
+    clearTaskState(this.output.taskState);
     // Every v2 client has plan operations. v2 publishes an approved plan
     // under the plain `plan-mode` id, also to AIR (see `planModeUpdate`).
     const updates = resetPlanUpdates(true, false);

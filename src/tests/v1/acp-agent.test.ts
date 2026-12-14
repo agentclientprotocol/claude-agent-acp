@@ -4412,6 +4412,8 @@ describe("subagent transcript replay", () => {
                 : [];
             case "notice":
               return [`${on} notice ${u.title}: ${u.description}`];
+            case "plan":
+              return [`${on} plan ${u.entries.map((entry: any) => entry.content).join(", ")}`];
             case "user_message_chunk":
             case "agent_message_chunk":
               return [`${on} ${update.sessionUpdate} ${u.content.text}`];
@@ -4425,6 +4427,35 @@ describe("subagent transcript replay", () => {
         await rm(configDir, { recursive: true, force: true });
       }
     }
+
+    it("replays a subagent's tasks to its own plan", async () => {
+      const createTask = (id: string, number: number, subject: string) => [
+        assistant(`a-${id}`, [toolUse(id, "TaskCreate", { subject, description: subject })]),
+        user(`u-${id}`, [toolResult(id, `Task #${number} created successfully: ${subject}`)]),
+      ];
+      const trace = await replayRfd(
+        [
+          user("u1", "Go"),
+          ...createTask("toolu_create", 1, "Delegate"),
+          assistant("a2", [toolUse("toolu_agent", "Agent", { prompt: "List the files" })]),
+          user("u2", [toolResult("toolu_agent", "Three files.")]),
+        ],
+        {
+          aaa111: {
+            meta: { toolUseId: "toolu_agent", requestShape: "foreground" },
+            records: [user("c1", "List the files"), ...createTask("toolu_sub", 2, "List files")],
+          },
+        },
+        undefined,
+        undefined,
+        { load: true },
+      );
+
+      expect(trace.filter((line) => line.includes(" plan "))).toEqual([
+        "root plan Delegate",
+        "aaa111 plan List files",
+      ]);
+    });
 
     it("replays a forked skill as its Skill call, without a child", async () => {
       const trace = await replayRfd(
