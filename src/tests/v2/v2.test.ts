@@ -3238,6 +3238,35 @@ describe("ACP v2 core", () => {
       );
     });
 
+    it("starts the fork of a live session that was never prompted as a new session in its mode", async () => {
+      // What the Claude SDK `forkSession` throws for a session without a transcript.
+      vi.mocked(forkSession).mockImplementationOnce(async (id) => {
+        throw new Error(`Session ${id} not found`);
+      });
+      const client = v2Client();
+      const { source, fork } = await client.connect(async (agent) => {
+        await initialize(agent);
+        const { sessionId: source } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: source,
+          configId: "mode",
+          type: "id",
+          value: "plan",
+        });
+        const fork = await agent.request(v2.methods.agent.session.fork, {
+          sessionId: source,
+          cwd,
+        });
+        return { source, fork };
+      });
+
+      const [, forked] = sdk.processes;
+      expect(fork.sessionId).not.toBe(source);
+      expect(forked.options).toMatchObject({ sessionId: fork.sessionId, permissionMode: "plan" });
+      expect(forked.options.resume).toBeUndefined();
+      expect(values(fork.configOptions).mode).toBe("plan");
+    });
+
     it("starts the fork of a session that is not live in the transcript's mode", async () => {
       const forkId = randomUUID();
       const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
