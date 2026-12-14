@@ -16145,7 +16145,7 @@ describe("session/fork", () => {
     const createSession = vi
       .spyOn(agent as any, "createSession")
       .mockImplementation(async (params: any, options: any) => {
-        const sessionId = options.resume as string;
+        const sessionId = (options.resume ?? options.reuseSessionId) as string;
         const input = new Pushable<any>();
         async function* answer() {
           yield* backlog;
@@ -16318,6 +16318,29 @@ describe("session/fork", () => {
       agent.unstable_forkSession({ sessionId: "source-id", cwd: "/workspace", mcpServers: [] }),
     ).rejects.toMatchObject({ code: -32002, data: { sessionId: "source-id" } });
     expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it("starts the fork of a live session that was never prompted as a new session in its mode", async () => {
+    const { agent, createSession } = forkingAgent();
+    agent.sessions["source-id"] = mockSessionState(
+      { modes: { currentModeId: "acceptEdits", availableModes: [] } },
+      agent,
+      "source-id",
+    );
+    // Claude Code has written no transcript for it yet.
+    vi.mocked(forkSession).mockRejectedValueOnce(new Error("Session source-id not found"));
+
+    const response = await agent.unstable_forkSession({
+      sessionId: "source-id",
+      cwd: "/workspace",
+      mcpServers: [],
+    });
+
+    expect(response.sessionId).not.toBe("source-id");
+    expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/workspace" }), {
+      reuseSessionId: response.sessionId,
+      permissionMode: "acceptEdits",
+    });
   });
 
   it("forks the latest turn in the requested workspace", async () => {

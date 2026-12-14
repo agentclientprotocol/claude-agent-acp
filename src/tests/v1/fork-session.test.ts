@@ -188,6 +188,30 @@ describe.each(["same directory", "different directory"])("fork into %s", (direct
   });
 });
 
+describe("fork of a source without a transcript", () => {
+  const unwritten = { messageIdForGrouping, sourceIsUnwritten: () => true };
+
+  it("copies nothing for a live source that was never prompted", async () => {
+    const unprompted = randomUUID();
+
+    const result = await forkSession(
+      { sessionId: unprompted, cwd: destinationCwd, mcpServers: [] },
+      unwritten,
+    );
+
+    expect(result).toEqual({ sessionId: expect.any(String), copied: false });
+    expect(result.sessionId).not.toBe(unprompted);
+    expect(await fs.readdir(path.dirname(sourceFile))).toEqual([path.basename(sourceFile)]);
+  });
+
+  it("copies the transcript of an unwritten source whose first turn wrote one", async () => {
+    const result = await forkSession({ sessionId, cwd: destinationCwd, mcpServers: [] }, unwritten);
+
+    expect(result.copied).toBe(true);
+    expect(await getSessionMessages(result.sessionId)).toHaveLength(4);
+  });
+});
+
 describe("fork at a session cursor", () => {
   /** The entries of the source transcript, as `getSessionMessages` returns its active chain. */
   const history = () => getSessionMessages(sessionId, { dir: sourceCwd });
