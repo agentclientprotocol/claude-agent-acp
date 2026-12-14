@@ -11,7 +11,7 @@ import { AIR_SUBAGENT_KEY, airExtensionMeta } from "./air-extension.js";
 import { orderedConfigOptions } from "./session-config-options.js";
 import { MODEL_CONFIG_ID } from "./session-model.js";
 import { isFinalToolCallStatus } from "./tool-calls/renderer.js";
-import type { TaskState } from "./tools.js";
+import { childTaskState, type TaskState } from "./tools.js";
 
 /** The work state of a child, as the RFD's `subagent_update.state` carries it. */
 export type WorkState = NonNullable<
@@ -365,16 +365,14 @@ export class NativeSubagentRuntime {
 
   /**
    * The Task* list of the announced child that the Agent call
-   * `parentToolUseId` started: its own, which its plan shows, as Claude Code
-   * keeps one list for all the agents of a session. Undefined for the root
-   * conversation, a client without child sessions, and a child not announced
-   * yet, whose tasks are the root's.
+   * `parentToolUseId` started: its own, which its plan shows (see
+   * `childTaskState`). The root's list `root` for the root conversation, a
+   * client without child sessions, and a child not announced yet.
    */
-  taskStateOf(parentToolUseId: string | null | undefined): TaskState | undefined {
-    if (!this.enabled || !parentToolUseId) return undefined;
-    const child = this.childByParentToolUse.get(parentToolUseId);
-    if (!child?.announced) return undefined;
-    return (child.taskState ??= new Map());
+  taskStateOf(parentToolUseId: string | null | undefined, root: TaskState): TaskState {
+    const child = parentToolUseId ? this.childByParentToolUse.get(parentToolUseId) : undefined;
+    if (!this.enabled || !child?.announced) return root;
+    return (child.taskState ??= childTaskState(root));
   }
 
   /**

@@ -361,6 +361,8 @@ import {
   createPostToolUseHook,
   createTaskHook,
   changedTaskPlanEntries,
+  childTaskState,
+  clearTaskState,
   forgetPublishedTaskPlan,
   TaskState,
   unregisterHookCallback,
@@ -7697,8 +7699,7 @@ export class ClaudeAcpAgent {
             session.eagerToolCallSessions?.clear();
             session.toolCallFields?.clear();
             clearHookCallbacks(params.sessionId);
-            session.taskState.clear();
-            forgetPublishedTaskPlan(session.taskState);
+            clearTaskState(session.taskState);
             for (const update of resetPlanUpdates(
               this.clientCapabilities?.plan != null,
               this.toolCallCapabilities.air.client,
@@ -8665,6 +8666,7 @@ export class ClaudeAcpAgent {
     const replayTerminalStates = new Map<string, "completed" | "failed" | "cancelled">();
     // The launches whose tool_result only tells that a background child started.
     const replayBackgroundLaunches = new Set<string>();
+    const replayChildTasks = new Map<string, TaskState>();
     const replayChildren = new Map<
       string,
       {
@@ -9078,6 +9080,14 @@ export class ClaudeAcpAgent {
         return;
       }
 
+      // A child session's Task* list is its own, as live (see `taskStateOf`).
+      let taskState = replayState()?.taskState;
+      if (replayTargetSessionId !== sessionId) {
+        taskState =
+          replayChildTasks.get(replayTargetSessionId) ??
+          (taskState ? childTaskState(taskState) : new Map());
+        replayChildTasks.set(replayTargetSessionId, taskState);
+      }
       for (const notification of toAcpNotifications(
         // @ts-expect-error - untyped in SDK but we handle all of these
         content,
@@ -9093,7 +9103,7 @@ export class ClaudeAcpAgent {
           clientCapabilities: this.clientCapabilities,
           toolCallCapabilities: this.toolCallCapabilities,
           cwd: replayState()?.cwd,
-          taskState: replayState()?.taskState,
+          taskState,
           subagentChecklists: replayState()?.subagentChecklists,
           messageId: replayMessageId,
           parentToolUseId,
@@ -12200,7 +12210,10 @@ function forgetForegroundToolCall(session: Session, toolCallId: string): void {
  * else the session's.
  */
 function taskStateOf(session: Session, parentToolUseId: string | null | undefined): TaskState {
-  return session.nativeSubagentRuntime?.taskStateOf(parentToolUseId) ?? session.taskState;
+  return (
+    session.nativeSubagentRuntime?.taskStateOf(parentToolUseId, session.taskState) ??
+    session.taskState
+  );
 }
 
 /** The tool-call field tracker of a session, created on first use. */

@@ -256,10 +256,44 @@ export function applyTaskUpdate(state: TaskState, input: TaskUpdateInput | undef
   });
 }
 
+/** The lists of a root session's child sessions (see `childTaskState`), by the root's list. */
+const childTaskStates = new WeakMap<TaskState, Set<TaskState>>();
+const isChildTaskState = new WeakSet<TaskState>();
+
+/**
+ * A new Task* list for a child session of the session whose list is `root`.
+ * Claude Code keeps one list for all the agents of a session, so a TaskList
+ * result holds every agent's tasks, without saying whose: {@link applyTaskList}
+ * gives a child's list only its own tasks, and the root's those of no child.
+ */
+export function childTaskState(root: TaskState): TaskState {
+  const child: TaskState = new Map();
+  isChildTaskState.add(child);
+  let children = childTaskStates.get(root);
+  if (!children) childTaskStates.set(root, (children = new Set()));
+  children.add(child);
+  return child;
+}
+
+/**
+ * Empties a root's list for a new conversation, whose task ids start again at
+ * 1: the lists of its children go too, and the plan that the client holds.
+ */
+export function clearTaskState(state: TaskState): void {
+  state.clear();
+  childTaskStates.delete(state);
+  forgetPublishedTaskPlan(state);
+}
+
 export function applyTaskList(state: TaskState, output: TaskListOutput): void {
   const previous = new Map(state);
+  const children = [...(childTaskStates.get(state) ?? [])];
   state.clear();
   for (const task of output.tasks) {
+    const own = isChildTaskState.has(state)
+      ? previous.has(task.id)
+      : !children.some((child) => child.has(task.id));
+    if (!own) continue;
     const existing = previous.get(task.id);
     state.set(task.id, {
       subject: task.subject,

@@ -1028,6 +1028,17 @@ export const SCENARIOS: Scenario[] = [
           output_file: "",
           tool_use_id: parent,
         });
+        yield* assistantTurn("msg_st_list", [
+          { type: "tool_use", id: "toolu_st_list", name: "TaskList", input: {} },
+        ]);
+        // Claude Code keeps one list for all the agents of the session.
+        const tasks = [
+          { id: "1", subject: "Delegate", status: "pending", blockedBy: [] },
+          { id: "2", subject: "List files", status: "completed", blockedBy: [] },
+        ];
+        yield toolResult("toolu_st_list", "#1 [pending] Delegate\n#2 [completed] List files", {
+          structured: { tasks },
+        });
         yield result();
       },
     ],

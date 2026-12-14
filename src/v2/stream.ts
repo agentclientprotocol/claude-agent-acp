@@ -93,7 +93,7 @@ export class SessionOutput {
   private readonly toolCallFields = new ToolCallFieldTracker();
   private readonly streamedToolInputs: StreamedToolInputCache = new Map();
   /** The session's Task* list (TaskCreate, TaskUpdate, TaskList), sent as plan updates. */
-  readonly taskState: TaskState = new Map();
+  readonly taskState: TaskState;
   /** The text and thinking that streamed as deltas since the last message started or ended. */
   private readonly streamedBlocks: StreamedBlock[] = [];
   /** The id of the assistant message that is streaming. */
@@ -141,10 +141,20 @@ export class SessionOutput {
     private readonly translator: V2UpdateTranslator,
     private readonly send: (update: v2.SessionUpdate) => void,
     private readonly logger: Logger,
-    { subagent = false, detached = false }: { subagent?: boolean; detached?: boolean } = {},
+    {
+      subagent = false,
+      detached = false,
+      taskState = new Map(),
+    }: {
+      subagent?: boolean;
+      detached?: boolean;
+      /** A child session's own list (see `childTaskState`). */
+      taskState?: TaskState;
+    } = {},
   ) {
     this.subagent = subagent;
     this.detached = detached;
+    this.taskState = taskState;
   }
 
   /** Tool updates that a hook callback sends outside the stream (an Edit's diff). */

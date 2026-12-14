@@ -109,6 +109,7 @@ import { AcpToolCallRenderer } from "../tool-calls/renderer.js";
 import type { BackgroundItem, V2Background, WorkStateName } from "./background.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
 import { type WorkflowCardProgress, workflowCard, workflowSnapshot } from "../workflow-progress.js";
+import { childTaskState } from "../tools.js";
 import { ChildConfigurations } from "./child-config.js";
 import { SessionOutput } from "./stream.js";
 import { REPLAY_COMPLETE } from "./setup.js";
@@ -1652,7 +1653,7 @@ export class SessionTasks {
       this.host.translator,
       (update) => this.host.send({ sessionId: child.sessionId, update }),
       this.host.logger,
-      { subagent: true },
+      { subagent: true, taskState: childTaskState(this.rootOutput.taskState) },
     );
     output.route = (notification) => this.route(output, notification, child);
     child.output = output;
