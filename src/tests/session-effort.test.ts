@@ -29,10 +29,24 @@ describe("withEffortInEffect", () => {
     expect(shown(await withEffortInEffect(queryRunning(inEffect), options("high")))).toBe(then);
   });
 
-  it("keeps Default without asking which level runs", async () => {
-    const query = queryRunning("medium");
-
-    expect(shown(await withEffortInEffect(query, options("default")))).toBe("default");
-    expect(query.getSettings).not.toHaveBeenCalled();
+  it.each([
+    { name: "a listed level", query: queryRunning("medium"), description: "medium" },
+    { name: "no level", query: queryRunning(undefined), description: undefined },
+    { name: "an unlisted level", query: queryRunning("max"), description: undefined },
+    {
+      name: "a failed lookup",
+      query: { getSettings: vi.fn().mockRejectedValue(new Error()) },
+      description: undefined,
+    },
+  ])("updates Default for $name", async ({ query, description }) => {
+    const input = options("default");
+    const effort = input[1];
+    if (effort.type !== "select" || !("value" in effort.options[0])) throw new Error();
+    effort.options[0].description = "old";
+    const result = await withEffortInEffect(query, input);
+    expect(shown(result)).toBe("default");
+    const updated = result[1];
+    if (updated.type !== "select" || !("value" in updated.options[0])) throw new Error();
+    expect(updated.options[0].description).toBe(description);
   });
 });

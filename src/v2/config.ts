@@ -564,6 +564,12 @@ export class SessionConfig {
           effortFlagSettings(value, this.ultracodeEnabled),
         );
         this.setCurrentValue(EFFORT_CONFIG_ID, value);
+        if (value === "default") {
+          this.session.configOptions = await withEffortInEffect(
+            this.session.query,
+            this.session.configOptions,
+          );
+        }
         // "Default" hands effort back to the CLI's per-model settings: it un-pins.
         this.effort =
           value !== "default"

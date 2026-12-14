@@ -696,6 +696,41 @@ describe("ACP v2 core", () => {
       });
     });
 
+    it("names the level after selecting default effort", async () => {
+      sdk.models = [
+        {
+          value: "default",
+          displayName: "Default",
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high"],
+        },
+      ];
+      sdk.settingsReport = cliSettingsReport({});
+      await v2Client().connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: response.sessionId,
+          configId: "effort",
+          type: "id",
+          value: "high",
+        });
+        const result = await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: response.sessionId,
+          configId: "effort",
+          type: "id",
+          value: "default",
+        });
+        expect(claude.applyFlagSettings).toHaveBeenLastCalledWith({ effortLevel: null });
+        expect(option(result as v2.NewSessionResponse, "effort")).toMatchObject({
+          currentValue: "default",
+          options: expect.arrayContaining([
+            { value: "default", name: "Default", description: "Medium" },
+          ]),
+        });
+      });
+    });
+
     it("reports the policy's effort instead of the user's", async () => {
       sdk.models = [
         {

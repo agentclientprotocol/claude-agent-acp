@@ -10500,6 +10500,9 @@ export class ClaudeAcpAgent {
       session.configOptions = session.configOptions.map((o) =>
         o.id === configId && typeof o.currentValue === "string" ? { ...o, currentValue: value } : o,
       );
+      if (value === "default") {
+        session.configOptions = await withEffortInEffect(session.query, session.configOptions);
+      }
       session.appliedEffortLevel = value !== "default" ? value : undefined;
       // "Default" clears the flag layer (toSdkEffortLevel → null), handing
       // effort back to the CLI's persisted per-model resolution — so it

@@ -37,17 +37,36 @@ export function effortFlagSettings(
  * every level there: 2.1.337 and 2.1.341 ignore a top-level `effortLevel` of
  * the user settings and run the model's own level.
  *
- * "Default" stays: it names no level, and Claude Code is asked only for an
- * option that shows one. Nothing changes either when Claude Code reports no
- * level, or one that the option does not list.
+ * "Default" stays selected and describes the level when it is listed. A
+ * missing, unlisted, or unreadable level clears its description. For other
+ * selections, a missing or unlisted level leaves the selection unchanged.
  */
 export async function withEffortInEffect(
   query: object,
   configOptions: SessionConfigOption[],
 ): Promise<SessionConfigOption[]> {
   const option = configOptions.find((candidate) => candidate.id === EFFORT_CONFIG_ID);
-  if (option?.type !== "select" || option.currentValue === "default") return configOptions;
+  if (option?.type !== "select") return configOptions;
   const inEffect = (await readQuerySettings(query))?.applied?.effort;
+  if (option.currentValue === "default") {
+    const level = option.options.find(
+      (entry) => "value" in entry && entry.value !== "default" && entry.value === inEffect,
+    );
+    return configOptions.map((candidate) =>
+      candidate === option
+        ? {
+            ...option,
+            options: option.options.map((entry) => {
+              if (!("value" in entry) || entry.value !== "default") return entry;
+              const updated = { ...entry };
+              if (level && "value" in level) updated.description = level.name;
+              else delete updated.description;
+              return updated;
+            }) as typeof option.options,
+          }
+        : candidate,
+    );
+  }
   if (!option.options.some((entry) => "value" in entry && entry.value === inEffect)) {
     return configOptions;
   }
