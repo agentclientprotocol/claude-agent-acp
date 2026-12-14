@@ -1095,10 +1095,17 @@ describe("session config options", () => {
 
     it("clears Default's description when selecting low", async () => {
       const session = agent.sessions[SESSION_ID];
-      const effort = session.configOptions.find((option) => option.id === "effort");
-      if (effort?.type !== "select" || !("value" in effort.options[0])) throw new Error();
-      effort.currentValue = "default";
-      effort.options[0].description = "Medium";
+      (session.query as any).getSettings = async () => ({ applied: { effort: "medium" } });
+      const initial = await agent.setSessionConfigOption({
+        sessionId: SESSION_ID,
+        configId: "effort",
+        value: "default",
+      });
+      expect(initial.configOptions.find((option) => option.id === "effort")).toMatchObject({
+        options: expect.arrayContaining([
+          { value: "default", name: "Default", description: "Medium" },
+        ]),
+      });
       const response = await agent.setSessionConfigOption({
         sessionId: SESSION_ID,
         configId: "effort",

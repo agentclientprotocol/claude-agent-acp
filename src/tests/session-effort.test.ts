@@ -5,7 +5,9 @@ import { withEffortInEffect } from "../session-effort.js";
 describe("withEffortInEffect", () => {
   /** A query whose Claude Code runs the effort `inEffect`. */
   const queryRunning = (inEffect: string | undefined) => ({
-    getSettings: vi.fn(async () => ({ applied: { effort: inEffect } })),
+    getSettings: vi.fn(async () => ({
+      applied: inEffect === undefined ? {} : { effort: inEffect },
+    })),
   });
   const options = (currentValue: string): SessionConfigOption[] => [
     { id: "model", name: "Model", type: "select", currentValue: "default", options: [] },

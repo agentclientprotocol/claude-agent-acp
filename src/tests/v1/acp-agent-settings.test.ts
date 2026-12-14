@@ -188,10 +188,16 @@ describe("ClaudeAcpAgent settings", () => {
         { value: "default", name: "Default", description: "Medium" },
       ]),
     });
-    await agent.setSessionConfigOption({
+    const high = await agent.setSessionConfigOption({
       sessionId: session.sessionId,
       configId: "effort",
       value: "high",
+    });
+    expect(high.configOptions.find((option) => option.id === "effort")).toMatchObject({
+      currentValue: "high",
+      options: expect.arrayContaining([
+        { value: "default", name: "Default", description: undefined },
+      ]),
     });
     const result = await agent.setSessionConfigOption({
       sessionId: session.sessionId,
