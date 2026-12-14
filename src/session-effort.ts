@@ -1,4 +1,8 @@
-import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
+import type {
+  SessionConfigOption,
+  SessionConfigSelectOption,
+  SessionConfigSelectOptions,
+} from "@agentclientprotocol/sdk/unstable";
 import type { EffortLevel, ModelInfo, Settings } from "@anthropic-ai/claude-agent-sdk";
 import {
   AIR_REASONING_EFFORTS_KEY,
@@ -43,35 +47,38 @@ export function effortFlagSettings(
  */
 export async function withEffortInEffect(
   query: object,
-  configOptions: SessionConfigOption[],
+  currentOptions: () => SessionConfigOption[],
 ): Promise<SessionConfigOption[]> {
+  const inEffect = (await readQuerySettings(query))?.applied?.effort;
+  const configOptions = currentOptions();
   const option = configOptions.find((candidate) => candidate.id === EFFORT_CONFIG_ID);
   if (option?.type !== "select") return configOptions;
-  const inEffect = (await readQuerySettings(query))?.applied?.effort;
+  const listed =
+    typeof inEffect === "string" &&
+    option.options.some((entry) => "value" in entry && entry.value === inEffect);
   if (option.currentValue === "default") {
-    const level = option.options.find(
-      (entry) => "value" in entry && entry.value !== "default" && entry.value === inEffect,
-    );
+    const flatOptions = (
+      entries: SessionConfigSelectOptions,
+    ): entries is SessionConfigSelectOption[] => entries.every((entry) => "value" in entry);
+    const entries = option.options;
+    if (!flatOptions(entries)) return configOptions;
+    const description = listed ? effortLevelName(inEffect) : undefined;
+    if (entries.every((entry) => entry.value !== "default" || entry.description === description))
+      return configOptions;
     return configOptions.map((candidate) =>
       candidate === option
         ? {
             ...option,
-            options: option.options.map((entry) => {
-              if (!("value" in entry) || entry.value !== "default") return entry;
-              const updated = { ...entry };
-              if (level && "value" in level) updated.description = level.name;
-              else delete updated.description;
-              return updated;
-            }) as typeof option.options,
+            options: entries.map((entry) =>
+              entry.value === "default" ? { ...entry, description } : entry,
+            ),
           }
         : candidate,
     );
   }
-  if (!option.options.some((entry) => "value" in entry && entry.value === inEffect)) {
-    return configOptions;
-  }
+  if (!listed || option.currentValue === inEffect) return configOptions;
   return configOptions.map((candidate) =>
-    candidate === option ? { ...option, currentValue: inEffect as string } : candidate,
+    candidate === option ? { ...option, currentValue: inEffect } : candidate,
   );
 }
 

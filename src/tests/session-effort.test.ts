@@ -26,11 +26,13 @@ describe("withEffortInEffect", () => {
     // The model's option does not list `max`.
     { name: "keeps the level for one that it does not list", inEffect: "max", then: "high" },
   ])("$name", async ({ inEffect, then }) => {
-    expect(shown(await withEffortInEffect(queryRunning(inEffect), options("high")))).toBe(then);
+    expect(shown(await withEffortInEffect(queryRunning(inEffect), () => options("high")))).toBe(
+      then,
+    );
   });
 
   it.each([
-    { name: "a listed level", query: queryRunning("medium"), description: "medium" },
+    { name: "a listed level", query: queryRunning("medium"), description: "Medium" },
     { name: "no level", query: queryRunning(undefined), description: undefined },
     { name: "an unlisted level", query: queryRunning("max"), description: undefined },
     {
@@ -43,7 +45,7 @@ describe("withEffortInEffect", () => {
     const effort = input[1];
     if (effort.type !== "select" || !("value" in effort.options[0])) throw new Error();
     effort.options[0].description = "old";
-    const result = await withEffortInEffect(query, input);
+    const result = await withEffortInEffect(query, () => input);
     expect(shown(result)).toBe("default");
     const updated = result[1];
     if (updated.type !== "select" || !("value" in updated.options[0])) throw new Error();

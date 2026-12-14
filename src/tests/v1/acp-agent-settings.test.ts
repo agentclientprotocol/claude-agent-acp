@@ -182,6 +182,12 @@ describe("ClaudeAcpAgent settings", () => {
       mcpServers: [],
       _meta: { disableBuiltInTools: true },
     });
+    expect(session.configOptions.find((option: any) => option.id === "effort")).toMatchObject({
+      currentValue: "default",
+      options: expect.arrayContaining([
+        { value: "default", name: "Default", description: "Medium" },
+      ]),
+    });
     await agent.setSessionConfigOption({
       sessionId: session.sessionId,
       configId: "effort",

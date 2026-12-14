@@ -710,6 +710,7 @@ type Turn = {
    *  so the consumer can't promote them via the replay; it falls back to
    *  promoting the queue head when the result arrives. */
   isLocalOnlyCommand: boolean;
+  refreshEffort?: boolean;
   /** Whether the prompt gets a session cursor when Claude Code takes it in
    *  (see {@link promptGetsCursor}). */
   getsCursor: boolean;
@@ -2944,6 +2945,7 @@ export class ClaudeAcpAgent {
       promptUuid,
       events,
       isLocalOnlyCommand,
+      refreshEffort: /^\/effort(?:\s|$)/.test(firstText),
       getsCursor: promptGetsCursor(params.prompt),
       ...(localCommand ? { localCommand } : {}),
       ...(localCommandAbort ? { localCommandAbort } : {}),
@@ -4859,6 +4861,21 @@ export class ClaudeAcpAgent {
         await session.fileChangeReporter?.report(turn, session.query);
         // cancel() can settle a held turn while the bounded checkpoint preview
         // is in flight. Its cancellation outcome wins; never settle twice.
+        if (turn.settled || session.activeTurn !== turn) return;
+      }
+      if (turn.refreshEffort) {
+        const before = session.configOptions;
+        session.configOptions = await withEffortInEffect(
+          session.query,
+          () => session.configOptions,
+        );
+        if (turn.settled || session.activeTurn !== turn) return;
+        if (before !== session.configOptions) {
+          await this.client.sessionUpdate({
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "config_option_update", configOptions: session.configOptions },
+          });
+        }
         if (turn.settled || session.activeTurn !== turn) return;
       }
       session.fileChangeReporter?.finish(turn.fileChangeReport, reportReason);
@@ -10454,12 +10471,10 @@ export class ClaudeAcpAgent {
       );
       session.effortPinnedLevel = effort.state.pinned;
       session.appliedEffortLevel = effort.state.applied;
-      session.configOptions = await withEffortInEffect(
-        session.query,
-        session.configOptions.flatMap((option) =>
-          option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
-        ),
+      session.configOptions = session.configOptions.flatMap((option) =>
+        option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
       );
+      session.configOptions = await withEffortInEffect(session.query, () => session.configOptions);
       if ("error" in effort) {
         this.logger.error(
           `Failed to synchronize effort after model switch to "${value}":`,
@@ -10501,7 +10516,10 @@ export class ClaudeAcpAgent {
         o.id === configId && typeof o.currentValue === "string" ? { ...o, currentValue: value } : o,
       );
       if (value === "default") {
-        session.configOptions = await withEffortInEffect(session.query, session.configOptions);
+        session.configOptions = await withEffortInEffect(
+          session.query,
+          () => session.configOptions,
+        );
       }
       session.appliedEffortLevel = value !== "default" ? value : undefined;
       // "Default" clears the flag layer (toSdkEffortLevel → null), handing
@@ -11537,7 +11555,7 @@ export class ClaudeAcpAgent {
         await q.applyFlagSettings(effortFlagSettings(initialEffort.currentValue, ultracodeEnabled));
       }
       // After the apply, and before the answer to `session/options`.
-      configOptions = await withEffortInEffect(q, configOptions);
+      configOptions = await withEffortInEffect(q, () => configOptions);
       if (creationOpts.optionsOnly) {
         this.discardUnregisteredQuery(q, input, settingsManager);
         return { sessionId, modes, configOptions };

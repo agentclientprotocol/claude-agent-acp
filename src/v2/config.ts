@@ -334,7 +334,7 @@ export class SessionConfig {
         ultracodeEnabled,
         ultracodeWorkflowsEnabled: workflowsEnabled,
         // After the apply above.
-        configOptions: await withEffortInEffect(query, configOptions),
+        configOptions: await withEffortInEffect(query, () => configOptions),
       },
       setup.effortSettings,
       setup.modelSelection,
@@ -377,6 +377,15 @@ export class SessionConfig {
   /** The session's modes, for the name of a subagent's mode. */
   availableModes(): SessionModeState["availableModes"] {
     return this.session.modes.availableModes;
+  }
+
+  async refreshEffort(): Promise<boolean> {
+    const before = this.session.configOptions;
+    this.session.configOptions = await withEffortInEffect(
+      this.session.query,
+      () => this.session.configOptions,
+    );
+    return before !== this.session.configOptions;
   }
 
   /** The mode the session left when it entered plan mode, while it is in plan. */
@@ -567,7 +576,7 @@ export class SessionConfig {
         if (value === "default") {
           this.session.configOptions = await withEffortInEffect(
             this.session.query,
-            this.session.configOptions,
+            () => this.session.configOptions,
           );
         }
         // "Default" hands effort back to the CLI's per-model settings: it un-pins.
@@ -776,19 +785,21 @@ export class SessionConfig {
         useBooleanOption: BOOLEAN_OPTIONS,
       },
     );
+    this.session.configOptions = options;
     const effort = await settleEffortAfterModelSwitch(
       effortSwitch,
-      options.find((option) => option.id === EFFORT_CONFIG_ID),
+      this.session.configOptions.find((option) => option.id === EFFORT_CONFIG_ID),
       this.ultracodeEnabled,
       this.recommendedValue,
       (settings) => this.session.query.applyFlagSettings(settings),
     );
     this.effort = effort.state;
+    this.session.configOptions = this.session.configOptions.flatMap((option) =>
+      option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+    );
     this.session.configOptions = await withEffortInEffect(
       this.session.query,
-      options.flatMap((option) =>
-        option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
-      ),
+      () => this.session.configOptions,
     );
     // The model switch already happened: a failed effort sync only logs.
     if ("error" in effort) {

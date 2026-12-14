@@ -95,6 +95,8 @@ const sdk = vi.hoisted(() => ({
   remoteControlAtStartup: false,
   /** Claude Code's answer to `get_settings`, with a policy that this process has not loaded. */
   settingsReport: undefined as ReturnType<typeof cliSettingsReport> | undefined,
+  settingsGate: undefined as Promise<void> | undefined,
+  settingsRead: undefined as (() => void) | undefined,
   /** When set, `reconnectMcpServer` waits for it. */
   reconnectGate: undefined as Promise<void> | undefined,
   /** The `rate_limits` of the usage read. Null is an account without plan limits. */
@@ -184,7 +186,15 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         cancelAsyncMessage: fake.cancelAsyncMessage,
         setPermissionMode: fake.setPermissionMode,
         setModel: fake.setModel,
-        ...(sdk.settingsReport ? { getSettings: async () => sdk.settingsReport } : {}),
+        ...(sdk.settingsReport
+          ? {
+              getSettings: async () => {
+                sdk.settingsRead?.();
+                await sdk.settingsGate;
+                return sdk.settingsReport;
+              },
+            }
+          : {}),
         stopTask: fake.stopTask,
         close: fake.close,
         applyFlagSettings: fake.applyFlagSettings,
@@ -274,6 +284,8 @@ beforeEach(async () => {
   sdk.enableRemoteControl = undefined;
   sdk.remoteControlAtStartup = false;
   sdk.settingsReport = undefined;
+  sdk.settingsGate = undefined;
+  sdk.settingsRead = undefined;
   sdk.reconnectGate = undefined;
   vi.mocked(forkSession).mockClear();
 });
@@ -693,6 +705,121 @@ describe("ACP v2 core", () => {
         const { response, claude } = await openSession(agent);
         expect(option(response, "model").currentValue).toBe("sonnet");
         expect(claude.setModel).not.toHaveBeenCalled();
+      });
+    });
+
+    it("refreshes Default after a typed effort command", async () => {
+      sdk.models = [
+        {
+          value: "default",
+          displayName: "Default",
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high"],
+        },
+      ];
+      sdk.settingsReport = cliSettingsReport({});
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        expect(option(response, "effort")).toMatchObject({
+          options: expect.arrayContaining([
+            { value: "default", name: "Default", description: "Medium" },
+          ]),
+        });
+        const answer = agent.request(v2.methods.agent.session.prompt, {
+          sessionId: response.sessionId,
+          prompt: [{ type: "text", text: "/effort high" }],
+        });
+        const prompt = await claude.prompt(0);
+        claude.send(lifecycle(prompt, "started"));
+        await answer;
+        sdk.settingsReport = cliSettingsReport({ policy: { effortLevel: "high" } });
+        claude.send(result());
+        await vi.waitFor(() =>
+          expect(client.sessionUpdates).toContainEqual(
+            expect.objectContaining({
+              sessionUpdate: "config_option_update",
+              configOptions: expect.arrayContaining([
+                expect.objectContaining({
+                  configId: "effort",
+                  currentValue: "default",
+                  options: expect.arrayContaining([
+                    { value: "default", name: "Default", description: "High" },
+                  ]),
+                }),
+              ]),
+            }),
+          ),
+        );
+      });
+    });
+
+    it("keeps a mode update while reading the new model's effort", async () => {
+      sdk.models = ["default", "sonnet"].map((value) => ({
+        value,
+        displayName: value,
+        description: "",
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "medium", "high"],
+      }));
+      sdk.settingsReport = cliSettingsReport({});
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        let release!: () => void;
+        let reading!: () => void;
+        const started = new Promise<void>((resolve) => {
+          reading = resolve;
+        });
+        sdk.settingsGate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        sdk.settingsRead = reading;
+        const switching = agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: response.sessionId,
+          configId: "model",
+          type: "id",
+          value: "sonnet",
+        });
+        await started;
+        claude.send({ type: "system", subtype: "status", status: null, permissionMode: "plan" });
+        await vi.waitFor(() =>
+          expect(client.sessionUpdates).toContainEqual(
+            expect.objectContaining({
+              sessionUpdate: "config_option_update",
+              configOptions: expect.arrayContaining([
+                expect.objectContaining({ configId: "mode", currentValue: "plan" }),
+              ]),
+            }),
+          ),
+        );
+        release();
+        const switched = await switching;
+        expect(
+          switched.configOptions.find((entry) => entry.configId === "mode")?.currentValue,
+        ).toBe("plan");
+        expect(switched.configOptions.find((entry) => entry.configId === "effort")).toMatchObject({
+          options: expect.arrayContaining([
+            { value: "default", name: "Default", description: "Medium" },
+          ]),
+        });
+        sdk.settingsGate = undefined;
+        sdk.settingsRead = undefined;
+        sdk.settingsReport = {
+          ...cliSettingsReport({}),
+          applied: { ...cliSettingsReport({}).applied, effort: "xhigh" },
+        };
+        const back = await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: response.sessionId,
+          configId: "model",
+          type: "id",
+          value: "default",
+        });
+        expect(back.configOptions.find((entry) => entry.configId === "effort")).toMatchObject({
+          currentValue: "default",
+          options: expect.arrayContaining([{ value: "default", name: "Default" }]),
+        });
       });
     });
 

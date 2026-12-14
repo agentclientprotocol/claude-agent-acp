@@ -29,6 +29,41 @@ const confirmId = "confirm_0b7c5f3e-5a7e-4d55-9a54-2f7f0a1c9e11";
 
 afterEach(() => clearHookCallbacks(sessionId));
 
+describe("typed effort", () => {
+  it("updates Default after the command finishes", async () => {
+    const { agent, updates } = createTestSession(async function* (input) {
+      yield* echoNextPrompt(input);
+      yield successfulResultMessage();
+    });
+    const session = agent.sessions[sessionId];
+    session.configOptions = [
+      {
+        id: "effort",
+        name: "Effort",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default", description: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ];
+    (session.query as any).getSettings = async () => ({ applied: { effort: "high" } });
+    await agent.prompt({ sessionId, prompt: [{ type: "text", text: "/effort high" }] });
+    expect(updates).toContainEqual({
+      sessionUpdate: "config_option_update",
+      configOptions: [
+        expect.objectContaining({
+          currentValue: "default",
+          options: expect.arrayContaining([
+            { value: "default", name: "Default", description: "High" },
+          ]),
+        }),
+      ],
+    });
+  });
+});
+
 describe("incomplete foreground tools", () => {
   it.each(["result", "EOF"] as const)(
     "fails the tool and prompt at %s even after the input stream closes",
