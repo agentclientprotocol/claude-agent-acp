@@ -5,9 +5,6 @@ import { buildClaudePermissionPresentation } from "../permissions/presentation.j
 import { decodeClaudePermissionResponse } from "../permissions/response.js";
 import { ClientCapabilities } from "../tool-calls/client-capabilities.js";
 
-const permissionResult = (...args: Parameters<typeof decodeClaudePermissionResponse>) =>
-  decodeClaudePermissionResponse(...args).permissionResult;
-
 const rule = { toolName: "Bash", ruleContent: "npm test:*" };
 describe("Claude permission options and response mapping", () => {
   const build = (
@@ -17,7 +14,6 @@ describe("Claude permission options and response mapping", () => {
     displayName?: string,
     allowPersistentOptions = true,
     availableModes: readonly string[] = [],
-    contextUsedPercent?: number,
     prePlanMode?: string,
   ) =>
     buildClaudePermissionOptions({
@@ -28,9 +24,7 @@ describe("Claude permission options and response mapping", () => {
       durableChangeSet,
       allowPersistentOptions,
       availableModes,
-      contextUsedPercent,
       prePlanMode,
-      showClearContextOnPlanAccept: true,
     });
 
   it("leads with the reject options when the CLI defaults the ask to no", () => {
@@ -209,7 +203,7 @@ describe("Claude permission options and response mapping", () => {
       "Yes, and don't ask again for Write tool commands",
       "No",
     ]);
-    const result = permissionResult(
+    const result = decodeClaudePermissionResponse(
       { outcome: { outcome: "selected", optionId: PERMISSION_OPTION_ID.allowWithUpdates } },
       toolName,
       { value: "new" },
@@ -296,7 +290,7 @@ describe("Claude permission options and response mapping", () => {
       expect(offered.map((option) => option.optionId)).toContain(
         PERMISSION_OPTION_ID.allowWithUpdates,
       );
-      const result = permissionResult(
+      const result = decodeClaudePermissionResponse(
         { outcome: { outcome: "selected", optionId: PERMISSION_OPTION_ID.allowWithUpdates } },
         toolName,
         {},
@@ -508,25 +502,13 @@ describe("Claude permission options and response mapping", () => {
   it("leads with bypass when the session was in bypass before entering plan mode", () => {
     const modes = ["auto", "default", "acceptEdits", "bypassPermissions"];
     expect(
-      build("ExitPlanMode", undefined, {}, undefined, true, modes, undefined, "bypassPermissions"),
+      build("ExitPlanMode", undefined, {}, undefined, true, modes, "bypassPermissions"),
     ).toMatchObject([
       { optionId: PERMISSION_OPTION_ID.exitPlanDefault, name: "Yes, manually approve edits" },
       { optionId: PERMISSION_OPTION_ID.exitPlanBypass, name: "Yes, and bypass permissions" },
       { optionId: PERMISSION_OPTION_ID.exitPlanAuto, name: "Yes, and use auto mode" },
       { optionId: PERMISSION_OPTION_ID.reject, name: "No, keep planning" },
     ]);
-    expect(
-      build(
-        "ExitPlanMode",
-        undefined,
-        { plan: "Implement it" },
-        undefined,
-        true,
-        modes,
-        73,
-        "bypassPermissions",
-      ).map((option) => option.optionId),
-    ).toEqual(expect.arrayContaining([PERMISSION_OPTION_ID.exitPlanClearBypass]));
   });
 
   it("ignores a pre-plan bypass mode the session no longer advertises", () => {
@@ -538,12 +520,10 @@ describe("Claude permission options and response mapping", () => {
         undefined,
         true,
         ["auto", "acceptEdits"],
-        73,
         "bypassPermissions",
       ).map((option) => option.optionId),
     ).toEqual([
       PERMISSION_OPTION_ID.exitPlanDefault,
-      PERMISSION_OPTION_ID.exitPlanClearAuto,
       PERMISSION_OPTION_ID.exitPlanAuto,
       PERMISSION_OPTION_ID.reject,
     ]);
@@ -565,59 +545,6 @@ describe("Claude permission options and response mapping", () => {
     ]);
   });
 
-  it.each([
-    [
-      ["auto", "bypassPermissions", "acceptEdits"],
-      PERMISSION_OPTION_ID.exitPlanClearAuto,
-      "Yes, clear context (73% used) and use auto mode",
-    ],
-    [
-      ["bypassPermissions", "acceptEdits"],
-      PERMISSION_OPTION_ID.exitPlanClearBypass,
-      "Yes, clear context (73% used) and bypass permissions",
-    ],
-    [
-      ["acceptEdits"],
-      PERMISSION_OPTION_ID.exitPlanClearAcceptEdits,
-      "Yes, clear context (73% used) and auto-accept edits",
-    ],
-  ] as const)(
-    "offers one clear-context ExitPlanMode choice using native priority",
-    (modes, optionId, name) => {
-      expect(
-        build("ExitPlanMode", undefined, { plan: "Implement it" }, undefined, true, modes, 73),
-      ).toContainEqual(expect.objectContaining({ optionId, name }));
-    },
-  );
-
-  it.each([undefined, false])(
-    "does not offer clear-context ExitPlanMode when showClearContextOnPlanAccept is %s",
-    (showClearContextOnPlanAccept) => {
-      const optionIds = buildClaudePermissionOptions({
-        toolName: "ExitPlanMode",
-        input: { plan: "Implement it" },
-        cwd: "/workspace",
-        availableModes: ["auto", "bypassPermissions", "acceptEdits"],
-        contextUsedPercent: 73,
-        showClearContextOnPlanAccept,
-      }).map((option) => option.optionId);
-      expect(optionIds).toEqual([
-        PERMISSION_OPTION_ID.exitPlanDefault,
-        PERMISSION_OPTION_ID.exitPlanAuto,
-        PERMISSION_OPTION_ID.exitPlanBypass,
-        PERMISSION_OPTION_ID.reject,
-      ]);
-    },
-  );
-
-  it("does not offer clear-context ExitPlanMode without a plan", () => {
-    expect(
-      build("ExitPlanMode", undefined, {}, undefined, true, ["auto"], 73).map(
-        (option) => option.optionId,
-      ),
-    ).not.toContain(PERMISSION_OPTION_ID.exitPlanClearAuto);
-  });
-
   it("recognizes real Computer Use MCP tools and preserves their exact durable suggestion", () => {
     const toolName = "mcp__computer-use__click";
     const changeSet = normalizeDurablePermissionChangeSet([
@@ -634,7 +561,7 @@ describe("Claude permission options and response mapping", () => {
       "Yes, and don't ask again for Click",
       "No",
     ]);
-    const result = permissionResult(
+    const result = decodeClaudePermissionResponse(
       {
         outcome: {
           outcome: "selected",

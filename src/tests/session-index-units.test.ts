@@ -31,6 +31,7 @@ import {
 import {
   agentWorktreeOf,
   continuedInSessionId,
+  readForkTitle,
   readHeadTail,
   scanTranscript,
   scanTranscriptFile,
@@ -211,6 +212,59 @@ describe("transcript scan", () => {
       const facts = await scanTranscriptFile(file, Buffer.byteLength(text));
       expect(facts.model).toBe("claude-model-x");
       expect(facts.tailCwd).toBe("/repo");
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("fork title", () => {
+  const SOURCE = "22222222-2222-4222-8222-222222222222";
+  const forkedFrom = { forkedFrom: { sessionId: SOURCE, messageUuid: "m1" } };
+  // As `forkSession` writes it, with a `uuid`; the CLI writes the title again,
+  // without one, when it resumes the fork, and again with a rename.
+  const titleRecord = (customTitle: string, extra: object = {}) => ({
+    type: "custom-title",
+    sessionId: SESSION,
+    customTitle,
+    ...extra,
+  });
+  const forkTitle = titleRecord("Parent (fork)", { uuid: "t1", timestamp: "2026-01-01T00:00:02Z" });
+
+  it.each([
+    [
+      "a fork, with what it wrote since",
+      [
+        user("hi", "2026-01-01T00:00:00Z", forkedFrom),
+        assistant("end_turn", "2026-01-01T00:00:01Z", forkedFrom),
+        { type: "derived-from", v: 1, sessionId: SESSION, sessions: [] },
+        forkTitle,
+        titleRecord("Parent (fork)"),
+        user("set up TestFlight", "2026-01-01T00:00:03Z"),
+        titleRecord("Mine"),
+      ],
+      "Parent (fork)",
+    ],
+    [
+      "a session that is no fork, renamed",
+      [
+        user("hi", "2026-01-01T00:00:00Z"),
+        assistant("end_turn", "2026-01-01T00:00:01Z"),
+        titleRecord("Mine"),
+      ],
+      undefined,
+    ],
+    [
+      "a session that is no fork, renamed before its first prompt",
+      [titleRecord("Mine"), user("hi", "2026-01-01T00:00:00Z")],
+      undefined,
+    ],
+  ])("of %s", async (_name, records, expected) => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "fork-title-"));
+    try {
+      const file = path.join(dir, `${SESSION}.jsonl`);
+      await fs.writeFile(file, lines(...records) + "\n");
+      expect(await readForkTitle(file)).toBe(expected);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

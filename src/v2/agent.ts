@@ -25,6 +25,7 @@ import {
   listSessions,
   query,
   type Options,
+  type PermissionMode,
   type Query,
   type SDKRateLimitInfo,
   type SDKUserMessage,
@@ -37,7 +38,7 @@ import type { Logger } from "../logger.js";
 import { customAgents } from "../session-config-options.js";
 import { startsWithRemoteControl } from "../remote-control.js";
 import { AnnouncedChildren, restrictedChild } from "../acp-subagents.js";
-import { claudeCliPath, cliDelivery } from "../claude-cli.js";
+import { claudeCliPath, cliDelivery, cliProbeOptions } from "../claude-cli.js";
 import { clientSystemPrompt, sessionSystemPrompt } from "../client-system-prompt.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { forkSession } from "../fork-session.js";
@@ -57,7 +58,7 @@ import {
   sdkMcpServers,
   startAroundRefusedMcpServers,
 } from "../mcp-servers.js";
-import { ALLOW_BYPASS, autoModeDisabled } from "../permissions/modes.js";
+import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
 import { followQueryPolicy } from "../query-settings.js";
 import {
   clientTakesPromptSuggestions,
@@ -148,6 +149,15 @@ const SESSION_LIST_PAGE_SIZE = 1000;
 /** What the owner of the process holds of the agent: its shutdown. */
 export interface AgentHandle {
   dispose(): Promise<void>;
+}
+
+/** How a session's query starts, beyond its setup request. */
+interface StartOptions {
+  /**
+   * A fork's: the mode of its live source session. It wins over the mode
+   * that the transcript records, as an explicit mode does on v1.
+   */
+  permissionMode?: PermissionMode;
 }
 
 /** The ACP v2 surface, for one connection. */
@@ -491,8 +501,12 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.guard.signedOut(sessionId);
   }
 
-  rateLimit(info: SDKRateLimitInfo): void {
-    this.quota.noteRateLimit(info);
+  rateLimit(info: SDKRateLimitInfo): Promise<void> | undefined {
+    return this.quota.noteRateLimit(info);
+  }
+
+  quotaExceeded(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+    return this.quota.exceededError(rateLimit, message);
   }
 
   quotaStatus(): Promise<v2.QuotaStatusResponse> {
@@ -598,9 +612,12 @@ class V2Agent implements AgentHandle, SessionConnection {
 
   /**
    * Copies the session's transcript into a new session (`forkSession`), and
-   * starts it from the copy, so the client can prompt it at once. The
-   * request's `configOptions` are set on the fork, over what the copy starts
-   * with.
+   * starts it from the copy, so the client can prompt it at once. It starts
+   * in the permission mode of the source session when that session is live
+   * here (a mode the fork cannot run falls back as at any start), else in the
+   * mode the transcript records. The request's `configOptions` are set on the
+   * fork, over what the copy starts with. A live source that was never
+   * prompted has no transcript: its fork starts as a new session.
    */
   forkSession(params: v2.ForkSessionRequest): Promise<v2.ForkSessionResponse> {
     return this.sessionIndex.forking(params.sessionId, () => this.fork(params));
@@ -611,12 +628,24 @@ class V2Agent implements AgentHandle, SessionConnection {
     // Rejects bad `configOptions`, a bad `cwd` or MCP server before the transcript is copied.
     const initial = initialConfigRequests(params.sessionId, params.configOptions);
     await validatedSetup(params);
-    const { sessionId } = await forkSession(v1ForkSessionRequest(params), {
+    // A restart sets the live mode on its new query only after that query starts.
+    await this.restarts.settled(params.sessionId);
+    // `session/set_mode` and the `mode` option reach the transcript only with
+    // the next prompt, so the copy can record a mode that the user has left.
+    const source = this.sessions.get(params.sessionId)?.config;
+    const permissionMode = source?.currentMode() as PermissionMode | undefined;
+    const prePlanMode = source?.prePlanMode();
+    const { sessionId, copied } = await forkSession(v1ForkSessionRequest(params), {
       logger: this.logger,
       messageIdForGrouping,
+      sourceIsUnwritten: () => this.sessions.get(params.sessionId)?.isUnwritten() ?? false,
     });
-    this.sessionIndex.onForkCreated(params.sessionId, sessionId);
-    const session = await this.startSession(sessionId, params, sessionId);
+    if (copied) this.sessionIndex.onForkCreated(params.sessionId, sessionId);
+    const resume = copied ? sessionId : undefined;
+    const session = await this.startSession(sessionId, params, resume, undefined, {
+      permissionMode,
+    });
+    session.config.keepPrePlanMode(prePlanMode);
     // The entries are the fork's: only the copy gave it its id.
     await session.setInitialConfigOptions(initial.map((entry) => ({ ...entry, sessionId })));
     const response = { sessionId, ...(await this.setupFields(session)) };
@@ -885,12 +914,9 @@ class V2Agent implements AgentHandle, SessionConnection {
    * with, or `session/resume` of `sessionId`.
    *
    * An active session answers with what it has now. Otherwise a query starts
-   * as the session's would, without MCP servers, and closes once its options
-   * are read. So the commands lack the MCP prompts, and a failed read of the
-   * commands leaves them out. The query does not persist
-   * (`persistSession: false`): it stores no session, and it does not write to
-   * the transcript of `sessionId`. Claude Code runs the user's `SessionStart`
-   * hooks in it, as in every query.
+   * with `cliProbeOptions` and closes once its options are read. The commands
+   * lack MCP prompts, and a failed read of the commands leaves them out. The
+   * query stores no session and does not write to the transcript of `sessionId`.
    *
    * It sends no update, and it creates, resumes and changes no session. A
    * `sessionId` without a stored conversation fails with `-32002`. A start
@@ -929,7 +955,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     // The probe's own id: its records never meet those of the session `sessionId`.
     const probeId = randomUUID();
     const probe = await this.openQuery(probeId, setup, sessionId ?? undefined, undefined, {
-      persist: false,
+      optionsOnly: true,
     });
     try {
       return fields(
@@ -1185,8 +1211,9 @@ class V2Agent implements AgentHandle, SessionConnection {
     params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
     resume: string | undefined,
     history?: Promise<SessionMessage[]>,
+    options?: StartOptions,
   ): Promise<V2Session> {
-    const start = this.launchSession(sessionId, params, resume, history);
+    const start = this.launchSession(sessionId, params, resume, history, options);
     this.starting.set(sessionId, start);
     const settled = () => {
       if (this.starting.get(sessionId) === start) this.starting.delete(sessionId);
@@ -1202,6 +1229,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     resume: string | undefined,
     /** The resumed transcript, when the caller reads it anyway (a replay). */
     history?: Promise<SessionMessage[]>,
+    options?: StartOptions,
   ): Promise<V2Session> {
     const {
       session,
@@ -1209,7 +1237,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       config,
       models,
       ...opened
-    } = await this.openQuery(sessionId, params, resume, history);
+    } = await this.openQuery(sessionId, params, resume, history, options);
     session.reports.configure({
       settings: opened.settings,
       configuredSettings: opened.configured,
@@ -1291,8 +1319,7 @@ class V2Agent implements AgentHandle, SessionConnection {
    * closes the query and disposes the settings when it does not keep them.
    *
    * `resume`: the stored session that the query resumes, `sessionId` itself
-   * but for a `session/options` probe. Without `persist`, Claude Code stores
-   * nothing of the query (see {@link sessionOptions}).
+   * but for a `session/options` probe (`optionsOnly`, see {@link sessionOptions}).
    *
    * When Claude Code refuses to start with the session's MCP servers, the
    * query starts without them (see `startAroundRefusedMcpServers`).
@@ -1303,11 +1330,13 @@ class V2Agent implements AgentHandle, SessionConnection {
     resume: string | undefined,
     /** The resumed transcript, when the caller reads it anyway (a replay). */
     history?: Promise<SessionMessage[]>,
-    { persist = true } = {},
+    { optionsOnly = false, permissionMode }: { optionsOnly?: boolean } & StartOptions = {},
   ) {
     const names = mcpServerNames(params.mcpServers, clientOptions(params._meta)?.mcpServers);
-    return startAroundRefusedMcpServers(names.length > 0, (withoutMcpServers) =>
-      this.startQuery(sessionId, params, resume, history, persist, withoutMcpServers),
+    return startAroundRefusedMcpServers(!optionsOnly && names.length > 0, (withoutMcpServers) =>
+      this.startQuery(sessionId, params, resume, history, optionsOnly, withoutMcpServers, {
+        permissionMode,
+      }),
     );
   }
 
@@ -1320,16 +1349,18 @@ class V2Agent implements AgentHandle, SessionConnection {
     params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
     resume: string | undefined,
     history: Promise<SessionMessage[]> | undefined,
-    persist: boolean,
+    optionsOnly: boolean,
     mcpServersRefused: boolean,
+    { permissionMode }: StartOptions = {},
   ) {
     const request = await validatedSetup(params);
     const client = clientOptions(params._meta);
     // A resume stops at a pending rewind point, or the dropped turns come back.
-    // The `session/options` probe (`persist: false`) leaves the transcript and
-    // `rewind.json` alone.
+    // The `session/options` probe leaves the transcript and `rewind.json` alone.
     const resumeSessionAt =
-      resume !== undefined && persist ? await prepareRewoundResume(resume, this.logger) : undefined;
+      resume !== undefined && !optionsOnly
+        ? await prepareRewoundResume(resume, this.logger)
+        : undefined;
     const served = await this.mcpServersOf(sessionId, request, client, mcpServersRefused);
     const mcpServers = served.configs;
     // After a provider change that is still listing its models.
@@ -1358,6 +1389,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const spawnSettings = settings.getSettings();
     const { mode, builtInDefault } = resolveInitialPermissionMode(
       {
+        explicit: permissionMode,
         resumed: resumed?.permissionMode,
         defaultMode: spawnSettings.permissions?.defaultMode,
       },
@@ -1429,6 +1461,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       // Before the client's options: its own `mcpServersDelivery` and
       // `settingsDelivery` win.
       ...cliDelivery(client?.extraArgs),
+      // Before the client's options: its `false` wins.
+      ...AUTO_MODE_ASKS,
       ...client,
       // The checkpoints that AIR's file-change reports read (see
       // `file-changes.ts`), only for a client that declared them, as on v1.
@@ -1500,7 +1534,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       },
       ...(resume !== undefined ? { resume } : { sessionId }),
       ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
-      ...(persist ? {} : { persistSession: false }),
+      ...(optionsOnly && cliProbeOptions(querySettings, client?.managedSettings)),
     };
     let q: Query;
     try {
@@ -1544,7 +1578,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const cliSettings = await followQueryPolicy(q, settings, this.logger);
     const startMode = startModeUnderPolicy(
       { allowBypass, allowAuto, mode, builtInDefault },
-      { resumed: resumed?.permissionMode },
+      { explicit: permissionMode, resumed: resumed?.permissionMode },
       { atStart: spawnSettings, withPolicy: settings.getSettings() },
       this.logger,
     );

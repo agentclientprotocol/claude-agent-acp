@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { QuotaStatusUpdateNotification } from "@agentclientprotocol/sdk/unstable";
-import type { Query } from "@anthropic-ai/claude-agent-sdk";
-import { QuotaStatusReporter, isQuotaExceeded, quotaExceededError } from "../quota-status.js";
+import type { Query, SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
+import { QuotaStatusReporter, isQuotaExceeded } from "../quota-status.js";
 import { usageRead } from "./helpers.js";
 
 /** Unix seconds of the fake clock: before every reset below. */
@@ -261,6 +261,113 @@ describe("QuotaStatusReporter", () => {
     expect(await beforeReset).toEqual({ pools: [] });
   });
 
+  it("keeps a warning's percentage over a read already in flight until a newer read succeeds", async () => {
+    const pending = Promise.withResolvers<unknown>();
+    const limits = (utilization: number) =>
+      usageRead({
+        five_hour: { utilization, resets_at: "2023-11-14T22:13:20Z" },
+        seven_day: MAX_LIMITS.seven_day,
+      });
+    const { query } = usageQuery(
+      () => pending.promise,
+      () => Promise.reject(new Error("usage unavailable")),
+      async () => limits(93),
+    );
+    const { quota } = reporter(() => query);
+
+    const beforeWarning = quota.status();
+    quota.noteRateLimit({
+      status: "allowed_warning",
+      rateLimitType: "five_hour",
+      utilization: 0.9,
+      resetsAt: 1700000000,
+    });
+    pending.resolve(limits(30));
+
+    expect((await beforeWarning).pools[0]?.meters.map((m) => m.usedPercent)).toEqual([90, 44.8]);
+    expect((await quota.status()).pools[0]?.meters[0]?.usedPercent).toBe(93);
+  });
+
+  it("takes each window of unifiedWindows when the read has no plan windows", async () => {
+    const { query } = usageQuery(async () => usageRead(null));
+    const { quota } = reporter(() => query);
+
+    // Windows without a status, as #1830 reports them, a warning as Claude Code
+    // 2.1.341 sends it, a malformed window and one of an unknown type.
+    quota.noteRateLimit({
+      status: "allowed",
+      rateLimitType: "five_hour",
+      resetsAt: 1700000000,
+      unifiedWindows: {
+        five_hour: { utilization: 0.125, resetsAt: 1700000000 },
+        seven_day: { utilization: 0.37, resetsAt: 1700438400 },
+        seven_day_opus: { utilization: 0.9, resetsAt: 1700438400, status: "allowed_warning" },
+        seven_day_sonnet: { utilization: "high", status: "allowed" },
+        seven_day_fable: { utilization: 0.5, resetsAt: 1700438400, status: "allowed" },
+      },
+    } as SDKRateLimitInfo);
+
+    expect(await quota.status()).toEqual({
+      pools: [
+        {
+          poolId: "plan",
+          label: "Plan usage",
+          state: "available",
+          meters: [
+            {
+              meterId: "five_hour",
+              label: "5-hour limit",
+              usedPercent: 12.5,
+              window: "PT5H",
+              resetsAt: "2023-11-14T22:13:20.000Z",
+              status: "ok",
+            },
+            {
+              meterId: "seven_day",
+              label: "Weekly limit",
+              usedPercent: 37,
+              window: "P7D",
+              resetsAt: "2023-11-20T00:00:00.000Z",
+            },
+          ],
+        },
+        {
+          poolId: "seven_day_opus",
+          label: "Opus weekly",
+          state: "available",
+          meters: [
+            {
+              meterId: "seven_day",
+              label: "Weekly limit",
+              usedPercent: 90,
+              window: "P7D",
+              resetsAt: "2023-11-20T00:00:00.000Z",
+              status: "warning",
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it.each([
+    ["an allowed window", { status: "allowed" }],
+    ["a window without a status", {}],
+  ])("keeps the read's percentage over the whole percent of %s", async (_, window) => {
+    const { query } = usageQuery(async () => usageRead(MAX_LIMITS));
+    const { quota, pushed } = reporter(() => query);
+    await quota.status();
+
+    quota.noteRateLimit({
+      status: "allowed",
+      rateLimitType: "seven_day_opus",
+      unifiedWindows: { seven_day: { utilization: 0.45, resetsAt: 1700000000, ...window } },
+    } as SDKRateLimitInfo);
+    await quota.status();
+
+    expect(pushed.map((status) => status.pools[0]?.meters[0]?.usedPercent)).toEqual([44.8, 44.8]);
+  });
+
   it("drops a window once it resets", async () => {
     const { query } = usageQuery(async () =>
       usageRead({
@@ -326,18 +433,83 @@ describe("QuotaStatusReporter", () => {
       meters,
     });
   });
+
+  /** Unix seconds of a reset, and of a later one. */
+  const EARLY = 1700000000;
+  const LATE = 1700438400;
+  const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
+  const usage = (utilization: number, resetsAt: number) => ({
+    utilization,
+    resets_at: iso(resetsAt),
+  });
+  it.each([
+    [
+      "a full weekly window that resets after the rejected one",
+      "five_hour",
+      EARLY,
+      { seven_day: usage(100, LATE) },
+      "seven_day",
+      LATE,
+    ],
+    [
+      "a full 5-hour window that resets after the rejected one",
+      "seven_day",
+      EARLY,
+      { five_hour: usage(100, LATE) },
+      "five_hour",
+      LATE,
+    ],
+    [
+      "the rejected window when the other full window resets first",
+      "seven_day",
+      LATE,
+      { five_hour: usage(100, EARLY) },
+      "seven_day",
+      LATE,
+    ],
+    [
+      "the rejected window when the window that resets later is not full",
+      "five_hour",
+      EARLY,
+      { seven_day: usage(80, LATE) },
+      "five_hour",
+      EARLY,
+    ],
+    [
+      "the rejected window when only another pool is full",
+      "five_hour",
+      EARLY,
+      { model_scoped: [{ display_name: "Fable", ...usage(100, LATE) }] },
+      "five_hour",
+      EARLY,
+    ],
+  ] as const)("names %s", async (_, rejected, resetsAt, limits, meterId, namedReset) => {
+    const { query } = usageQuery(async () => usageRead(limits));
+    const { quota } = reporter(() => query);
+    const rateLimit = { status: "rejected" as const, rateLimitType: rejected, resetsAt };
+    // The usage read that the rejected event started.
+    await quota.noteRateLimit(rateLimit);
+
+    expect(quota.exceededError(rateLimit).data).toEqual({
+      poolId: "plan",
+      meterId,
+      resetsAt: iso(namedReset),
+      errorKind: "rate_limit",
+      rateLimit,
+    });
+  });
+
+  it("names no pool or meter without a window", () => {
+    const rateLimit = { status: "rejected" as const };
+    const error = reporter().quota.exceededError(rateLimit);
+    expect([error.code, error.message]).toEqual([-32003, "Quota exceeded"]);
+    expect(error.data).toEqual({ errorKind: "rate_limit", rateLimit });
+  });
 });
 
 // The v1 and v2 turn tests cover the `-32003` of a rejected window and the
 // `-32603` of a 429 without a `rate_limit_event`.
-describe("quotaExceededError", () => {
-  it("names no pool or meter without a window", () => {
-    const rateLimit = { status: "rejected" as const };
-    const error = quotaExceededError(rateLimit);
-    expect([error.code, error.message]).toEqual([-32003, "Quota exceeded"]);
-    expect(error.data).toEqual({ errorKind: "rate_limit", rateLimit });
-  });
-
+describe("isQuotaExceeded", () => {
   it.each([
     ["a 429 while the window still allows requests", "rate_limit", "allowed_warning"],
     ["another failure after a rejected window", "server_error", "rejected"],

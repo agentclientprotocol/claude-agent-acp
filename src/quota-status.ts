@@ -6,11 +6,16 @@
  * Two sources fill one snapshot:
  *
  * - Claude Code's `rate_limit_event`, on the turns of every session. Each event
- *   reports one window and its status: the window that limits the request, or
- *   one that crossed a warning threshold. Only a warning carries the usage.
+ *   names one window and its status: the window that limits the request, or
+ *   one that crossed a warning threshold. Only a warning carries that
+ *   window's usage. Its `unifiedWindows` field, which the SDK's types leave
+ *   out, adds the status and whole-percent usage of each window Claude Code
+ *   measured.
  * - The usage read (`/usage`'s data), through a live session's query after
  *   each event and at each `quota/status`. It reports the usage of every
- *   window, the weekly windows of each model, and the extra usage credits.
+ *   window to a tenth of a percent, the weekly windows of each model, and the
+ *   extra usage credits. For a login without the profile scope, its
+ *   `rate_limits` is null.
  *
  * The SDK marks the usage read experimental. A read that fails, times out or
  * returns another shape keeps the last good read. A window leaves the snapshot
@@ -32,6 +37,7 @@ import type {
   SDKControlGetUsageResponse,
   SDKRateLimitInfo,
 } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
 import { modelWeeklyWindows, parseUsageResponse } from "./usage-markdown.js";
 import { raceTimeoutAndAbort } from "./utils.js";
 
@@ -39,6 +45,13 @@ import { raceTimeoutAndAbort } from "./utils.js";
 const USAGE_READ_TIMEOUT_MS = 5_000;
 
 type RateLimitType = NonNullable<SDKRateLimitInfo["rateLimitType"]>;
+/** A window's latest report: the event that named it, or its entry in `unifiedWindows`. */
+type WindowEvent = Omit<SDKRateLimitInfo, "status"> & {
+  /** Absent for an entry of `unifiedWindows` that came without one. */
+  status?: SDKRateLimitInfo["status"];
+  /** Number of usage reads started before this event arrived. */
+  afterRead: number;
+};
 type RateLimits = NonNullable<SDKControlGetUsageResponse["rate_limits"]>;
 type UsageWindow = NonNullable<RateLimits["five_hour"]>;
 type Pool = { poolId: string; label: string };
@@ -78,6 +91,17 @@ const WINDOWS: Record<RateLimitType, Meter> = {
   seven_day_sonnet: weekly("Sonnet"),
   overage: { pool: EXTRA_USAGE, meterId: "monthly_cap", label: "Monthly spend limit" },
 };
+
+/**
+ * A window of `rate_limit_info.unifiedWindows`. Claude Code 2.1.341 sends
+ * `{ seven_day: { utilization: 0.17, resetsAt: 1797588000, status: "allowed" } }`.
+ * An entry without a status still gives its usage.
+ */
+const unifiedWindowSchema = z.object({
+  status: z.enum(["allowed", "allowed_warning", "rejected"]).optional(),
+  utilization: z.number().optional(),
+  resetsAt: z.number().optional(),
+});
 
 /** The description of an `unavailable` extra usage pool, by the reason Claude Code gave. */
 const OVERAGE_UNAVAILABLE: Record<
@@ -127,14 +151,24 @@ function minorDigits(currency: string): number | undefined {
 /** The meter of a window, from its latest event and its last usage read. */
 function quotaMeter(
   meter: Meter,
-  event: SDKRateLimitInfo | undefined,
+  event: WindowEvent | undefined,
   usage: UsageWindow | undefined,
+  storedRead: number,
 ): QuotaMeter {
   // Usage reads give a percentage, events a fraction: 0.9 is 90%.
+  const eventPercent = event?.utilization !== undefined ? event.utilization * 100 : undefined;
+  const readPercent = usage?.utilization_precise ?? usage?.utilization;
+  // A warning or rejection supersedes reads already in flight. The next
+  // successful read can supply a more precise percentage for the same window.
+  // The percentage of a window that is allowed, or has no status, only fills
+  // in for a read that has none: the event's 17 would replace the read's 16.5
+  // and then lose to the read that the event starts.
   const percent =
-    usage?.utilization_precise ??
-    usage?.utilization ??
-    (event?.utilization !== undefined ? event.utilization * 100 : undefined);
+    (event?.status === "allowed_warning" || event?.status === "rejected") &&
+    event.afterRead >= storedRead &&
+    eventPercent !== undefined
+      ? eventPercent
+      : (readPercent ?? eventPercent);
   // The usage read's reset times move by under a second between reads
   // (09:59:59.780, then 10:00:00.066). Whole seconds match the events and keep
   // a repeated read from pushing a new snapshot.
@@ -142,7 +176,7 @@ function quotaMeter(
     isoTime(event?.resetsAt) ??
     (usage?.resets_at ? isoTime(Math.round(Date.parse(usage.resets_at) / 1000)) : undefined);
   // Claude Code reads a usage of 100 as the limit reached.
-  const status = event
+  const status = event?.status
     ? METER_STATUS[event.status]
     : (usage?.utilization ?? 0) >= 100
       ? "exceeded"
@@ -171,27 +205,10 @@ export function isQuotaExceeded(
   return errorKind === "rate_limit" && rateLimit?.status === "rejected";
 }
 
-/**
- * The `-32003` error of a turn that {@link isQuotaExceeded}. Its data names the
- * pool and meter of the rejected window, when the event named one, and keeps
- * the `errorKind` and `rateLimit` keys of the internal error it replaces.
- */
-export function quotaExceededError(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
-  const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
-  const resetsAt = isoTime(rateLimit.resetsAt);
-  // ACP's Quota exceeded.
-  return new RequestError(-32003, message || "Quota exceeded", {
-    ...(window ? { poolId: window.pool.poolId, meterId: window.meterId } : {}),
-    ...(resetsAt ? { resetsAt } : {}),
-    errorKind: "rate_limit",
-    rateLimit,
-  });
-}
-
 /** The connection's quota snapshot (see the module comment). */
 export class QuotaStatusReporter {
   /** The latest event of each window. */
-  private readonly windows = new Map<RateLimitType, SDKRateLimitInfo>();
+  private readonly windows = new Map<RateLimitType, WindowEvent>();
   /** The latest event that reported on extra usage. */
   private overage?: SDKRateLimitInfo;
   /** The rate limits of the last good usage read. */
@@ -222,11 +239,27 @@ export class QuotaStatusReporter {
 
   /**
    * Takes in a `rate_limit_event`, pushes the snapshot if it changed, and reads
-   * the usage that the limits moved to.
+   * the usage that the limits moved to. For an event that rejected a request,
+   * returns that read: the session waits for it before it handles the next
+   * message. Claude Code sends the turn's result right after the event, before
+   * the read answers, and the read can show another full window that
+   * {@link exceededError} names, such as the weekly one.
    */
-  noteRateLimit(info: SDKRateLimitInfo): void {
-    // An event without a window only reports on extra usage.
-    if (info.rateLimitType) this.windows.set(info.rateLimitType, info);
+  noteRateLimit(info: SDKRateLimitInfo): Promise<void> | undefined {
+    // An event without windows only reports on extra usage.
+    if (info.rateLimitType) {
+      this.windows.set(info.rateLimitType, { ...info, afterRead: this.reads });
+    }
+    const { unifiedWindows } = info as { unifiedWindows?: unknown };
+    // A non-object yields no entries of a known type.
+    for (const [type, value] of Object.entries(unifiedWindows ?? {})) {
+      const window = unifiedWindowSchema.safeParse(value);
+      if (!window.success || !Object.hasOwn(WINDOWS, type)) continue;
+      // The window the event names keeps its own fields and takes the ones it
+      // lacks, such as an allowed window's usage, from its entry.
+      const named = type === info.rateLimitType ? info : {};
+      this.windows.set(type as RateLimitType, { ...window.data, ...named, afterRead: this.reads });
+    }
     if (
       info.overageStatus !== undefined ||
       info.overageDisabledReason !== undefined ||
@@ -235,13 +268,59 @@ export class QuotaStatusReporter {
       this.overage = info;
       // Any event can carry the status and reset of the extra usage window.
       if (info.rateLimitType !== "overage" && info.overageStatus !== undefined) {
-        this.windows.set("overage", { status: info.overageStatus, resetsAt: info.overageResetsAt });
+        this.windows.set("overage", {
+          status: info.overageStatus,
+          resetsAt: info.overageResetsAt,
+          afterRead: this.reads,
+        });
       }
     }
     // Before the read, so that the status reaches the client ahead of a
     // `-32003` for the same event.
     this.push();
-    void this.readUsage();
+    const read = this.readUsage();
+    return info.status === "rejected" ? read : undefined;
+  }
+
+  /**
+   * The `-32003` error of a turn that {@link isQuotaExceeded}. Its data names
+   * the pool of the rejected window, when the event named one, the
+   * {@link exceededReset} meter and time, and keeps the `errorKind` and
+   * `rateLimit` keys of the internal error it replaces.
+   */
+  exceededError(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+    const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
+    const { meterId, resetsAt } = this.exceededReset(rateLimit);
+    // ACP's Quota exceeded.
+    return new RequestError(-32003, message || "Quota exceeded", {
+      ...(window ? { poolId: window.pool.poolId, meterId } : {}),
+      ...(resetsAt ? { resetsAt } : {}),
+      errorKind: "rate_limit",
+      rateLimit,
+    });
+  }
+
+  /**
+   * The earliest time a retry of a turn that {@link isQuotaExceeded} can
+   * pass, as RFC 3339: the exceeded meter of the rejected window's pool that
+   * resets last, e.g. a full
+   * weekly window after the 5-hour window that Claude Code named: a retry
+   * fails until each of them resets. Other pools, such as a model's weekly
+   * window, are left out: the snapshot does not say which model they limit.
+   * Undefined when Claude Code sent no reset time.
+   */
+  exceededReset(rateLimit: SDKRateLimitInfo): { meterId?: string; resetsAt?: string } {
+    const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
+    let meterId = window?.meterId;
+    let resetsAt = isoTime(rateLimit.resetsAt);
+    const pool = window && this.snapshot().pools.find((p) => p.poolId === window.pool.poolId);
+    for (const meter of pool?.meters ?? []) {
+      if (meter.status === "exceeded" && resetsAt && meter.resetsAt && meter.resetsAt > resetsAt) {
+        meterId = meter.meterId;
+        resetsAt = meter.resetsAt;
+      }
+    }
+    return { meterId, resetsAt };
   }
 
   /** The traffic bills another account: the snapshot starts over. */
@@ -285,7 +364,7 @@ export class QuotaStatusReporter {
 
   private snapshot(): QuotaStatusResponse {
     const now = Date.now();
-    const rows = new Map<string, { meter: Meter; event?: SDKRateLimitInfo; usage?: UsageWindow }>();
+    const rows = new Map<string, { meter: Meter; event?: WindowEvent; usage?: UsageWindow }>();
     const row = (meter: Meter) => {
       const key = `${meter.pool.poolId} ${meter.meterId}`;
       let found = rows.get(key);
@@ -325,7 +404,7 @@ export class QuotaStatusReporter {
         pool = { ...meter.pool, state: "available", meters: [] };
         pools.set(pool.poolId, pool);
       }
-      const quota = quotaMeter(meter, event, usage);
+      const quota = quotaMeter(meter, event, usage, this.storedRead);
       pool.meters.push(quota);
       if (quota.status === "exceeded") pool.state = "exhausted";
     }
@@ -357,6 +436,7 @@ export class QuotaStatusReporter {
         WINDOWS.overage,
         event,
         credits && { utilization: credits.utilization, resets_at: null },
+        this.storedRead,
       );
       // The credits are in the currency's minor unit: 1240 is 12.40 USD.
       const currency = credits?.currency ?? undefined;

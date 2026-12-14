@@ -55,8 +55,6 @@ export type SessionRewindRefusal =
   | "backgroundWork"
   /** The message is before the newest compaction of the conversation. */
   | "beforeCompaction"
-  /** The session's context was cleared into another Claude session. */
-  | "clearedContext"
   /** Claude Code refused the cut. The session goes on as it was. */
   | "providerRefused"
   /** The rewind point could not be written. Nothing changed. */
@@ -96,8 +94,6 @@ export type RewindableHistory = {
 /** What the rewind needs from the agent that holds the session. */
 export type SessionRewindHost = {
   logger: Logger;
-  /** The context of the session was cleared into another Claude session. */
-  clearedContext: boolean;
   /** Whether Claude works, or a prompt is queued: `startTurn`'s check. */
   claudeIsWorking(): boolean;
   /** Whether a background task or subagent runs. Closing the query ends it. */
@@ -155,10 +151,6 @@ export async function rewindSession(
         : undefined;
   const refusal = busy();
   if (refusal) return refusal;
-  // The transcript of the session holds the conversation from before the
-  // clear, which the cursor would be resolved against.
-  if (host.clearedContext) return refuse("clearedContext");
-
   const history = await host.loadHistory();
   const resumeSessionAt = forkPointOf(cursorId, history.visible);
   const droppedPromptUuid = cursorMessageId(cursorId);

@@ -157,6 +157,9 @@ const sdk = vi.hoisted(() => ({
   setModel: async (_model?: string): Promise<void> => {},
   /** Claude Code stores a session title (`rename_session`). */
   renameSession: async (_title: string, _sessionId?: string): Promise<void> => {},
+  /** Set to generate session titles (`generate_session_title`). */
+  generateSessionTitle: undefined as
+    ((description: string, options?: { persist?: boolean }) => Promise<string | null>) | undefined,
   /** Set to serve Remote Control, as a query of a CLI that supports it does. */
   enableRemoteControl: undefined as
     ((enabled: boolean, name?: string) => Promise<{ session_url?: string }>) | undefined,
@@ -199,6 +202,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         setModel: (model?: string) => sdk.setModel(model),
         renameSession: (title: string, sessionId?: string) => sdk.renameSession(title, sessionId),
         ...(sdk.enableRemoteControl ? { enableRemoteControl: sdk.enableRemoteControl } : {}),
+        ...(sdk.generateSessionTitle ? { generateSessionTitle: sdk.generateSessionTitle } : {}),
       });
       return Object.assign(messages, controls);
     },
@@ -5516,7 +5520,7 @@ describe("ACP v2 prompts", () => {
       await initializeV2(agent);
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
       await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("plan") });
-      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("/clear") });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("Again") });
       await vi.waitFor(() => expect(client.updates("plan_removed")).toHaveLength(2));
       await client.authUpdate(1);
     });
@@ -5783,6 +5787,59 @@ describe("ACP v2 prompts", () => {
     expect(client.updates("session_info_update")).toEqual([
       { sessionUpdate: "session_info_update", title: "aaa" },
     ]);
+  });
+
+  it("titles a fork from its own prompt instead of the title it inherited", async () => {
+    // A fork's transcript as `forkSession` and a resume of it write it.
+    const sessionId = randomUUID();
+    const dir = path.join(tempDir, "claude", "projects", encodeProjectPath(cwd));
+    await mkdir(dir, { recursive: true });
+    const forkedFrom = { forkedFrom: { sessionId: randomUUID(), messageUuid: randomUUID() } };
+    const records = [
+      { type: "user", sessionId, cwd, message: { role: "user", content: "hi" }, ...forkedFrom },
+      { type: "custom-title", sessionId, customTitle: "Parent (fork)", uuid: randomUUID() },
+      { type: "custom-title", customTitle: "Parent (fork)", sessionId },
+    ];
+    await writeFile(
+      path.join(dir, `${sessionId}.jsonl`),
+      records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+    );
+    vi.mocked(getSessionInfo).mockResolvedValue({
+      sessionId,
+      summary: "Parent (fork)",
+      customTitle: "Parent (fork)",
+      lastModified: Date.UTC(2026, 9, 2),
+    } as Awaited<ReturnType<typeof getSessionInfo>>);
+    sdk.generateSessionTitle = async () => "Set up TestFlight";
+    // Claude Code reports the inherited title as the fork resumes.
+    scriptTurns(async function* (options) {
+      yield {
+        type: "system",
+        subtype: "session_title_changed",
+        title: "Parent (fork)",
+        uuid: randomUUID(),
+        session_id: options.sessionId,
+        written_at: new Date().toISOString(),
+      };
+      yield result(options);
+      yield idleState(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
+      await agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: text("Set up TestFlight code signing for the iOS app"),
+      });
+      await vi.waitFor(() =>
+        expect(client.updates("session_info_update").map(({ title }) => title)).toEqual([
+          "Parent (fork)",
+          "Set up TestFlight",
+        ]),
+      );
+      await client.authUpdate(1);
+    });
   });
 
   it("reports the running turn of a live session it resumes, before the response", async () => {
@@ -7164,7 +7221,7 @@ describe("ACP v2 prompts", () => {
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
       await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("plan") });
       await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
-      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("/clear") });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("Again") });
       await vi.waitFor(() =>
         expect(turnTrace(client.sessionUpdates).filter((e) => e === "idle end_turn")).toHaveLength(
           2,
@@ -7186,153 +7243,6 @@ describe("ACP v2 prompts", () => {
       { sessionUpdate: "plan_removed", planId: "plan-mode" },
     ]);
   });
-
-  it.each([
-    ["a model with Auto", true, "auto"],
-    // Auto runs as its fallback, with no notice: the answer chose the mode.
-    ["a model without Auto", false, "acceptEdits"],
-  ])(
-    "carries out a plan accepted with clearing the context in a fresh context, in the same turn, on %s",
-    async (_case, supportsAutoMode, mode) => {
-      sdk.initializationResult = async () => ({
-        models: [
-          {
-            value: "claude-sonnet-4-6",
-            displayName: "Claude Sonnet",
-            description: "Fast",
-            supportsAutoMode,
-          },
-        ],
-      });
-      /**
-       * Claude Code, as the bundled CLI answers each prompt: the client's
-       * prompt plans and calls ExitPlanMode, `/clear` mounts a fresh
-       * conversation, and the plan's prompt carries it out. Each echo carries
-       * the prompt's `origin`, as the bundled CLI's does.
-       */
-      const prompts: string[] = [];
-      sdk.run = async function* (input, options) {
-        for await (const prompt of input) {
-          const content = prompt.message.content;
-          const promptText =
-            typeof content === "string"
-              ? content
-              : content.map((block) => (block.type === "text" ? block.text : "")).join("");
-          prompts.push(promptText);
-          yield {
-            type: "user",
-            message: prompt.message,
-            parent_tool_use_id: null,
-            uuid: prompt.uuid,
-            session_id: options.sessionId,
-            isReplay: true,
-            origin: prompt.origin,
-          };
-          if (promptText === "/clear") {
-            yield {
-              type: "conversation_reset",
-              new_conversation_id: randomUUID(),
-              uuid: randomUUID(),
-              trigger: "clear",
-              user_message_uuid: prompt.uuid,
-              timestamp: new Date().toISOString(),
-              session_id: options.sessionId,
-            };
-            yield result(options, {
-              num_turns: 0,
-              stop_reason: null,
-              usage: {
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_input_tokens: 0,
-                cache_creation_input_tokens: 0,
-              },
-            });
-            yield idleState(options);
-          } else if (promptText.startsWith("Implement the following plan")) {
-            yield assistantText(options, "Implemented.", "msg_implemented");
-            yield result(options, { stop_reason: "max_tokens" });
-            yield idleState(options);
-          } else {
-            yield toolUseMessage(options, "toolu_plan", "ExitPlanMode", { plan: "Implement it" });
-            const decision = await options.canUseTool!("ExitPlanMode", { plan: "Implement it" }, {
-              signal: new AbortController().signal,
-              toolUseID: "toolu_plan",
-              suggestions: [],
-            } as unknown as Parameters<NonNullable<Options["canUseTool"]>>[2]);
-            expect(decision).toMatchObject({ behavior: "deny", interrupt: true });
-            yield {
-              ...toolResultMessage(options, "toolu_plan", {
-                content: "User accepted the plan and requested a fresh context",
-                is_error: true,
-              }),
-              tool_result_meta: [{ id: "toolu_plan", non_execution_kind: "user-rejected" }],
-            };
-            yield result(options, {
-              subtype: "error_during_execution",
-              is_error: true,
-              stop_reason: null,
-              errors: [
-                "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use",
-              ],
-            });
-            yield idleState(options);
-          }
-        }
-      };
-      const client = v2Client({
-        answerPermission: () => ({
-          outcome: { outcome: "selected", optionId: "exit-plan-clear-auto" },
-        }),
-      });
-      await client.app.connectWith(connectRouter(), async (agent) => {
-        await initializeV2(agent);
-        const { sessionId } = await agent.request(v2.methods.agent.session.new, {
-          cwd,
-          _meta: { claudeCode: { options: { settings: { showClearContextOnPlanAccept: true } } } },
-        });
-        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("plan") });
-        await vi.waitFor(() =>
-          expect(turnTrace(client.sessionUpdates)).toContain("idle max_tokens"),
-        );
-        await client.authUpdate(1);
-      });
-
-      // The option says how much of the context is in use.
-      expect(client.permissionRequests[0].options).toContainEqual({
-        optionId: "exit-plan-clear-auto",
-        name: "Yes, clear context (0% used) and use auto mode",
-        kind: "allow_always",
-      });
-      expect(prompts.at(-1)).toBe("Implement the following plan:\n\nImplement it");
-      // One turn: the adapter's prompts show no user message, and the turn ends with its result.
-      expect(client.updates("user_message_chunk")).toEqual([]);
-      expect(turnTrace(client.sessionUpdates)).toEqual([
-        "user_message",
-        "running",
-        "requires_action",
-        "running",
-        "agent_message_chunk",
-        "idle max_tokens",
-      ]);
-      // The accepted plan's tool call completes, and the fresh context starts empty.
-      expect(client.updates("tool_call_update").at(-1)).toMatchObject({
-        toolCallId: "toolu_plan",
-        status: "completed",
-      });
-      expect(client.updates("usage_update").map(({ used }) => used)).toContain(0);
-      expect(client.updates("plan_update").at(-1)).toEqual({
-        sessionUpdate: "plan_update",
-        plan: { type: "markdown", planId: "plan-mode", content: "Implement it" },
-      });
-      expect(
-        client
-          .updates("config_option_update")
-          .at(-1)
-          ?.configOptions.find((option) => option.configId === "mode")?.currentValue,
-      ).toBe(mode);
-    },
-  );
 });
 
 describe("ACP v2 idle compaction", () => {
@@ -8461,7 +8371,7 @@ describe("ACP v2 model cycles that Claude Code starts on its own", () => {
         expect(turnTrace(client.sessionUpdates)).not.toContain("idle error");
         reply.resolve();
       });
-      expect(priorities).toEqual(["now"]);
+      expect(priorities).toEqual(["next"]);
       expect(turnTrace(client.sessionUpdates)).toEqual([
         "user_message",
         "running",
@@ -9758,7 +9668,7 @@ describe("ACP v2 requests that subagents make", () => {
         await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("go") });
         await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
         client.sessionUpdates.length = 0;
-        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("/clear") });
+        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("Again") });
         await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
         await client.authUpdate(1);
       });
@@ -15702,5 +15612,30 @@ describe("ACP v2 /plugin", () => {
       expect(pluginRunner.run).not.toHaveBeenCalled();
       expect(response.availableCommands?.map((command) => command.name)).not.toContain("plugin");
     });
+  });
+});
+
+describe("ACP v2 /clear", () => {
+  it("refuses /clear and sends Claude Code nothing", async () => {
+    const echoed = scriptTurns(async function* (options) {
+      yield result(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      await expect(
+        agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("/new") }),
+      ).rejects.toMatchObject({
+        code: -32600,
+        message: expect.stringContaining(
+          "/new would start a new conversation that this session can't follow. Start a new session to clear the context.",
+        ),
+      });
+      await client.authUpdate(1);
+    });
+
+    expect(echoed).toEqual([]);
+    expect(turnTrace(client.sessionUpdates)).toEqual([]);
   });
 });

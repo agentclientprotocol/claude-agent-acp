@@ -86,7 +86,6 @@ function fakeHost(
   const abandon = vi.fn<SessionRewindHost["abandon"]>(async (error) => error);
   const host: SessionRewindHost = {
     logger: { log: vi.fn(), error: vi.fn() },
-    clearedContext: false,
     claudeIsWorking: () => false,
     hasBackgroundWork: () => false,
     loadHistory: async () => history,
@@ -237,7 +236,6 @@ describe("rewindSession", () => {
     it.each([
       ["busy", { claudeIsWorking: () => true }],
       ["backgroundWork", { hasBackgroundWork: () => true }],
-      ["clearedContext", { clearedContext: true }],
     ] as const)("answers %s without touching anything", async (reason, overrides) => {
       const host = fakeHost(overrides);
       expect(await rewind(host, "before:u2")).toEqual({ rewound: false, reason });

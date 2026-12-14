@@ -179,7 +179,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.clearAllMocks();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
   });
 
   async function start(capabilities: ClientCapabilities = REWIND_CLIENT) {
@@ -269,18 +269,6 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
         ["before:ux", ["fork"]],
         ["before:u2", ["fork", "rewind"]],
       ]);
-    });
-
-    it("is fork alone in a session whose context was cleared, in a replay and live", async () => {
-      const sessionId = await start();
-      agent.sessions[sessionId]!.claudeSessionId = "another-session";
-      updates.length = 0;
-      await (agent as any).replaySessionHistory(sessionId);
-      await prompt(sessionId, "first");
-      await prompt(sessionId, "second");
-
-      // Two from the replay, two live prompts.
-      expect(cursorsOf().map(([, capabilities]) => capabilities)).toEqual(Array(4).fill(["fork"]));
     });
   });
 
@@ -714,16 +702,10 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
       expect(queries).toHaveLength(1);
     });
 
-    it.each([
-      [
-        "backgroundWork",
-        (session: any) => session.liveBackgroundTasks.set("task", { isSubagent: true }),
-      ],
-      ["clearedContext", (session: any) => (session.claudeSessionId = "another-session")],
-    ])("answers %s without replacing the query", async (reason, arrange) => {
+    it("answers backgroundWork without replacing the query", async () => {
       const sessionId = await start();
-      arrange(agent.sessions[sessionId]);
-      expect(await rewind(sessionId)).toEqual({ rewound: false, reason });
+      agent.sessions[sessionId]!.liveBackgroundTasks.set("task", { isSubagent: true } as any);
+      expect(await rewind(sessionId)).toEqual({ rewound: false, reason: "backgroundWork" });
       expect(queries).toHaveLength(1);
       expect(queries[0]!.close).not.toHaveBeenCalled();
     });
