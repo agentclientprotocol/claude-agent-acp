@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { open, readFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
 
@@ -39,12 +39,11 @@ export async function claudeCliPath(): Promise<string> {
 // Node can't spawn batch files directly. Only unwrap npm's complete native-bin
 // shim: a custom script may set up the environment or select a different CLI.
 async function windowsBatchCliPath(named: string): Promise<string> {
-  if (basename(named).toLowerCase() === "claude.cmd") {
-    try {
-      const script = (await readFile(named, "utf8")).replaceAll("\r\n", "\n");
-      for (const prefix of ["node_modules", ".."]) {
-        const target = `${prefix}/@anthropic-ai/claude-code/bin/claude.exe`;
-        const npmShim = `@ECHO off
+  try {
+    const script = (await readFile(named, "utf8")).replaceAll("\r\n", "\n");
+    for (const prefix of ["node_modules", ".."]) {
+      const target = `${prefix}/@anthropic-ai/claude-code/bin/claude.exe`;
+      const npmShim = `@ECHO off
 GOTO start
 :find_dp0
 SET dp0=%~dp0
@@ -54,17 +53,16 @@ SETLOCAL
 CALL :find_dp0
 "%dp0%\\${target.replaceAll("/", "\\")}"   %*
 `;
-        if (script !== npmShim) continue;
-        const exe = resolve(dirname(named), target);
-        // A skipped Claude Code postinstall leaves a text placeholder at bin/claude.exe.
-        const file = await open(exe);
-        const header = Buffer.alloc(2);
-        await file.read(header).finally(() => file.close());
-        if (header.toString() === "MZ") return exe;
-      }
-    } catch {
-      // A missing or unreadable shim or target gets the same configuration error below.
+      if (script !== npmShim) continue;
+      const exe = resolve(dirname(named), target);
+      // A skipped Claude Code postinstall leaves a text placeholder at bin/claude.exe.
+      const file = await open(exe);
+      const header = Buffer.alloc(2);
+      await file.read(header).finally(() => file.close());
+      if (header.toString() === "MZ") return exe;
     }
+  } catch {
+    // A missing or unreadable shim or target gets the same configuration error below.
   }
   throw RequestError.internalError(
     undefined,

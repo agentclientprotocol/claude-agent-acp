@@ -69,22 +69,11 @@ describe("claudeCliPath", () => {
     });
 
     it.each([
-      [
-        "a modified npm shim",
-        "claude.cmd",
-        npmShim.replace("SETLOCAL", "SETLOCAL\nSET CUSTOM=1"),
-        "MZ",
-      ],
-      ["a batch wrapper", "claude.BAT", npmShim, "MZ"],
-      ["a missing native CLI", "claude.cmd", npmShim, undefined],
-      [
-        "a skipped postinstall",
-        "claude.cmd",
-        npmShim,
-        'echo "Error: claude native binary not installed." >&2',
-      ],
-    ] as const)("explains how to fix %s", async (_reason, name, contents, bin) => {
-      const shim = join(prefix, name);
+      ["a modified npm shim", npmShim.replace("SETLOCAL", "SETLOCAL\nSET CUSTOM=1"), "MZ"],
+      ["a missing native CLI", npmShim, undefined],
+      ["a skipped postinstall", npmShim, 'echo "Error: claude native binary not installed." >&2'],
+    ] as const)("explains how to fix %s", async (_reason, contents, bin) => {
+      const shim = join(prefix, "claude.cmd");
       useShim(shim, contents);
       if (bin) writeFileSync(native, bin);
       const { claudeCliPath } = await load();
