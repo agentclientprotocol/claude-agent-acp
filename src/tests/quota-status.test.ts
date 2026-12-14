@@ -99,6 +99,7 @@ describe("QuotaStatusReporter", () => {
         {
           poolId: "plan",
           label: "Plan usage",
+          url: "https://claude.ai/settings/usage",
           state: "available",
           meters: [
             {
@@ -156,6 +157,7 @@ describe("QuotaStatusReporter", () => {
         {
           poolId: "plan",
           label: "Plan usage",
+          url: "https://claude.ai/settings/usage",
           state: "available",
           meters: [
             {
@@ -312,6 +314,7 @@ describe("QuotaStatusReporter", () => {
         {
           poolId: "plan",
           label: "Plan usage",
+          url: "https://claude.ai/settings/usage",
           state: "available",
           meters: [
             {

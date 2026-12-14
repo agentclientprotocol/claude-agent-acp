@@ -54,7 +54,7 @@ type WindowEvent = Omit<SDKRateLimitInfo, "status"> & {
 };
 type RateLimits = NonNullable<SDKControlGetUsageResponse["rate_limits"]>;
 type UsageWindow = NonNullable<RateLimits["five_hour"]>;
-type Pool = { poolId: string; label: string };
+type Pool = { poolId: string; label: string; url?: string };
 type Meter = {
   pool: Pool;
   meterId: string;
@@ -63,7 +63,12 @@ type Meter = {
   window?: string;
 };
 
-const PLAN: Pool = { poolId: "plan", label: "Plan usage" };
+/** `url` is the usage page that Claude Code's own limit messages link to. */
+const PLAN: Pool = {
+  poolId: "plan",
+  label: "Plan usage",
+  url: "https://claude.ai/settings/usage",
+};
 const EXTRA_USAGE: Pool = { poolId: "extra_usage", label: "Extra usage" };
 
 /** The weekly window of one model, such as "Opus" or "Fable". */
