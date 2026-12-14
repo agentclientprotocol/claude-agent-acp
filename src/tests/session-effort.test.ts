@@ -32,7 +32,7 @@ describe("withEffortInEffect", () => {
   });
 
   it.each([
-    { name: "a listed level", query: queryRunning("medium"), description: "Medium" },
+    { name: "a listed level", query: queryRunning("medium"), description: "medium" },
     { name: "no level", query: queryRunning(undefined), description: undefined },
     { name: "an unlisted level", query: queryRunning("max"), description: undefined },
     {
@@ -47,19 +47,26 @@ describe("withEffortInEffect", () => {
     effort.options[0].description = "old";
     const result = await withEffortInEffect(query, () => input);
     expect(shown(result)).toBe("default");
-    const updated = result[1];
-    if (updated.type !== "select" || !("value" in updated.options[0])) throw new Error();
-    expect(updated.options[0].description).toBe(description);
+    expect(result[1]).toMatchObject({
+      options: expect.arrayContaining([{ value: "default", name: "default", description }]),
+    });
   });
 
-  it("clears the Default description when another level is selected", async () => {
-    const input = options("low");
-    const effort = input[1];
-    if (effort.type !== "select" || !("value" in effort.options[0])) throw new Error();
-    effort.options[0].description = "Medium";
-    const result = await withEffortInEffect(queryRunning("low"), () => input);
-    const updated = result[1];
-    if (updated.type !== "select" || !("value" in updated.options[0])) throw new Error();
-    expect(updated.options[0].description).toBeUndefined();
+  it("keeps a level picked while Claude Code answers", async () => {
+    let current = options("default");
+    const query = {
+      getSettings: vi.fn(async () => {
+        current = options("low");
+        return { applied: { effort: "high" } };
+      }),
+    };
+    expect(await withEffortInEffect(query, () => current)).toBe(current);
+  });
+
+  it("does not ask without an effort option", async () => {
+    const query = queryRunning("high");
+    const input = options("high").slice(0, 1);
+    expect(await withEffortInEffect(query, () => input)).toBe(input);
+    expect(query.getSettings).not.toHaveBeenCalled();
   });
 });

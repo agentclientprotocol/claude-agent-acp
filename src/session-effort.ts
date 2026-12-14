@@ -17,14 +17,17 @@ export function isEffortCommand(text: string): boolean {
   return /^\/effort(?:\s|$)/.test(text);
 }
 
-export function clearDefaultEffortDescription(
+/** `configOptions` with `description` on the effort option's "Default" row. */
+export function describeDefaultEffort(
   configOptions: SessionConfigOption[],
+  description?: string,
 ): SessionConfigOption[] {
   const option = configOptions.find((entry) => entry.id === EFFORT_CONFIG_ID);
   if (
     option?.type !== "select" ||
-    !option.options.some(
-      (entry) => "value" in entry && entry.value === "default" && entry.description !== undefined,
+    option.options.every(
+      (entry) =>
+        !("value" in entry) || entry.value !== "default" || entry.description === description,
     )
   )
     return configOptions;
@@ -33,9 +36,7 @@ export function clearDefaultEffortDescription(
       ? {
           ...option,
           options: option.options.map((item) =>
-            "value" in item && item.value === "default"
-              ? { ...item, description: undefined }
-              : item,
+            "value" in item && item.value === "default" ? { ...item, description } : item,
           ) as SessionConfigSelectOptions,
         }
       : entry,
@@ -69,48 +70,26 @@ export function effortFlagSettings(
  * every level there: 2.1.337 and 2.1.341 ignore a top-level `effortLevel` of
  * the user settings and run the model's own level.
  *
- * "Default" stays selected and describes the level when it is listed. A
- * missing, unlisted, or unreadable level clears its description. For other
- * selections, a missing or unlisted level leaves the selection unchanged.
+ * "Default" stays selected and describes the level when it is listed; a
+ * missing, unlisted, or unreadable level clears its description. Nothing
+ * changes for any other missing or unlisted level, or when the selection
+ * changed while Claude Code answered.
  */
 export async function withEffortInEffect(
   query: object,
   currentOptions: () => SessionConfigOption[],
 ): Promise<SessionConfigOption[]> {
+  const selected = currentOptions().find((option) => option.id === EFFORT_CONFIG_ID)?.currentValue;
+  if (selected === undefined) return currentOptions();
   const inEffect = (await readQuerySettings(query))?.applied?.effort;
   const configOptions = currentOptions();
   const option = configOptions.find((candidate) => candidate.id === EFFORT_CONFIG_ID);
-  if (option?.type !== "select") return configOptions;
-  const listed =
-    typeof inEffect === "string" &&
-    option.options.some((entry) => "value" in entry && entry.value === inEffect);
-  if (option.currentValue === "default") {
-    const entries = option.options;
-    const description = listed ? effortLevelName(inEffect) : undefined;
-    if (
-      entries.every(
-        (entry) =>
-          !("value" in entry) || entry.value !== "default" || entry.description === description,
-      )
-    )
-      return configOptions;
-    return configOptions.map((candidate) =>
-      candidate === option
-        ? {
-            ...option,
-            options: entries.map((entry) =>
-              "value" in entry && entry.value === "default" ? { ...entry, description } : entry,
-            ) as SessionConfigSelectOptions,
-          }
-        : candidate,
-    );
-  }
-  const cleared = clearDefaultEffortDescription(configOptions);
-  if (!listed || option.currentValue === inEffect) return cleared;
-  return cleared.map((candidate) =>
-    candidate.id === EFFORT_CONFIG_ID && candidate.type === "select"
-      ? { ...candidate, currentValue: inEffect }
-      : candidate,
+  if (option?.type !== "select" || option.currentValue !== selected) return configOptions;
+  const level = option.options.find((entry) => "value" in entry && entry.value === inEffect);
+  if (selected === "default") return describeDefaultEffort(configOptions, level?.name);
+  if (!level || selected === inEffect) return configOptions;
+  return configOptions.map((candidate) =>
+    candidate === option ? { ...option, currentValue: inEffect as string } : candidate,
   );
 }
 

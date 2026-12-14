@@ -455,11 +455,11 @@ import {
 } from "../known-models.js";
 import {
   EFFORT_CONFIG_ID,
-  clearDefaultEffortDescription,
+  describeDefaultEffort,
   effortFlagSettings,
   effortForModelSwitch,
-  mergeEffortSettings,
   isEffortCommand,
+  mergeEffortSettings,
   settleEffortAfterModelSwitch,
   settingsEffortForModel,
   withEffortInEffect,
@@ -4869,12 +4869,8 @@ export class ClaudeAcpAgent {
       if (turn.refreshEffort) {
         const before = session.configOptions;
         const refreshed = await withEffortInEffect(session.query, () => session.configOptions);
-        if (
-          turn.settled ||
-          session.activeTurn !== turn ||
-          session.cancelledPrompts?.has(turn.promptUuid)
-        )
-          return;
+        // A cancel settles the turn while Claude Code answers: keep its options.
+        if (turn.settled || session.activeTurn !== turn) return;
         session.configOptions = refreshed;
         if (before !== session.configOptions) {
           await this.client.sessionUpdate({
@@ -10527,7 +10523,7 @@ export class ClaudeAcpAgent {
           () => session.configOptions,
         );
       } else {
-        session.configOptions = clearDefaultEffortDescription(session.configOptions);
+        session.configOptions = describeDefaultEffort(session.configOptions);
       }
       session.appliedEffortLevel = value !== "default" ? value : undefined;
       // "Default" clears the flag layer (toSdkEffortLevel → null), handing

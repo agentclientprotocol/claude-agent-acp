@@ -58,7 +58,7 @@ import {
 } from "../session-config-options.js";
 import {
   EFFORT_CONFIG_ID,
-  clearDefaultEffortDescription,
+  describeDefaultEffort,
   effortFlagSettings,
   effortForModelSwitch,
   settleEffortAfterModelSwitch,
@@ -582,7 +582,7 @@ export class SessionConfig {
             () => this.session.configOptions,
           );
         } else {
-          this.session.configOptions = clearDefaultEffortDescription(this.session.configOptions);
+          this.session.configOptions = describeDefaultEffort(this.session.configOptions);
         }
         // "Default" hands effort back to the CLI's per-model settings: it un-pins.
         this.effort =
@@ -790,16 +790,15 @@ export class SessionConfig {
         useBooleanOption: BOOLEAN_OPTIONS,
       },
     );
-    this.session.configOptions = options;
     const effort = await settleEffortAfterModelSwitch(
       effortSwitch,
-      this.session.configOptions.find((option) => option.id === EFFORT_CONFIG_ID),
+      options.find((option) => option.id === EFFORT_CONFIG_ID),
       this.ultracodeEnabled,
       this.recommendedValue,
       (settings) => this.session.query.applyFlagSettings(settings),
     );
     this.effort = effort.state;
-    this.session.configOptions = this.session.configOptions.flatMap((option) =>
+    this.session.configOptions = options.flatMap((option) =>
       option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
     );
     this.session.configOptions = await withEffortInEffect(

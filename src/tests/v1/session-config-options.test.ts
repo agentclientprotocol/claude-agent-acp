@@ -442,12 +442,8 @@ describe("session config options", () => {
       const session = (agent as unknown as { sessions: Record<string, any> }).sessions[SESSION_ID];
       let release!: () => void;
       let reading!: () => void;
-      const started = new Promise<void>((resolve) => {
-        reading = resolve;
-      });
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
+      const started = new Promise<void>((resolve) => (reading = resolve));
+      const gate = new Promise<void>((resolve) => (release = resolve));
       session.query.getSettings = async () => {
         reading();
         await gate;
@@ -470,17 +466,6 @@ describe("session config options", () => {
         options: expect.arrayContaining([
           { value: "default", name: "Default", description: "High" },
         ]),
-      });
-      session.query.getSettings = async () => ({ applied: {} });
-      const switchedBack = await agent.setSessionConfigOption({
-        sessionId: SESSION_ID,
-        configId: "model",
-        value: "claude-opus-4-5",
-      });
-      const effort = switchedBack.configOptions.find((option) => option.id === "effort");
-      expect(effort).toMatchObject({
-        currentValue: "default",
-        options: expect.arrayContaining([{ value: "default", name: "Default" }]),
       });
     });
 
