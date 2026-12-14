@@ -27,13 +27,13 @@ describe("listGatewayModels", () => {
     const fetchMock = vi.fn(async () => jsonResponse({ data: [{ id: "claude-sonnet-5" }] }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const ids = await listGatewayModels(
+    const listing = await listGatewayModels(
       "https://gateway.example/anthropic/",
       { Authorization: "Bearer real", "X-Route": "a" },
       logger,
     );
 
-    expect(ids).toEqual(["claude-sonnet-5"]);
+    expect(listing).toEqual({ models: [{ id: "claude-sonnet-5" }] });
     const [url, init] = fetchMock.mock.calls[0] as unknown as [URL, { headers: Headers }];
     expect(url.toString()).toBe("https://gateway.example/anthropic/v1/models?limit=1000");
     const headers = init.headers;
@@ -62,11 +62,59 @@ describe("listGatewayModels", () => {
       .mockResolvedValueOnce(jsonResponse({ data: [{ id: "c" }], has_more: false, last_id: "c" }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const ids = await listGatewayModels("https://gateway.example", {}, logger);
+    const listing = await listGatewayModels("https://gateway.example", {}, logger);
 
-    expect(ids).toEqual(["a", "b", "c"]);
+    expect(listing?.models.map((model) => model.id)).toEqual(["a", "b", "c"]);
     expect((fetchMock.mock.calls[1][0] as URL).searchParams.get("after_id")).toBe("b");
   });
+
+  it("keeps the display_name and the x_air field of each model, the x_air field of the body, and the model list revision header", async () => {
+    const xAir = { v: 1, key: "opus", behavesAs: "claude-opus-5-5" };
+    const listXAir = { v: 1 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                { id: "a", display_name: "Opus", x_air: xAir },
+                { id: "b", display_name: " ", x_air: "malformed" },
+                { id: "c", display_name: 5 },
+              ],
+              has_more: false,
+              x_air: listXAir,
+            }),
+            { headers: { "X-Air-Model-List-Revision": "7" } },
+          ),
+      ),
+    );
+
+    await expect(listGatewayModels("https://gateway.example", {}, logger)).resolves.toEqual({
+      models: [{ id: "a", displayName: "Opus", xAir }, { id: "b", xAir: "malformed" }, { id: "c" }],
+      xAir: listXAir,
+      modelListRevision: 7,
+    });
+  });
+
+  it.each(["", "seven", "1.5"])(
+    "reads no model list revision from the header value %j",
+    async (header) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [{ id: "a" }] }), {
+              headers: { "X-Air-Model-List-Revision": header },
+            }),
+        ),
+      );
+
+      await expect(listGatewayModels("https://gateway.example", {}, logger)).resolves.toEqual({
+        models: [{ id: "a" }],
+      });
+    },
+  );
 
   it.each([
     ["a 5xx status", async () => jsonResponse({ error: "unavailable" }, 503)],

@@ -9,7 +9,13 @@ import {
   type ClientCapabilities,
   type InitializeRequest,
 } from "@agentclientprotocol/sdk/unstable";
-import type { HookCallbackMatcher, Settings } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  HookCallbackMatcher,
+  ModelInfo,
+  Options,
+  SDKControlGetUsageResponse,
+  Settings,
+} from "@anthropic-ai/claude-agent-sdk";
 import { mkdir, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import path from "node:path";
@@ -19,6 +25,125 @@ import path from "node:path";
  *  DEFAULT_CONTEXT_WINDOW, so a test can tell a window that was read from the
  *  default. */
 export const DEFAULT_CONTEXT_USAGE = { totalTokens: 0, rawMaxTokens: 200000 };
+
+/** The catalog names of the models that the fake Claude Code of {@link catalogRows} knows. */
+const CATALOG: Record<string, string> = {
+  "anthropic/claude-opus-5.5": "Opus 5.5",
+  "us.anthropic.claude-opus-5-5-v1:0": "Opus 5.5",
+  "claude-sonnet-5-5-20260101": "Sonnet 5.5",
+  "anthropic/claude-opus-4.8": "Opus 4.8",
+  "claude-opus-4-8": "Opus 4.8",
+  "anthropic/claude-sonnet-4.6": "Sonnet 4.6",
+  "anthropic/claude-sonnet-5": "Sonnet 5",
+  "claude-fable-4": "Fable 4",
+  "claude-opus-4-6[1m]": "Opus 4.6 (1M context)",
+};
+
+/**
+ * The models that the fake Claude Code of {@link catalogRows} gives no row: a
+ * retired model, and the 1M aliases, which an account without 1M rows does
+ * not have.
+ */
+const NO_ROW = new Set(["claude-3-5-haiku", "opus[1m]", "sonnet[1m]"]);
+
+/**
+ * The built-in rows of the real Claude Code for an account without 1M rows:
+ * an alias name, and the catalog name at the start of the description.
+ */
+const BUILT_IN_ROWS: ModelInfo[] = [
+  {
+    value: "default",
+    resolvedModel: "claude-opus-5-5",
+    displayName: "Default (recommended)",
+    description: "Use the default model (currently Opus 5.5) · $4/$20 per Mtok",
+  },
+  {
+    value: "opus",
+    resolvedModel: "claude-opus-5-5",
+    displayName: "Opus",
+    description: "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok",
+  },
+  {
+    value: "fable",
+    resolvedModel: "claude-fable-5-2",
+    displayName: "Fable",
+    description:
+      "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok",
+  },
+  {
+    value: "sonnet",
+    resolvedModel: "claude-sonnet-5-5",
+    displayName: "Sonnet",
+    description: "Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok",
+  },
+  {
+    value: "haiku",
+    resolvedModel: "claude-haiku-5-5",
+    displayName: "Haiku",
+    description:
+      "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)",
+  },
+];
+
+/** The models of the `modelPicker` settings of a start of Claude Code. */
+export function pickerModels(options: Options): string[] {
+  const settings = options.settings as { modelPicker?: { options: { model: string }[] } };
+  return settings?.modelPicker?.options.map((option) => option.model) ?? [];
+}
+
+/**
+ * The model rows of a fake Claude Code started with `options`, in the shape
+ * of the real CLI: the built-in rows, then a row for each picker row of the
+ * settings. A picker row of a name that a built-in row other than `default`
+ * already has (its `value` or `resolvedModel`) gets no row, and neither do
+ * the models of `NO_ROW`. A known model gets its catalog name, an unknown
+ * model (`default` too) its own ID. A picker row resolves to its own ID,
+ * and `default` to the default model. `builtInRows` replaces the built-in
+ * rows of the real CLI, for a test with its own; the first is the default.
+ */
+export function catalogRows(
+  options: Options,
+  builtInRows: ModelInfo[] = BUILT_IN_ROWS,
+): ModelInfo[] {
+  const builtInNames = new Set(
+    builtInRows
+      .filter((row) => row.value !== "default")
+      .flatMap((row) => [row.value, row.resolvedModel ?? row.value]),
+  );
+  return [
+    ...builtInRows,
+    ...pickerModels(options)
+      .filter((model) => !NO_ROW.has(model) && !builtInNames.has(model))
+      .map((model) => ({
+        value: model,
+        resolvedModel: model === "default" ? builtInRows[0]?.resolvedModel : model,
+        displayName: CATALOG[model] ?? model,
+        description: `Custom model (${model})`,
+      })),
+  ];
+}
+
+/**
+ * What the usage read (`usage_EXPERIMENTAL_…({ skipBehaviors: true })`)
+ * answers. `rateLimits` null is an account without plan limits, such as an
+ * API key.
+ */
+export function usageRead(rateLimits: Record<string, unknown> | null): SDKControlGetUsageResponse {
+  return {
+    session: {
+      total_cost_usd: 0,
+      total_api_duration_ms: 0,
+      total_duration_ms: 0,
+      total_lines_added: 0,
+      total_lines_removed: 0,
+      model_usage: {},
+    },
+    subscription_type: rateLimits ? "max" : null,
+    rate_limits_available: rateLimits !== null,
+    rate_limits: rateLimits,
+    behaviors: null,
+  } as SDKControlGetUsageResponse;
+}
 
 /**
  * Base stub for the SDK `query()` return object, covering the surface
@@ -59,6 +184,9 @@ export function makeMockQuery(overrides: Record<string, unknown> = {}) {
  * `user` is the user settings tier, `policy` the managed one, which wins in
  * `effective`, and `model` the resolved id of the model that the session
  * runs (`claude-sonnet-5-5` for a `claude-sonnet-5-5[1m]` pin).
+ * `applied.effort` is the policy's `effortLevel`, else the model's own
+ * "medium": Claude Code 2.1.341 does not apply a top-level `effortLevel` of
+ * the user settings.
  */
 export function cliSettingsReport(
   report: { user?: Settings; policy?: Settings; model?: string } = {},
@@ -79,7 +207,7 @@ export function cliSettingsReport(
     served_settings_state: "ineligible",
     applied: {
       model: report.model ?? "claude-opus-5-5",
-      effort: "medium",
+      effort: report.policy?.effortLevel ?? "medium",
       advisor: null,
       ultracode: false,
       ultracodeRequested: false,
@@ -126,8 +254,13 @@ export function sideloadRefusal(): Error {
  * `error_code`, such as `not_found` for "Model 'gpt-4' not found".
  */
 export function setModelRefusal(message: string, errorCode: string): Error {
+  return controlRequestRefusal("set_model", message, errorCode);
+}
+
+/** A CLI control refusal, distinct from an SDK transport or process error. */
+export function controlRequestRefusal(subtype: string, message: string, errorCode?: string): Error {
   return Object.assign(new Error(message), {
-    telemetryMessage: "Claude Code control request failed (set_model)",
+    telemetryMessage: `Claude Code control request failed (${subtype})`,
     errorClass: "control_request_failed",
     errorCode,
   });
@@ -137,6 +270,17 @@ export function setModelRefusal(message: string, errorCode: string): Error {
  * Declares the client capabilities through `initialize`, as a real client
  * does. The agent reads its capability choices only there.
  */
+/**
+ * Whether `update` announces the session cursor before a user message, which
+ * a fork or a rewind starts at, and not the one at the end of the conversation.
+ */
+export function isCursorBeforeMessage(update: {
+  sessionUpdate?: unknown;
+  cursorId?: unknown;
+}): boolean {
+  return update.sessionUpdate === "cursor_update" && String(update.cursorId).startsWith("before:");
+}
+
 export async function initializeClient(
   agent: { initialize(request: InitializeRequest): Promise<unknown> },
   clientCapabilities: ClientCapabilities,

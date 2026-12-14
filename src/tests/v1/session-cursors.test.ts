@@ -6,9 +6,13 @@ import {
 import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
-import { LastReportedEntity } from "../../session-cursors.js";
+import {
+  isShownUserMessage,
+  LastReportedEntity,
+  shownUserMessageContent,
+} from "../../session-cursors.js";
 import { Pushable } from "../../utils.js";
-import { initializeClient } from "../helpers.js";
+import { initializeClient, isCursorBeforeMessage } from "../helpers.js";
 import {
   mockSessionState,
   successfulResultMessage,
@@ -76,19 +80,38 @@ function setup(capabilities: ClientCapabilities) {
     } as unknown as AcpClient,
     { log: () => {}, error: () => {} },
   );
-  const cursors = () => updates.filter((update) => update.sessionUpdate === "cursor_update");
+  const allCursors = () => updates.filter((update) => update.sessionUpdate === "cursor_update");
+  /** The cursors before a user message. */
+  const cursors = () => updates.filter(isCursorBeforeMessage);
+  /** The cursors at the end of the conversation. */
+  const endCursors = () => allCursors().filter((cursor) => !isCursorBeforeMessage(cursor));
   const replay = async (messages: History = history) => {
     vi.mocked(getSessionMessages).mockResolvedValueOnce(messages);
     await (
       agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
     ).replaySessionHistory("s1");
   };
-  return { agent, updates, cursors, replay, ready: () => initializeClient(agent, capabilities) };
+  return {
+    agent,
+    updates,
+    allCursors,
+    cursors,
+    endCursors,
+    replay,
+    ready: () => initializeClient(agent, capabilities),
+  };
 }
 
 const cursorOf = (uuid: string, anchor: unknown) => ({
   sessionUpdate: "cursor_update",
   cursorId: `before:${uuid}`,
+  capabilities: { fork: {} },
+  anchor,
+});
+
+const endCursorOf = (uuid: string, anchor: unknown) => ({
+  sessionUpdate: "cursor_update",
+  cursorId: `after:${uuid}`,
   capabilities: { fork: {} },
   anchor,
 });
@@ -99,6 +122,18 @@ beforeEach(() => {
 });
 
 describe("session cursors on v1", () => {
+  it.each([
+    [null, true],
+    [undefined, true],
+    ["toolu_child", false],
+  ])("shares visible user content for parent_tool_use_id=%s", (parent, visible) => {
+    const message = user("u1", "Hello<system-reminder>hidden</system-reminder>", {
+      parent_tool_use_id: parent,
+    }) as unknown as History[number];
+    expect(shownUserMessageContent(message)).toBe(visible ? "Hello" : undefined);
+    expect(isShownUserMessage(message)).toBe(visible);
+  });
+
   describe("replay", () => {
     it("announces a cursor right after each user message that a fork can start before", async () => {
       const { updates, cursors, replay, ready } = setup(WITH_CURSORS);
@@ -121,13 +156,38 @@ describe("session cursors on v1", () => {
     });
 
     it.each([
+      // The history ends with a prompt that has no answer yet.
+      ["a user message", history, "u6", { type: "user_message", messageId: "u6" }],
+      // A hidden command and a subagent's entries are not what the history ends with.
+      [
+        "an agent message",
+        [
+          ...history.slice(0, -1),
+          assistant("a5", [{ type: "text", text: "Sub" }], { parent_tool_use_id: "toolu_2" }),
+        ] as unknown as History,
+        "a4",
+        { type: "agent_message", messageId: "msg_a4" },
+      ],
+    ])(
+      "announces the end cursor last, after %s that ends the history",
+      async (_, messages, entry, entity) => {
+        const { updates, endCursors, replay, ready } = setup(WITH_CURSORS);
+        await ready();
+        await replay(messages);
+
+        expect(endCursors()).toEqual([endCursorOf(entry, { ...entity, position: "after" })]);
+        expect(updates.at(-1)).toBe(endCursors()[0]);
+      },
+    );
+
+    it.each([
       ["declares no cursors", {}],
       ["declares them as null", { session: { cursors: null } }],
     ])("sends no cursor to a client that %s", async (_, capabilities) => {
-      const { cursors, replay, ready } = setup(capabilities as ClientCapabilities);
+      const { allCursors, replay, ready } = setup(capabilities as ClientCapabilities);
       await ready();
       await replay();
-      expect(cursors()).toEqual([]);
+      expect(allCursors()).toEqual([]);
     });
   });
 
@@ -185,18 +245,40 @@ describe("session cursors on v1", () => {
       );
     });
 
+    it("announces the end cursor when each turn ends, after the turn's last entity", async () => {
+      const { endCursors, prompt, ready } = liveSession(WITH_CURSORS);
+      await ready();
+      await prompt("First");
+      expect(endCursors()).toEqual([
+        endCursorOf("live-1", {
+          type: "agent_message",
+          messageId: "msg_live-1",
+          position: "after",
+        }),
+      ]);
+
+      await prompt("Second");
+      expect(endCursors().at(-1)).toEqual(
+        endCursorOf("live-2", {
+          type: "agent_message",
+          messageId: "msg_live-2",
+          position: "after",
+        }),
+      );
+    });
+
     it("sends no cursor to a client that declares none", async () => {
-      const { cursors, prompt, ready } = liveSession({});
+      const { allCursors, prompt, ready } = liveSession({});
       await ready();
       await prompt("First");
       await prompt("Second");
-      expect(cursors()).toEqual([]);
+      expect(allCursors()).toEqual([]);
     });
   });
 
   describe("session/fork at a cursor", () => {
     async function fork(cursorId: string) {
-      const { agent, replay, cursors, ready } = setup(WITH_CURSORS);
+      const { agent, replay, allCursors: cursors, ready } = setup(WITH_CURSORS);
       await ready();
       vi.spyOn(agent as any, "validateCwd").mockResolvedValue(undefined);
       vi.spyOn(agent as any, "getOrCreateSession").mockResolvedValue({
@@ -224,7 +306,14 @@ describe("session cursors on v1", () => {
       expect(forkClaudeSession).toHaveBeenCalledWith("s1", { upToMessageId: "a4" });
     });
 
-    it.each(["before:u1", "before:s1", "cur_unknown"])(
+    it("forks the history up to the entry of the announced end cursor", async () => {
+      const { announced, response } = await fork("after:u6");
+      expect(announced).toContain("after:u6");
+      await expect(response).resolves.toMatchObject({ sessionId: "forked" });
+      expect(forkClaudeSession).toHaveBeenCalledWith("s1", { upToMessageId: "u6" });
+    });
+
+    it.each(["before:u1", "before:s1", "after:unknown", "cur_unknown"])(
       "rejects %s with -32602",
       async (cursorId) => {
         const { announced, response } = await fork(cursorId);

@@ -70,10 +70,12 @@ import {
   missingHistoryNotice,
   ReplayTranscript,
   replayEndState,
+  startsWithPrompt,
   textOf,
   trackResponseModel,
   type ReplayChild as SharedReplayChild,
 } from "../subagent-replay.js";
+import type { SubagentStatus, SubagentStatusEntry } from "../subagent-status.js";
 import { taskNotificationsOf } from "../task-notifications.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
 import { REPLAY_COMPLETE } from "./setup.js";
@@ -136,6 +138,8 @@ export class SubagentReplay {
     private readonly transcripts: Map<string, SessionMessage[]>,
     private readonly live: LiveChildren,
     private readonly detached: boolean,
+    /** A status read: the replay reads no child transcript (see `SubagentStatus`). */
+    private readonly status?: SubagentStatus,
   ) {
     this.transcript = new ReplayTranscript(history);
   }
@@ -143,6 +147,8 @@ export class SubagentReplay {
   /**
    * Reads the subagent history that `messages`, the session's transcript,
    * launched, with every child's transcript. Undefined when it launched none.
+   * A child read (`child`) reads only the transcripts that it expands, and a
+   * status read (`status`) none.
    */
   static async load(
     host: ReplayHost,
@@ -150,28 +156,61 @@ export class SubagentReplay {
     {
       live = NO_LIVE_CHILDREN,
       transcript: transcriptPath,
-    }: { live?: LiveChildren; transcript?: string } = {},
+      child,
+      status,
+    }: {
+      live?: LiveChildren;
+      transcript?: string;
+      child?: {
+        history: SubagentHistory;
+        expand(agentId: string): boolean;
+        read(agentId: string, messages: SessionMessage[]): void;
+      };
+      status?: SubagentStatus;
+    } = {},
   ): Promise<SubagentReplay | undefined> {
     if (!messages.some((message) => launchIdsOf(message).length > 0)) return undefined;
-    const history = await subagentHistory(
-      host.sessionId,
-      transcriptPath === undefined ? undefined : { strict: true, transcript: transcriptPath },
-    );
+    const history =
+      child?.history ??
+      status?.history ??
+      (await subagentHistory(
+        host.sessionId,
+        transcriptPath === undefined ? undefined : { strict: true, transcript: transcriptPath },
+      ));
     const transcripts = new Map<string, SessionMessage[]>();
-    const queue = messages.flatMap(launchIdsOf);
+    const queue = status ? [] : messages.flatMap(launchIdsOf);
     while (queue.length > 0) {
       const launchId = queue.shift()!;
       const record = history.agents.get(launchId);
       if (!record || transcripts.has(record.agentId)) continue;
+      if (child && !child.expand(record.agentId)) {
+        transcripts.set(record.agentId, []);
+        continue;
+      }
       const transcript = (
         await (transcriptPath === undefined
           ? readSubagentMessages(host.sessionId, record.agentId, history, host.logger)
           : readSubagentMessagesOrFail(host.sessionId, record.agentId, history, launchId))
       ).map((message) => ({ ...message, parent_tool_use_id: null }));
       transcripts.set(record.agentId, transcript);
+      child?.read(record.agentId, transcript);
       queue.push(...transcript.flatMap(launchIdsOf));
     }
-    return new SubagentReplay(host, history, transcripts, live, transcriptPath !== undefined);
+    return new SubagentReplay(
+      host,
+      history,
+      transcripts,
+      live,
+      transcriptPath !== undefined,
+      status,
+    );
+  }
+
+  /** A status read: the status of each announced child (see `SubagentStatus.transcriptEntries`). */
+  statusEntries(): SubagentStatusEntry[] {
+    return (
+      this.status?.transcriptEntries(this.transcript.children.values(), this.host.sessionId) ?? []
+    );
   }
 
   /** The hooks of the replay of the root session's history (`messages`). */
@@ -194,7 +233,8 @@ export class SubagentReplay {
    */
   finish(): void {
     const announced = [...this.transcript.children.values()].filter((child) => child.announced);
-    for (const child of [...announced].reverse()) {
+    // A status read reports the ends in its status update, outside the cursor.
+    for (const child of this.status ? [] : [...announced].reverse()) {
       this.host.send({
         sessionId: child.parentSessionId,
         update: {
@@ -378,14 +418,32 @@ export class SubagentReplay {
     for (const launchId of launchIdsOf(message)) {
       const child = this.transcript.children.get(launchId);
       if (!child || child.announced) continue;
+      if (this.status) {
+        this.announceStatus(child, parent, this.status);
+        continue;
+      }
       const messages = this.transcripts.get(child.sessionId) ?? [];
       if (messages.length === 0) this.withoutHistory++;
       this.announce(child);
       this.transcript.scan(messages, child.sessionId);
+      // A transcript without its prompt at the start gets the launch's prompt first,
+      // so that new records come after it and a cursor of the child's stream continues.
+      if (!startsWithPrompt(messages)) this.sendLaunchPrompt(child, parent);
       child.output!.replay(messages, this.ownerHooks(child.output!, child));
-      if (!child.promptSent && typeof child.input.prompt === "string") {
-        this.sendPrompt(child, parent, child.input.prompt);
-      }
+      this.sendLaunchPrompt(child, parent);
+    }
+  }
+
+  /**
+   * A status read: announces `child` with the prompt of its launch, then the
+   * children that it launched, from `status` without its transcript.
+   */
+  private announceStatus(child: ReplayChild, parent: SessionOutput, status: SubagentStatus): void {
+    this.announce(child);
+    this.sendLaunchPrompt(child, parent);
+    const launches = status.launches(child.record.agentId, child.launchId);
+    for (const nested of this.transcript.scanLaunches(launches, child.sessionId)) {
+      if (!nested.announced) this.announceStatus(nested, child.output!, status);
     }
   }
 
@@ -476,6 +534,13 @@ export class SubagentReplay {
         },
       },
     ]);
+  }
+
+  /** The prompt of `child`'s launch, unless its prompt went out. */
+  private sendLaunchPrompt(child: ReplayChild, parent: SessionOutput): void {
+    if (!child.promptSent && typeof child.input.prompt === "string") {
+      this.sendPrompt(child, parent, child.input.prompt);
+    }
   }
 
   private sendPrompt(child: ReplayChild, parent: SessionOutput, text: string): void {

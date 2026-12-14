@@ -25,6 +25,8 @@ export const AIR_SESSION_INDEX_CAPABILITY = "sessionIndex";
 /** Metadata lookup of known ids with `_session/batch_get`. Advertised
  *  exactly when {@link AIR_SESSION_INDEX_CAPABILITY} is negotiated. */
 export const AIR_SESSION_BATCH_GET_CAPABILITY = "sessionBatchGet";
+/** Versioned transcript text from the stored transcript through `_session/batch_get`. */
+export const AIR_SESSION_TRANSCRIPT_TEXT_CAPABILITY = "sessionTranscriptText";
 /**
  * The agent supports `_session/archive` and `_session/unarchive`. Advertised
  * exactly when {@link AIR_SESSION_INDEX_CAPABILITY} is; the client does not
@@ -63,6 +65,14 @@ export const AIR_SESSION_REWIND_CAPABILITY = "sessionRewind";
  * advertise it.
  */
 export const AIR_LOAD_REPLAY_END_CAPABILITY = "loadReplayEnd";
+/**
+ * The agent refuses a second writer of a session: `session/load`,
+ * `session/resume` and `session/prompt` fail with `data.reason`
+ * `thread_active_writer` when another live Claude Code process holds the
+ * session. The agent advertises it; only a client that declares it gets the
+ * refusals.
+ */
+export const AIR_SESSION_WRITER_GUARD_CAPABILITY = "sessionWriterGuard";
 
 /** The `_meta.jetbrains.air` keys that the ACP tool call contract defines. */
 export const AIR_COMMAND_TITLE_KEY = "commandTitle";

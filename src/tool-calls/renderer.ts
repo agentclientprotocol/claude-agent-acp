@@ -16,7 +16,13 @@ import {
 import { exitPlanModeRawOutput } from "../exit-plan.js";
 import { isAbortedToolResult, type ToolResultMeta } from "../tool-result-meta.js";
 import { ClientCapabilities } from "./client-capabilities.js";
-import { resultText, textContent, toAcpContentUpdate, toolResponseMarkers } from "./content.js";
+import {
+  markdownEscape,
+  resultText,
+  textContent,
+  toAcpContentUpdate,
+  toolResponseMarkers,
+} from "./content.js";
 import type { ToolResultContext, ToolResultFacts, ToolUse, ToolUseFacts } from "./facts.js";
 import { reporterFor } from "./reporters/index.js";
 import { mcpToolName, resolveSkillPath } from "./reporters/interaction.js";
@@ -459,7 +465,7 @@ export class AcpToolCallRenderer {
               type: "content",
               content: {
                 type: "text",
-                text: `\`\`\`console\n${command.output.trimEnd()}\n\`\`\``,
+                text: markdownEscape(command.output.trimEnd(), "console"),
               },
             },
           ],

@@ -20,9 +20,14 @@ export default defineConfig({
     watch: false,
     globals: true,
     environment: "node",
-    // Applies to real-CLI runs too: the gateway listing runs in the test process,
-    // and tests point `providers/set` at fake URLs like gateway.example.com.
-    setupFiles: ["src/tests/setup-no-network.ts"],
+    // setup-no-network applies to real-CLI runs too: the gateway listing runs in
+    // the test process, and tests point `providers/set` at fake URLs like
+    // gateway.example.com. setup-isolated-config does not: a real-CLI run keeps
+    // the machine's config, where the CLI reads its login.
+    setupFiles: [
+      "src/tests/setup-no-network.ts",
+      ...(usesRealCli ? [] : ["src/tests/setup-isolated-config.ts"]),
+    ],
     env,
     include: [
       "src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}",

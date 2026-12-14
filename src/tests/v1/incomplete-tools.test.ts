@@ -228,21 +228,25 @@ describe("incomplete foreground tools", () => {
       expect(JSON.stringify(terminal[0])).toContain(text);
       expect(JSON.stringify(updates)).not.toContain("opaque-advice");
       expect(agent.sessions[sessionId].emittedToolCalls.has(advisorId)).toBe(false);
-      expect(agent.sessions[sessionId].dispatchedToolCalls?.has(advisorId)).toBe(false);
+      // The set stays empty when no client tool was ever dispatched.
+      expect(agent.sessions[sessionId].dispatchedToolCalls?.has(advisorId)).not.toBe(true);
       expect(logError).not.toHaveBeenCalled();
     },
   );
 
-  it("fails a dispatched advisor call without a result", async () => {
+  it("ends the turn when an advisor call goes unanswered", async () => {
     const advisorId = "srvtoolu_advisor";
-    const { prompt, updates, agent } = createTestSession(async function* (input) {
+    const { prompt, updates, agent, logError } = createTestSession(async function* (input) {
       yield* echoNextPrompt(input);
       yield advisorStart(advisorId);
       yield advisorToolUse(advisorId);
       yield successfulResultMessage();
     });
 
-    await expect(prompt()).rejects.toMatchObject({ data: { errorKind: "incomplete_tool_call" } });
+    // A server tool runs at Anthropic, never reaches the tool runner, and so
+    // is not dispatched: the turn ends normally and the call closes as one
+    // that never ran (#1486).
+    await expect(prompt()).resolves.toMatchObject({ stopReason: "end_turn" });
     const terminal = updates.filter(
       (update) =>
         update.toolCallId === advisorId &&
@@ -250,8 +254,12 @@ describe("incomplete foreground tools", () => {
     );
     expect(terminal).toHaveLength(1);
     expect(terminal[0]).toMatchObject({ status: "failed" });
+    expect(terminal[0].content[0].content.text).toBe(
+      "Claude stopped this tool call before it ran.",
+    );
     expect(agent.sessions[sessionId].emittedToolCalls.has(advisorId)).toBe(false);
-    expect(agent.sessions[sessionId].dispatchedToolCalls?.has(advisorId)).toBe(false);
+    expect(agent.sessions[sessionId].dispatchedToolCalls?.has(advisorId)).not.toBe(true);
+    expect(logError).not.toHaveBeenCalled();
   });
 
   it("closes an advisor call whose reply Claude Code gave up on once the next reply's first block has reached the client, and ends the turn as usual", async () => {

@@ -58,9 +58,12 @@ same workflow. There is no GitHub release — only an npm publish under the
 agent registry update a stable release dispatches, since the registry has its own
 handling for preview versions.
 
-Those are three jobs, in that order: `publish-npm-preview` mirrors `publish-npm`
-and does nothing but publish; `publish-tag-preview` creates the tag; and
-`trigger-registry-update` is shared with the stable path. Before dispatching,
+Those are four jobs, in that order. `build-npm-preview` installs the
+dependencies and compiles `dist/`; like `build-npm` on the stable path, it calls
+[`npm-build.yml`](../.github/workflows/npm-build.yml). `publish-npm-preview`
+mirrors `publish-npm`: it downloads that `dist/` and does nothing but publish.
+`publish-tag-preview` creates the tag, and `trigger-registry-update` is shared
+with the stable path. Before dispatching,
 the registry job polls npm for the exact published version for up to 12.5 minutes,
 including downloading its tarball, so the registry never checks while npm is
 still propagating the package. The tag is a separate job so that a tag failure
@@ -106,10 +109,10 @@ job publishes before it tags, so a version can exist on npm without a tag but
 never the reverse; that is why a registry read failure aborts the run rather than
 falling back to the tags alone.
 
-Two pushes landing together cannot collide, because the job takes a concurrency
-group. GitHub keeps only one run pending per group, so a third push arriving
-while one preview runs and another waits drops the waiting one — that commit
-simply gets no preview.
+Two pushes landing together cannot collide, because the build and the publish
+each take a concurrency group. GitHub keeps only one job pending per group, so a
+third push arriving while one preview builds and another waits drops the waiting
+one — that commit simply gets no preview.
 
 `latest` stays put because the job passes `npm publish --tag preview`. Without
 it npm would move `latest` onto the preview: `--tag` defaults to `latest` even
@@ -123,7 +126,7 @@ already-released code — `latest` is untouched. Previews start directly on push
 to `main`, without waiting for CI or the `release-please` job. The commit checks
 let previews run independently of release-please's outputs.
 
-To publish a preview by hand from any commit:
+To publish a preview by hand:
 
 ```sh
 gh workflow run publish.yml --ref main \
@@ -132,6 +135,10 @@ gh workflow run publish.yml --ref main \
 
 `--ref main` is required: the `release` environment only accepts protected
 branches, so a dispatch from anywhere else is rejected before the job starts.
+
+`ref` is a commit on `main`, or a branch of this repository, which is built at
+its tip. The npm build stops at any other commit, on a manual stable run too. To
+preview such a commit, push it to a branch here first.
 
 ## How the version is chosen
 
@@ -279,8 +286,16 @@ immediately.
 | `RELEASE_PLZ_APP_ID`, `RELEASE_PLZ_APP_PRIVATE_KEY`           | App token for release PRs and tags, so they can trigger workflows |
 | `REGISTRY_UPDATER_APP_ID`, `REGISTRY_UPDATER_APP_PRIVATE_KEY` | App token scoped to the `registry` repository                     |
 
-Publishing to npm uses OIDC trusted publishing, so there is no npm token. All
-release jobs run in the `release` environment.
+Publishing to npm uses OIDC trusted publishing, so there is no npm token. The
+jobs that publish to npm, create tags or use the secrets above run in the
+`release` environment.
+
+Only `publish-npm` and `publish-npm-preview` can publish (`id-token: write`),
+and neither installs dependencies. [`npm-build.yml`](../.github/workflows/npm-build.yml)
+installs them and compiles `dist/` without the environment or that permission,
+and each publish job downloads `dist/` from its build. Every `npm ci` in the
+workflows passes `--ignore-scripts`, so no dependency's install script runs in
+CI or in a build that is released.
 
 npm binds a trusted publisher to one repository, one **workflow filename** and
 one environment, and a package may only have one such binding. That is why

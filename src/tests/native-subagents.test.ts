@@ -856,6 +856,132 @@ describe("NativeSubagentRuntime lifecycle", () => {
       expect(logged).toEqual(["Session root: ignoring late update for terminal subagent worker-1"]);
     });
   });
+
+  /** Claude Code reports `completed` when a child ends its turn while its own task runs. */
+  describe("a child that waits on its own background work", () => {
+    const output = (text: string) =>
+      ({
+        sessionId: "root",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text },
+          _meta: { claudeCode: { parentToolUseId: "launch-1" } },
+        },
+      }) as AcpSessionNotification;
+    const lifecycle = (published: AcpSessionNotification[]) =>
+      published.map(({ sessionId, update }) => [
+        sessionId,
+        update.sessionUpdate,
+        "subagentSessionId" in update ? update.subagentSessionId : undefined,
+        "state" in update ? update.state : undefined,
+      ]);
+
+    async function parkedWorker(form: "air" | "rfd" = "air") {
+      const published: AcpSessionNotification[] = [];
+      const liveBackgroundTasks = new Map<
+        string,
+        { parentTaskId?: string; endedPerLevel?: string }
+      >();
+      const runtime = new NativeSubagentRuntime(
+        form,
+        "root",
+        { liveBackgroundTasks },
+        async (notification) => {
+          published.push(notification);
+        },
+        { log: () => {} },
+      );
+      await runtime.route(
+        {
+          ...control("tool_call", "pending"),
+          update: { ...control("tool_call", "pending").update, toolCallId: "launch-1" },
+        } as AcpSessionNotification,
+        async () => {},
+      );
+      const started = {
+        taskId: "worker-1",
+        toolUseId: "launch-1",
+        subagentType: "Explore",
+        description: "Run the tests",
+      };
+      await runtime.taskStarted(started, async () => {});
+      // The child's background Bash, then the child's end while the Bash runs.
+      liveBackgroundTasks.set("shell-1", { parentTaskId: "worker-1" });
+      liveBackgroundTasks.set("root-shell", {});
+      await runtime.finishTask("worker-1", "completed", async () => {});
+      await runtime.finishTask("worker-1", "completed", async () => {}, "launch-1");
+      return { runtime, published, liveBackgroundTasks, started };
+    }
+
+    it("stays live while its task runs and wakes in the same session", async () => {
+      const { runtime, published, liveBackgroundTasks, started } = await parkedWorker();
+
+      expect(lifecycle(published)).toEqual([["root", "subagent_spawned", "worker-1", undefined]]);
+
+      // The Bash ends and Claude Code starts the child's next run under the same ids.
+      liveBackgroundTasks.delete("shell-1");
+      await runtime.taskStarted({ ...started, description: undefined }, async () => {});
+      await runtime.taskResumed("worker-1", async () => {});
+      await expect(runtime.route(output("report"), async () => {})).resolves.toMatchObject({
+        sessionId: "worker-1",
+      });
+      await runtime.finishTask("worker-1", "completed", async () => {});
+
+      expect(lifecycle(published)).toEqual([
+        ["root", "subagent_spawned", "worker-1", undefined],
+        ["root", "subagent_state_update", "worker-1", "completed"],
+      ]);
+    });
+
+    it.each(["failed", "stopped"])("ends a %s child although its task runs", async (status) => {
+      const { runtime, published } = await parkedWorker();
+
+      await runtime.finishTask("worker-1", status, async () => {});
+
+      expect(lifecycle(published).at(-1)).toEqual([
+        "root",
+        "subagent_state_update",
+        "worker-1",
+        status === "failed" ? "failed" : "cancelled",
+      ]);
+    });
+
+    it("ends a child whose task Claude Code no longer lists", async () => {
+      const { runtime, published, liveBackgroundTasks } = await parkedWorker();
+
+      liveBackgroundTasks.set("shell-1", { parentTaskId: "worker-1", endedPerLevel: "ended" });
+      await runtime.finishTask("worker-1", "completed", async () => {});
+
+      expect(lifecycle(published).at(-1)).toEqual([
+        "root",
+        "subagent_state_update",
+        "worker-1",
+        "completed",
+      ]);
+    });
+
+    it("ends a waiting child when the stream ends", async () => {
+      const { runtime, published } = await parkedWorker();
+
+      await runtime.finishAll("completed", async () => {});
+
+      expect(lifecycle(published).at(-1)).toEqual([
+        "root",
+        "subagent_state_update",
+        "worker-1",
+        "completed",
+      ]);
+    });
+
+    it("leaves the RFD form's idle child as it was", async () => {
+      const { published } = await parkedWorker("rfd");
+
+      expect(published.at(-1)?.update).toMatchObject({
+        sessionUpdate: "subagent_update",
+        state: { state: "idle", stopReason: "end_turn" },
+      });
+    });
+  });
 });
 
 /**

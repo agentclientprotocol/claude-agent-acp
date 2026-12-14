@@ -31,6 +31,9 @@
  * - The `initialize` response also advertises `agentCapabilities.auth.status`,
  *   which origin/main did not: the agent now answers `auth/status` and sends
  *   `auth/status_update`.
+ * - The `initialize` response also advertises `agentCapabilities.quota`,
+ *   which origin/main did not: the agent now answers `quota/status` and sends
+ *   `quota/status_update`.
  * - The `initialize` response also advertises
  *   `agentCapabilities.sessionCapabilities.status`, which origin/main did
  *   not: the agent now serves `session/status`.
@@ -290,6 +293,18 @@ function withoutAgentCapability(record: Recorded, group: string, key: string): R
   } as Recorded;
 }
 
+/** `record` without `agentCapabilities.<key>`, when it is an `initialize` response. */
+function withoutTopLevelAgentCapability(record: Recorded, key: string): Recorded {
+  if (record.kind !== "initialize") return record;
+  const payload = record.payload as Json;
+  const agent = payload.agentCapabilities as Json | undefined;
+  if (!agent || !(key in agent)) return record;
+  return {
+    ...record,
+    payload: { ...payload, agentCapabilities: without(agent, key) },
+  } as Recorded;
+}
+
 /** Drops the new `_session/read` capability from an `initialize` response. */
 function withoutSessionReadCapability(record: Recorded): Recorded {
   if (record.kind !== "initialize") return record;
@@ -317,14 +332,17 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
     traffic
       .map(withoutSessionReadCapability)
       .map((record) =>
-        withoutAgentCapability(
+        withoutTopLevelAgentCapability(
           withoutAgentCapability(
-            withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
-            "auth",
-            "status",
+            withoutAgentCapability(
+              withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
+              "auth",
+              "status",
+            ),
+            "mcpCapabilities",
+            "acp",
           ),
-          "mcpCapabilities",
-          "acp",
+          "quota",
         ),
       ),
   );
