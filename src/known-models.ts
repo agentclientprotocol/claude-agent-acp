@@ -23,7 +23,7 @@ import {
   type Options,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { claudeCliPath, cliDelivery } from "./claude-cli.js";
+import { claudeCliPath, cliDelivery, cliProbeOptions } from "./claude-cli.js";
 import type { Logger } from "./logger.js";
 import { versionedModelDisplayName } from "./session-model.js";
 import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "./startup-failure.js";
@@ -321,11 +321,10 @@ async function probeRows(
     const probeOptions: Options = {
       ...cliDelivery(undefined),
       settingSources: [],
-      persistSession: false,
-      ...(ids !== undefined ? { settings: pickerSettings(ids) } : {}),
       env: { ...process.env, ...STARTUP_FAILURE_RESULTS_ENV },
       pathToClaudeCodeExecutable: await claudeCliPath(),
       abortController,
+      ...cliProbeOptions(ids !== undefined ? pickerSettings(ids) : undefined),
     };
     q = query({ prompt: prompt(), options: probeOptions });
     return (await q.initializationResult()).models;

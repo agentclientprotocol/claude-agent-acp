@@ -38,7 +38,7 @@ import type { Logger } from "../logger.js";
 import { customAgents } from "../session-config-options.js";
 import { startsWithRemoteControl } from "../remote-control.js";
 import { AnnouncedChildren, restrictedChild } from "../acp-subagents.js";
-import { claudeCliPath, cliDelivery } from "../claude-cli.js";
+import { claudeCliPath, cliDelivery, cliProbeOptions } from "../claude-cli.js";
 import { clientSystemPrompt, sessionSystemPrompt } from "../client-system-prompt.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { forkSession } from "../fork-session.js";
@@ -911,12 +911,9 @@ class V2Agent implements AgentHandle, SessionConnection {
    * with, or `session/resume` of `sessionId`.
    *
    * An active session answers with what it has now. Otherwise a query starts
-   * as the session's would, without MCP servers, and closes once its options
-   * are read. So the commands lack the MCP prompts, and a failed read of the
-   * commands leaves them out. The query does not persist
-   * (`persistSession: false`): it stores no session, and it does not write to
-   * the transcript of `sessionId`. Claude Code runs the user's `SessionStart`
-   * hooks in it, as in every query.
+   * with `cliProbeOptions` and closes once its options are read. The commands
+   * lack MCP prompts, and a failed read of the commands leaves them out. The
+   * query stores no session and does not write to the transcript of `sessionId`.
    *
    * It sends no update, and it creates, resumes and changes no session. A
    * `sessionId` without a stored conversation fails with `-32002`. A start
@@ -955,7 +952,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     // The probe's own id: its records never meet those of the session `sessionId`.
     const probeId = randomUUID();
     const probe = await this.openQuery(probeId, setup, sessionId ?? undefined, undefined, {
-      persist: false,
+      optionsOnly: true,
     });
     try {
       return fields(
@@ -1319,8 +1316,7 @@ class V2Agent implements AgentHandle, SessionConnection {
    * closes the query and disposes the settings when it does not keep them.
    *
    * `resume`: the stored session that the query resumes, `sessionId` itself
-   * but for a `session/options` probe. Without `persist`, Claude Code stores
-   * nothing of the query (see {@link sessionOptions}).
+   * but for a `session/options` probe (`optionsOnly`, see {@link sessionOptions}).
    *
    * When Claude Code refuses to start with the session's MCP servers, the
    * query starts without them (see `startAroundRefusedMcpServers`).
@@ -1331,11 +1327,11 @@ class V2Agent implements AgentHandle, SessionConnection {
     resume: string | undefined,
     /** The resumed transcript, when the caller reads it anyway (a replay). */
     history?: Promise<SessionMessage[]>,
-    { persist = true, permissionMode }: { persist?: boolean } & StartOptions = {},
+    { optionsOnly = false, permissionMode }: { optionsOnly?: boolean } & StartOptions = {},
   ) {
     const names = mcpServerNames(params.mcpServers, clientOptions(params._meta)?.mcpServers);
-    return startAroundRefusedMcpServers(names.length > 0, (withoutMcpServers) =>
-      this.startQuery(sessionId, params, resume, history, persist, withoutMcpServers, {
+    return startAroundRefusedMcpServers(!optionsOnly && names.length > 0, (withoutMcpServers) =>
+      this.startQuery(sessionId, params, resume, history, optionsOnly, withoutMcpServers, {
         permissionMode,
       }),
     );
@@ -1350,17 +1346,18 @@ class V2Agent implements AgentHandle, SessionConnection {
     params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
     resume: string | undefined,
     history: Promise<SessionMessage[]> | undefined,
-    persist: boolean,
+    optionsOnly: boolean,
     mcpServersRefused: boolean,
     { permissionMode }: StartOptions = {},
   ) {
     const request = await validatedSetup(params);
     const client = clientOptions(params._meta);
     // A resume stops at a pending rewind point, or the dropped turns come back.
-    // The `session/options` probe (`persist: false`) leaves the transcript and
-    // `rewind.json` alone.
+    // The `session/options` probe leaves the transcript and `rewind.json` alone.
     const resumeSessionAt =
-      resume !== undefined && persist ? await prepareRewoundResume(resume, this.logger) : undefined;
+      resume !== undefined && !optionsOnly
+        ? await prepareRewoundResume(resume, this.logger)
+        : undefined;
     const served = await this.mcpServersOf(sessionId, request, client, mcpServersRefused);
     const mcpServers = served.configs;
     // After a provider change that is still listing its models.
@@ -1534,7 +1531,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       },
       ...(resume !== undefined ? { resume } : { sessionId }),
       ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
-      ...(persist ? {} : { persistSession: false }),
+      ...(optionsOnly && cliProbeOptions(querySettings, client?.managedSettings)),
     };
     let q: Query;
     try {

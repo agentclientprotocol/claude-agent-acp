@@ -207,7 +207,7 @@ import {
   startAroundRefusedMcpServers,
   type UnservedMcpServer,
 } from "../mcp-servers.js";
-import { claudeCliPath, cliDelivery } from "../claude-cli.js";
+import { claudeCliPath, cliDelivery, cliProbeOptions } from "../claude-cli.js";
 import { ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { randomUUID } from "node:crypto";
 import { steeringPriority } from "../steering-priority.js";
@@ -2071,11 +2071,9 @@ export class ClaudeAcpAgent {
    * `session/load` and `session/resume` of `sessionId`.
    *
    * A held session answers from memory if load/resume would reuse its query.
-   * Otherwise a query starts as the session's would, without MCP servers, and
-   * closes once its options are read (`optionsOnly` in `createSession`). The
-   * query does not persist: it stores no session, and it does not write to
-   * the transcript of `sessionId`. Claude Code runs the user's `SessionStart`
-   * hooks in it, as in every query.
+   * Otherwise a query starts with `cliProbeOptions` and closes once its
+   * options are read (`optionsOnly` in `createSession`). It stores no session
+   * and does not write to the transcript of `sessionId`.
    *
    * It sends no update, and it creates, loads and changes no session. A
    * `sessionId` that is neither held nor stored fails with `-32002`. It fails
@@ -11270,15 +11268,9 @@ export class ClaudeAcpAgent {
           }),
         }),
       ...(creationOpts.forkSession !== undefined && { forkSession: creationOpts.forkSession }),
-      // The probe neither reports session updates through our hooks nor
-      // starts the MCP servers in the client's options or workspace settings.
-      ...(creationOpts.optionsOnly && {
-        persistSession: false,
-        hooks: userProvidedOptions?.hooks,
-        strictMcpConfig: true,
-        mcpServers: {},
-      }),
       abortController,
+      ...(creationOpts.optionsOnly &&
+        cliProbeOptions(settings, userProvidedOptions?.managedSettings)),
     };
 
     // Prefer the official ACP `additionalDirectories` field. Fall back to the

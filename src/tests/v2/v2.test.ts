@@ -3030,13 +3030,16 @@ describe("ACP v2 core", () => {
 
     it("answers session/options with what session/new returns, from a query that it closes", async () => {
       const client = v2Client();
+      const mcpServers = { docs: { command: "docs-server" } };
+      const context = {
+        cwd,
+        additionalDirectories: ["/extra"],
+        _meta: { claudeCode: { options: { mcpServers, strictMcpConfig: false } } },
+      };
       const { options, created } = await client.connect(async (agent) => {
         await initialize(agent);
-        const options = await agent.request(v2.methods.agent.session.options, {
-          cwd,
-          additionalDirectories: ["/extra"],
-        });
-        const created = await agent.request(v2.methods.agent.session.new, { cwd });
+        const options = await agent.request(v2.methods.agent.session.options, context);
+        const created = await agent.request(v2.methods.agent.session.new, context);
         return { options, created };
       });
 
@@ -3044,11 +3047,19 @@ describe("ACP v2 core", () => {
       expect(probe.options).toMatchObject({
         cwd,
         additionalDirectories: ["/extra"],
-        mcpServers: {},
+        settingSources: ["user", "project", "local"],
+        settings: { disableAllHooks: true },
+        managedSettings: { allowManagedHooksOnly: true },
+        strictMcpConfig: true,
         persistSession: false,
       });
+      expect(probe.options.mcpServers).toEqual({});
+      expect(probe.options.hooks).toBeUndefined();
       expect(probe.close).toHaveBeenCalledTimes(1);
       expect(session.options.persistSession).toBeUndefined();
+      expect(session.options).toMatchObject({ mcpServers, strictMcpConfig: false });
+      expect(session.options).not.toHaveProperty("settings.disableAllHooks");
+      expect(session.options).not.toHaveProperty("managedSettings.allowManagedHooksOnly");
       const { sessionId, ...fields } = created;
       expect(sessionId).not.toBe(probe.options.sessionId);
       expect(options).toEqual(fields);
