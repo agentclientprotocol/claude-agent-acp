@@ -1598,20 +1598,28 @@ describe("createSession options merging", () => {
     });
 
     it("answers session/options with what session/new returns, from a query that it closes", async () => {
+      const mcpServers = { docs: { command: "docs-server" } };
+      const settings = { disableAllHooks: false, env: { EXAMPLE: "1" } };
+      const managedSettings = { permissions: { deny: ["WebSearch"] } };
+      const clientOptions = { mcpServers, settings, managedSettings, strictMcpConfig: false };
       const context = {
         cwd,
         additionalDirectories: ["/extra"],
-        _meta: { claudeCode: { options: { mcpServers: { docs: { command: "docs-server" } } } } },
+        _meta: { claudeCode: { options: clientOptions } },
       };
       const options = await agent.sessionOptions(context);
 
       expect(capturedOptions).toMatchObject({
         cwd,
         additionalDirectories: ["/extra"],
-        mcpServers: {},
+        settingSources: ["user", "project", "local"],
+        settings: { disableAllHooks: true, env: settings.env },
+        managedSettings: { ...managedSettings, allowManagedHooksOnly: true },
         strictMcpConfig: true,
         persistSession: false,
       });
+      expect(capturedOptions!.mcpServers).toEqual({});
+      expect(capturedOptions!.hooks).toBeUndefined();
       expect(capturedOptions!.resume).toBeUndefined();
       expect(closeSpy).toHaveBeenCalledTimes(1);
       expect(agent.sessions).toEqual({});
@@ -1620,6 +1628,12 @@ describe("createSession options merging", () => {
       const { sessionId, ...created } = await agent.newSession({ ...context, mcpServers: [] });
       expect(sessionId).toBeDefined();
       expect(capturedOptions!.persistSession).toBeUndefined();
+      expect(capturedOptions!.managedSettings).toEqual({ permissions: { deny: ["WebSearch"] } });
+      expect(capturedOptions).toMatchObject({
+        settings: { disableAllHooks: false },
+        strictMcpConfig: false,
+        mcpServers,
+      });
       expect(options).toEqual(created);
     });
 
