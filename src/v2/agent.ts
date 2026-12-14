@@ -616,7 +616,8 @@ class V2Agent implements AgentHandle, SessionConnection {
    * in the permission mode of the source session when that session is live
    * here (a mode the fork cannot run falls back as at any start), else in the
    * mode the transcript records. The request's `configOptions` are set on the
-   * fork, over what the copy starts with.
+   * fork, over what the copy starts with. A live source that was never
+   * prompted has no transcript: its fork starts as a new session.
    */
   forkSession(params: v2.ForkSessionRequest): Promise<v2.ForkSessionResponse> {
     return this.sessionIndex.forking(params.sessionId, () => this.fork(params));
@@ -634,12 +635,14 @@ class V2Agent implements AgentHandle, SessionConnection {
     const source = this.sessions.get(params.sessionId)?.config;
     const permissionMode = source?.currentMode() as PermissionMode | undefined;
     const prePlanMode = source?.prePlanMode();
-    const { sessionId } = await forkSession(v1ForkSessionRequest(params), {
+    const { sessionId, copied } = await forkSession(v1ForkSessionRequest(params), {
       logger: this.logger,
       messageIdForGrouping,
+      sourceIsUnwritten: () => this.sessions.get(params.sessionId)?.isUnwritten() ?? false,
     });
-    this.sessionIndex.onForkCreated(params.sessionId, sessionId);
-    const session = await this.startSession(sessionId, params, sessionId, undefined, {
+    if (copied) this.sessionIndex.onForkCreated(params.sessionId, sessionId);
+    const resume = copied ? sessionId : undefined;
+    const session = await this.startSession(sessionId, params, resume, undefined, {
       permissionMode,
     });
     session.config.keepPrePlanMode(prePlanMode);
