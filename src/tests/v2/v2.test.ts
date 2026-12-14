@@ -301,6 +301,7 @@ function v2Client({
 } = {}) {
   const sessionUpdates: v2.SessionUpdate[] = [];
   const notifications: v2.UpdateSessionNotification[] = [];
+  const quotaUpdates: v2.QuotaStatusUpdateNotification[] = [];
   const permissionRequests: v2.RequestPermissionRequest[] = [];
   const elicitations: v2.CreateElicitationRequest[] = [];
   /** The ids of the `elicitation/complete` notifications. */
@@ -310,6 +311,9 @@ function v2Client({
     .onNotification(v2.methods.client.session.update, ({ params }) => {
       notifications.push(params);
       sessionUpdates.push(params.update);
+    })
+    .onNotification(v2.methods.client.quota.statusUpdate, ({ params }) => {
+      quotaUpdates.push(params);
     })
     .onRequest(v2.methods.client.session.requestPermission, ({ params }) => {
       permissionRequests.push(params);
@@ -346,6 +350,7 @@ function v2Client({
   return {
     sessionUpdates,
     notifications,
+    quotaUpdates,
     permissionRequests,
     elicitations,
     completedElicitations,
@@ -3025,13 +3030,16 @@ describe("ACP v2 core", () => {
 
     it("answers session/options with what session/new returns, from a query that it closes", async () => {
       const client = v2Client();
+      const mcpServers = { docs: { command: "docs-server" } };
+      const context = {
+        cwd,
+        additionalDirectories: ["/extra"],
+        _meta: { claudeCode: { options: { mcpServers, strictMcpConfig: false } } },
+      };
       const { options, created } = await client.connect(async (agent) => {
         await initialize(agent);
-        const options = await agent.request(v2.methods.agent.session.options, {
-          cwd,
-          additionalDirectories: ["/extra"],
-        });
-        const created = await agent.request(v2.methods.agent.session.new, { cwd });
+        const options = await agent.request(v2.methods.agent.session.options, context);
+        const created = await agent.request(v2.methods.agent.session.new, context);
         return { options, created };
       });
 
@@ -3039,11 +3047,19 @@ describe("ACP v2 core", () => {
       expect(probe.options).toMatchObject({
         cwd,
         additionalDirectories: ["/extra"],
-        mcpServers: {},
+        settingSources: ["user", "project", "local"],
+        settings: { disableAllHooks: true },
+        managedSettings: { allowManagedHooksOnly: true },
+        strictMcpConfig: true,
         persistSession: false,
       });
+      expect(probe.options.mcpServers).toEqual({});
+      expect(probe.options.hooks).toBeUndefined();
       expect(probe.close).toHaveBeenCalledTimes(1);
       expect(session.options.persistSession).toBeUndefined();
+      expect(session.options).toMatchObject({ mcpServers, strictMcpConfig: false });
+      expect(session.options).not.toHaveProperty("settings.disableAllHooks");
+      expect(session.options).not.toHaveProperty("managedSettings.allowManagedHooksOnly");
       const { sessionId, ...fields } = created;
       expect(sessionId).not.toBe(probe.options.sessionId);
       expect(options).toEqual(fields);
@@ -4192,12 +4208,14 @@ describe("ACP v2 core", () => {
       });
       quotaCap = init.capabilities?.quota;
       initialQuota = await agent.request(v2.methods.agent.quota.status, {});
+      await agent.request(v2.methods.agent.session.new, { cwd });
+      sdk.rateLimits = { seven_day: { utilization: 30, resets_at: "2100-01-01T00:00:00Z" } };
+      await agent.request(v2.methods.agent.quota.status, {});
       sdk.rateLimits = {
         model_scoped: [
           { display_name: "Fable", utilization: 40, resets_at: "2100-01-01T00:00:00Z" },
         ],
       };
-      await agent.request(v2.methods.agent.session.new, { cwd });
       const claude = sdk.processes.at(-1)!;
       claude.send(cycleStart());
       claude.send({
@@ -4225,6 +4243,10 @@ describe("ACP v2 core", () => {
 
     expect(quotaCap).toEqual({});
     expect(initialQuota).toEqual({ pools: [] });
+    expect(client.quotaUpdates[1]?.pools[0]?.meters[0]).toMatchObject({
+      status: "warning",
+      usedPercent: 75,
+    });
     expect(updatedQuota).toEqual({
       pools: [
         {

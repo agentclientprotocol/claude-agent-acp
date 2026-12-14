@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import type { Options } from "@anthropic-ai/claude-agent-sdk";
+import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
 
 const CLI_FILE_NAME = process.platform === "win32" ? "claude.exe" : "claude";
 
@@ -75,6 +75,23 @@ export function cliDelivery(clientExtraArgs: Options["extraArgs"]): {
     mcpServersDelivery: "initialize",
     settingsDelivery: settingsInFlag ? "argv" : "initialize",
   };
+}
+
+/**
+ * SDK overrides for `session/options` and model discovery. Apply them last.
+ * Each probe keeps its own settings sources. Managed hooks still apply.
+ */
+export function cliProbeOptions(settings?: Settings, managedSettings?: Settings) {
+  return {
+    persistSession: false,
+    settings: { ...settings, disableAllHooks: true },
+    // Where policy accepts parent settings, this applies even when the CLI
+    // skips invalid inline settings.
+    managedSettings: { ...managedSettings, allowManagedHooksOnly: true },
+    hooks: undefined,
+    strictMcpConfig: true,
+    mcpServers: {},
+  } satisfies Options;
 }
 
 /**
