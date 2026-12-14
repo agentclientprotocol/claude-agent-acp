@@ -49,7 +49,7 @@ Claude CLI (`claude`) it runs. Keep them in the same directory; a symlink to
 instead, set `CLAUDE_CODE_EXECUTABLE`. On Alpine, install `libgcc` and
 `libstdc++` first.
 
-A CLI named with `CLAUDE_CODE_EXECUTABLE` must be Claude Code 2.1.328 or newer:
+A CLI named with `CLAUDE_CODE_EXECUTABLE` must be Claude Code 2.1.327 or newer:
 the adapter sends a session's MCP servers and settings to Claude Code over
 stdin. With an older one, a session that has either does not start.
 

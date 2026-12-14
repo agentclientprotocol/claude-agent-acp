@@ -1291,7 +1291,7 @@ has learned, so the answer can change after it. A failed start of Claude Code ke
 ### Errors
 
 A Claude Code that does not start gives the same error as a session start: its own message with `startupFailureReason`
-in the error data, or, for a `CLAUDE_CODE_EXECUTABLE` older than 2.1.328, `internal_error` with the version to
+in the error data, or, for a `CLAUDE_CODE_EXECUTABLE` older than 2.1.327, `internal_error` with the version to
 update to and the failure text in `data.details`. Any other failure gives `internal_error`.
 
 ## Async tasks
