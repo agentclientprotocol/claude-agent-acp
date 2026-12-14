@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -35,11 +35,6 @@ describe("claudeCliPath", () => {
   });
 
   describe("Windows batch files", () => {
-    // Captured from npm's cmd-shim for @anthropic-ai/claude-code's native bin.
-    const npmShim = readFileSync(
-      new URL("./fixtures/npm-claude.cmd", import.meta.url),
-      "utf8",
-    ).replaceAll("\r\n", "\n");
     let prefix: string;
     let native: string;
 
@@ -51,30 +46,28 @@ describe("claudeCliPath", () => {
     });
     afterEach(() => vi.unstubAllGlobals());
 
-    function useShim(path: string, contents: string) {
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, contents.replaceAll("\n", "\r\n"));
-      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", path);
-    }
-
     it.each([
-      ["global", ".", "node_modules"],
-      ["project-local", "node_modules/.bin", ".."],
-    ])("resolves the %s npm shim to its own native CLI", async (_layout, binDir, targetPrefix) => {
+      ["global", "."],
+      ["project-local", "node_modules/.bin"],
+    ])("resolves the %s npm shim to its own native CLI", async (_layout, binDir) => {
       writeFileSync(native, "MZ");
-      useShim(join(prefix, binDir, "claude.cmd"), npmShim.replace("node_modules", targetPrefix));
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", join(prefix, binDir, "claude.cmd"));
       const { claudeCliPath } = await load();
 
       expect(await claudeCliPath()).toBe(native);
     });
 
     it.each([
-      ["a modified npm shim", npmShim.replace("SETLOCAL", "SETLOCAL\nSET CUSTOM=1"), "MZ"],
-      ["a missing native CLI", npmShim, undefined],
-      ["a skipped postinstall", npmShim, 'echo "Error: claude native binary not installed." >&2'],
-    ] as const)("explains how to fix %s", async (_reason, contents, bin) => {
-      const shim = join(prefix, "claude.cmd");
-      useShim(shim, contents);
+      ["a custom batch file", "wrapper.cmd", "MZ"],
+      ["a missing native CLI", "claude.cmd", undefined],
+      [
+        "a skipped postinstall",
+        "claude.cmd",
+        'echo "Error: claude native binary not installed." >&2',
+      ],
+    ] as const)("explains how to fix %s", async (_reason, name, bin) => {
+      const shim = join(prefix, name);
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", shim);
       if (bin) writeFileSync(native, bin);
       const { claudeCliPath } = await load();
 
