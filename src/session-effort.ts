@@ -1,6 +1,5 @@
 import type {
   SessionConfigOption,
-  SessionConfigSelectOption,
   SessionConfigSelectOptions,
 } from "@agentclientprotocol/sdk/unstable";
 import type { EffortLevel, ModelInfo, Settings } from "@anthropic-ai/claude-agent-sdk";
@@ -13,6 +12,35 @@ import { readQuerySettings } from "./query-settings.js";
 import { EFFORT_CONFIG_ID } from "./session-config-ids.js";
 
 export { EFFORT_CONFIG_ID } from "./session-config-ids.js";
+
+export function isEffortCommand(text: string): boolean {
+  return /^\/effort(?:\s|$)/.test(text);
+}
+
+export function clearDefaultEffortDescription(
+  configOptions: SessionConfigOption[],
+): SessionConfigOption[] {
+  const option = configOptions.find((entry) => entry.id === EFFORT_CONFIG_ID);
+  if (
+    option?.type !== "select" ||
+    !option.options.some(
+      (entry) => "value" in entry && entry.value === "default" && entry.description !== undefined,
+    )
+  )
+    return configOptions;
+  return configOptions.map((entry) =>
+    entry === option
+      ? {
+          ...option,
+          options: option.options.map((item) =>
+            "value" in item && item.value === "default"
+              ? { ...item, description: undefined }
+              : item,
+          ) as SessionConfigSelectOptions,
+        }
+      : entry,
+  );
+}
 
 // The SDK drops `undefined` during JSON transport and only clears a flag-layer
 // setting when it receives an explicit `null`. Map both an absent picker and
@@ -57,28 +85,32 @@ export async function withEffortInEffect(
     typeof inEffect === "string" &&
     option.options.some((entry) => "value" in entry && entry.value === inEffect);
   if (option.currentValue === "default") {
-    const flatOptions = (
-      entries: SessionConfigSelectOptions,
-    ): entries is SessionConfigSelectOption[] => entries.every((entry) => "value" in entry);
     const entries = option.options;
-    if (!flatOptions(entries)) return configOptions;
     const description = listed ? effortLevelName(inEffect) : undefined;
-    if (entries.every((entry) => entry.value !== "default" || entry.description === description))
+    if (
+      entries.every(
+        (entry) =>
+          !("value" in entry) || entry.value !== "default" || entry.description === description,
+      )
+    )
       return configOptions;
     return configOptions.map((candidate) =>
       candidate === option
         ? {
             ...option,
             options: entries.map((entry) =>
-              entry.value === "default" ? { ...entry, description } : entry,
-            ),
+              "value" in entry && entry.value === "default" ? { ...entry, description } : entry,
+            ) as SessionConfigSelectOptions,
           }
         : candidate,
     );
   }
-  if (!listed || option.currentValue === inEffect) return configOptions;
-  return configOptions.map((candidate) =>
-    candidate === option ? { ...option, currentValue: inEffect } : candidate,
+  const cleared = clearDefaultEffortDescription(configOptions);
+  if (!listed || option.currentValue === inEffect) return cleared;
+  return cleared.map((candidate) =>
+    candidate.id === EFFORT_CONFIG_ID && candidate.type === "select"
+      ? { ...candidate, currentValue: inEffect }
+      : candidate,
   );
 }
 

@@ -58,6 +58,7 @@ import {
 } from "../session-config-options.js";
 import {
   EFFORT_CONFIG_ID,
+  clearDefaultEffortDescription,
   effortFlagSettings,
   effortForModelSwitch,
   settleEffortAfterModelSwitch,
@@ -379,12 +380,14 @@ export class SessionConfig {
     return this.session.modes.availableModes;
   }
 
-  async refreshEffort(): Promise<boolean> {
+  async refreshEffort(ownsTurn: () => boolean): Promise<boolean> {
     const before = this.session.configOptions;
-    this.session.configOptions = await withEffortInEffect(
+    const refreshed = await withEffortInEffect(
       this.session.query,
       () => this.session.configOptions,
     );
+    if (!ownsTurn()) return false;
+    this.session.configOptions = refreshed;
     return before !== this.session.configOptions;
   }
 
@@ -578,6 +581,8 @@ export class SessionConfig {
             this.session.query,
             () => this.session.configOptions,
           );
+        } else {
+          this.session.configOptions = clearDefaultEffortDescription(this.session.configOptions);
         }
         // "Default" hands effort back to the CLI's per-model settings: it un-pins.
         this.effort =

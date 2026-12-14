@@ -455,9 +455,11 @@ import {
 } from "../known-models.js";
 import {
   EFFORT_CONFIG_ID,
+  clearDefaultEffortDescription,
   effortFlagSettings,
   effortForModelSwitch,
   mergeEffortSettings,
+  isEffortCommand,
   settleEffortAfterModelSwitch,
   settingsEffortForModel,
   withEffortInEffect,
@@ -2945,7 +2947,7 @@ export class ClaudeAcpAgent {
       promptUuid,
       events,
       isLocalOnlyCommand,
-      refreshEffort: /^\/effort(?:\s|$)/.test(firstText),
+      refreshEffort: isEffortCommand(firstText),
       getsCursor: promptGetsCursor(params.prompt),
       ...(localCommand ? { localCommand } : {}),
       ...(localCommandAbort ? { localCommandAbort } : {}),
@@ -3615,6 +3617,8 @@ export class ClaudeAcpAgent {
     session.idleCompaction?.disarm("steer");
     (turnInFlight.steeredEchoes ??= new Set()).add(steeredUuid);
     (turnInFlight.steeredUuids ??= new Set()).add(steeredUuid);
+    const firstText = params.prompt[0]?.type === "text" ? params.prompt[0].text : "";
+    if (isEffortCommand(firstText)) turnInFlight.refreshEffort = true;
     // A turn already held for background subagents has a recorded outcome the
     // steer supersedes: move it into the steer lane so one lane owns settlement.
     // The idle handler re-applies the hold through the subagent gate.
@@ -3626,7 +3630,6 @@ export class ClaudeAcpAgent {
     }
     (session.sentUserUuids ??= new Set()).add(steeredUuid);
     session.input.push(userMessage);
-    const firstText = params.prompt[0]?.type === "text" ? params.prompt[0].text : "";
     await this.publishGoalFromPrompt(sessionId, firstText, steeredUuid);
     return { outcome: "injected" };
   }
@@ -4865,11 +4868,14 @@ export class ClaudeAcpAgent {
       }
       if (turn.refreshEffort) {
         const before = session.configOptions;
-        session.configOptions = await withEffortInEffect(
-          session.query,
-          () => session.configOptions,
-        );
-        if (turn.settled || session.activeTurn !== turn) return;
+        const refreshed = await withEffortInEffect(session.query, () => session.configOptions);
+        if (
+          turn.settled ||
+          session.activeTurn !== turn ||
+          session.cancelledPrompts?.has(turn.promptUuid)
+        )
+          return;
+        session.configOptions = refreshed;
         if (before !== session.configOptions) {
           await this.client.sessionUpdate({
             sessionId: params.sessionId,
@@ -10520,6 +10526,8 @@ export class ClaudeAcpAgent {
           session.query,
           () => session.configOptions,
         );
+      } else {
+        session.configOptions = clearDefaultEffortDescription(session.configOptions);
       }
       session.appliedEffortLevel = value !== "default" ? value : undefined;
       // "Default" clears the flag layer (toSdkEffortLevel → null), handing

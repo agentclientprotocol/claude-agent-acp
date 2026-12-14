@@ -51,4 +51,15 @@ describe("withEffortInEffect", () => {
     if (updated.type !== "select" || !("value" in updated.options[0])) throw new Error();
     expect(updated.options[0].description).toBe(description);
   });
+
+  it("clears the Default description when another level is selected", async () => {
+    const input = options("low");
+    const effort = input[1];
+    if (effort.type !== "select" || !("value" in effort.options[0])) throw new Error();
+    effort.options[0].description = "Medium";
+    const result = await withEffortInEffect(queryRunning("low"), () => input);
+    const updated = result[1];
+    if (updated.type !== "select" || !("value" in updated.options[0])) throw new Error();
+    expect(updated.options[0].description).toBeUndefined();
+  });
 });

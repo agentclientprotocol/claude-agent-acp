@@ -755,6 +755,63 @@ describe("ACP v2 core", () => {
       });
     });
 
+    it("does not change options when cancelled during the effort settings read", async () => {
+      sdk.models = [
+        {
+          value: "default",
+          displayName: "Default",
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high"],
+        },
+      ];
+      sdk.settingsReport = cliSettingsReport({});
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        let release!: () => void;
+        let reading!: () => void;
+        const started = new Promise<void>((resolve) => {
+          reading = resolve;
+        });
+        sdk.settingsGate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        sdk.settingsRead = reading;
+        try {
+          const answer = agent.request(v2.methods.agent.session.prompt, {
+            sessionId: response.sessionId,
+            prompt: [{ type: "text", text: "/effort high" }],
+          });
+          const prompt = await claude.prompt(0);
+          claude.send(lifecycle(prompt, "started"));
+          await answer;
+          sdk.settingsReport = cliSettingsReport({ policy: { effortLevel: "high" } });
+          claude.send(result());
+          await started;
+          await agent.notify(v2.methods.agent.session.cancel, { sessionId: response.sessionId });
+          await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
+          release();
+          await vi.waitFor(() => expect(client.states()).toContain("idle"));
+          const updated = await agent.request(v2.methods.agent.session.setConfigOption, {
+            sessionId: response.sessionId,
+            configId: "mode",
+            type: "id",
+            value: "plan",
+          });
+          expect(option(updated as v2.NewSessionResponse, "effort")).toMatchObject({
+            options: expect.arrayContaining([
+              { value: "default", name: "Default", description: "Medium" },
+            ]),
+          });
+        } finally {
+          release();
+          sdk.settingsGate = undefined;
+          sdk.settingsRead = undefined;
+        }
+      });
+    });
+
     it("keeps a mode update while reading the new model's effort", async () => {
       sdk.models = ["default", "sonnet"].map((value) => ({
         value,
@@ -836,11 +893,17 @@ describe("ACP v2 core", () => {
       sdk.settingsReport = cliSettingsReport({});
       await v2Client().connect(async (agent) => {
         const { response, claude } = await openSession(agent);
-        await agent.request(v2.methods.agent.session.setConfigOption, {
+        const selected = await agent.request(v2.methods.agent.session.setConfigOption, {
           sessionId: response.sessionId,
           configId: "effort",
           type: "id",
           value: "high",
+        });
+        expect(option(selected as v2.NewSessionResponse, "effort")).toMatchObject({
+          currentValue: "high",
+          options: expect.arrayContaining([
+            { value: "default", name: "Default", description: undefined },
+          ]),
         });
         const result = await agent.request(v2.methods.agent.session.setConfigOption, {
           sessionId: response.sessionId,

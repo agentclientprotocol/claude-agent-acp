@@ -62,6 +62,88 @@ describe("typed effort", () => {
       ],
     });
   });
+
+  it("refreshes Default after a steered effort command", async () => {
+    const { agent, updates, prompt } = createTestSession(async function* (input, agent) {
+      const messages = input[Symbol.asyncIterator]();
+      yield userEcho((await messages.next()).value);
+      await agent.steer({ sessionId, prompt: [{ type: "text", text: "/effort high" }] });
+      yield userEcho((await messages.next()).value);
+      yield successfulResultMessage();
+    });
+    const session = agent.sessions[sessionId];
+    session.configOptions = [
+      {
+        id: "effort",
+        name: "Effort",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default", description: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ];
+    (session.query as any).getSettings = async () => ({ applied: { effort: "high" } });
+    await prompt();
+    expect(updates).toContainEqual(
+      expect.objectContaining({
+        sessionUpdate: "config_option_update",
+        configOptions: [
+          expect.objectContaining({
+            options: expect.arrayContaining([
+              { value: "default", name: "Default", description: "High" },
+            ]),
+          }),
+        ],
+      }),
+    );
+  });
+
+  it("does not change options when cancelled during the settings read", async () => {
+    let reading!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      reading = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { agent } = createTestSession(async function* (input) {
+      yield* echoNextPrompt(input);
+      yield successfulResultMessage();
+    });
+    const session = agent.sessions[sessionId];
+    session.configOptions = [
+      {
+        id: "effort",
+        name: "Effort",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default", description: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ];
+    const before = session.configOptions;
+    (session.query as any).getSettings = async () => {
+      reading();
+      await gate;
+      return { applied: { effort: "high" } };
+    };
+    try {
+      const result = agent.prompt({ sessionId, prompt: [{ type: "text", text: "/effort high" }] });
+      await started;
+      await agent.cancel({ sessionId });
+      release();
+      await result;
+      await session.consumer;
+      expect(session.configOptions).toBe(before);
+    } finally {
+      release();
+    }
+  });
 });
 
 describe("incomplete foreground tools", () => {

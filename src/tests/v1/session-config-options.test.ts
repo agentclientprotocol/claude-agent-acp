@@ -1108,6 +1108,22 @@ describe("session config options", () => {
       expect(applyFlagSettingsSpy).toHaveBeenCalledTimes(1);
     });
 
+    it("clears Default's description when selecting low", async () => {
+      const session = agent.sessions[SESSION_ID];
+      const effort = session.configOptions.find((option) => option.id === "effort");
+      if (effort?.type !== "select" || !("value" in effort.options[0])) throw new Error();
+      effort.currentValue = "default";
+      effort.options[0].description = "Medium";
+      const response = await agent.setSessionConfigOption({
+        sessionId: SESSION_ID,
+        configId: "effort",
+        value: "low",
+      });
+      const updated = response.configOptions.find((option) => option.id === "effort");
+      if (updated?.type !== "select" || !("value" in updated.options[0])) throw new Error();
+      expect(updated.options[0].description).toBeUndefined();
+    });
+
     it("seeds effort from the new model's persisted modelSettings entry on an unpinned switch", async () => {
       // The CLI persists /effort per model (settings.modelSettings); with no
       // user pin this session, the picker should show what the CLI will

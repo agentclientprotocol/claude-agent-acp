@@ -33,6 +33,7 @@
  * {@link SessionOutput}).
  */
 import { randomUUID } from "node:crypto";
+import { isEffortCommand } from "../session-effort.js";
 import { steeringPriority } from "../steering-priority.js";
 import {
   RequestError,
@@ -1390,11 +1391,7 @@ export class V2Session implements RequestTarget {
     const prompt = this.takePrompt(uuid);
     if (!prompt) return;
     const first = prompt.prompt[0];
-    if (
-      first?.type === "text" &&
-      typeof first.text === "string" &&
-      /^\/effort(?:\s|$)/.test(first.text)
-    )
+    if (first?.type === "text" && typeof first.text === "string" && isEffortCommand(first.text))
       this.refreshEffort = true;
     this.fileChanges?.promptStarted(uuid);
     this.send({ sessionUpdate: "user_message", messageId: uuid, content: prompt.prompt });
@@ -1523,7 +1520,9 @@ export class V2Session implements RequestTarget {
       const command = this.turnCommand;
       return (async () => {
         await reporting;
-        const changed = await this.config.refreshEffort();
+        const changed = await this.config.refreshEffort(
+          () => this.foreground && this.turnCommand === command && !this.cancelledWork,
+        );
         if (!this.foreground || this.turnCommand !== command) return;
         if (changed) {
           this.send({
