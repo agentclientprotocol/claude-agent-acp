@@ -303,6 +303,8 @@ describe("sessionIndex negotiation", () => {
     "diffPatch",
     "planFile",
     "backgroundSubagents",
+    "historyTail",
+    "lazySubagentHistory",
     "sessionWriterGuard",
     "modelList",
     "knownModels",

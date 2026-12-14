@@ -159,13 +159,20 @@ export class SessionWriters {
    * writes no record is never refused. The refusal names the newest other
    * record.
    */
-  async assertWritable(sessionId: string): Promise<void> {
+  async held(
+    sessionId: string,
+    claudeSessionId: string = sessionId,
+  ): Promise<HeldSession | undefined> {
     // A process of this agent can exit during the read and keep its record.
     const before = new Map(this.started);
-    const records = await this.records(sessionId);
+    const records = await this.records(claudeSessionId);
     const own = await Promise.all(records.map((record) => this.isOwn(record, before)));
-    const others = records.filter((_, index) => !own[index]);
-    const held = heldBy(others);
+    const others = records.filter((record, index) => !own[index]);
+    return heldBy(others);
+  }
+
+  async assertWritable(sessionId: string, claudeSessionId: string = sessionId): Promise<void> {
+    const held = await this.held(sessionId, claudeSessionId);
     if (held) throw sessionHeldError(sessionId, held);
   }
 }
