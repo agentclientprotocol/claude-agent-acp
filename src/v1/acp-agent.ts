@@ -9082,10 +9082,8 @@ export class ClaudeAcpAgent {
 
       // A child session's Task* list is its own, as live (see `taskStateOf`).
       let taskState = replayState()?.taskState;
-      if (replayTargetSessionId !== sessionId) {
-        taskState =
-          replayChildTasks.get(replayTargetSessionId) ??
-          (taskState ? childTaskState(taskState) : new Map());
+      if (taskState && replayTargetSessionId !== sessionId) {
+        taskState = replayChildTasks.get(replayTargetSessionId) ?? childTaskState(taskState);
         replayChildTasks.set(replayTargetSessionId, taskState);
       }
       for (const notification of toAcpNotifications(
