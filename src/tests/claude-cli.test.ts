@@ -172,7 +172,7 @@ describe("outdatedCliError", () => {
     expect(outdatedCliError(new Error(text))).toMatchObject({
       code: -32603,
       message:
-        "Internal error: The Claude Code that CLAUDE_CODE_EXECUTABLE names (/opt/claude) is too old: it cannot take a session's MCP servers and settings over stdin. Update it to 2.1.328 or newer, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.",
+        "Internal error: The Claude Code that CLAUDE_CODE_EXECUTABLE names (/opt/claude) is too old: it cannot take a session's MCP servers and settings over stdin. Update it to 2.1.327 or newer, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.",
       data: { details: text },
     });
   });

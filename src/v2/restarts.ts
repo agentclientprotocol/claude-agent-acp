@@ -35,12 +35,17 @@
  *   first, so the guard judges the new account. If the restart fails, such
  *   as when the guard refuses the account, the prompt fails with its error
  *   and the session stays as it was, for a retry after a sign-in.
+ * - A rewind (`session/rewind`, see `session-rewind.ts`): Claude Code cuts
+ *   a conversation only when it resumes it, so the new query resumes at the
+ *   rewind point. The rewind cancelled the session's work before, and the
+ *   restart does not wait for the subagents: they end with the old query.
  *
  * The new query starts before the old one ends, so a failed start leaves the
  * session as it was. The old one ends at its next turn boundary after that,
  * so work that started on it during the start, such as a turn that Claude
  * Code started on its own, is not cut. Retirement ends background commands
  * and tool tasks with the old query; it does not wait for them to finish.
+ * Only a rewind's restart waits for the old Claude Code process to exit.
  * The new query starts without
  * the effort of the setup's `_meta`, and the client's choices are set again
  * on it (`SessionConfig.restoreFrom`), which then reports its options in a
@@ -52,7 +57,7 @@
  *
  * Prompts wait only for a restart that runs, from the new query's start to
  * the old one's end, and go to the new query, and for a model list refresh
- * that runs. A `session/cancel` or `session/close` answers them with -32800,
+ * or a rewind that runs. A `session/cancel` or `session/close` answers them with -32800,
  * and stops the work that runs on the old query while the restart waits for
  * it.
  */
@@ -98,6 +103,11 @@ export class SessionRestarts {
    * other requests wait for them as for {@link swaps}.
    */
   private readonly refreshes = new Map<string, Promise<void>>();
+  /**
+   * The rewinds that run (see {@link rewinding}), each with the restart that
+   * it makes. Prompts and other requests wait for them as for {@link swaps}.
+   */
+  private readonly rewinds = new Map<string, Promise<void>>();
   /** The session that each running restart replaces. */
   private readonly retiring = new Map<string, V2Session>();
   /** The sessions that `session/close` closes: a restart that runs does not track them again. */
@@ -241,6 +251,39 @@ export class SessionRestarts {
     return run;
   }
 
+  /**
+   * Runs `rewind`, a `session/rewind` of `sessionId`, after the restart, the
+   * model list refresh or the rewind that runs. The session's prompts and
+   * requests wait for it from this call on (`beforePrompt`, `settled`), so
+   * none of them comes between its cancel and its `session_rewound`.
+   */
+  rewinding<T>(sessionId: string, rewind: () => Promise<T>): Promise<T> {
+    const before = this.running(sessionId);
+    const result = (async () => {
+      await before?.catch(() => {});
+      return rewind();
+    })();
+    const run: Promise<void> = result
+      .catch(() => {})
+      .then(() => {
+        if (this.rewinds.get(sessionId) === run) this.rewinds.delete(sessionId);
+      });
+    this.rewinds.set(sessionId, run);
+    return result;
+  }
+
+  /**
+   * Restarts `session` for the rewind that runs: its new query resumes at
+   * the rewind point. Rejects, and leaves `session` active, when the new
+   * query cannot start or the session closed.
+   */
+  async restart(sessionId: string, session: V2Session): Promise<void> {
+    if (!this.setups.has(sessionId)) {
+      throw RequestError.internalError({ sessionId }, `Session ${sessionId} closed`);
+    }
+    await this.swap(sessionId, session, { keepOnFailure: true, endsAgents: true });
+  }
+
   /** The session's account may have changed: its next prompt at a turn boundary restarts it. */
   accountMayHaveChanged(sessionId: string): void {
     if (this.setups.has(sessionId)) this.accountChanged.add(sessionId);
@@ -248,8 +291,8 @@ export class SessionRestarts {
 
   /**
    * What a prompt of `sessionId` waits for before it goes to the session: a
-   * restart or a model list refresh that runs, or an account restart that is
-   * due. `undefined` when none is: the prompt goes on in the same call, so
+   * rewind, a restart or a model list refresh that runs, or an account
+   * restart that is due. `undefined` when none is: the prompt goes on in the same call, so
    * prompts keep their order. A route restart that waits for a turn boundary
    * does not hold it: the prompt goes to the current query.
    */
@@ -277,14 +320,20 @@ export class SessionRestarts {
     return this.retiring.get(sessionId) ?? this.host.active(sessionId);
   }
 
-  /** What a request other than a prompt waits for: a restart or a model list refresh that runs. */
+  /** What a request other than a prompt waits for: a rewind, a restart or a model list refresh that runs. */
   settled(sessionId: string): Promise<void> | undefined {
     return this.running(sessionId)?.catch(() => {});
   }
 
-  /** The restart or the model list refresh of `sessionId` that runs. One runs at a time. */
+  /**
+   * The rewind, the restart or the model list refresh of `sessionId` that
+   * runs. One runs at a time, but for the restart of a rewind, which the
+   * rewind covers.
+   */
   private running(sessionId: string): Promise<void> | undefined {
-    return this.swaps.get(sessionId) ?? this.refreshes.get(sessionId);
+    return (
+      this.rewinds.get(sessionId) ?? this.swaps.get(sessionId) ?? this.refreshes.get(sessionId)
+    );
   }
 
   /**
@@ -396,12 +445,14 @@ export class SessionRestarts {
   /**
    * Starts the new query, then ends the old one and sets the client's choices
    * on the new one. With `keepOnFailure`, a failed start rejects and leaves
-   * `previous` active. Otherwise the session is lost.
+   * `previous` active. Otherwise the session is lost. With `endsAgents`, the
+   * old query ends while subagents run on it, which ends them as cancelled,
+   * and the restart waits for its Claude Code process to exit.
    */
   private swap(
     sessionId: string,
     previous: V2Session,
-    { keepOnFailure }: { keepOnFailure: boolean },
+    { keepOnFailure, endsAgents = false }: { keepOnFailure: boolean; endsAgents?: boolean },
   ): Promise<void> {
     const run = (async () => {
       const params = this.setups.get(sessionId);
@@ -425,8 +476,8 @@ export class SessionRestarts {
       // Work that started on the old query while the new one started, such
       // as a turn that Claude Code started on its own, ends first. New
       // prompts wait for this restart meanwhile (`beforePrompt`).
-      await previous.turnBoundary(true);
-      await previous.retire();
+      await previous.turnBoundary(!endsAgents);
+      await previous.retire(endsAgents);
       this.retiring.delete(sessionId);
       session.indexRestartedFrom(previous);
       // A close during the restart closes the new session next.

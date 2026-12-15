@@ -37,6 +37,8 @@ import {
   applyTaskCreate,
   applyTaskList,
   applyTaskUpdate,
+  childTaskState,
+  clearTaskState,
   parseTaskCreateOutput,
   parseTaskListOutput,
   taskStateToPlanEntries,
@@ -3046,6 +3048,32 @@ describe("applyTaskCreate / applyTaskUpdate", () => {
         },
       ],
     ]);
+  });
+
+  it("gives a child's list only its own tasks from TaskList, and the root's those of no child", () => {
+    const root: TaskState = new Map([["1", { subject: "Delegate", status: "pending" }]]);
+    const child = childTaskState(root);
+    child.set("2", { subject: "List files", status: "pending" });
+    // Claude Code's one list for all the agents of the session.
+    const output = parseTaskListOutput(
+      "#1 [in_progress] Delegate\n#2 [completed] List files\n#3 [pending] Restored",
+    )!;
+
+    applyTaskList(root, output);
+    applyTaskList(child, output);
+
+    expect(taskStateToPlanEntries(root).map((entry) => entry.content)).toEqual([
+      "Delegate",
+      "Restored",
+    ]);
+    expect(taskStateToPlanEntries(child)).toEqual([
+      { content: "List files", status: "completed", priority: "medium" },
+    ]);
+
+    // A new conversation numbers its tasks from 1 again.
+    clearTaskState(root);
+    applyTaskList(root, parseTaskListOutput("#2 [pending] Next")!);
+    expect([...root.keys()]).toEqual(["2"]);
   });
 
   it("finds a TaskList snapshot after an unrelated JSON block", () => {

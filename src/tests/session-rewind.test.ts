@@ -13,6 +13,7 @@ import {
   pendingRewindEnd,
   prepareRewoundResume,
   readRewindPoint,
+  rewindRefusedError,
   rewindSession,
   withoutRewoundBranch,
   writeRewindPoint,
@@ -83,7 +84,7 @@ function fakeHost(
 ) {
   const replaceQuery = vi.fn<SessionRewindHost["replaceQuery"]>(async () => {});
   const rewound = vi.fn<SessionRewindHost["rewound"]>();
-  const abandon = vi.fn<SessionRewindHost["abandon"]>(async (error) => error);
+  const abandon = vi.fn<NonNullable<SessionRewindHost["abandon"]>>(async (error) => error);
   const host: SessionRewindHost = {
     logger: { log: vi.fn(), error: vi.fn() },
     claudeIsWorking: () => false,
@@ -495,6 +496,16 @@ describe("isRewindRefusal", () => {
   it("matches the message prefix of the CLI's refusal only", () => {
     expect(isRewindRefusal(new Error("Resume rejected by --resume-drops-turn: x"))).toBe(true);
     expect(isRewindRefusal(new Error("No message found with message.uuid of x"))).toBe(false);
+  });
+});
+
+describe("rewindRefusedError", () => {
+  it.each([
+    ["beforeCompaction", -32602],
+    ["providerRefused", -32603],
+  ] as const)("fails a %s refusal with %i", (reason, code) => {
+    const request = { sessionId: SESSION_ID, cursorId: "before:u2" };
+    expect(rewindRefusedError(request, reason)).toMatchObject({ code });
   });
 });
 

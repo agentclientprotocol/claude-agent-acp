@@ -525,7 +525,8 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("ACP subprocess integration"
     child.on("exit", (exit) => {
       console.error("Exited with", exit);
     });
-  });
+    // `tsc` takes about 6 s alone, and more than the default 10 s beside the other test files.
+  }, 60_000);
 
   afterAll(() => {
     child.kill();
@@ -4412,6 +4413,8 @@ describe("subagent transcript replay", () => {
                 : [];
             case "notice":
               return [`${on} notice ${u.title}: ${u.description}`];
+            case "plan":
+              return [`${on} plan ${u.entries.map((entry: any) => entry.content).join(", ")}`];
             case "user_message_chunk":
             case "agent_message_chunk":
               return [`${on} ${update.sessionUpdate} ${u.content.text}`];
@@ -4425,6 +4428,35 @@ describe("subagent transcript replay", () => {
         await rm(configDir, { recursive: true, force: true });
       }
     }
+
+    it("replays a subagent's tasks to its own plan", async () => {
+      const createTask = (id: string, number: number, subject: string) => [
+        assistant(`a-${id}`, [toolUse(id, "TaskCreate", { subject, description: subject })]),
+        user(`u-${id}`, [toolResult(id, `Task #${number} created successfully: ${subject}`)]),
+      ];
+      const trace = await replayRfd(
+        [
+          user("u1", "Go"),
+          ...createTask("toolu_create", 1, "Delegate"),
+          assistant("a2", [toolUse("toolu_agent", "Agent", { prompt: "List the files" })]),
+          user("u2", [toolResult("toolu_agent", "Three files.")]),
+        ],
+        {
+          aaa111: {
+            meta: { toolUseId: "toolu_agent", requestShape: "foreground" },
+            records: [user("c1", "List the files"), ...createTask("toolu_sub", 2, "List files")],
+          },
+        },
+        undefined,
+        undefined,
+        { load: true },
+      );
+
+      expect(trace.filter((line) => line.includes(" plan "))).toEqual([
+        "root plan Delegate",
+        "aaa111 plan List files",
+      ]);
+    });
 
     it("replays a forked skill as its Skill call, without a child", async () => {
       const trace = await replayRfd(
@@ -16114,7 +16146,7 @@ describe("session/fork", () => {
     const createSession = vi
       .spyOn(agent as any, "createSession")
       .mockImplementation(async (params: any, options: any) => {
-        const sessionId = options.resume as string;
+        const sessionId = (options.resume ?? options.reuseSessionId) as string;
         const input = new Pushable<any>();
         async function* answer() {
           yield* backlog;
@@ -16287,6 +16319,29 @@ describe("session/fork", () => {
       agent.unstable_forkSession({ sessionId: "source-id", cwd: "/workspace", mcpServers: [] }),
     ).rejects.toMatchObject({ code: -32002, data: { sessionId: "source-id" } });
     expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it("starts the fork of a live session that was never prompted as a new session in its mode", async () => {
+    const { agent, createSession } = forkingAgent();
+    agent.sessions["source-id"] = mockSessionState(
+      { modes: { currentModeId: "acceptEdits", availableModes: [] } },
+      agent,
+      "source-id",
+    );
+    // Claude Code has written no transcript for it yet.
+    vi.mocked(forkSession).mockRejectedValueOnce(new Error("Session source-id not found"));
+
+    const response = await agent.unstable_forkSession({
+      sessionId: "source-id",
+      cwd: "/workspace",
+      mcpServers: [],
+    });
+
+    expect(response.sessionId).not.toBe("source-id");
+    expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/workspace" }), {
+      reuseSessionId: response.sessionId,
+      permissionMode: "acceptEdits",
+    });
   });
 
   it("forks the latest turn in the requested workspace", async () => {
@@ -31582,6 +31637,7 @@ describe("rate_limit_event", () => {
           {
             poolId: "plan",
             label: "Plan usage",
+            url: "https://claude.ai/settings/usage",
             state: "available",
             meters: [
               {

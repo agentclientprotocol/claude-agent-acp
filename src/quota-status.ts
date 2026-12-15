@@ -6,11 +6,16 @@
  * Two sources fill one snapshot:
  *
  * - Claude Code's `rate_limit_event`, on the turns of every session. Each event
- *   reports one window and its status: the window that limits the request, or
- *   one that crossed a warning threshold. Only a warning carries the usage.
+ *   names one window and its status: the window that limits the request, or
+ *   one that crossed a warning threshold. Only a warning carries that
+ *   window's usage. Its `unifiedWindows` field, which the SDK's types leave
+ *   out, adds the status and whole-percent usage of each window Claude Code
+ *   measured.
  * - The usage read (`/usage`'s data), through a live session's query after
  *   each event and at each `quota/status`. It reports the usage of every
- *   window, the weekly windows of each model, and the extra usage credits.
+ *   window to a tenth of a percent, the weekly windows of each model, and the
+ *   extra usage credits. For a login without the profile scope, its
+ *   `rate_limits` is null.
  *
  * The SDK marks the usage read experimental. A read that fails, times out or
  * returns another shape keeps the last good read. A window leaves the snapshot
@@ -32,6 +37,7 @@ import type {
   SDKControlGetUsageResponse,
   SDKRateLimitInfo,
 } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
 import { modelWeeklyWindows, parseUsageResponse } from "./usage-markdown.js";
 import { raceTimeoutAndAbort } from "./utils.js";
 
@@ -39,13 +45,16 @@ import { raceTimeoutAndAbort } from "./utils.js";
 const USAGE_READ_TIMEOUT_MS = 5_000;
 
 type RateLimitType = NonNullable<SDKRateLimitInfo["rateLimitType"]>;
-type WindowEvent = SDKRateLimitInfo & {
+/** A window's latest report: the event that named it, or its entry in `unifiedWindows`. */
+type WindowEvent = Omit<SDKRateLimitInfo, "status"> & {
+  /** Absent for an entry of `unifiedWindows` that came without one. */
+  status?: SDKRateLimitInfo["status"];
   /** Number of usage reads started before this event arrived. */
   afterRead: number;
 };
 type RateLimits = NonNullable<SDKControlGetUsageResponse["rate_limits"]>;
 type UsageWindow = NonNullable<RateLimits["five_hour"]>;
-type Pool = { poolId: string; label: string };
+type Pool = { poolId: string; label: string; url?: string };
 type Meter = {
   pool: Pool;
   meterId: string;
@@ -54,7 +63,12 @@ type Meter = {
   window?: string;
 };
 
-const PLAN: Pool = { poolId: "plan", label: "Plan usage" };
+/** `url` is the usage page that Claude Code's own limit messages link to. */
+const PLAN: Pool = {
+  poolId: "plan",
+  label: "Plan usage",
+  url: "https://claude.ai/settings/usage",
+};
 const EXTRA_USAGE: Pool = { poolId: "extra_usage", label: "Extra usage" };
 
 /** The weekly window of one model, such as "Opus" or "Fable". */
@@ -82,6 +96,17 @@ const WINDOWS: Record<RateLimitType, Meter> = {
   seven_day_sonnet: weekly("Sonnet"),
   overage: { pool: EXTRA_USAGE, meterId: "monthly_cap", label: "Monthly spend limit" },
 };
+
+/**
+ * A window of `rate_limit_info.unifiedWindows`. Claude Code 2.1.341 sends
+ * `{ seven_day: { utilization: 0.17, resetsAt: 1797588000, status: "allowed" } }`.
+ * An entry without a status still gives its usage.
+ */
+const unifiedWindowSchema = z.object({
+  status: z.enum(["allowed", "allowed_warning", "rejected"]).optional(),
+  utilization: z.number().optional(),
+  resetsAt: z.number().optional(),
+});
 
 /** The description of an `unavailable` extra usage pool, by the reason Claude Code gave. */
 const OVERAGE_UNAVAILABLE: Record<
@@ -138,10 +163,15 @@ function quotaMeter(
   // Usage reads give a percentage, events a fraction: 0.9 is 90%.
   const eventPercent = event?.utilization !== undefined ? event.utilization * 100 : undefined;
   const readPercent = usage?.utilization_precise ?? usage?.utilization;
-  // A warning supersedes reads already in flight. The next successful
-  // read can supply a more precise percentage for the same window.
+  // A warning or rejection supersedes reads already in flight. The next
+  // successful read can supply a more precise percentage for the same window.
+  // The percentage of a window that is allowed, or has no status, only fills
+  // in for a read that has none: the event's 17 would replace the read's 16.5
+  // and then lose to the read that the event starts.
   const percent =
-    event && event.afterRead >= storedRead && eventPercent !== undefined
+    (event?.status === "allowed_warning" || event?.status === "rejected") &&
+    event.afterRead >= storedRead &&
+    eventPercent !== undefined
       ? eventPercent
       : (readPercent ?? eventPercent);
   // The usage read's reset times move by under a second between reads
@@ -151,7 +181,7 @@ function quotaMeter(
     isoTime(event?.resetsAt) ??
     (usage?.resets_at ? isoTime(Math.round(Date.parse(usage.resets_at) / 1000)) : undefined);
   // Claude Code reads a usage of 100 as the limit reached.
-  const status = event
+  const status = event?.status
     ? METER_STATUS[event.status]
     : (usage?.utilization ?? 0) >= 100
       ? "exceeded"
@@ -221,9 +251,19 @@ export class QuotaStatusReporter {
    * {@link exceededError} names, such as the weekly one.
    */
   noteRateLimit(info: SDKRateLimitInfo): Promise<void> | undefined {
-    // An event without a window only reports on extra usage.
+    // An event without windows only reports on extra usage.
     if (info.rateLimitType) {
       this.windows.set(info.rateLimitType, { ...info, afterRead: this.reads });
+    }
+    const { unifiedWindows } = info as { unifiedWindows?: unknown };
+    // A non-object yields no entries of a known type.
+    for (const [type, value] of Object.entries(unifiedWindows ?? {})) {
+      const window = unifiedWindowSchema.safeParse(value);
+      if (!window.success || !Object.hasOwn(WINDOWS, type)) continue;
+      // The window the event names keeps its own fields and takes the ones it
+      // lacks, such as an allowed window's usage, from its entry.
+      const named = type === info.rateLimitType ? info : {};
+      this.windows.set(type as RateLimitType, { ...window.data, ...named, afterRead: this.reads });
     }
     if (
       info.overageStatus !== undefined ||

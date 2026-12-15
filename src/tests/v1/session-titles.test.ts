@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, onTestFinished, vi } from "vitest";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
@@ -80,6 +81,8 @@ describe("session titles", () => {
   beforeEach(() => {
     vi.mocked(getSessionInfo).mockReset();
   });
+
+  afterEach(() => vi.unstubAllEnvs());
 
   /** Collect every `session_info_update` an agent pushes. */
   function titleRecorder() {
@@ -459,7 +462,11 @@ describe("session titles", () => {
       titles: ["Mine"],
     },
   ])("$name", async ({ stored, generatedWith, renamedTo, titles: expected }) => {
-    const dir = path.join(process.env.CLAUDE_CONFIG_DIR!, "projects", "-repo");
+    // Its own config folder: a run against the real CLI has no per-test one.
+    const configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-fork-title-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    onTestFinished(() => rm(configDir, { recursive: true, force: true, maxRetries: 10 }));
+    const dir = path.join(configDir, "projects", "-repo");
     await mkdir(dir, { recursive: true });
     const forkedFrom = { forkedFrom: { sessionId: randomUUID(), messageUuid: randomUUID() } };
     const records = [

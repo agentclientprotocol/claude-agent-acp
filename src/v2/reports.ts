@@ -58,6 +58,7 @@ import type { RetitledSession } from "../session-index/rename.js";
 import type { SettingsManager } from "../settings.js";
 import { createTaskHook } from "../tools.js";
 import type { SessionOutput } from "./stream.js";
+import type { SessionTasks } from "./tasks.js";
 
 type UsageUpdate = Extract<AcpSessionNotification["update"], { sessionUpdate: "usage_update" }>;
 
@@ -642,15 +643,18 @@ export class SessionReports {
 /**
  * The hooks that feed the reports: the PostCompact summary of the root
  * conversation's compaction (a subagent's own is not the session's), and
- * the TaskCreated and TaskCompleted changes of the session's Task* plan.
+ * the TaskCreated and TaskCompleted changes of the session's Task* plan
+ * (a subagent's own tasks are its child session's).
  */
 export function reportHooks(session: {
   readonly reports: SessionReports;
   readonly output: SessionOutput;
+  readonly tasks: Pick<SessionTasks, "childSession">;
 }): NonNullable<Options["hooks"]> {
   const taskHook = createTaskHook({
     taskState: session.output.taskState,
     onChange: async () => session.output.taskPlanChanged(),
+    childSession: (agentId) => session.tasks.childSession(agentId),
   });
   return {
     PostCompact: [
