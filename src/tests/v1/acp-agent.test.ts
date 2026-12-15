@@ -31637,6 +31637,7 @@ describe("rate_limit_event", () => {
           {
             poolId: "plan",
             label: "Plan usage",
+            url: "https://claude.ai/settings/usage",
             state: "available",
             meters: [
               {

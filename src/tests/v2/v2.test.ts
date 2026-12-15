@@ -4561,6 +4561,7 @@ describe("ACP v2 core", () => {
         {
           poolId: "plan",
           label: "Plan usage",
+          url: "https://claude.ai/settings/usage",
           state: "available",
           meters: [
             {
