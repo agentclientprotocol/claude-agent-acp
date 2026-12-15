@@ -38,6 +38,8 @@ import {
   RequestPermissionResponse,
   ResumeSessionRequest,
   ResumeSessionResponse,
+  RewindSessionRequest,
+  RewindSessionResponse,
   SessionConfigOption,
   SessionModeState,
   SessionNotification,
@@ -251,6 +253,7 @@ import {
   loadRewindableHistory,
   parseSessionRewindRequest,
   prepareRewoundResume,
+  rewindRefusedError,
   rewindSession,
   SESSION_REWIND_METHOD,
   type SessionRewindRequest,
@@ -1752,7 +1755,7 @@ export class ClaudeAcpAgent {
   private providerUpdate: Promise<void> | null = null;
   /** Per session: queue that runs mode/config changes and query restarts one at a time. */
   private readonly configurationChanges = new Map<string, Promise<void>>();
-  /** The `_session/rewind` of each session that one is running for. It never rejects. */
+  /** The rewind of each session that one is running for. It never rejects. */
   private readonly sessionRewinds = new Map<string, Promise<void>>();
   /** The session a finished rewind left in place of the one it closed, so a prompt that still holds the old one can follow it. */
   private readonly rewoundSessions = new WeakMap<Session, Session>();
@@ -2244,21 +2247,53 @@ export class ClaudeAcpAgent {
   }
 
   /**
-   * `_session/rewind` (see `session-rewind.ts`). Queued with the session's
-   * configuration changes, so a mode or model change sent meanwhile lands on
-   * the resumed query. A prompt sent meanwhile waits for it in `startTurn`:
-   * the rewind closes the query the prompt would otherwise run on.
+   * `session/rewind` (see `docs/session-rewind.md`), for a client that
+   * declared `session.rewind`: cancels the session's work as `session/cancel`
+   * does, cuts the conversation before the cursor's message, sends
+   * `session_rewound`, and answers. The cut ends the background tasks and
+   * subagents. A rewind that left the conversation as it was fails with the
+   * error of `rewindRefusedError`.
    */
-  rewindSession(params: SessionRewindRequest): Promise<SessionRewindResponse> {
+  async rewindSession(params: RewindSessionRequest): Promise<RewindSessionResponse> {
+    if (!this.supportsRewind()) throw RequestError.methodNotFound(methods.agent.session.rewind);
+    const response = await this.startRewind(params, true);
+    if (!response.rewound) throw rewindRefusedError(params, response.reason);
+    return {};
+  }
+
+  /** AIR's `_session/rewind`: refuses while Claude works or background work runs. */
+  airRewindSession(params: SessionRewindRequest): Promise<SessionRewindResponse> {
     // Only AIR knows the method, and only when it declared `sessionRewind`.
-    if (!this.supportsSessionRewind()) {
+    if (!this.supportsAirRewind()) {
       return Promise.reject(RequestError.methodNotFound(SESSION_REWIND_METHOD));
     }
+    return this.startRewind(params, false);
+  }
+
+  /**
+   * Runs a rewind (see `session-rewind.ts`); `standard` is `session/rewind`.
+   * Queued with the session's configuration changes, so a mode or model change
+   * sent meanwhile lands on the resumed query. A prompt sent meanwhile waits
+   * for it in `startTurn`: the rewind closes the query the prompt would
+   * otherwise run on.
+   */
+  private startRewind(
+    params: SessionRewindRequest,
+    standard: boolean,
+  ): Promise<SessionRewindResponse> {
     const { sessionId } = params;
+    // In the same tick as the request: the cancel stops the prompts received
+    // before it, and not one that follows the rewind.
+    const cancelled = standard
+      ? this.cancelTurns({ sessionId }, { awaitInterrupt: true })
+      : undefined;
     const rewind = (async () => {
+      await cancelled;
       // Outside the queue: a provider update queues its own restart there.
       while (this.providerUpdate) await this.providerUpdate;
-      return this.serializeConfigurationChange(sessionId, () => this.rewindLiveSession(params));
+      return this.serializeConfigurationChange(sessionId, () =>
+        this.rewindLiveSession(params, standard),
+      );
     })();
     const settled = rewind.then(
       () => undefined,
@@ -2271,7 +2306,10 @@ export class ClaudeAcpAgent {
     return rewind;
   }
 
-  private rewindLiveSession(params: SessionRewindRequest): Promise<SessionRewindResponse> {
+  private async rewindLiveSession(
+    params: SessionRewindRequest,
+    standard: boolean,
+  ): Promise<SessionRewindResponse> {
     const { sessionId } = params;
     const session = this.sessions[sessionId];
     if (!session) throw RequestError.sessionNotFound(sessionId);
@@ -2279,35 +2317,74 @@ export class ClaudeAcpAgent {
     if (!creationParams || session.queryClosed) {
       throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
     }
+    if (standard) {
+      // The work that the rewind's cancel stopped ends first.
+      await this.whenClaudeIdle(sessionId, session);
+      await session.adapterCommands?.abortedEnd();
+    }
+    // The reader of the query that the rewind closes.
+    const reader = session.consumer;
     return rewindSession(params, {
       logger: this.logger,
       // An adapter command in flight answers into the session's output
       // after the query that the rewind closes was asked for it.
       claudeIsWorking: () =>
         this.claudeIsWorking(sessionId, session) || !!session.adapterCommands?.busy,
-      // A closed query also ends the background tasks and subagents.
+      // A closed query also ends the background tasks and subagents:
+      // `session/rewind` stops them that way, and `_session/rewind` refuses.
       hasBackgroundWork: () =>
-        [...session.liveBackgroundTasks.values()].some((task) => !task.endedPerLevel),
+        !standard && [...session.liveBackgroundTasks.values()].some((task) => !task.endedPerLevel),
       loadHistory: () => loadRewindableHistory(sessionId, this.logger),
       // The task list and the published failures outlive the dropped turns (and
       // a failed cut): their entries carry ids of their own, which the transcript
       // does not attribute to a turn. The ACP message ids are not carried: they
       // may name a dropped message, and a fork then reads the stored history.
       replaceQuery: async (resumeAt) => {
-        await this.replaceSessionQuery(sessionId, session, creationParams, resumeAt, {
-          cwd: session.cwd,
-          taskState: session.taskState,
-          subagentChecklists: session.subagentChecklists,
-          forwardSubagentText: session.forwardSubagentText,
-          sessionFailureState: session.sessionFailureState,
-          messageIdToUuid: new Map(),
-        });
+        try {
+          await this.replaceSessionQuery(
+            sessionId,
+            session,
+            creationParams,
+            // `session/rewind` removes everything after the cursor, also what
+            // `resumeDropsTurn` makes Claude Code refuse to discard, such as
+            // a cycle that followed a finished background task.
+            standard && resumeAt ? { resumeSessionAt: resumeAt.resumeSessionAt } : resumeAt,
+            {
+              cwd: session.cwd,
+              taskState: session.taskState,
+              subagentChecklists: session.subagentChecklists,
+              forwardSubagentText: session.forwardSubagentText,
+              sessionFailureState: session.sessionFailureState,
+              messageIdToUuid: new Map(),
+            },
+          );
+        } finally {
+          // The closed query's reader reports the end of the work that ended
+          // with it (see `finishLifecycle`), before `session_rewound`.
+          if (standard) await reader?.catch(() => {});
+        }
         const recreated = this.sessions[sessionId];
         if (recreated && recreated !== session) this.rewoundSessions.set(session, recreated);
       },
       // The client drops the entities after the cut, which the anchor may name.
       // The edited message's cursor lies where the dropped one did.
-      rewound: (cursorId) => this.lastEntities.rewind(sessionId, cursorId),
+      rewound: async (cursorId) => {
+        const keptCursors = this.lastEntities.rewind(sessionId, cursorId);
+        // `_session/rewind` sends neither: its client may not know a
+        // `cursor_update` without capabilities.
+        if (!standard) return;
+        await this.client.sessionUpdate({
+          sessionId,
+          update: { sessionUpdate: "session_rewound", cursorId },
+        });
+        // The client keeps these cursors, and the session no longer serves them.
+        for (const kept of keptCursors) {
+          await this.client.sessionUpdate({
+            sessionId,
+            update: { sessionUpdate: "cursor_update", cursorId: kept, capabilities: null },
+          });
+        }
+      },
       abandon: async (error) => {
         if (error instanceof RequestError && error.code === AUTH_REQUIRED_CODE) {
           // As after a sign-out: keep the husk, so the prompt after a sign-in
@@ -3013,11 +3090,17 @@ export class ClaudeAcpAgent {
   }
 
   /** Whether the client is AIR and declared `sessionRewind`: only it knows `_session/rewind`. */
-  private supportsSessionRewind(): boolean {
+  private supportsAirRewind(): boolean {
     return (
       this.toolCallCapabilities.air.client &&
       clientSupportsAirCapability(this.clientCapabilities, AIR_SESSION_REWIND_CAPABILITY)
     );
+  }
+
+  /** Whether the client declared `session.rewind`, with the cursors that `session/rewind` takes. */
+  private supportsRewind(): boolean {
+    const session = this.clientCapabilities?.session;
+    return session?.cursors != null && session.rewind != null;
   }
 
   /**
@@ -3027,7 +3110,8 @@ export class ClaudeAcpAgent {
    *
    * `before` is the entity that this client holds right before the cursor.
    *
-   * It carries `rewind` only where `_session/rewind` can act: not for a cursor
+   * It carries `rewind` for a client that can rewind (`session/rewind` or
+   * `_session/rewind`), and only where the rewind can act: not for a cursor
    * that is `beforeCompaction` (`rewindable` false).
    */
   private announceCursor(
@@ -3038,7 +3122,7 @@ export class ClaudeAcpAgent {
   ): void {
     if (this.clientCapabilities?.session?.cursors == null) return;
     this.lastEntities.recordCursor(sessionId, update.cursorId, before);
-    const rewindable = inChain && this.supportsSessionRewind();
+    const rewindable = inChain && (this.supportsRewind() || this.supportsAirRewind());
     this.client
       .sessionUpdate({
         sessionId,
@@ -3052,8 +3136,8 @@ export class ClaudeAcpAgent {
    * `session/fork` takes to copy all of it (see `endCursorUpdate`): after the
    * stored entry `entryId`, placed after the last entity that the client
    * holds. None while either is missing, such as in a session that was resumed
-   * without a replay and has reported nothing yet. `_session/rewind` takes
-   * the cursor before a prompt, not this one.
+   * without a replay and has reported nothing yet. A rewind takes the cursor
+   * before a prompt, not this one.
    *
    * A turn that stored nothing, such as a local command, ends where the turn
    * before it did. That cursor stands: its anchor must not change, so it is
@@ -3928,6 +4012,18 @@ export class ClaudeAcpAgent {
       { mayStillRun = false }: { mayStillRun?: boolean } = {},
     ): Promise<void> => {
       await compaction.interrupt();
+      // The query ended, and its background commands with it. Before the
+      // subagents end: a subagent's terminal is on its session.
+      if (!mayStillRun) {
+        await session.background
+          .queryEnded(sendUpdate)
+          .catch((error) =>
+            this.logger.error(
+              `Session ${params.sessionId}: failed to publish terminal exits ${context}`,
+              error,
+            ),
+          );
+      }
       await Promise.all([
         subagents
           .finishAll(nativeState, sendUpdate, { mayStillRun })
@@ -12389,6 +12485,11 @@ export function v1AgentApp(
       { parse: parseSessionRewindRequest },
       // Registered before `session/prompt`: the lock is taken in the same tick as the request,
       // so a prompt sent right after it waits in `startTurn`.
+      ofRootSession("rewind", (ctx) => agent.airRewindSession(ctx.params)),
+    )
+    // Before `session/prompt`, as `_session/rewind` is.
+    .onRequest(
+      methods.agent.session.rewind,
       ofRootSession("rewind", (ctx) => agent.rewindSession(ctx.params)),
     )
     .onRequest(

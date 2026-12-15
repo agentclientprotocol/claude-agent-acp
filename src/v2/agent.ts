@@ -80,7 +80,13 @@ import {
   SESSION_READ_SUBAGENTS_CAPABILITY,
   SessionReads,
 } from "../session-read.js";
-import { cutAtRewindPoint, prepareRewoundResume } from "../session-rewind.js";
+import {
+  cutAtRewindPoint,
+  loadRewindableHistory,
+  prepareRewoundResume,
+  rewindRefusedError,
+  rewindSession,
+} from "../session-rewind.js";
 import { sanitizeTitle } from "../session-titles.js";
 import { renameSession } from "../session-index/rename.js";
 import { V2SessionIndex } from "./session-index.js";
@@ -237,6 +243,8 @@ export function v2AgentApp(
       .onRequest(v2.methods.agent.session.setConfigOption, ({ params }) =>
         agent.setConfigOption(params),
       )
+      // Before `session/prompt`: a prompt that follows the rewind waits for it.
+      .onRequest(v2.methods.agent.session.rewind, ({ params }) => agent.rewindSession(params))
       .onRequest(v2.methods.agent.session.prompt, ({ params, signal }) =>
         agent.prompt(params, signal),
       )
@@ -307,6 +315,8 @@ class V2Agent implements AgentHandle, SessionConnection {
   air: AirSupport = NO_AIR;
   /** The forms of the predicted follow-up prompt that the client takes, read at `initialize`. */
   promptSuggestions: PromptSuggestionForms = { meta: false, update: false };
+  /** Whether the client declared `session.rewind`, read at `initialize`. */
+  rewind = false;
 
   constructor(
     private readonly ctx: v2.AgentContext,
@@ -531,6 +541,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       meta: this.air.client,
       update: clientTakesPromptSuggestions(request.capabilities?.session),
     };
+    this.rewind = request.capabilities?.session?.rewind != null;
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
     const airMeta = airInitializeMeta(this.air, ...this.sessionIndex.capabilities());
     return {
@@ -598,6 +609,45 @@ class V2Agent implements AgentHandle, SessionConnection {
     } catch (error) {
       return Promise.reject(error);
     }
+  }
+
+  /**
+   * `session/rewind` (see `docs/session-rewind.md`), for a client that
+   * declared `session.rewind`: cancels the session's work as `session/cancel`
+   * does, restarts its query at the cursor (see `restarts.ts`), sends
+   * `session_rewound`, and answers. The old query's end stops the background
+   * work and reports it ended. A rewind that left the conversation as it was
+   * fails with the error of `rewindRefusedError`.
+   */
+  async rewindSession(params: v2.RewindSessionRequest): Promise<v2.RewindSessionResponse> {
+    const { sessionId } = params;
+    if (!this.rewind) throw RequestError.methodNotFound(v2.methods.agent.session.rewind);
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "rewind");
+    // No await before the cancel and `rewinding`, so both happen in the same
+    // call as the request: the cancel stops the prompts that came before the
+    // rewind, and the ones after it wait for the rewind.
+    const cancelled = this.cancel(sessionId);
+    return this.restarts.rewinding(sessionId, async () => {
+      await cancelled;
+      const session = this.session(sessionId, "rewind");
+      // The work that the cancel stopped ends first. `false`: the session closed.
+      if (!(await session.turnBoundary(false))) throw this.inactive(sessionId);
+      const response = await rewindSession(params, {
+        logger: this.logger,
+        claudeIsWorking: () => !session.atTurnBoundary(false),
+        // The old query's end stops that work, and reports it ended (`V2Session.retire`).
+        hasBackgroundWork: () => false,
+        loadHistory: () => loadRewindableHistory(sessionId, this.logger),
+        // The new query resumes at the rewind point, which is written by now
+        // (see `startQuery`). It makes the cut without `resumeDropsTurn`:
+        // `session/rewind` removes everything after the cursor.
+        replaceQuery: () => this.restarts.restart(sessionId, session),
+        rewound: (cursorId) =>
+          this.send({ sessionId, update: { sessionUpdate: "session_rewound", cursorId } }),
+      });
+      if (!response.rewound) throw rewindRefusedError(params, response.reason);
+      return {};
+    });
   }
 
   async newSession(params: v2.NewSessionRequest): Promise<v2.NewSessionResponse> {
@@ -1536,6 +1586,17 @@ class V2Agent implements AgentHandle, SessionConnection {
       ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
       ...(optionsOnly && cliProbeOptions(querySettings, client?.managedSettings)),
     };
+    // The SDK calls `onProcessExit`, which its typings do not have, when the
+    // process that it spawned exits. It does not for the process of a
+    // client's `spawnClaudeCodeProcess`.
+    const hooks = options as Options & { onProcessExit?: (code: number | null) => void };
+    const clientHook = hooks.onProcessExit;
+    session.processExit = new Promise((resolve) => {
+      hooks.onProcessExit = (code) => {
+        resolve();
+        clientHook?.(code);
+      };
+    });
     let q: Query;
     try {
       q = query({ prompt: input, options });
