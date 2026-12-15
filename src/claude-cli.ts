@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { open } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
 
@@ -23,13 +24,41 @@ export function useBundledClaudeCli(directory: string): void {
  * shipped next to the executable, then the SDK's platform-specific package.
  */
 export async function claudeCliPath(): Promise<string> {
-  if (process.env.CLAUDE_CODE_EXECUTABLE) {
-    return process.env.CLAUDE_CODE_EXECUTABLE;
+  const named = process.env.CLAUDE_CODE_EXECUTABLE;
+  if (named) {
+    if (process.platform === "win32" && /\.(cmd|bat)$/i.test(named))
+      return windowsBatchCliPath(named);
+    return named;
   }
   if (bundledCliDirectory !== undefined) {
     return bundledClaudeCliPath(bundledCliDirectory);
   }
   return installedClaudeCliPath();
+}
+
+// Node can't spawn a batch file (EINVAL). npm's `claude.cmd` only runs the
+// package's `bin/claude.exe`, which npm installs at a fixed path from the shim:
+// `node_modules\` beside a global shim, `..\` from a project's `node_modules\.bin\`.
+// Another batch file may set up the environment or select a different CLI.
+async function windowsBatchCliPath(named: string): Promise<string> {
+  if (basename(named).toLowerCase() === "claude.cmd") {
+    for (const modules of ["node_modules", ".."]) {
+      const exe = join(dirname(named), modules, "@anthropic-ai/claude-code/bin/claude.exe");
+      try {
+        // A skipped Claude Code postinstall leaves a text placeholder at bin/claude.exe.
+        const file = await open(exe);
+        const header = Buffer.alloc(2);
+        await file.read(header).finally(() => file.close());
+        if (header.toString() === "MZ") return exe;
+      } catch {
+        // No Claude Code install at this path.
+      }
+    }
+  }
+  throw RequestError.internalError(
+    undefined,
+    `Cannot launch the Windows batch file named by CLAUDE_CODE_EXECUTABLE (${named}). Set CLAUDE_CODE_EXECUTABLE to the native claude.exe, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.`,
+  );
 }
 
 /** Whether the client's `extraArgs` name `sdk-url`: a remote session. */
