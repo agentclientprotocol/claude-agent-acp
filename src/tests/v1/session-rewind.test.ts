@@ -823,7 +823,7 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
       expect(queries[1]!.prompts).toEqual([[{ type: "text", text: "edited" }]]);
     });
 
-    it("ends the background work with the query, and reports a command's terminal exited before session_rewound", async () => {
+    it("ends the background work with the query: a command's terminal exits before session_rewound, and the subagents are stopped", async () => {
       const sessionId = await start(STANDARD_CLIENT);
       const session = agent.sessions[sessionId]!;
       session.liveBackgroundTasks.set("task", { isSubagent: false } as any);
@@ -838,6 +838,7 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
       };
       // Starts the reader, which reports the query's end.
       await prompt(sessionId);
+      const finishSubagents = vi.spyOn(session.nativeSubagentRuntime!, "finishAll");
       updates.length = 0;
 
       const rewinding = standardRewind(sessionId);
@@ -852,6 +853,7 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
       );
       expect(exited).toBeGreaterThanOrEqual(0);
       expect(exited).toBeLessThan(updates.findIndex(({ update }) => update.cursorId));
+      expect(finishSubagents.mock.lastCall![2]).toMatchObject({ stopped: true });
     });
 
     it("clears the cursors that the client keeps past the cut", async () => {

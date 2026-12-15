@@ -936,6 +936,9 @@ export type Session = {
    *  {@link Session.cancelledPrompts} (see the `status` case of the
    *  consumer), such as its follow-up after a background command finished. */
   cancelled: boolean;
+  /** Set when `session/rewind` closes the query: the subagents that still run
+   *  end as cancelled (see `finishLifecycle`). */
+  closedByRewind?: boolean;
   /** The prompts whose work the cancel stopped: the turns it settled as
    *  cancelled, and their steers. Recorded when the cancel arrives, before the
    *  orphan accounting, which can undercount a prompt that Claude Code had
@@ -2340,6 +2343,7 @@ export class ClaudeAcpAgent {
       // does not attribute to a turn. The ACP message ids are not carried: they
       // may name a dropped message, and a fork then reads the stored history.
       replaceQuery: async (resumeAt) => {
+        session.closedByRewind = standard;
         try {
           await this.replaceSessionQuery(
             sessionId,
@@ -4026,7 +4030,7 @@ export class ClaudeAcpAgent {
       }
       await Promise.all([
         subagents
-          .finishAll(nativeState, sendUpdate, { mayStillRun })
+          .finishAll(nativeState, sendUpdate, { mayStillRun, stopped: session.closedByRewind })
           .catch((error) =>
             this.logger.error(
               `Session ${params.sessionId}: failed to publish terminal subagent state ${context}`,
