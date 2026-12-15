@@ -129,7 +129,7 @@ describe("the writer guard", () => {
     vi.restoreAllMocks();
     if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
-    await rm(configDir, { recursive: true, force: true });
+    await rm(configDir, { recursive: true, force: true, maxRetries: 10 });
   });
 
   it("refuses a load and a resume of a held session for a client that declared it", async () => {

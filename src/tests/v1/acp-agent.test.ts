@@ -525,7 +525,8 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("ACP subprocess integration"
     child.on("exit", (exit) => {
       console.error("Exited with", exit);
     });
-  });
+    // `tsc` takes about 6 s alone, and more than the default 10 s beside the other test files.
+  }, 60_000);
 
   afterAll(() => {
     child.kill();
