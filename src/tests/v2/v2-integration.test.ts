@@ -249,6 +249,8 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
         capabilities: { fork: {}, rewind: {} },
         anchor: { messageId: background.messageId },
       });
+      // The command's terminal. The next prompt can run commands of its own.
+      const { terminalId } = (sent() as v2.TerminalUpdate[]).find((update) => update.terminalId)!;
       const mark = updates.length;
       await prompt(sessionId, "Write the numbers from 1 to 600, one per line, nothing else.");
       await until(() => reply(mark) !== "");
@@ -264,7 +266,9 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
       expect(ends()).toEqual(["end_turn", "end_turn", "cancelled"]);
       expect(
         sent(mark).flatMap((update) =>
-          update.sessionUpdate === "terminal_update" && update.exitStatus
+          update.sessionUpdate === "terminal_update" &&
+          update.terminalId === terminalId &&
+          update.exitStatus
             ? ["terminal exit"]
             : update.sessionUpdate === "session_rewound"
               ? [update.sessionUpdate]
