@@ -26123,6 +26123,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     // would mask a future #825 detection — hence the not-idle gate, which
     // its own test pins below.)
     const agent = createMockAgent();
+    let followupLive = false;
     let releaseAfterCancel!: () => void;
     const afterCancel = new Promise<void>((resolve) => (releaseAfterCancel = resolve));
 
@@ -26137,6 +26138,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         yield idle(); // its trailer, absorbed mid-hold
         yield taskNotification("agent-1");
         yield running(); // the followup cycle starts...
+        followupLive = true;
         await afterCancel; // ...and the cancel's interrupt pre-empts it
         const u2 = await iter.next();
         yield userEcho(u2.value); // turn 2 activates...
@@ -26151,7 +26153,9 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       sessionId: "test-session",
       prompt: [{ type: "text", text: "explore" }],
     });
-    await waitFor(() => !!agent.sessions["test-session"]?.activeTurn?.deferredSettle);
+    // The agent asks for the frame after `running` once it has consumed it.
+    // A cancel before that still reads the hold's `idle` and counts no trailer.
+    await waitFor(() => followupLive);
     await agent.cancel({ sessionId: "test-session" });
     // The followup is live, so the turn ends at the interrupt's trailer, or,
     // as here where that trailer lags, at the next prompt's echo.
@@ -26423,6 +26427,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     // permission decision — the very scenario users cancel out of);
     // interrupting it produces a result-less trailer just like running.
     const agent = createMockAgent();
+    let followupBlocked = false;
     let releaseAfterCancel!: () => void;
     const afterCancel = new Promise<void>((resolve) => (releaseAfterCancel = resolve));
 
@@ -26438,6 +26443,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         yield taskNotification("agent-1");
         yield running();
         yield requiresAction(); // the followup blocks on a permission request
+        followupBlocked = true;
         await afterCancel; // the cancel's interrupt pre-empts it
         const u2 = await iter.next();
         yield userEcho(u2.value); // turn 2 activates...
@@ -26452,7 +26458,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       sessionId: "test-session",
       prompt: [{ type: "text", text: "explore" }],
     });
-    await waitFor(() => !!agent.sessions["test-session"]?.activeTurn?.deferredSettle);
+    // As above: cancel only once the agent has consumed `requires_action`.
+    await waitFor(() => followupBlocked);
     await agent.cancel({ sessionId: "test-session" });
     // A live cycle, so the turn ends at the interrupt's trailer, or here, where
     // that trailer lags, at the next prompt's echo.
