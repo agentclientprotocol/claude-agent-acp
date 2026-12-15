@@ -9,6 +9,7 @@ import {
   gitPatchText,
   MAX_PATCH_FILE_BYTES,
   patchUpdateFromDiffToolResponse,
+  permissionPreviewContent,
   previewPatchContent,
   toolUpdateFromDiffToolResponse,
   v2UpdateFromDiffToolResponse,
@@ -686,6 +687,60 @@ describe("Write tool calls for an existing file", () => {
         },
       },
     ]);
+  });
+
+  it("shows the old text in the approval of a Write for a client without diffPatch", async () => {
+    // The tool call's diff has oldText null, so without the old text the client
+    // draws the new text as added and never the line that the Write removes.
+    const filePath = await temporaryFile("release notes\n- nothing yet\n");
+    const input = { file_path: filePath, content: "release notes\n- typed errors\n" };
+    const presentation = buildClaudePermissionPresentation({
+      toolName: "Write",
+      input,
+      toolUseID: "write",
+      previewContent: await permissionPreviewContent(false, "Write", input),
+    });
+
+    expect(presentation.toolCall.content).toEqual([
+      {
+        type: "diff",
+        path: filePath,
+        oldText: "release notes\n- nothing yet\n",
+        newText: "release notes\n- typed errors\n",
+      },
+    ]);
+  });
+
+  it("keeps the tool call's content in the approval when the Write's old text is not shown", async () => {
+    const missing = path.join(path.dirname(await temporaryFile()), "missing.ts");
+    const binary = await temporaryFile(Buffer.from([0x61, 0x00, 0x62, 0x0a]), "binary.bin");
+    const same = await temporaryFile("same\n", "same.ts");
+
+    expect(
+      await permissionPreviewContent(false, "Write", { file_path: missing, content: "a\n" }),
+    ).toBeUndefined();
+    expect(
+      await permissionPreviewContent(false, "Write", { file_path: binary, content: "a\n" }),
+    ).toBeUndefined();
+    expect(
+      await permissionPreviewContent(false, "Write", { file_path: same, content: "same\n" }),
+    ).toBeUndefined();
+    expect(
+      await permissionPreviewContent(false, "Edit", {
+        file_path: same,
+        old_string: "same",
+        new_string: "other",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("gives a diffPatch client the exact patch of its approval, as before", async () => {
+    const filePath = await temporaryFile("before\n");
+    const input = { file_path: filePath, content: "after\n" };
+
+    expect(await permissionPreviewContent(true, "Write", input)).toEqual(
+      await previewPatchContent("Write", input, undefined, "air"),
+    );
   });
 
   it("shows the standard diff in the approval of a Write whose text cannot have a patch", async () => {

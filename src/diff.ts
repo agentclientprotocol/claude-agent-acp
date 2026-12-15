@@ -191,6 +191,36 @@ export async function previewPatchContent(
 }
 
 /**
+ * The content of a v1 approval: the exact patch for a `diffPatch` client, and
+ * the old text of a Write for every other client.
+ *
+ * A client without `diffPatch` gets the Write tool call's diff, whose
+ * `oldText` is null because the input does not tell whether the file exists.
+ * Over an existing file the client then draws the whole new text as added and
+ * never the lines that the Write removes, and the approval is the last point
+ * before the file changes. So the approval reads the file, with the same
+ * limits as a patch ({@link readPatchSource}). A missing file keeps the
+ * creation diff; a file that cannot be read, or a Write that changes nothing,
+ * keeps the tool call's content.
+ */
+export async function permissionPreviewContent(
+  diffPatch: boolean,
+  toolName: string,
+  input: Record<string, unknown>,
+  cwd?: string,
+): Promise<ToolCallContent[] | undefined> {
+  if (diffPatch) return previewPatchContent(toolName, input, cwd, "air");
+  if (toolName !== "Write") return undefined;
+  const write = normalizeWriteInput(input);
+  if (typeof write?.file_path !== "string" || typeof write.content !== "string") {
+    return undefined;
+  }
+  const oldText = await readPatchSource(resolveToolPath(write.file_path, cwd));
+  if (oldText === null || oldText === undefined || oldText === write.content) return undefined;
+  return [{ type: "diff", path: write.file_path, oldText, newText: write.content }];
+}
+
+/**
  * An upper bound of the UTF-8 size, in bytes, of {@link replacedText}.
  *
  * The caller checks the bound before it builds the text. A `replace_all` of
