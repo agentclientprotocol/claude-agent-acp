@@ -21,6 +21,7 @@ This tool implements an ACP agent by using the official [Claude Agent SDK](https
 - `/mcp` in the chat: the MCP server status as a list. The adapter runs `/mcp reconnect`, `/mcp enable`, and `/mcp disable` through the SDK control API, because Claude Code refuses them in SDK mode. A reconnect of an ACP server that needs authentication starts MCP OAuth through URL elicitation
 - `/plugin` (aliases `/plugins`, `/marketplace`) in the chat: the adapter runs `claude plugin …` for install, uninstall, enable, disable, update, and list, and `marketplace add|list|remove|update`, because Claude Code refuses `/plugin` in SDK mode, then reloads the session's plugins. It is not available in remote (`sdk-url`) sessions
 - Prompt suggestions: the prompt that Claude Code predicts the user sends next, as ACP's unstable `prompt_suggestions_update`, for a client that advertises `session.promptSuggestions`
+- Editing a user message in place: [`session/rewind`](docs/session-rewind.md), ACP's unstable session rewind, for a client that advertises `session.rewind`
 - Session-scoped long-running goals for AIR through the [goal extension](docs/air-extensions.md#goal) under `_meta.jetbrains.air.goal`
 - Structured errors, recovery, and warnings through the opt-in [session failure extension](docs/air-extensions.md#session-failure)
 - Concrete model and effort defaults through the opt-in [recommended config value extension](docs/air-extensions.md#recommended-config-values)
@@ -48,9 +49,13 @@ Claude CLI (`claude`) it runs. Keep them in the same directory; a symlink to
 instead, set `CLAUDE_CODE_EXECUTABLE`. On Alpine, install `libgcc` and
 `libstdc++` first.
 
-A CLI named with `CLAUDE_CODE_EXECUTABLE` must be Claude Code 2.1.328 or newer:
+A CLI named with `CLAUDE_CODE_EXECUTABLE` must be Claude Code 2.1.327 or newer:
 the adapter sends a session's MCP servers and settings to Claude Code over
 stdin. With an older one, a session that has either does not start.
+
+On Windows, point `CLAUDE_CODE_EXECUTABLE` at `claude.exe` or at the
+`claude.cmd` that npm generates for a native Claude Code install. If you use a
+custom batch file, set the variable to the path of the executable it launches.
 
 To build one for your machine (needs [Bun](https://bun.sh)) and check it:
 
@@ -72,7 +77,7 @@ for v2 is negotiated down to v1. With `v2`, the adapter rejects the `initialize`
 On v2 the adapter serves the session baseline (`session/new`, `session/list`, `session/resume`
 with replay, which `replay_complete` ends, `session/close`, `session/prompt`, `session/cancel`), `session/delete`,
 `session/fork`, `session/status`, `session/options` (with initial `configOptions` on `session/new`,
-`session/resume` and `session/fork`), `session/set_title`, additional directories, config options (the mode is one), plans, notices,
+`session/resume` and `session/fork`), `session/set_title`, [`session/rewind`](docs/session-rewind.md), additional directories, config options (the mode is one), plans, notices,
 compaction, display terminals for commands, permission requests, elicitation, providers, auth, and
 [subagents](docs/subagent-sessions.md). Steering is v1 only for now.
 
@@ -91,7 +96,9 @@ The adapter announces two kinds of session cursor (`cursor_update`), both for `s
 fails with `-32602` for any other `cursorId`:
 
 - Before each user message that follows another entry of the conversation, live and in a replay.
-  A fork with its `cursorId` copies the history before that message.
+  A fork with its `cursorId` copies the history before that message. For a client that declared
+  `session.rewind`, the cursor also carries `rewind`: [`session/rewind`](docs/session-rewind.md)
+  with its `cursorId` removes that message and everything after it from the session, on v1 and v2.
 - At the end of the conversation, when a turn ends (on v2 before the `idle` state) and at the end
   of a replay. It is anchored `after` the last entity that the client holds. A fork with its
   `cursorId` copies the history up to that end, also after the session went on. The adapter

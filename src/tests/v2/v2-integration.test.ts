@@ -61,7 +61,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     await agent.request(v2.methods.agent.initialize, {
       protocolVersion: v2.PROTOCOL_VERSION,
       info: { name: "v2-integration", version: "1" },
-      capabilities: {},
+      capabilities: { session: { rewind: {} } },
     });
   }, 60_000);
 
@@ -209,6 +209,84 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     expect(replayedPrompts).toEqual(["Reply with exactly the single word: one"]);
     expect(kinds(fork.sessionId, "agent_message_chunk")).not.toEqual([]);
   }, 240_000);
+
+  it("rewinds at a cursor while a prompt and a background command run", async () => {
+    const sessionId = await newSession("bypassPermissions");
+    // The ends of work. An idle without a stop reason only updates the list of background work.
+    const ends = () =>
+      states(sessionId).flatMap((update) =>
+        update.state === "idle" && update.stopReason ? [update.stopReason] : [],
+      );
+    const sent = (from = 0) =>
+      updates
+        .slice(from)
+        .flatMap(({ sessionId: id, update }) => (id === sessionId ? [update] : []));
+    const reply = (from: number) =>
+      sent(from)
+        .flatMap((update) =>
+          update.sessionUpdate === "agent_message_chunk"
+            ? [(update as { content: { text?: string } }).content.text ?? ""]
+            : [],
+        )
+        .join("");
+    // A command line of its own, to find the process by.
+    const command = `sleep ${30000 + Math.floor(Math.random() * 9999)}`;
+    const commandRuns = () => spawnSync("pgrep", ["-f", command]).status === 0;
+    try {
+      await prompt(sessionId, "Remember the word ZEBRA. Reply with exactly: ZEBRA");
+      await until(() => ends().length === 1);
+      const background = await prompt(
+        sessionId,
+        `Run exactly this Bash command with run_in_background set to true, with no other tool call, then reply with just: started\n${command}`,
+      );
+      await until(() => ends().length === 2);
+      expect(commandRuns()).toBe(true);
+      // The cursor before the second prompt. The others are end cursors, anchored `after`.
+      const cursor = (sent() as v2.CursorUpdate[]).find(
+        (update) => update.cursorId && update.anchor?.position === "before",
+      )!;
+      expect(cursor).toMatchObject({
+        capabilities: { fork: {}, rewind: {} },
+        anchor: { messageId: background.messageId },
+      });
+      // The command's terminal. The next prompt can run commands of its own.
+      const { terminalId } = (sent() as v2.TerminalUpdate[]).find((update) => update.terminalId)!;
+      const mark = updates.length;
+      await prompt(sessionId, "Write the numbers from 1 to 600, one per line, nothing else.");
+      await until(() => reply(mark) !== "");
+
+      expect(
+        await agent.request(v2.methods.agent.session.rewind, {
+          sessionId,
+          cursorId: cursor.cursorId,
+        }),
+      ).toEqual({});
+
+      // The prompt's work ended as cancelled, and the command's terminal exited, before the cut.
+      expect(ends()).toEqual(["end_turn", "end_turn", "cancelled"]);
+      expect(
+        sent(mark).flatMap((update) =>
+          update.sessionUpdate === "terminal_update" &&
+          update.terminalId === terminalId &&
+          update.exitStatus
+            ? ["terminal exit"]
+            : update.sessionUpdate === "session_rewound"
+              ? [update.sessionUpdate]
+              : [],
+        ),
+      ).toEqual(["terminal exit", "session_rewound"]);
+      // The old Claude Code process ends the command as it exits, which the rewind waits for.
+      expect(commandRuns()).toBe(false);
+
+      const recalled = updates.length;
+      await prompt(sessionId, "What were my previous messages? List them all, quoting the words.");
+      await until(() => ends().length === 4);
+      expect(reply(recalled)).toContain("ZEBRA");
+      expect(reply(recalled)).not.toContain("600");
+    } finally {
+      spawnSync("pkill", ["-f", command]);
+    }
+  }, 300_000);
 
   // No prompt: it costs no API usage.
   it("lists the tools of an MCP server that the client serves over ACP", async () => {

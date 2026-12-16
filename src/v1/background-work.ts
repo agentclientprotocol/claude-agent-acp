@@ -152,6 +152,14 @@ export class SessionBackgroundWork {
     this.terminals.delete(taskId);
     await send(terminalExit(this.sessionId, terminal));
   }
+
+  /**
+   * The session's query ended, and its commands with it: the terminal of each
+   * command that went to the background exits (see {@link taskEnded}).
+   */
+  async queryEnded(send: Send): Promise<void> {
+    for (const taskId of [...this.terminals.keys()]) await this.taskEnded(taskId, send);
+  }
 }
 
 type Send = (notification: AcpSessionNotification) => Promise<void>;

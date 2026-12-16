@@ -38,6 +38,8 @@ import {
   RequestPermissionResponse,
   ResumeSessionRequest,
   ResumeSessionResponse,
+  RewindSessionRequest,
+  RewindSessionResponse,
   SessionConfigOption,
   SessionModeState,
   SessionNotification,
@@ -207,7 +209,7 @@ import {
   startAroundRefusedMcpServers,
   type UnservedMcpServer,
 } from "../mcp-servers.js";
-import { claudeCliPath, cliDelivery } from "../claude-cli.js";
+import { claudeCliPath, cliDelivery, cliProbeOptions } from "../claude-cli.js";
 import { ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { randomUUID } from "node:crypto";
 import { steeringPriority } from "../steering-priority.js";
@@ -251,6 +253,7 @@ import {
   loadRewindableHistory,
   parseSessionRewindRequest,
   prepareRewoundResume,
+  rewindRefusedError,
   rewindSession,
   SESSION_REWIND_METHOD,
   type SessionRewindRequest,
@@ -361,6 +364,8 @@ import {
   createPostToolUseHook,
   createTaskHook,
   changedTaskPlanEntries,
+  childTaskState,
+  clearTaskState,
   forgetPublishedTaskPlan,
   TaskState,
   unregisterHookCallback,
@@ -931,6 +936,9 @@ export type Session = {
    *  {@link Session.cancelledPrompts} (see the `status` case of the
    *  consumer), such as its follow-up after a background command finished. */
   cancelled: boolean;
+  /** Set when `session/rewind` closes the query: the subagents that still run
+   *  end as cancelled (see `finishLifecycle`). */
+  closedByRewind?: boolean;
   /** The prompts whose work the cancel stopped: the turns it settled as
    *  cancelled, and their steers. Recorded when the cancel arrives, before the
    *  orphan accounting, which can undercount a prompt that Claude Code had
@@ -1761,7 +1769,7 @@ export class ClaudeAcpAgent {
   private providerUpdate: Promise<void> | null = null;
   /** Per session: queue that runs mode/config changes and query restarts one at a time. */
   private readonly configurationChanges = new Map<string, Promise<void>>();
-  /** The `_session/rewind` of each session that one is running for. It never rejects. */
+  /** The rewind of each session that one is running for. It never rejects. */
   private readonly sessionRewinds = new Map<string, Promise<void>>();
   /** The session a finished rewind left in place of the one it closed, so a prompt that still holds the old one can follow it. */
   private readonly rewoundSessions = new WeakMap<Session, Session>();
@@ -2093,11 +2101,9 @@ export class ClaudeAcpAgent {
    * `session/load` and `session/resume` of `sessionId`.
    *
    * A held session answers from memory if load/resume would reuse its query.
-   * Otherwise a query starts as the session's would, without MCP servers, and
-   * closes once its options are read (`optionsOnly` in `createSession`). The
-   * query does not persist: it stores no session, and it does not write to
-   * the transcript of `sessionId`. Claude Code runs the user's `SessionStart`
-   * hooks in it, as in every query.
+   * Otherwise a query starts with `cliProbeOptions` and closes once its
+   * options are read (`optionsOnly` in `createSession`). It stores no session
+   * and does not write to the transcript of `sessionId`.
    *
    * It sends no update, and it creates, loads and changes no session. A
    * `sessionId` that is neither held nor stored fails with `-32002`. It fails
@@ -2209,6 +2215,9 @@ export class ClaudeAcpAgent {
    * run falls back as at any start), else in the mode the transcript records,
    * and then the request's `configOptions`. A later load or resume with the
    * same settings reuses it.
+   *
+   * A live source that was never prompted has no transcript: its fork starts
+   * as a new session.
    */
   async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
     // Before the copy: two entries with the same `configId` fork nothing.
@@ -2222,31 +2231,36 @@ export class ClaudeAcpAgent {
     // the next prompt, so the copy can record a mode that the user has left.
     const sourcePermissionMode = source?.modes.currentModeId as PermissionMode | undefined;
     const sourcePrePlanMode = source?.prePlanMode;
-    const { sessionId } = await forkSession(params, {
+    const { sessionId, copied } = await forkSession(params, {
       liveMessageIdToUuid: source?.messageIdToUuid,
       logger: this.logger,
       messageIdForGrouping,
+      sourceIsUnwritten: () => this.sessionIndex.isUnwrittenSession(params.sessionId),
     });
     // The fork row can lack `forkedFrom`: the scan reads it from the first
     // 64 KB of the transcript only. So the fork is held back by its id too.
-    this.sessionIndex.onForkCreated(params.sessionId, sessionId);
+    if (copied) this.sessionIndex.onForkCreated(params.sessionId, sessionId);
     return this.sessionReads.transition(sessionId, "open", async () => {
       const response = await this.withSessionLifecycleLock(sessionId, async () => {
-        const created = await this.getOrCreateSessionLocked(
+        const created = await this.createSession(
           {
-            sessionId,
             cwd: params.cwd,
-            mcpServers: params.mcpServers,
+            mcpServers: params.mcpServers ?? [],
             additionalDirectories: params.additionalDirectories,
             systemPrompt: params.systemPrompt,
             _meta: params._meta,
           },
-          { sourcePermissionMode },
+          {
+            ...(copied ? { resume: sessionId } : { reuseSessionId: sessionId }),
+            permissionMode: sourcePermissionMode,
+          },
         );
-        // In plan mode, restore the permission mode that the source left.
+        // As after a restart (`restoreSessionChoices`): plan mode returns to
+        // the mode that the source left for it.
         const fork = this.sessions[sessionId];
         if (fork?.modes.currentModeId === "plan") fork.prePlanMode = sourcePrePlanMode;
-        return this.withInitialConfigOptions(created, initial);
+        const { modes, configOptions } = await this.withInitialConfigOptions(created, initial);
+        return { sessionId, modes, configOptions };
       });
       this.afterSetupResponse(sessionId, params.mcpServers ?? []);
       return response;
@@ -2261,23 +2275,55 @@ export class ClaudeAcpAgent {
   }
 
   /**
-   * `_session/rewind` (see `session-rewind.ts`). Queued with the session's
-   * lifecycle and configuration changes, so closing waits for replacement and
-   * a mode or model change sent meanwhile lands on the resumed query.
-   * A prompt sent meanwhile waits for it in `startTurn`:
-   * the rewind closes the query the prompt would otherwise run on.
+   * `session/rewind` (see `docs/session-rewind.md`), for a client that
+   * declared `session.rewind`: cancels the session's work as `session/cancel`
+   * does, cuts the conversation before the cursor's message, sends
+   * `session_rewound`, and answers. The cut ends the background tasks and
+   * subagents. A rewind that left the conversation as it was fails with the
+   * error of `rewindRefusedError`.
    */
-  rewindSession(params: SessionRewindRequest): Promise<SessionRewindResponse> {
+  async rewindSession(params: RewindSessionRequest): Promise<RewindSessionResponse> {
+    if (!this.supportsRewind()) throw RequestError.methodNotFound(methods.agent.session.rewind);
+    const response = await this.startRewind(params, true);
+    if (!response.rewound) throw rewindRefusedError(params, response.reason);
+    return {};
+  }
+
+  /** AIR's `_session/rewind`: refuses while Claude works or background work runs. */
+  airRewindSession(params: SessionRewindRequest): Promise<SessionRewindResponse> {
     // Only AIR knows the method, and only when it declared `sessionRewind`.
-    if (!this.supportsSessionRewind()) {
+    if (!this.supportsAirRewind()) {
       return Promise.reject(RequestError.methodNotFound(SESSION_REWIND_METHOD));
     }
+    return this.startRewind(params, false);
+  }
+
+  /**
+   * Runs a rewind (see `session-rewind.ts`); `standard` is `session/rewind`.
+   * Queued with the session's lifecycle changes, so closing waits for the
+   * replacement, and with its configuration changes, so a mode or model change
+   * sent meanwhile lands on the resumed query. A prompt sent meanwhile waits
+   * for it in `startTurn`: the rewind closes the query the prompt would
+   * otherwise run on.
+   */
+  private startRewind(
+    params: SessionRewindRequest,
+    standard: boolean,
+  ): Promise<SessionRewindResponse> {
     const { sessionId } = params;
+    // In the same tick as the request: the cancel stops the prompts received
+    // before it, and not one that follows the rewind.
+    const cancelled = standard
+      ? this.cancelTurns({ sessionId }, { awaitInterrupt: true })
+      : undefined;
     const rewind = (async () => {
+      await cancelled;
       // Outside the queue: a provider update queues its own restart there.
       while (this.providerUpdate) await this.providerUpdate;
       return this.withSessionLifecycleLock(sessionId, () =>
-        this.serializeConfigurationChange(sessionId, () => this.rewindLiveSession(params)),
+        this.serializeConfigurationChange(sessionId, () =>
+          this.rewindLiveSession(params, standard),
+        ),
       );
     })();
     const settled = rewind.then(
@@ -2291,7 +2337,10 @@ export class ClaudeAcpAgent {
     return rewind;
   }
 
-  private rewindLiveSession(params: SessionRewindRequest): Promise<SessionRewindResponse> {
+  private async rewindLiveSession(
+    params: SessionRewindRequest,
+    standard: boolean,
+  ): Promise<SessionRewindResponse> {
     const { sessionId } = params;
     const session = this.sessions[sessionId];
     if (!session) throw RequestError.sessionNotFound(sessionId);
@@ -2299,35 +2348,75 @@ export class ClaudeAcpAgent {
     if (!creationParams || session.queryClosed) {
       throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
     }
+    if (standard) {
+      // The work that the rewind's cancel stopped ends first.
+      await this.whenClaudeIdle(sessionId, session);
+      await session.adapterCommands?.abortedEnd();
+    }
+    // The reader of the query that the rewind closes.
+    const reader = session.consumer;
     return rewindSession(params, {
       logger: this.logger,
       // An adapter command in flight answers into the session's output
       // after the query that the rewind closes was asked for it.
       claudeIsWorking: () =>
         this.claudeIsWorking(sessionId, session) || !!session.adapterCommands?.busy,
-      // A closed query also ends the background tasks and subagents.
+      // A closed query also ends the background tasks and subagents:
+      // `session/rewind` stops them that way, and `_session/rewind` refuses.
       hasBackgroundWork: () =>
-        [...session.liveBackgroundTasks.values()].some((task) => !task.endedPerLevel),
+        !standard && [...session.liveBackgroundTasks.values()].some((task) => !task.endedPerLevel),
       loadHistory: () => loadRewindableHistory(sessionId, this.logger),
       // The task list and the published failures outlive the dropped turns (and
       // a failed cut): their entries carry ids of their own, which the transcript
       // does not attribute to a turn. The ACP message ids are not carried: they
       // may name a dropped message, and a fork then reads the stored history.
       replaceQuery: async (resumeAt) => {
-        await this.replaceSessionQuery(sessionId, session, creationParams, resumeAt, {
-          cwd: session.cwd,
-          taskState: session.taskState,
-          subagentChecklists: session.subagentChecklists,
-          forwardSubagentText: session.forwardSubagentText,
-          sessionFailureState: session.sessionFailureState,
-          messageIdToUuid: new Map(),
-        });
+        session.closedByRewind = standard;
+        try {
+          await this.replaceSessionQuery(
+            sessionId,
+            session,
+            creationParams,
+            // `session/rewind` removes everything after the cursor, also what
+            // `resumeDropsTurn` makes Claude Code refuse to discard, such as
+            // a cycle that followed a finished background task.
+            standard && resumeAt ? { resumeSessionAt: resumeAt.resumeSessionAt } : resumeAt,
+            {
+              cwd: session.cwd,
+              taskState: session.taskState,
+              subagentChecklists: session.subagentChecklists,
+              forwardSubagentText: session.forwardSubagentText,
+              sessionFailureState: session.sessionFailureState,
+              messageIdToUuid: new Map(),
+            },
+          );
+        } finally {
+          // The closed query's reader reports the end of the work that ended
+          // with it (see `finishLifecycle`), before `session_rewound`.
+          if (standard) await reader?.catch(() => {});
+        }
         const recreated = this.sessions[sessionId];
         if (recreated && recreated !== session) this.rewoundSessions.set(session, recreated);
       },
       // The client drops the entities after the cut, which the anchor may name.
       // The edited message's cursor lies where the dropped one did.
-      rewound: (cursorId) => this.lastEntities.rewind(sessionId, cursorId),
+      rewound: async (cursorId) => {
+        const keptCursors = this.lastEntities.rewind(sessionId, cursorId);
+        // `_session/rewind` sends neither: its client may not know a
+        // `cursor_update` without capabilities.
+        if (!standard) return;
+        await this.client.sessionUpdate({
+          sessionId,
+          update: { sessionUpdate: "session_rewound", cursorId },
+        });
+        // The client keeps these cursors, and the session no longer serves them.
+        for (const kept of keptCursors) {
+          await this.client.sessionUpdate({
+            sessionId,
+            update: { sessionUpdate: "cursor_update", cursorId: kept, capabilities: null },
+          });
+        }
+      },
       abandon: async (error) => {
         if (error instanceof RequestError && error.code === AUTH_REQUIRED_CODE) {
           // As after a sign-out: keep the husk, so the prompt after a sign-in
@@ -3009,11 +3098,17 @@ export class ClaudeAcpAgent {
   }
 
   /** Whether the client is AIR and declared `sessionRewind`: only it knows `_session/rewind`. */
-  private supportsSessionRewind(): boolean {
+  private supportsAirRewind(): boolean {
     return (
       this.toolCallCapabilities.air.client &&
       clientSupportsAirCapability(this.clientCapabilities, AIR_SESSION_REWIND_CAPABILITY)
     );
+  }
+
+  /** Whether the client declared `session.rewind`, with the cursors that `session/rewind` takes. */
+  private supportsRewind(): boolean {
+    const session = this.clientCapabilities?.session;
+    return session?.cursors != null && session.rewind != null;
   }
 
   /**
@@ -3023,7 +3118,8 @@ export class ClaudeAcpAgent {
    *
    * `before` is the entity that this client holds right before the cursor.
    *
-   * It carries `rewind` only where `_session/rewind` can act: not for a cursor
+   * It carries `rewind` for a client that can rewind (`session/rewind` or
+   * `_session/rewind`), and only where the rewind can act: not for a cursor
    * that is `beforeCompaction` (`rewindable` false).
    */
   private announceCursor(
@@ -3034,7 +3130,7 @@ export class ClaudeAcpAgent {
   ): void {
     if (this.clientCapabilities?.session?.cursors == null) return;
     this.lastEntities.recordCursor(sessionId, update.cursorId, before);
-    const rewindable = inChain && this.supportsSessionRewind();
+    const rewindable = inChain && (this.supportsRewind() || this.supportsAirRewind());
     this.client
       .sessionUpdate({
         sessionId,
@@ -3048,8 +3144,8 @@ export class ClaudeAcpAgent {
    * `session/fork` takes to copy all of it (see `endCursorUpdate`): after the
    * stored entry `entryId`, placed after the last entity that the client
    * holds. None while either is missing, such as in a session that was resumed
-   * without a replay and has reported nothing yet. `_session/rewind` takes
-   * the cursor before a prompt, not this one.
+   * without a replay and has reported nothing yet. A rewind takes the cursor
+   * before a prompt, not this one.
    *
    * A turn that stored nothing, such as a local command, ends where the turn
    * before it did. That cursor stands: its anchor must not change, so it is
@@ -3928,9 +4024,21 @@ export class ClaudeAcpAgent {
       { mayStillRun = false }: { mayStillRun?: boolean } = {},
     ): Promise<void> => {
       await compaction.interrupt();
+      // The query ended, and its background commands with it. Before the
+      // subagents end: a subagent's terminal is on its session.
+      if (!mayStillRun) {
+        await session.background
+          .queryEnded(sendUpdate)
+          .catch((error) =>
+            this.logger.error(
+              `Session ${params.sessionId}: failed to publish terminal exits ${context}`,
+              error,
+            ),
+          );
+      }
       await Promise.all([
         subagents
-          .finishAll(nativeState, sendUpdate, { mayStillRun })
+          .finishAll(nativeState, sendUpdate, { mayStillRun, stopped: session.closedByRewind })
           .catch((error) =>
             this.logger.error(
               `Session ${params.sessionId}: failed to publish terminal subagent state ${context}`,
@@ -4724,7 +4832,7 @@ export class ClaudeAcpAgent {
           toolCallCapabilities: this.toolCallCapabilities,
           parentToolUseId: message.parent_tool_use_id,
           cwd: session.cwd,
-          taskState: session.taskState,
+          taskState: taskStateOf(session, message.parent_tool_use_id),
           subagentChecklists: session.subagentChecklists,
           emittedToolCalls: session.emittedToolCalls,
           toolCallFields: toolCallFieldsOf(session),
@@ -7054,7 +7162,7 @@ export class ClaudeAcpAgent {
                 clientCapabilities: this.clientCapabilities,
                 toolCallCapabilities: this.toolCallCapabilities,
                 cwd: session.cwd,
-                taskState: session.taskState,
+                taskState: taskStateOf(session, message.parent_tool_use_id),
                 subagentChecklists: session.subagentChecklists,
                 emittedToolCalls: session.emittedToolCalls,
                 toolCallFields: toolCallFieldsOf(session),
@@ -7402,7 +7510,7 @@ export class ClaudeAcpAgent {
                     toolCallCapabilities: this.toolCallCapabilities,
                     parentToolUseId: message.parent_tool_use_id,
                     cwd: session.cwd,
-                    taskState: session.taskState,
+                    taskState: taskStateOf(session, message.parent_tool_use_id),
                     subagentChecklists: session.subagentChecklists,
                     messageId: messageIdForGrouping(message),
                   },
@@ -7599,7 +7707,7 @@ export class ClaudeAcpAgent {
                 toolCallCapabilities: this.toolCallCapabilities,
                 parentToolUseId: message.parent_tool_use_id,
                 cwd: session.cwd,
-                taskState: session.taskState,
+                taskState: taskStateOf(session, message.parent_tool_use_id),
                 subagentChecklists: session.subagentChecklists,
                 emittedToolCalls: session.emittedToolCalls,
                 toolCallFields: toolCallFieldsOf(session),
@@ -7705,8 +7813,7 @@ export class ClaudeAcpAgent {
             session.eagerToolCallSessions?.clear();
             session.toolCallFields?.clear();
             clearHookCallbacks(params.sessionId);
-            session.taskState.clear();
-            forgetPublishedTaskPlan(session.taskState);
+            clearTaskState(session.taskState);
             for (const update of resetPlanUpdates(
               this.clientCapabilities?.plan != null,
               this.toolCallCapabilities.air.client,
@@ -8729,6 +8836,7 @@ export class ClaudeAcpAgent {
     const replayTerminalStates = new Map<string, "completed" | "failed" | "cancelled">();
     // The launches whose tool_result only tells that a background child started.
     const replayBackgroundLaunches = new Set<string>();
+    const replayChildTasks = new Map<string, TaskState>();
     const replayChildren = new Map<
       string,
       {
@@ -9142,6 +9250,12 @@ export class ClaudeAcpAgent {
         return;
       }
 
+      // A child session's Task* list is its own, as live (see `taskStateOf`).
+      let taskState = replayState()?.taskState;
+      if (taskState && replayTargetSessionId !== sessionId) {
+        taskState = replayChildTasks.get(replayTargetSessionId) ?? childTaskState(taskState);
+        replayChildTasks.set(replayTargetSessionId, taskState);
+      }
       for (const notification of toAcpNotifications(
         // @ts-expect-error - untyped in SDK but we handle all of these
         content,
@@ -9157,7 +9271,7 @@ export class ClaudeAcpAgent {
           clientCapabilities: this.clientCapabilities,
           toolCallCapabilities: this.toolCallCapabilities,
           cwd: replayState()?.cwd,
-          taskState: replayState()?.taskState,
+          taskState,
           subagentChecklists: replayState()?.subagentChecklists,
           messageId: replayMessageId,
           parentToolUseId,
@@ -9768,6 +9882,16 @@ export class ClaudeAcpAgent {
   }
 
   /**
+   * The child session of the subagent `agentID`: the one announced for it,
+   * when the client has child sessions. Undefined for any other agent.
+   */
+  private announcedChildSession(session: Session, agentID: string): string | undefined {
+    if (!clientSupportsSubagents(this.clientCapabilities)) return undefined;
+    const child = session.nativeSubagentsByTaskId?.get(agentID);
+    return child?.announced ? child.sessionId : undefined;
+  }
+
+  /**
    * The owner of a tool use that Claude Code reports outside the stream, in
    * `canUseTool` or a hook, for the subagent `agentID` or the root session.
    * `parentToolUseId` is the Agent/Task tool call that spawned the subagent,
@@ -9793,9 +9917,7 @@ export class ClaudeAcpAgent {
   ): { parentToolUseId?: string; toolCallSessionId: string; reportingSessionId?: string } {
     const task = agentID ? session.liveBackgroundTasks.get(agentID) : undefined;
     const childSessions = clientSupportsSubagents(this.clientCapabilities);
-    const child =
-      childSessions && agentID ? session.nativeSubagentsByTaskId?.get(agentID) : undefined;
-    const announced = child?.announced ? child.sessionId : undefined;
+    const announced = agentID ? this.announcedChildSession(session, agentID) : undefined;
     const reportingSessionId = !agentID
       ? sessionId
       : childSessions
@@ -9977,9 +10099,13 @@ export class ClaudeAcpAgent {
       const noPersistentRule = matchedAskRule !== undefined || suppressAlwaysAllowRule === true;
       const durableChangeSet = normalizeDurablePermissionChangeSet(suggestions, noPersistentRule);
       const capabilities = this.toolCallCapabilities;
+      // A client without diffPatch has a preview only for a Write. Its other
+      // tools reach requestPermission without an extra tick.
       const previewContent = capabilities.diffPatch
         ? await previewPatchContent(toolName, toolInput, session.cwd, "air")
-        : undefined;
+        : toolName === "Write"
+          ? await previewPatchContent(toolName, toolInput, session.cwd, "standard")
+          : undefined;
       const presentation = buildClaudePermissionPresentation({
         toolName,
         input: toolInput,
@@ -10721,16 +10847,9 @@ export class ClaudeAcpAgent {
     {
       resumedSession,
       optionsOnly,
-      sourcePermissionMode,
     }: {
       resumedSession?: ResumedSessionSnapshot;
       optionsOnly?: boolean;
-      /**
-       * A fork's: the mode of its live source session (see
-       * `unstable_forkSession`). A fork's new id has no live session here, so
-       * this is the only live mode it can have.
-       */
-      sourcePermissionMode?: PermissionMode;
     } = {},
   ): Promise<NewSessionResponse> {
     // Reject a bad `cwd` or prompt before reusing or tearing down a live session.
@@ -10738,9 +10857,7 @@ export class ClaudeAcpAgent {
     clientSystemPrompt(params.systemPrompt);
     const existingSession = this.sessions[params.sessionId];
     // A recreated live session keeps its mode, not the mode of the transcript.
-    // So does the fork of a live session.
-    const livePermissionMode =
-      (existingSession?.modes.currentModeId as PermissionMode | undefined) ?? sourcePermissionMode;
+    const livePermissionMode = existingSession?.modes.currentModeId as PermissionMode | undefined;
     if (existingSession) {
       // `session/options` cannot supply MCP servers or a system prompt. Their
       // absence in a probe is not a request to replace the held session's.
@@ -10974,6 +11091,8 @@ export class ClaudeAcpAgent {
       );
     }
 
+    // Resolve the CLI before opening settings watchers that a failed start would leave behind.
+    const pathToClaudeCodeExecutable = await claudeCliPath();
     const input = new Pushable<SDKUserMessage>();
 
     const settingsManager = new SettingsManager(params.cwd, {
@@ -11051,6 +11170,14 @@ export class ClaudeAcpAgent {
     // below) so the TaskCreated/TaskCompleted hook callbacks can close over
     // the same Map that the streaming message handler will read from.
     const taskState: TaskState = creationOpts.replayState?.taskState ?? new Map();
+    const taskHook = createTaskHook({
+      taskState,
+      onChange: () => this.publishTaskPlan(sessionId, taskState),
+      childSession: (agentID) => {
+        const session = this.sessions[sessionId];
+        return session ? this.announcedChildSession(session, agentID) : undefined;
+      },
+    });
 
     // Resolve every workspace root once. The native checkpoint report uses
     // this same set for lexical path validation, and the SDK receives it below.
@@ -11211,7 +11338,7 @@ export class ClaudeAcpAgent {
             supportedDialogKinds: [REFUSAL_FALLBACK_DIALOG_KIND],
           }
         : {}),
-      pathToClaudeCodeExecutable: await claudeCliPath(),
+      pathToClaudeCodeExecutable,
       extraArgs: {
         ...userProvidedOptions?.extraArgs,
         "replay-user-messages": "",
@@ -11326,23 +11453,13 @@ export class ClaudeAcpAgent {
         TaskCreated: [
           ...(userProvidedOptions?.hooks?.TaskCreated || []),
           {
-            hooks: [
-              createTaskHook({
-                taskState,
-                onChange: () => this.publishTaskPlan(sessionId, taskState),
-              }),
-            ],
+            hooks: [taskHook],
           },
         ],
         TaskCompleted: [
           ...(userProvidedOptions?.hooks?.TaskCompleted || []),
           {
-            hooks: [
-              createTaskHook({
-                taskState,
-                onChange: () => this.publishTaskPlan(sessionId, taskState),
-              }),
-            ],
+            hooks: [taskHook],
           },
         ],
       },
@@ -11355,15 +11472,9 @@ export class ClaudeAcpAgent {
           }),
         }),
       ...(creationOpts.forkSession !== undefined && { forkSession: creationOpts.forkSession }),
-      // The probe neither reports session updates through our hooks nor
-      // starts the MCP servers in the client's options or workspace settings.
-      ...(creationOpts.optionsOnly && {
-        persistSession: false,
-        hooks: userProvidedOptions?.hooks,
-        strictMcpConfig: true,
-        mcpServers: {},
-      }),
       abortController,
+      ...(creationOpts.optionsOnly &&
+        cliProbeOptions(settings, userProvidedOptions?.managedSettings)),
     };
 
     // Prefer the official ACP `additionalDirectories` field. Fall back to the
@@ -12291,6 +12402,18 @@ function forgetForegroundToolCall(session: Session, toolCallId: string): void {
   for (const turn of session.turnQueue ?? []) turn.foregroundToolCallIds?.delete(toolCallId);
 }
 
+/**
+ * The Task* list that a message of the agent behind `parentToolUseId` changes:
+ * its announced child session's own (see `NativeSubagentRuntime.taskStateOf`),
+ * else the session's.
+ */
+function taskStateOf(session: Session, parentToolUseId: string | null | undefined): TaskState {
+  return (
+    session.nativeSubagentRuntime?.taskStateOf(parentToolUseId, session.taskState) ??
+    session.taskState
+  );
+}
+
 /** The tool-call field tracker of a session, created on first use. */
 function toolCallFieldsOf(session: {
   toolCallFields?: ToolCallFieldTracker;
@@ -12469,6 +12592,11 @@ export function v1AgentApp(
       { parse: parseSessionRewindRequest },
       // Registered before `session/prompt`: the lock is taken in the same tick as the request,
       // so a prompt sent right after it waits in `startTurn`.
+      ofRootSession("rewind", (ctx) => agent.airRewindSession(ctx.params)),
+    )
+    // Before `session/prompt`, as `_session/rewind` is.
+    .onRequest(
+      methods.agent.session.rewind,
       ofRootSession("rewind", (ctx) => agent.rewindSession(ctx.params)),
     )
     .onRequest(

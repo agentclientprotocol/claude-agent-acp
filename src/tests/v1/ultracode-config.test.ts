@@ -169,7 +169,7 @@ describe("ultracode session config option", () => {
     } else {
       delete process.env.CLAUDE_CONFIG_DIR;
     }
-    await fs.promises.rm(tempDir, { recursive: true, force: true });
+    await fs.promises.rm(tempDir, { recursive: true, force: true, maxRetries: 10 });
   });
 
   async function createSession(opts: {

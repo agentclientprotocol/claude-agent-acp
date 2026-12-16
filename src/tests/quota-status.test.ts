@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { QuotaStatusUpdateNotification } from "@agentclientprotocol/sdk/unstable";
-import type { Query } from "@anthropic-ai/claude-agent-sdk";
+import type { Query, SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
 import { QuotaStatusReporter, isQuotaExceeded } from "../quota-status.js";
 import { usageRead } from "./helpers.js";
 
@@ -99,6 +99,7 @@ describe("QuotaStatusReporter", () => {
         {
           poolId: "plan",
           label: "Plan usage",
+          url: "https://claude.ai/settings/usage",
           state: "available",
           meters: [
             {
@@ -156,6 +157,7 @@ describe("QuotaStatusReporter", () => {
         {
           poolId: "plan",
           label: "Plan usage",
+          url: "https://claude.ai/settings/usage",
           state: "available",
           meters: [
             {
@@ -259,6 +261,114 @@ describe("QuotaStatusReporter", () => {
     quota.reset();
     answers[2]!.resolve(weekly(90));
     expect(await beforeReset).toEqual({ pools: [] });
+  });
+
+  it("keeps a warning's percentage over a read already in flight until a newer read succeeds", async () => {
+    const pending = Promise.withResolvers<unknown>();
+    const limits = (utilization: number) =>
+      usageRead({
+        five_hour: { utilization, resets_at: "2023-11-14T22:13:20Z" },
+        seven_day: MAX_LIMITS.seven_day,
+      });
+    const { query } = usageQuery(
+      () => pending.promise,
+      () => Promise.reject(new Error("usage unavailable")),
+      async () => limits(93),
+    );
+    const { quota } = reporter(() => query);
+
+    const beforeWarning = quota.status();
+    quota.noteRateLimit({
+      status: "allowed_warning",
+      rateLimitType: "five_hour",
+      utilization: 0.9,
+      resetsAt: 1700000000,
+    });
+    pending.resolve(limits(30));
+
+    expect((await beforeWarning).pools[0]?.meters.map((m) => m.usedPercent)).toEqual([90, 44.8]);
+    expect((await quota.status()).pools[0]?.meters[0]?.usedPercent).toBe(93);
+  });
+
+  it("takes each window of unifiedWindows when the read has no plan windows", async () => {
+    const { query } = usageQuery(async () => usageRead(null));
+    const { quota } = reporter(() => query);
+
+    // Windows without a status, as #1830 reports them, a warning as Claude Code
+    // 2.1.341 sends it, a malformed window and one of an unknown type.
+    quota.noteRateLimit({
+      status: "allowed",
+      rateLimitType: "five_hour",
+      resetsAt: 1700000000,
+      unifiedWindows: {
+        five_hour: { utilization: 0.125, resetsAt: 1700000000 },
+        seven_day: { utilization: 0.37, resetsAt: 1700438400 },
+        seven_day_opus: { utilization: 0.9, resetsAt: 1700438400, status: "allowed_warning" },
+        seven_day_sonnet: { utilization: "high", status: "allowed" },
+        seven_day_fable: { utilization: 0.5, resetsAt: 1700438400, status: "allowed" },
+      },
+    } as SDKRateLimitInfo);
+
+    expect(await quota.status()).toEqual({
+      pools: [
+        {
+          poolId: "plan",
+          label: "Plan usage",
+          url: "https://claude.ai/settings/usage",
+          state: "available",
+          meters: [
+            {
+              meterId: "five_hour",
+              label: "5-hour limit",
+              usedPercent: 12.5,
+              window: "PT5H",
+              resetsAt: "2023-11-14T22:13:20.000Z",
+              status: "ok",
+            },
+            {
+              meterId: "seven_day",
+              label: "Weekly limit",
+              usedPercent: 37,
+              window: "P7D",
+              resetsAt: "2023-11-20T00:00:00.000Z",
+            },
+          ],
+        },
+        {
+          poolId: "seven_day_opus",
+          label: "Opus weekly",
+          state: "available",
+          meters: [
+            {
+              meterId: "seven_day",
+              label: "Weekly limit",
+              usedPercent: 90,
+              window: "P7D",
+              resetsAt: "2023-11-20T00:00:00.000Z",
+              status: "warning",
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it.each([
+    ["an allowed window", { status: "allowed" }],
+    ["a window without a status", {}],
+  ])("keeps the read's percentage over the whole percent of %s", async (_, window) => {
+    const { query } = usageQuery(async () => usageRead(MAX_LIMITS));
+    const { quota, pushed } = reporter(() => query);
+    await quota.status();
+
+    quota.noteRateLimit({
+      status: "allowed",
+      rateLimitType: "seven_day_opus",
+      unifiedWindows: { seven_day: { utilization: 0.45, resetsAt: 1700000000, ...window } },
+    } as SDKRateLimitInfo);
+    await quota.status();
+
+    expect(pushed.map((status) => status.pools[0]?.meters[0]?.usedPercent)).toEqual([44.8, 44.8]);
   });
 
   it("drops a window once it resets", async () => {

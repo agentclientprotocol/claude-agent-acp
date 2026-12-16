@@ -38,7 +38,7 @@ import type { Logger } from "../logger.js";
 import { customAgents } from "../session-config-options.js";
 import { startsWithRemoteControl } from "../remote-control.js";
 import { AnnouncedChildren, restrictedChild } from "../acp-subagents.js";
-import { claudeCliPath, cliDelivery } from "../claude-cli.js";
+import { claudeCliPath, cliDelivery, cliProbeOptions } from "../claude-cli.js";
 import { clientSystemPrompt, sessionSystemPrompt } from "../client-system-prompt.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { forkSession } from "../fork-session.js";
@@ -80,7 +80,13 @@ import {
   SESSION_READ_SUBAGENTS_CAPABILITY,
   SessionReads,
 } from "../session-read.js";
-import { cutAtRewindPoint, prepareRewoundResume } from "../session-rewind.js";
+import {
+  cutAtRewindPoint,
+  loadRewindableHistory,
+  prepareRewoundResume,
+  rewindRefusedError,
+  rewindSession,
+} from "../session-rewind.js";
 import { sanitizeTitle } from "../session-titles.js";
 import { renameSession } from "../session-index/rename.js";
 import { V2SessionIndex } from "./session-index.js";
@@ -237,6 +243,8 @@ export function v2AgentApp(
       .onRequest(v2.methods.agent.session.setConfigOption, ({ params }) =>
         agent.setConfigOption(params),
       )
+      // Before `session/prompt`: a prompt that follows the rewind waits for it.
+      .onRequest(v2.methods.agent.session.rewind, ({ params }) => agent.rewindSession(params))
       .onRequest(v2.methods.agent.session.prompt, ({ params, signal }) =>
         agent.prompt(params, signal),
       )
@@ -307,6 +315,8 @@ class V2Agent implements AgentHandle, SessionConnection {
   air: AirSupport = NO_AIR;
   /** The forms of the predicted follow-up prompt that the client takes, read at `initialize`. */
   promptSuggestions: PromptSuggestionForms = { meta: false, update: false };
+  /** Whether the client declared `session.rewind`, read at `initialize`. */
+  rewind = false;
 
   constructor(
     private readonly ctx: v2.AgentContext,
@@ -531,6 +541,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       meta: this.air.client,
       update: clientTakesPromptSuggestions(request.capabilities?.session),
     };
+    this.rewind = request.capabilities?.session?.rewind != null;
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
     const airMeta = airInitializeMeta(this.air, ...this.sessionIndex.capabilities());
     return {
@@ -600,6 +611,45 @@ class V2Agent implements AgentHandle, SessionConnection {
     }
   }
 
+  /**
+   * `session/rewind` (see `docs/session-rewind.md`), for a client that
+   * declared `session.rewind`: cancels the session's work as `session/cancel`
+   * does, restarts its query at the cursor (see `restarts.ts`), sends
+   * `session_rewound`, and answers. The old query's end stops the background
+   * work and reports it ended. A rewind that left the conversation as it was
+   * fails with the error of `rewindRefusedError`.
+   */
+  async rewindSession(params: v2.RewindSessionRequest): Promise<v2.RewindSessionResponse> {
+    const { sessionId } = params;
+    if (!this.rewind) throw RequestError.methodNotFound(v2.methods.agent.session.rewind);
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "rewind");
+    // No await before the cancel and `rewinding`, so both happen in the same
+    // call as the request: the cancel stops the prompts that came before the
+    // rewind, and the ones after it wait for the rewind.
+    const cancelled = this.cancel(sessionId);
+    return this.restarts.rewinding(sessionId, async () => {
+      await cancelled;
+      const session = this.session(sessionId, "rewind");
+      // The work that the cancel stopped ends first. `false`: the session closed.
+      if (!(await session.turnBoundary(false))) throw this.inactive(sessionId);
+      const response = await rewindSession(params, {
+        logger: this.logger,
+        claudeIsWorking: () => !session.atTurnBoundary(false),
+        // The old query's end stops that work, and reports it ended (`V2Session.retire`).
+        hasBackgroundWork: () => false,
+        loadHistory: () => loadRewindableHistory(sessionId, this.logger),
+        // The new query resumes at the rewind point, which is written by now
+        // (see `startQuery`). It makes the cut without `resumeDropsTurn`:
+        // `session/rewind` removes everything after the cursor.
+        replaceQuery: () => this.restarts.restart(sessionId, session),
+        rewound: (cursorId) =>
+          this.send({ sessionId, update: { sessionUpdate: "session_rewound", cursorId } }),
+      });
+      if (!response.rewound) throw rewindRefusedError(params, response.reason);
+      return {};
+    });
+  }
+
   async newSession(params: v2.NewSessionRequest): Promise<v2.NewSessionResponse> {
     const sessionId = randomUUID();
     const initial = initialConfigRequests(sessionId, params.configOptions);
@@ -616,7 +666,8 @@ class V2Agent implements AgentHandle, SessionConnection {
    * in the permission mode of the source session when that session is live
    * here (a mode the fork cannot run falls back as at any start), else in the
    * mode the transcript records. The request's `configOptions` are set on the
-   * fork, over what the copy starts with.
+   * fork, over what the copy starts with. A live source that was never
+   * prompted has no transcript: its fork starts as a new session.
    */
   forkSession(params: v2.ForkSessionRequest): Promise<v2.ForkSessionResponse> {
     return this.sessionIndex.forking(params.sessionId, () => this.fork(params));
@@ -634,12 +685,14 @@ class V2Agent implements AgentHandle, SessionConnection {
     const source = this.sessions.get(params.sessionId)?.config;
     const permissionMode = source?.currentMode() as PermissionMode | undefined;
     const prePlanMode = source?.prePlanMode();
-    const { sessionId } = await forkSession(v1ForkSessionRequest(params), {
+    const { sessionId, copied } = await forkSession(v1ForkSessionRequest(params), {
       logger: this.logger,
       messageIdForGrouping,
+      sourceIsUnwritten: () => this.sessions.get(params.sessionId)?.isUnwritten() ?? false,
     });
-    this.sessionIndex.onForkCreated(params.sessionId, sessionId);
-    const session = await this.startSession(sessionId, params, sessionId, undefined, {
+    if (copied) this.sessionIndex.onForkCreated(params.sessionId, sessionId);
+    const resume = copied ? sessionId : undefined;
+    const session = await this.startSession(sessionId, params, resume, undefined, {
       permissionMode,
     });
     session.config.keepPrePlanMode(prePlanMode);
@@ -911,12 +964,9 @@ class V2Agent implements AgentHandle, SessionConnection {
    * with, or `session/resume` of `sessionId`.
    *
    * An active session answers with what it has now. Otherwise a query starts
-   * as the session's would, without MCP servers, and closes once its options
-   * are read. So the commands lack the MCP prompts, and a failed read of the
-   * commands leaves them out. The query does not persist
-   * (`persistSession: false`): it stores no session, and it does not write to
-   * the transcript of `sessionId`. Claude Code runs the user's `SessionStart`
-   * hooks in it, as in every query.
+   * with `cliProbeOptions` and closes once its options are read. The commands
+   * lack MCP prompts, and a failed read of the commands leaves them out. The
+   * query stores no session and does not write to the transcript of `sessionId`.
    *
    * It sends no update, and it creates, resumes and changes no session. A
    * `sessionId` without a stored conversation fails with `-32002`. A start
@@ -955,7 +1005,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     // The probe's own id: its records never meet those of the session `sessionId`.
     const probeId = randomUUID();
     const probe = await this.openQuery(probeId, setup, sessionId ?? undefined, undefined, {
-      persist: false,
+      optionsOnly: true,
     });
     try {
       return fields(
@@ -1319,8 +1369,7 @@ class V2Agent implements AgentHandle, SessionConnection {
    * closes the query and disposes the settings when it does not keep them.
    *
    * `resume`: the stored session that the query resumes, `sessionId` itself
-   * but for a `session/options` probe. Without `persist`, Claude Code stores
-   * nothing of the query (see {@link sessionOptions}).
+   * but for a `session/options` probe (`optionsOnly`, see {@link sessionOptions}).
    *
    * When Claude Code refuses to start with the session's MCP servers, the
    * query starts without them (see `startAroundRefusedMcpServers`).
@@ -1331,11 +1380,11 @@ class V2Agent implements AgentHandle, SessionConnection {
     resume: string | undefined,
     /** The resumed transcript, when the caller reads it anyway (a replay). */
     history?: Promise<SessionMessage[]>,
-    { persist = true, permissionMode }: { persist?: boolean } & StartOptions = {},
+    { optionsOnly = false, permissionMode }: { optionsOnly?: boolean } & StartOptions = {},
   ) {
     const names = mcpServerNames(params.mcpServers, clientOptions(params._meta)?.mcpServers);
-    return startAroundRefusedMcpServers(names.length > 0, (withoutMcpServers) =>
-      this.startQuery(sessionId, params, resume, history, persist, withoutMcpServers, {
+    return startAroundRefusedMcpServers(!optionsOnly && names.length > 0, (withoutMcpServers) =>
+      this.startQuery(sessionId, params, resume, history, optionsOnly, withoutMcpServers, {
         permissionMode,
       }),
     );
@@ -1350,17 +1399,18 @@ class V2Agent implements AgentHandle, SessionConnection {
     params: v2.NewSessionRequest | v2.ResumeSessionRequest | v2.ForkSessionRequest,
     resume: string | undefined,
     history: Promise<SessionMessage[]> | undefined,
-    persist: boolean,
+    optionsOnly: boolean,
     mcpServersRefused: boolean,
     { permissionMode }: StartOptions = {},
   ) {
     const request = await validatedSetup(params);
     const client = clientOptions(params._meta);
     // A resume stops at a pending rewind point, or the dropped turns come back.
-    // The `session/options` probe (`persist: false`) leaves the transcript and
-    // `rewind.json` alone.
+    // The `session/options` probe leaves the transcript and `rewind.json` alone.
     const resumeSessionAt =
-      resume !== undefined && persist ? await prepareRewoundResume(resume, this.logger) : undefined;
+      resume !== undefined && !optionsOnly
+        ? await prepareRewoundResume(resume, this.logger)
+        : undefined;
     const served = await this.mcpServersOf(sessionId, request, client, mcpServersRefused);
     const mcpServers = served.configs;
     // After a provider change that is still listing its models.
@@ -1534,8 +1584,19 @@ class V2Agent implements AgentHandle, SessionConnection {
       },
       ...(resume !== undefined ? { resume } : { sessionId }),
       ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
-      ...(persist ? {} : { persistSession: false }),
+      ...(optionsOnly && cliProbeOptions(querySettings, client?.managedSettings)),
     };
+    // The SDK calls `onProcessExit`, which its typings do not have, when the
+    // process that it spawned exits. It does not for the process of a
+    // client's `spawnClaudeCodeProcess`.
+    const hooks = options as Options & { onProcessExit?: (code: number | null) => void };
+    const clientHook = hooks.onProcessExit;
+    session.processExit = new Promise((resolve) => {
+      hooks.onProcessExit = (code) => {
+        resolve();
+        clientHook?.(code);
+      };
+    });
     let q: Query;
     try {
       q = query({ prompt: input, options });

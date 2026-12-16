@@ -688,6 +688,13 @@ describe("Write tool calls for an existing file", () => {
     ]);
   });
 
+  it("keeps the tool call's content in the approval of a Write over a file it cannot show", async () => {
+    const filePath = await temporaryFile("one\r\ntwo\r\n");
+    const input = { file_path: filePath, content: "one\n" };
+
+    expect(await previewPatchContent("Write", input, undefined, "standard")).toBeUndefined();
+  });
+
   it("shows the standard diff in the approval of a Write whose text cannot have a patch", async () => {
     const filePath = await temporaryFile("before\n");
     const input = { file_path: filePath, content: "a\r\nb\r\n" };

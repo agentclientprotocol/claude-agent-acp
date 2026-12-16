@@ -2567,6 +2567,12 @@ describe("NativeSubagentRuntime in the RFD form", () => {
     expect(states(failed.published)).toHaveLength(2);
   });
 
+  it("ends the children that the caller stopped with the query as cancelled", async () => {
+    const { runtime, published } = await runningWorker();
+    await runtime.finishAll("failed", async () => {}, { stopped: true });
+    expect(states(published).at(-1)).toEqual({ state: "idle", stopReason: "cancelled" });
+  });
+
   it("keeps a SendMessage result without a text from resuming a run that ended", async () => {
     const { runtime, published } = await runningWorker();
     await runtime.finishTask("worker-1", "completed", async () => {}, "launch-1");

@@ -525,7 +525,8 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("ACP subprocess integration"
     child.on("exit", (exit) => {
       console.error("Exited with", exit);
     });
-  });
+    // `tsc` takes about 6 s alone, and more than the default 10 s beside the other test files.
+  }, 60_000);
 
   afterAll(() => {
     child.kill();
@@ -4412,6 +4413,8 @@ describe("subagent transcript replay", () => {
                 : [];
             case "notice":
               return [`${on} notice ${u.title}: ${u.description}`];
+            case "plan":
+              return [`${on} plan ${u.entries.map((entry: any) => entry.content).join(", ")}`];
             case "user_message_chunk":
             case "agent_message_chunk":
               return [`${on} ${update.sessionUpdate} ${u.content.text}`];
@@ -4425,6 +4428,35 @@ describe("subagent transcript replay", () => {
         await rm(configDir, { recursive: true, force: true });
       }
     }
+
+    it("replays a subagent's tasks to its own plan", async () => {
+      const createTask = (id: string, number: number, subject: string) => [
+        assistant(`a-${id}`, [toolUse(id, "TaskCreate", { subject, description: subject })]),
+        user(`u-${id}`, [toolResult(id, `Task #${number} created successfully: ${subject}`)]),
+      ];
+      const trace = await replayRfd(
+        [
+          user("u1", "Go"),
+          ...createTask("toolu_create", 1, "Delegate"),
+          assistant("a2", [toolUse("toolu_agent", "Agent", { prompt: "List the files" })]),
+          user("u2", [toolResult("toolu_agent", "Three files.")]),
+        ],
+        {
+          aaa111: {
+            meta: { toolUseId: "toolu_agent", requestShape: "foreground" },
+            records: [user("c1", "List the files"), ...createTask("toolu_sub", 2, "List files")],
+          },
+        },
+        undefined,
+        undefined,
+        { load: true },
+      );
+
+      expect(trace.filter((line) => line.includes(" plan "))).toEqual([
+        "root plan Delegate",
+        "aaa111 plan List files",
+      ]);
+    });
 
     it("replays a forked skill as its Skill call, without a child", async () => {
       const trace = await replayRfd(
@@ -5729,6 +5761,38 @@ describe("permission requests", () => {
       expect(requestStructure.toolCall.content).toBeDefined();
       expect(Array.isArray(requestStructure.toolCall.content)).toBe(true);
     }
+  });
+
+  it("shows the old text of a Write in the approval of a client without diffPatch", async () => {
+    // The tool call's diff has oldText null, so without the old text the client
+    // draws the new text as added and never the line that the Write removes.
+    const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-write-approval-"));
+    const filePath = path.join(directory, "notes.md");
+    await writeFile(filePath, "release notes\n- nothing yet\n");
+    const requestPermission = vi.fn(async (_request: RequestPermissionRequest) => ({
+      outcome: { outcome: "selected", optionId: "reject" },
+    }));
+    const agent = new ClaudeAcpAgent(
+      { sessionUpdate: async () => {}, requestPermission } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    agent.sessions["session-1"] = mockSessionState();
+
+    await agent.canUseTool("session-1")(
+      "Write",
+      { file_path: filePath, content: "release notes\n- typed errors\n" },
+      { signal: new AbortController().signal, suggestions: [], toolUseID: "write" } as any,
+    );
+    await rm(directory, { recursive: true });
+
+    expect(requestPermission.mock.calls[0][0].toolCall.content).toEqual([
+      {
+        type: "diff",
+        path: filePath,
+        oldText: "release notes\n- nothing yet\n",
+        newText: "release notes\n- typed errors\n",
+      },
+    ]);
   });
 });
 
@@ -16114,7 +16178,7 @@ describe("session/fork", () => {
     const createSession = vi
       .spyOn(agent as any, "createSession")
       .mockImplementation(async (params: any, options: any) => {
-        const sessionId = options.resume as string;
+        const sessionId = (options.resume ?? options.reuseSessionId) as string;
         const input = new Pushable<any>();
         async function* answer() {
           yield* backlog;
@@ -16287,6 +16351,29 @@ describe("session/fork", () => {
       agent.unstable_forkSession({ sessionId: "source-id", cwd: "/workspace", mcpServers: [] }),
     ).rejects.toMatchObject({ code: -32002, data: { sessionId: "source-id" } });
     expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it("starts the fork of a live session that was never prompted as a new session in its mode", async () => {
+    const { agent, createSession } = forkingAgent();
+    agent.sessions["source-id"] = mockSessionState(
+      { modes: { currentModeId: "acceptEdits", availableModes: [] } },
+      agent,
+      "source-id",
+    );
+    // Claude Code has written no transcript for it yet.
+    vi.mocked(forkSession).mockRejectedValueOnce(new Error("Session source-id not found"));
+
+    const response = await agent.unstable_forkSession({
+      sessionId: "source-id",
+      cwd: "/workspace",
+      mcpServers: [],
+    });
+
+    expect(response.sessionId).not.toBe("source-id");
+    expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/workspace" }), {
+      reuseSessionId: response.sessionId,
+      permissionMode: "acceptEdits",
+    });
   });
 
   it("forks the latest turn in the requested workspace", async () => {
@@ -26211,6 +26298,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     // would mask a future #825 detection — hence the not-idle gate, which
     // its own test pins below.)
     const agent = createMockAgent();
+    let followupLive = false;
     let releaseAfterCancel!: () => void;
     const afterCancel = new Promise<void>((resolve) => (releaseAfterCancel = resolve));
 
@@ -26225,6 +26313,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         yield idle(); // its trailer, absorbed mid-hold
         yield taskNotification("agent-1");
         yield running(); // the followup cycle starts...
+        followupLive = true;
         await afterCancel; // ...and the cancel's interrupt pre-empts it
         const u2 = await iter.next();
         yield userEcho(u2.value); // turn 2 activates...
@@ -26239,7 +26328,9 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       sessionId: "test-session",
       prompt: [{ type: "text", text: "explore" }],
     });
-    await waitFor(() => !!agent.sessions["test-session"]?.activeTurn?.deferredSettle);
+    // The agent asks for the frame after `running` once it has consumed it.
+    // A cancel before that still reads the hold's `idle` and counts no trailer.
+    await waitFor(() => followupLive);
     await agent.cancel({ sessionId: "test-session" });
     // The followup is live, so the turn ends at the interrupt's trailer, or,
     // as here where that trailer lags, at the next prompt's echo.
@@ -26511,6 +26602,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     // permission decision — the very scenario users cancel out of);
     // interrupting it produces a result-less trailer just like running.
     const agent = createMockAgent();
+    let followupBlocked = false;
     let releaseAfterCancel!: () => void;
     const afterCancel = new Promise<void>((resolve) => (releaseAfterCancel = resolve));
 
@@ -26526,6 +26618,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         yield taskNotification("agent-1");
         yield running();
         yield requiresAction(); // the followup blocks on a permission request
+        followupBlocked = true;
         await afterCancel; // the cancel's interrupt pre-empts it
         const u2 = await iter.next();
         yield userEcho(u2.value); // turn 2 activates...
@@ -26540,7 +26633,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       sessionId: "test-session",
       prompt: [{ type: "text", text: "explore" }],
     });
-    await waitFor(() => !!agent.sessions["test-session"]?.activeTurn?.deferredSettle);
+    // As above: cancel only once the agent has consumed `requires_action`.
+    await waitFor(() => followupBlocked);
     await agent.cancel({ sessionId: "test-session" });
     // A live cycle, so the turn ends at the interrupt's trailer, or here, where
     // that trailer lags, at the next prompt's echo.
@@ -31707,10 +31801,11 @@ describe("rate_limit_event", () => {
         yield successfulResultMessage({});
         yield { type: "system", subtype: "session_state_changed", state: "idle" };
       });
-      // The usage read, through the live session's query.
-      agent.sessions[
-        "test-session"
-      ]!.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+      const query = agent.sessions["test-session"]!.query;
+      query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+        usageRead({ five_hour: { utilization: 30, resets_at: "2100-01-01T00:00:00Z" } });
+      await agent.quotaStatusResponse();
+      query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
         usageRead({
           model_scoped: [
             { display_name: "Fable", utilization: 40, resets_at: "2100-01-01T00:00:00Z" },
@@ -31724,6 +31819,7 @@ describe("rate_limit_event", () => {
           {
             poolId: "plan",
             label: "Plan usage",
+            url: "https://claude.ai/settings/usage",
             state: "available",
             meters: [
               {
@@ -31753,6 +31849,8 @@ describe("rate_limit_event", () => {
         ],
       };
       await vi.waitFor(() => expect(quotaUpdates.at(-1)).toEqual(expected));
+      // The warning arrives before the read that adds the Fable pool.
+      expect(quotaUpdates[1]).toEqual({ pools: [expected.pools[0]] });
       expect(await agent.quotaStatusResponse()).toEqual(expected);
 
       await changeAccount(agent);
