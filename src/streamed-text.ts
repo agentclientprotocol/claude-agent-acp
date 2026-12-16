@@ -3,10 +3,15 @@
  * deltas, and what its consolidated message adds to them. Shared by the v1
  * core and the v2 core.
  */
-import type { SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  SDKAssistantMessage,
+  SDKPartialAssistantMessage,
+} from "@anthropic-ai/claude-agent-sdk";
 
 /** Text or thinking that streamed live as deltas, accumulated per block. */
 export type StreamedBlock = { index: number; type: "text" | "thinking"; text: string };
+
+type AssistantContent = SDKAssistantMessage["message"]["content"];
 
 /**
  * Records the text or thinking that `event` streamed in `streamedBlocks`.
@@ -39,48 +44,61 @@ export function recordStreamedDelta(
 }
 
 /**
- * The blocks of a consolidated assistant message without the text that
- * already streamed as deltas.
+ * Reconcile a consolidated assistant message with the streamed blocks in order.
+ * Match on text so gateways can use different message IDs.
  *
- * Each assembled text/thinking block is diffed against the streamed blocks in
- * document order: nothing is left if it streamed in full (the common case),
- * the whole block if it never streamed (a non-streaming gateway), and just the
- * tail if the stream was cut short mid-block. Matching on content rather than
- * the message id keeps the dedupe robust for gateways without a stable id.
- * Tool-use and other blocks pass through untouched.
+ * If a text or thinking block starts with its streamed text, send only the
+ * remainder. It can be empty or include text that a hook appended.
+ *
+ * Otherwise, omit a top-level text block that ends with its streamed text.
+ * Only top-level text can carry a `MessageDisplay` hook's `displayContent`.
+ * When the model streams "Done.", a timestamp hook can produce
+ * "[11:05:31 +13s] Done.".
+ *
+ * Send the whole block for other mismatches. This includes a hook that wraps
+ * or rewrites the text, or prepends text to a stream that stops early.
+ * Tool-use and other block types pass through.
  */
-export function unstreamedRemainder<Block extends { type: string }>(
-  blocks: Block[],
+export function unstreamedRemainder(
+  message: SDKAssistantMessage,
   streamedBlocks: StreamedBlock[],
-): Block[] {
-  const kept: Block[] = [];
+): AssistantContent {
+  const kept: AssistantContent = [];
   let streamPos = 0;
-  for (const item of blocks) {
-    if (item.type !== "text" && item.type !== "thinking") {
-      kept.push(item);
+  for (const block of message.message.content) {
+    if (block.type !== "text" && block.type !== "thinking") {
+      kept.push(block);
       continue;
     }
-    const block = item as Block & { text?: string; thinking?: string };
-    const full = (item.type === "text" ? block.text : block.thinking) ?? "";
-    // Empty assembled blocks carry nothing: drop them.
+    const full = (block.type === "text" ? block.text : block.thinking) ?? "";
     if (full.length === 0) continue;
-    // A streamed block of the same type whose text is a prefix of this one
-    // was already delivered, at least partly. A non-empty streamed text is
-    // required so an empty or aborted streamed block does not swallow it.
+
     const streamed = streamedBlocks[streamPos];
-    if (
-      streamed &&
-      streamed.type === item.type &&
-      streamed.text.length > 0 &&
-      full.startsWith(streamed.text)
-    ) {
-      streamPos++;
-      const remainder = full.slice(streamed.text.length);
-      if (remainder.length === 0) continue;
-      kept.push({ ...item, [item.type === "text" ? "text" : "thinking"]: remainder });
+    const mayHaveHookPrefix = block.type === "text" && message.parent_tool_use_id === null;
+    const delivered =
+      streamed && streamed.type === block.type && streamed.text.length > 0
+        ? deliveredLength(full, streamed.text, mayHaveHookPrefix)
+        : undefined;
+    if (delivered === undefined) {
+      kept.push(block);
       continue;
     }
-    kept.push(item);
+    streamPos++;
+    const remainder = full.slice(delivered);
+    if (remainder.length === 0) continue;
+    kept.push(
+      block.type === "text" ? { ...block, text: remainder } : { ...block, thinking: remainder },
+    );
   }
   return kept;
+}
+
+function deliveredLength(
+  full: string,
+  streamed: string,
+  mayHaveHookPrefix: boolean,
+): number | undefined {
+  if (full.startsWith(streamed)) return streamed.length;
+  if (mayHaveHookPrefix && full.endsWith(streamed)) return full.length;
+  return undefined;
 }
