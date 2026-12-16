@@ -10035,9 +10035,13 @@ export class ClaudeAcpAgent {
       const noPersistentRule = matchedAskRule !== undefined || suppressAlwaysAllowRule === true;
       const durableChangeSet = normalizeDurablePermissionChangeSet(suggestions, noPersistentRule);
       const capabilities = this.toolCallCapabilities;
+      // A client without diffPatch has a preview only for a Write. Its other
+      // tools reach requestPermission without an extra tick.
       const previewContent = capabilities.diffPatch
         ? await previewPatchContent(toolName, toolInput, session.cwd, "air")
-        : undefined;
+        : toolName === "Write"
+          ? await previewPatchContent(toolName, toolInput, session.cwd, "standard")
+          : undefined;
       const presentation = buildClaudePermissionPresentation({
         toolName,
         input: toolInput,
