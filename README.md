@@ -70,6 +70,9 @@ The adapter also serves [ACP v2](https://agentclientprotocol.com/protocol/v2/ove
 Preview: a client that asks for protocol version 2 or later in `initialize` gets v2, and every other
 client gets v1. v2 is not frozen yet, and this surface changes with it.
 
+Workflow cards include a [structured progress snapshot](docs/workflow-progress.md) alongside
+the Markdown body in v2. Clients can group agents by phase without parsing display text.
+
 `CLAUDE_AGENT_ACP_PROTOCOL` limits the adapter to one version. With `v1`, a client that asks
 for v2 is negotiated down to v1. With `v2`, the adapter rejects the `initialize` of a v1 client.
 `auto`, the default, serves both.

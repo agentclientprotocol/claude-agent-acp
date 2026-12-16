@@ -7,6 +7,7 @@
  * {@link V2UpdateTranslator} turns into v2 updates. It knows nothing about
  * prompts or turns: the session decides what the output belongs to.
  */
+import type { workflowCard } from "../workflow-progress.js";
 import type {
   ClientCapabilities as AcpClientCapabilities,
   ToolCallContent,
@@ -388,10 +389,10 @@ export class SessionOutput {
     this.emit([{ sessionId: this.sessionId, update }]);
   }
 
-  /** A workflow's latest progress on its tool call, as its title and body (`workflowCard`). */
+  /** A workflow's title, body and structured progress on its tool call. */
   taskToolCallProgress(
     toolCallId: string,
-    card: { title: string; content: ToolCallContent[] },
+    card: NonNullable<ReturnType<typeof workflowCard>>,
   ): void {
     this.emit([
       {

@@ -614,7 +614,7 @@ export class SessionTasks {
     // goes on the call after the result's own updates.
     for (const [taskId, toolCall] of this.toolCalls) {
       if (!runningToolCalls.has(toolCall.toolCallId)) continue;
-      const card = workflowCard(this.level.get(taskId)?.progress);
+      const card = workflowCard(this.level.get(taskId)?.progress, taskId);
       if (card) toolCall.output.taskToolCallProgress(toolCall.toolCallId, card);
     }
     // After the result's own updates: the output replaces their placeholder.
@@ -1004,7 +1004,7 @@ export class SessionTasks {
         const status = toolCall.paused ? "paused" : "in_progress";
         for (const v2Update of this.host.translator.updates(sessionId, {
           ...update,
-          ...workflowCard(this.level.get(taskId)?.progress),
+          ...workflowCard(this.level.get(taskId)?.progress, taskId, update._meta),
           status,
         } as AcpSessionNotification["update"])) {
           updates.push({ sessionId, update: v2Update });
@@ -1268,13 +1268,13 @@ export class SessionTasks {
     const workflow = workflowSnapshot(
       (message as { workflow_progress?: unknown }).workflow_progress,
     );
-    const previous = workflowCard(task.progress);
+    const previous = workflowCard(task.progress, message.task_id);
     task.progress = {
       ...task.progress,
       ...taskProgressFields(message),
       ...(workflow ? { workflow } : {}),
     };
-    const card = workflowCard(task.progress);
+    const card = workflowCard(task.progress, message.task_id);
     if (!card || JSON.stringify(previous) === JSON.stringify(card)) return;
     const toolCall = this.toolCalls.get(message.task_id);
     toolCall?.output.taskToolCallProgress(toolCall.toolCallId, card);

@@ -10,6 +10,7 @@
  * skipped, so a change in the CLI drops the list instead of the card.
  */
 import type { ToolCallContent } from "@agentclientprotocol/sdk/unstable";
+import type { ToolUpdateMeta } from "./tool-calls/renderer.js";
 import type { TaskProgressFields } from "./async-tasks.js";
 import { textContent } from "./tool-calls/content.js";
 
@@ -48,7 +49,9 @@ export type WorkflowCardProgress = TaskProgressFields & { workflow?: WorkflowSna
  */
 export function workflowCard(
   progress: WorkflowCardProgress | undefined,
-): { title: string; content: ToolCallContent[] } | undefined {
+  runId: string,
+  meta?: ToolUpdateMeta | null,
+) {
   if (!progress || Object.keys(progress).length === 0) return undefined;
   const activity = progress.description ?? progress.summary;
   const usage = progress.usage;
@@ -64,7 +67,29 @@ export function workflowCard(
     .join("\n\n");
   return {
     title: activity ? `Workflow: ${activity}` : "Workflow",
-    content: [textContent(text)],
+    content: [textContent(text)] satisfies ToolCallContent[],
+    _meta: {
+      ...meta,
+      claudeCode: {
+        ...meta?.claudeCode,
+        workflow: {
+          runId,
+          ...(progress.description ? { description: progress.description } : {}),
+          ...(progress.summary ? { summary: progress.summary } : {}),
+          ...(usage
+            ? {
+                usage: {
+                  tokens: usage.totalTokens,
+                  toolCalls: usage.toolUses,
+                  durationMs: usage.durationMs,
+                },
+              }
+            : {}),
+          phases: progress.workflow?.phases ?? [],
+          agents: progress.workflow?.agents ?? [],
+        },
+      },
+    },
   };
 }
 
