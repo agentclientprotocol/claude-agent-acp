@@ -3405,6 +3405,25 @@ describe("cwd recovery from a sibling transcript", () => {
 });
 
 describe("a last message longer than the tail window", () => {
+  it("lists a session whose messages fall between the head and tail windows", async () => {
+    const session = await writeTranscript({});
+    const attachment = JSON.stringify({
+      type: "attachment",
+      cwd: workspace,
+      data: "x".repeat(70_000),
+    });
+    const title = JSON.stringify({ type: "custom-title", customTitle: "Middle" });
+    const messages = await fs.readFile(session.file, "utf8");
+    await fs.writeFile(
+      session.file,
+      [attachment, messages.trimEnd(), attachment, title, ""].join("\n"),
+    );
+
+    const { agent } = await indexAgent();
+    const page = await agent.listSessions({ cwd: workspace });
+    expect(page.sessions.map((s) => [s.sessionId, s.title])).toEqual([[session.id, "Middle"]]);
+  });
+
   it("keeps the session at its last message time after a metadata record", async () => {
     const lastMessageAt = Date.parse("2026-05-01T00:00:00Z");
     const id = randomUUID();

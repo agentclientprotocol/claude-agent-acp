@@ -895,6 +895,33 @@ describe("ACP v2 sessions", () => {
       },
     );
 
+    it("distinguishes a long prompt after an attachment from a metadata-only session", async () => {
+      const directory = await realpath(cwd);
+      const project = path.join(tempDir, "claude", "projects", encodeProjectPath(directory));
+      const sessionId = randomUUID();
+      const attachment = { type: "attachment", cwd: directory, data: "x".repeat(70_000) };
+      const title = { type: "custom-title", customTitle: "Saved" };
+      await writeTranscript(project, sessionId, [
+        attachment,
+        transcriptUser(randomUUID(), "p".repeat(70_000)),
+        title,
+      ]);
+      // A nested message in attachment data is not a transcript message.
+      await writeTranscript(project, randomUUID(), [
+        attachment,
+        { type: "attachment", data: { type: "user", text: "quoted" } },
+        attachment,
+        title,
+      ]);
+
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent, indexClient);
+        const page = await agent.request(v2.methods.agent.session.list, { cwd: directory });
+        expect(page.sessions.map((s) => s.sessionId)).toEqual([sessionId]);
+      });
+    });
+
     it("pages indexed rows by activity and binds the cursor to its filters", async () => {
       const first = await stored("older", Date.now() - 10_000);
       const second = await stored("newer");
