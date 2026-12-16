@@ -495,6 +495,7 @@ describe("ACP protocol routing", () => {
     expect(response.capabilities?._meta ?? {}).not.toHaveProperty("claudeCode.promptQueueing");
     // Not `_session/steering`, which v1 advertises in the top-level `_meta`.
     expect(response._meta?.steering).toBeUndefined();
+    expect(response._meta?.sideQuestion).toBeUndefined();
     expect(response.authMethods?.length).toBeGreaterThan(0);
     for (const method of response.authMethods ?? []) {
       expect(method).not.toHaveProperty("id");
