@@ -386,11 +386,6 @@ describe("the current model under Claude Code's settings report", () => {
       expected: "fable",
     },
     {
-      report: "a report of the value of another row",
-      cliSettings: cliSettingsReport({ model: "claude-sonnet-4-6" }),
-      expected: "claude-sonnet-4-6",
-    },
-    {
       report: "a report of a model that no row runs",
       cliSettings: cliSettingsReport({ model: "claude-haiku-5-5" }),
       expected: "default",

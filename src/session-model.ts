@@ -802,19 +802,9 @@ export async function getAvailableModels(
     currentModel.value === "default"
   ) {
     const applied = canonicalizeModelId(appliedModel);
-    const runsDefault =
-      currentModel.resolvedModel != null &&
-      canonicalizeModelId(currentModel.resolvedModel) === applied;
-    const appliedRow = runsDefault
-      ? undefined
-      : models.find(
-          (model) =>
-            model.value !== "default" &&
-            (canonicalizeModelId(model.value) === applied ||
-              (model.resolvedModel != null &&
-                canonicalizeModelId(model.resolvedModel) === applied)),
-        );
-    if (appliedRow) currentModel = appliedRow;
+    const runsApplied = (model: ModelInfo) =>
+      canonicalizeModelId(model.resolvedModel ?? model.value) === applied;
+    if (!runsApplied(currentModel)) currentModel = models.find(runsApplied) ?? currentModel;
   }
 
   // Skip the setModel round-trip when we can prove the SDK has already landed
