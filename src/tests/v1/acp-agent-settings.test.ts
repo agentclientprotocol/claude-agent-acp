@@ -156,6 +156,63 @@ describe("ClaudeAcpAgent settings", () => {
     },
   );
 
+  it("names the level after selecting default effort", async () => {
+    const applyFlagSettings = vi.fn();
+    querySpy.mockReturnValue(
+      makeMockQuery({
+        initializationResult: async () => ({
+          models: [
+            {
+              value: "default",
+              displayName: "Default",
+              description: "",
+              supportsEffort: true,
+              supportedEffortLevels: ["low", "medium", "high"],
+            },
+          ],
+        }),
+        applyFlagSettings,
+        getSettings: async () => ({ applied: { effort: "medium" } }),
+      }),
+    );
+    const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
+    const agent = new ClaudeAcpAgent(createMockClient());
+    const session = await (agent as any).createSession({
+      cwd: tempDir,
+      mcpServers: [],
+      _meta: { disableBuiltInTools: true },
+    });
+    expect(session.configOptions.find((option: any) => option.id === "effort")).toMatchObject({
+      currentValue: "default",
+      options: expect.arrayContaining([
+        { value: "default", name: "Default", description: "Medium" },
+      ]),
+    });
+    const high = await agent.setSessionConfigOption({
+      sessionId: session.sessionId,
+      configId: "effort",
+      value: "high",
+    });
+    expect(high.configOptions.find((option) => option.id === "effort")).toMatchObject({
+      currentValue: "high",
+      options: expect.arrayContaining([
+        { value: "default", name: "Default", description: undefined },
+      ]),
+    });
+    const result = await agent.setSessionConfigOption({
+      sessionId: session.sessionId,
+      configId: "effort",
+      value: "default",
+    });
+    expect(applyFlagSettings).toHaveBeenLastCalledWith({ effortLevel: null });
+    expect(result.configOptions.find((option) => option.id === "effort")).toMatchObject({
+      currentValue: "default",
+      options: expect.arrayContaining([
+        { value: "default", name: "Default", description: "Medium" },
+      ]),
+    });
+  });
+
   it("keeps a settings-requested ultracode on when applying effort", async () => {
     // Since CLI 2.1.284 an effortLevel apply without an ultracode key turns
     // ultracode off; the CLI's own effort control keeps it on.
