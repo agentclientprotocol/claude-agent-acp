@@ -1826,8 +1826,10 @@ export class ClaudeAcpAgent {
    * a prompt during a replacement checks after the new query started.
    */
   private readonly sessionStarts = new Map<string, Promise<void>>();
-  /** The last load or resume of each session that runs now (see {@link openingInTurn}). */
-  private readonly sessionOpens = new Map<string, Promise<void>>();
+  /** The last load, resume, close or delete of each session that runs now (see {@link inLifecycleQueue}). */
+  private readonly lifecycleQueue = new Map<string, Promise<void>>();
+  /** Set by {@link dispose}: a session start that ends later registers no session. */
+  private disposed = false;
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -2064,13 +2066,21 @@ export class ClaudeAcpAgent {
     const { configOptions, ...request } = params;
     const initial = initialConfigOptions(configOptions);
     const resume = (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.resume;
-    return this.sessionReads.transition(resume, "open", async () => {
+    const open = async () => {
       while (this.providerUpdate) await this.providerUpdate;
-      const created = await this.createSession(request, { resume });
+      // The legacy resume answers as `session/resume` does: it reuses or
+      // replaces a session that is live here, and does not overwrite it.
+      const created =
+        resume === undefined
+          ? await this.createSession(request)
+          : await this.getOrCreateSession({ ...request, sessionId: resume });
       const response = await this.withInitialConfigOptions(created, initial);
       this.afterSetupResponse(response.sessionId, params.mcpServers);
       return response;
-    });
+    };
+    return this.sessionReads.transition(resume, "open", () =>
+      resume === undefined ? open() : this.inLifecycleQueue(resume, open),
+    );
   }
 
   /**
@@ -2408,7 +2418,7 @@ export class ClaudeAcpAgent {
 
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
     return this.sessionReads.transition(params.sessionId, "open", () =>
-      this.openingInTurn(params.sessionId, () => this.resumeNow(params)),
+      this.inLifecycleQueue(params.sessionId, () => this.resumeNow(params)),
     );
   }
 
@@ -2425,29 +2435,29 @@ export class ClaudeAcpAgent {
   }
 
   /**
-   * For a client that declared `sessionWriterGuard`, runs `open`, a load or
-   * a resume of `sessionId`, after the last load or resume of the session
-   * ends. A second load then finds the session of the first, and starts no
-   * second Claude Code process. The mark is set before the first `await`.
+   * Runs `request`, which starts or ends the query of `sessionId`, after the
+   * last such request of the session ends: a load, a resume, a close or a
+   * delete. A second load then finds the session of the first and starts no
+   * second Claude Code process, and a close ends the session that a running
+   * load starts. The mark is set before the first `await`.
    */
-  private openingInTurn<T>(sessionId: string, open: () => Promise<T>): Promise<T> {
-    if (!this.guardsWriters()) return open();
-    const previous = this.sessionOpens.get(sessionId);
-    const run = previous ? previous.then(open) : open();
+  private inLifecycleQueue<T>(sessionId: string, request: () => Promise<T>): Promise<T> {
+    const previous = this.lifecycleQueue.get(sessionId);
+    const run = previous ? previous.then(request) : request();
     const settled = run.then(
       () => undefined,
       () => undefined,
     );
-    this.sessionOpens.set(sessionId, settled);
+    this.lifecycleQueue.set(sessionId, settled);
     void settled.then(() => {
-      if (this.sessionOpens.get(sessionId) === settled) this.sessionOpens.delete(sessionId);
+      if (this.lifecycleQueue.get(sessionId) === settled) this.lifecycleQueue.delete(sessionId);
     });
     return run;
   }
 
   loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
     return this.sessionReads.transition(params.sessionId, "open", () =>
-      this.openingInTurn(params.sessionId, () => this.loadAndReplay(params)),
+      this.inLifecycleQueue(params.sessionId, () => this.loadAndReplay(params)),
     );
   }
 
@@ -8549,6 +8559,7 @@ export class ClaudeAcpAgent {
 
   /** Tear down all active sessions. Called when the ACP connection closes. */
   async dispose(): Promise<void> {
+    this.disposed = true;
     this.sessionReads.dispose();
     this.sessionIndex.dispose();
     await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
@@ -8571,7 +8582,7 @@ export class ClaudeAcpAgent {
   /** Idempotent: a session that is not loaded here is already closed. */
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
     return this.sessionReads.transition(params.sessionId, "close", async () => {
-      await this.endSession(params.sessionId);
+      await this.inLifecycleQueue(params.sessionId, () => this.endSession(params.sessionId));
       return {};
     });
   }
@@ -8598,7 +8609,7 @@ export class ClaudeAcpAgent {
   /** Per client: see {@link sessionIndex.V1SessionIndex.deleteSession}. */
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     return this.sessionReads.transition(params.sessionId, "close", () =>
-      this.sessionIndex.deleteSession(params),
+      this.inLifecycleQueue(params.sessionId, () => this.sessionIndex.deleteSession(params)),
     );
   }
 
@@ -11663,7 +11674,7 @@ export class ClaudeAcpAgent {
         allowlistedModelInfo,
       );
 
-      if (creationOpts.replacingSession?.tornDown) {
+      if (this.disposed || creationOpts.replacingSession?.tornDown) {
         throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
       }
       this.sessions[sessionId] = {
