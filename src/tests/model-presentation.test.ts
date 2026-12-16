@@ -380,10 +380,29 @@ describe("the current model under Claude Code's settings report", () => {
       cliSettings: cliSettingsReport(),
       expected: "default",
     },
+    {
+      report: "a report of the resolved model of another row",
+      cliSettings: cliSettingsReport({ model: "claude-fable-5-2" }),
+      expected: "fable",
+    },
+    {
+      report: "a report of a model that no row runs",
+      cliSettings: cliSettingsReport({ model: "claude-haiku-5-5" }),
+      expected: "default",
+    },
   ])("takes the model pin from $report", async ({ cliSettings, expected }) => {
     const { current, setModel } = await currentModel(cliSettings);
     expect(current).toBe(expected);
     // Neither the pin of this process nor the default is set again.
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("keeps a resumed session on its transcript's model over the reported one", async () => {
+    const { current, setModel } = await currentModel(
+      cliSettingsReport({ model: "claude-fable-5-2" }),
+      "claude-opus-5-5",
+    );
+    expect(current).toBe("default");
     expect(setModel).not.toHaveBeenCalled();
   });
 
