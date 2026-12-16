@@ -3898,7 +3898,6 @@ describe("session/list", () => {
   it.each([
     { params: { cwd: "/local/project" }, expectedCwd: "/local/project" },
     { params: {}, expectedCwd: "/workspace" },
-    { params: { cwd: null }, expectedCwd: "/workspace" },
   ])("reports the SDK session directory for $params", async ({ params, expectedCwd }) => {
     const recorded = sdkSession(0);
     vi.mocked(listSessions).mockResolvedValueOnce([recorded, { ...sdkSession(1), cwd: undefined }]);

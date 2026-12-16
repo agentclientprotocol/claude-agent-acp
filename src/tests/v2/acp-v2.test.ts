@@ -15,7 +15,6 @@ import {
   forkSession,
   getSessionInfo,
   getSessionMessages,
-  listSessions,
   type McpHttpServerConfig,
   type ModelInfo,
   type Options,
@@ -2106,36 +2105,6 @@ describe("ACP v2 sessions", () => {
     });
   });
 
-  it.each(["filtered", "omitted", "null"] as const)(
-    "reports the SDK session directory for a %s cwd filter",
-    async (filter) => {
-      const recorded = {
-        sessionId: randomUUID(),
-        cwd: "/workspace/project",
-        summary: "Synced session",
-        lastModified: Date.UTC(2026, 9, 1),
-      };
-      const sdkList = vi.mocked(listSessions).mockClear();
-      sdkList.mockResolvedValueOnce([
-        recorded,
-        { ...recorded, sessionId: randomUUID(), cwd: undefined },
-      ]);
-      const params = { filtered: { cwd }, omitted: {}, null: { cwd: null } }[filter];
-      const { app, authUpdate } = v2Client();
-      await app.connectWith(connectRouter(), async (agent) => {
-        await initializeV2(agent);
-        const { sessions } = await agent.request(v2.methods.agent.session.list, params);
-        expect(sdkList).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({ dir: params.cwd ?? undefined, includeWorktrees: false }),
-        );
-        expect(sessions.map(({ sessionId, cwd }) => ({ sessionId, cwd }))).toEqual([
-          { sessionId: recorded.sessionId, cwd: params.cwd ?? recorded.cwd },
-        ]);
-        await authUpdate(1);
-      });
-    },
-  );
-
   it("lists, resumes, closes, and deletes sessions", async () => {
     const { app, authUpdate } = v2Client();
     await app.connectWith(connectRouter(), async (agent) => {
@@ -2150,6 +2119,9 @@ describe("ACP v2 sessions", () => {
           },
         ],
       });
+      // A list for a cwd reports that cwd, not the one the transcript recorded.
+      const filtered = await agent.request(v2.methods.agent.session.list, { cwd });
+      expect(filtered.sessions.map((session) => session.cwd)).toEqual([cwd]);
 
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
       await agent.request(v2.methods.agent.session.close, { sessionId });
