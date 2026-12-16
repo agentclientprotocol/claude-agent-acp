@@ -5762,6 +5762,38 @@ describe("permission requests", () => {
       expect(Array.isArray(requestStructure.toolCall.content)).toBe(true);
     }
   });
+
+  it("shows the old text of a Write in the approval of a client without diffPatch", async () => {
+    // The tool call's diff has oldText null, so without the old text the client
+    // draws the new text as added and never the line that the Write removes.
+    const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-write-approval-"));
+    const filePath = path.join(directory, "notes.md");
+    await writeFile(filePath, "release notes\n- nothing yet\n");
+    const requestPermission = vi.fn(async (_request: RequestPermissionRequest) => ({
+      outcome: { outcome: "selected", optionId: "reject" },
+    }));
+    const agent = new ClaudeAcpAgent(
+      { sessionUpdate: async () => {}, requestPermission } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    agent.sessions["session-1"] = mockSessionState();
+
+    await agent.canUseTool("session-1")(
+      "Write",
+      { file_path: filePath, content: "release notes\n- typed errors\n" },
+      { signal: new AbortController().signal, suggestions: [], toolUseID: "write" } as any,
+    );
+    await rm(directory, { recursive: true });
+
+    expect(requestPermission.mock.calls[0][0].toolCall.content).toEqual([
+      {
+        type: "diff",
+        path: filePath,
+        oldText: "release notes\n- nothing yet\n",
+        newText: "release notes\n- typed errors\n",
+      },
+    ]);
+  });
 });
 
 describe("permission request cancellation", () => {

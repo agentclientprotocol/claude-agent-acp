@@ -385,7 +385,7 @@ import {
   type ModelTokenTally,
   type UsageSnapshot,
 } from "../session-usage.js";
-import { permissionPreviewContent } from "../diff.js";
+import { previewPatchContent } from "../diff.js";
 import {
   backgroundedBashToolCall,
   type StreamedTerminals,
@@ -10035,11 +10035,12 @@ export class ClaudeAcpAgent {
       const noPersistentRule = matchedAskRule !== undefined || suppressAlwaysAllowRule === true;
       const durableChangeSet = normalizeDurablePermissionChangeSet(suggestions, noPersistentRule);
       const capabilities = this.toolCallCapabilities;
-      // Only an approval that has a preview awaits one: every other tool reaches
-      // requestPermission without an extra tick, as before.
-      const previewContent =
-        capabilities.diffPatch || toolName === "Write"
-          ? await permissionPreviewContent(capabilities.diffPatch, toolName, toolInput, session.cwd)
+      // A client without diffPatch has a preview only for a Write. Its other
+      // tools reach requestPermission without an extra tick.
+      const previewContent = capabilities.diffPatch
+        ? await previewPatchContent(toolName, toolInput, session.cwd, "air")
+        : toolName === "Write"
+          ? await previewPatchContent(toolName, toolInput, session.cwd, "standard")
           : undefined;
       const presentation = buildClaudePermissionPresentation({
         toolName,

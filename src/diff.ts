@@ -114,14 +114,20 @@ type V2DiffContent = v2.Diff & { type: "diff" };
  * The preview uses the tool input as it is. Claude can still remove the
  * trailing whitespace of a line before it writes. The PostToolUse hook then
  * sends the patch of the written file.
+ *
+ * `standard` is the form of a v1 client without `diffPatch`. Its Write tool
+ * call has a diff with `oldText` null, which claims a creation, so a Write
+ * gets the standard diff with the old text. An Edit gets no preview, and
+ * neither does a Write over a file that the adapter cannot show: both keep
+ * the tool call's content.
  */
 export async function previewPatchContent(
   toolName: string,
   input: Record<string, unknown>,
   cwd?: string,
-  form: PatchForm = "air",
+  form: PatchForm | "standard" = "air",
 ): Promise<ToolCallContent[] | undefined> {
-  if (toolName === "Edit") {
+  if (toolName === "Edit" && form !== "standard") {
     const edit = input as EditPreviewInput;
     if (
       typeof edit.file_path !== "string" ||
@@ -160,12 +166,13 @@ export async function previewPatchContent(
     if (typeof write?.file_path !== "string" || typeof write.content !== "string") {
       return undefined;
     }
-    // The Write tool call shows no diff, so the approval is the only place that
-    // shows what the Write changes.
+    // The Write tool call shows no diff, or one without the old text, so the
+    // approval is the only place that shows what the Write changes.
     const content = write.content;
     const filePath = resolveToolPath(write.file_path, cwd);
     const oldText = await readPatchSource(filePath);
     if (oldText === undefined) {
+      if (form === "standard") return undefined;
       return [
         {
           type: "content",
@@ -182,42 +189,12 @@ export async function previewPatchContent(
         ? v2DiffContent(filePath, oldText === null ? "create" : "update")
         : { type: "diff", path: write.file_path, oldText, newText: content },
     ];
-    if (!isPatchableText(content)) return standard;
+    if (form === "standard" || !isPatchableText(content)) return standard;
     // A dense change can exceed the diff budget. The approval then shows the standard diff.
     return exactPatch(filePath, oldText, content, form) ?? standard;
   }
 
   return undefined;
-}
-
-/**
- * The content of a v1 approval: the exact patch for a `diffPatch` client, and
- * the old text of a Write for every other client.
- *
- * A client without `diffPatch` gets the Write tool call's diff, whose
- * `oldText` is null because the input does not tell whether the file exists.
- * Over an existing file the client then draws the whole new text as added and
- * never the lines that the Write removes, and the approval is the last point
- * before the file changes. So the approval reads the file, with the same
- * limits as a patch ({@link readPatchSource}). A missing file keeps the
- * creation diff; a file that cannot be read, or a Write that changes nothing,
- * keeps the tool call's content.
- */
-export async function permissionPreviewContent(
-  diffPatch: boolean,
-  toolName: string,
-  input: Record<string, unknown>,
-  cwd?: string,
-): Promise<ToolCallContent[] | undefined> {
-  if (diffPatch) return previewPatchContent(toolName, input, cwd, "air");
-  if (toolName !== "Write") return undefined;
-  const write = normalizeWriteInput(input);
-  if (typeof write?.file_path !== "string" || typeof write.content !== "string") {
-    return undefined;
-  }
-  const oldText = await readPatchSource(resolveToolPath(write.file_path, cwd));
-  if (oldText === null || oldText === undefined || oldText === write.content) return undefined;
-  return [{ type: "diff", path: write.file_path, oldText, newText: write.content }];
 }
 
 /**
