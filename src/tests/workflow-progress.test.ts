@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { workflowSnapshot, workflowSnapshotText } from "../workflow-progress.js";
+import { workflowCard, workflowSnapshot, workflowSnapshotText } from "../workflow-progress.js";
 
 const phase = (index: number, title: string) => ({ type: "workflow_phase", index, title });
 const agent = (label: string, fields: Record<string, unknown> = {}) => ({
@@ -8,6 +8,20 @@ const agent = (label: string, fields: Record<string, unknown> = {}) => ({
   state: "start",
   phaseIndex: 1,
   ...fields,
+});
+
+it("adds the workflow snapshot without losing tool metadata or changing the input", () => {
+  const meta = { claudeCode: { toolName: "Workflow", parentToolUseId: "root" } };
+  expect(workflowCard(undefined, "task", meta)).toBeUndefined();
+  const card = workflowCard({ summary: "Counting" }, "task", meta);
+  expect(card?._meta).toEqual({
+    claudeCode: {
+      toolName: "Workflow",
+      parentToolUseId: "root",
+      workflow: { runId: "task", summary: "Counting", phases: [], agents: [] },
+    },
+  });
+  expect(meta.claudeCode).not.toHaveProperty("workflow");
 });
 
 describe("workflowSnapshot", () => {

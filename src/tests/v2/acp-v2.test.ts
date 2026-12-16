@@ -12321,6 +12321,18 @@ describe("ACP v2 terminal of a command in the background", () => {
             },
           },
         ];
+        const meta = (tokens: number, toolCalls: number, durationMs: number) => ({
+          claudeCode: {
+            workflow: {
+              runId: "wf1",
+              description: "Probe: probe",
+              summary: "Run a probe",
+              usage: { tokens, toolCalls, durationMs },
+              phases: [],
+              agents: [],
+            },
+          },
+        });
         let resumed: v2.SessionUpdate[] = [];
         let live: v2.SessionUpdate[] = [];
         const client = await promptUntil(
@@ -12352,12 +12364,14 @@ describe("ACP v2 terminal of a command in the background", () => {
             toolCallId: "toolu_wf",
             title: "Workflow: Probe: probe",
             content: body("0", 0, 0),
+            _meta: meta(0, 0, 29),
           },
           {
             sessionUpdate: "tool_call_update",
             toolCallId: "toolu_wf",
             title: "Workflow: Probe: probe",
             content: body("4,003", 2, 1),
+            _meta: meta(4003, 2, 1494),
           },
         ]);
         expect(resumed[0]).toMatchObject({
@@ -12366,6 +12380,8 @@ describe("ACP v2 terminal of a command in the background", () => {
           content: body("4,003", 2, 1),
           status: "paused",
         });
+        // This connection already holds the snapshot. v2 patches only keys that changed.
+        expect(resumed[0]._meta).toBeUndefined();
         expect(
           client
             .updates("tool_call_update")
@@ -12379,7 +12395,7 @@ describe("ACP v2 terminal of a command in the background", () => {
       });
 
       it("lists a workflow's phases and agents on its card, and keeps them when a report has none", async () => {
-        // As CLI 2.1.319 sends it, trimmed of the fields the card ignores.
+        // Include private preview fields to ensure they stay out of the progress snapshot.
         const snapshot = [
           { type: "workflow_phase", index: 1, title: "Count" },
           { type: "workflow_phase", index: 2, title: "Sum" },
@@ -12451,6 +12467,41 @@ describe("ACP v2 terminal of a command in the background", () => {
         ].join("\n");
         const client = await promptUntil("idle end_turn [toolu_wf]");
 
+        const reports = client.updates("tool_call_update").filter((update) => update.content);
+        expect(reports.slice(-2).map((update) => update._meta?.claudeCode)).toEqual(
+          [
+            { tokens: 14629, toolCalls: 0, durationMs: 1343 },
+            { tokens: 29282, toolCalls: 1, durationMs: 2806 },
+          ].map((usage) => ({
+            workflow: {
+              runId: "wf1",
+              description: "Count: three",
+              usage,
+              phases: [
+                { index: 1, title: "Count" },
+                { index: 2, title: "Sum" },
+              ],
+              agents: [
+                {
+                  label: "two",
+                  phaseIndex: 1,
+                  state: "done",
+                  attempt: 1,
+                  tokens: 14629,
+                  toolCalls: 0,
+                  durationMs: 1329,
+                },
+                {
+                  label: "three",
+                  phaseIndex: 1,
+                  state: "start",
+                  lastToolName: "Bash",
+                  lastToolSummary: "echo 3",
+                },
+              ],
+            },
+          })),
+        );
         expect(
           client
             .updates("tool_call_update")
