@@ -507,7 +507,12 @@ import {
   rejectSkippedSettings,
   startupFailureError,
 } from "../startup-failure.js";
-import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
+import {
+  narrationBlockIndexes,
+  recordStreamedDelta,
+  unstreamedRemainder,
+  type StreamedBlock,
+} from "../streamed-text.js";
 import { subagentHookOptions } from "../subagent-configuration.js";
 
 import type { AcpClient } from "../acp-client.js";
@@ -7170,6 +7175,7 @@ export class ClaudeAcpAgent {
                 toolCallFields: toolCallFieldsOf(session),
                 messageId: currentStreamMessageId,
                 streamedToolInputs,
+                streamedBlocks: streamedBlocksOf(message.parent_tool_use_id),
               },
             )) {
               // Nested text stays internal for an AIR client that does not
@@ -7582,7 +7588,11 @@ export class ClaudeAcpAgent {
               // reset the record of the stream so the next message starts
               // fresh.
               const streamed = streamedBlocksOf(message.parent_tool_use_id);
-              content = unstreamedRemainder(message.message.content, streamed);
+              content = unstreamedRemainder(
+                message.message.content,
+                streamed,
+                narrationBlockIndexes(message),
+              );
               streamed.length = 0;
               droppedStreams.delete(message.parent_tool_use_id ?? "");
             } else if (message.type === "assistant") {

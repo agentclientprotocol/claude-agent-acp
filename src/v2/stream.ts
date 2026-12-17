@@ -45,7 +45,12 @@ import { RetractedToolCalls } from "../tool-calls/retracted.js";
 import { UnansweredServerToolCalls } from "../tool-calls/server-tool-calls.js";
 import { AcpToolCallRenderer, progressToolCallId, V2_CANCELLED } from "../tool-calls/renderer.js";
 import { changedTaskPlanEntries, unregisterHookCallback, type TaskState } from "../tools.js";
-import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
+import {
+  narrationBlockIndexes,
+  recordStreamedDelta,
+  unstreamedRemainder,
+  type StreamedBlock,
+} from "../streamed-text.js";
 import { forkCursorUpdate, hasForkCursor, withRewindCapability } from "../session-cursors.js";
 import { replayClear, type V2UpdateTranslator } from "./update-translator.js";
 
@@ -196,6 +201,7 @@ export class SessionOutput {
           toolCallFields: this.toolCallFields,
           messageId: this.streamingMessageId,
           streamedToolInputs: this.streamedToolInputs,
+          streamedBlocks: this.streamedBlocks,
         },
       ),
     );
@@ -224,7 +230,11 @@ export class SessionOutput {
     }
     const ownText = message.parent_tool_use_id === null || this.subagent;
     const content = ownText
-      ? unstreamedRemainder(message.message.content, this.streamedBlocks)
+      ? unstreamedRemainder(
+          message.message.content,
+          this.streamedBlocks,
+          narrationBlockIndexes(message),
+        )
       : message.message.content.filter(
           (block) => block.type !== "text" && block.type !== "thinking",
         );

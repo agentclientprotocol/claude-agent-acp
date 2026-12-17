@@ -18,6 +18,10 @@
  *   `compaction_summary_chunk` text that went out before it.
  * - A subagent message or thought is not sent again in full when the chunks
  *   of the same message that went out before it hold the same text.
+ * - The thought chunks that origin/main streamed for one thinking block go
+ *   out as one chunk with their text: the adapter holds a thinking block
+ *   until its consolidated message says whether it is narration, which goes
+ *   out as a message chunk instead (see `StreamedBlock`).
  * - An `available_commands_update` also lists the `mcp` and `plugin`
  *   commands of the adapter (see {@link ADAPTER_COMMANDS}), when origin/main
  *   did not list them. The adapter replaces the text of `/mcp` for every
@@ -416,6 +420,31 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
     return false;
   };
 
+  // The text of `current[next]`, a held thought, that baseline thought
+  // chunks matched so far.
+  let thought = "";
+  /** Whether `wanted`, a thought chunk, continues the held thought `actual`. */
+  const continuesThought = (wanted: Recorded, actual: Recorded | undefined): boolean => {
+    const want = updateOf(wanted);
+    const got = actual && updateOf(actual);
+    if (
+      want?.sessionUpdate !== "agent_thought_chunk" ||
+      got?.sessionUpdate !== "agent_thought_chunk"
+    )
+      return false;
+    if (
+      canonical(without(want, "content")) !== canonical(without(got, "content")) ||
+      canonical(without(wanted.payload as Json, "update")) !==
+        canonical(without(actual!.payload as Json, "update"))
+    )
+      return false;
+    const text = (want.content as Json | undefined)?.text;
+    const whole = (got.content as Json | undefined)?.text;
+    return (
+      typeof text === "string" && typeof whole === "string" && whole.startsWith(thought + text)
+    );
+  };
+
   /** Whether a baseline update repeats only what the client holds. */
   const redundant = (wanted: Recorded): boolean => {
     const want = updateOf(wanted);
@@ -432,6 +461,15 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
 
   for (const recorded of expected) {
     const wanted = withUnknownExitCode(recorded, current[next]);
+    if (continuesThought(wanted, current[next])) {
+      remember(updateOf(wanted));
+      thought += (updateOf(wanted)!.content as Json).text as string;
+      if (thought === (updateOf(current[next]!)!.content as Json).text) {
+        thought = "";
+        next++;
+      }
+      continue;
+    }
     if (matches(wanted, current[next])) {
       remember(updateOf(wanted));
       next++;

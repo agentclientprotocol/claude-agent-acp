@@ -37,6 +37,7 @@ import {
   type TaskState,
   unregisterHookCallback,
 } from "./tools.js";
+import { releaseHeldThinking, type StreamedBlock } from "./streamed-text.js";
 import { unreachable } from "./utils.js";
 
 /** Attributes a report to the Agent/Task tool call of the subagent that made it. */
@@ -727,7 +728,42 @@ export function streamEventToAcpNotifications(
     toolCallFields?: ToolCallFieldTracker;
     messageId?: string;
     streamedToolInputs?: StreamedToolInputCache;
+    // The stream's record (see recordStreamedDelta): its thinking is held
+    // until the consolidated message says whether it is narration.
+    streamedBlocks?: StreamedBlock[];
   },
+): SessionNotification[] {
+  const released = options?.streamedBlocks
+    ? releaseHeldThinking(options.streamedBlocks, message.event).flatMap((thinking) =>
+        toAcpNotifications(
+          [{ type: "thinking", thinking, signature: "" }],
+          "assistant",
+          sessionId,
+          toolUseCache,
+          client,
+          logger,
+          {
+            clientCapabilities: options?.clientCapabilities,
+            toolCallCapabilities: options?.toolCallCapabilities,
+            parentToolUseId: message.parent_tool_use_id,
+            messageId: options?.messageId,
+          },
+        ),
+      )
+    : [];
+  return [
+    ...released,
+    ...streamEventNotifications(message, sessionId, toolUseCache, client, logger, options),
+  ];
+}
+
+function streamEventNotifications(
+  message: SDKPartialAssistantMessage,
+  sessionId: string,
+  toolUseCache: ToolUseCache,
+  client: AcpClient,
+  logger: Logger,
+  options: Parameters<typeof streamEventToAcpNotifications>[5],
 ): SessionNotification[] {
   const event = message.event;
   const streamKey = message.parent_tool_use_id ?? "";
@@ -777,6 +813,9 @@ export function streamEventToAcpNotifications(
       });
     }
     case "content_block_delta": {
+      // Held (see StreamedBlock): sent by the consolidated message, as text
+      // when it is narration, or by the start of the next block.
+      if (event.delta.type === "thinking_delta" && options?.streamedBlocks) return [];
       if (event.delta.type === "input_json_delta") {
         const streamedInput = streamedToolInputs?.get(streamKey)?.get(event.index);
         if (!streamedInput) return [];
