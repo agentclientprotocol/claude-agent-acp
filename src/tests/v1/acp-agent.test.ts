@@ -8542,6 +8542,61 @@ describe("subagent permission attribution (issue #851)", () => {
       ]);
     });
 
+    it("keeps a background launch's acknowledgement out of the child's reply", async () => {
+      const acknowledgement =
+        "Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it.)\nagentId: agent-42 (use SendMessage to continue)";
+      const updates = await run([
+        {
+          ...taskStarted("agent-42", "toolu_parent"),
+          subagent_type: "Explore",
+          is_backgrounded: true,
+        },
+        // Claude Code backgrounded the launch although the input left
+        // `run_in_background` unset.
+        {
+          type: "user",
+          uuid: randomUUID(),
+          session_id: "test-session",
+          parent_tool_use_id: null,
+          tool_use_result: {
+            status: "async_launched",
+            isAsync: true,
+            agentId: "agent-42",
+            description: "Investigate",
+            prompt: "Find the parser",
+            outputFile: "/tmp/agent-42.output",
+          },
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "toolu_parent", content: acknowledgement },
+            ],
+          },
+        },
+        {
+          type: "system",
+          subtype: "task_notification",
+          task_id: "agent-42",
+          tool_use_id: "toolu_parent",
+          status: "completed",
+          output_file: "",
+          summary: "done",
+          uuid: randomUUID(),
+          session_id: "test-session",
+        },
+      ]);
+
+      // No prompt was sent to the child, and the acknowledgement is internal
+      // metadata, not the child's reply.
+      expect(
+        updates.flatMap(({ sessionId, update }) =>
+          sessionId === "test-session" && update.sessionUpdate === "session_message"
+            ? [update.messageId]
+            : [],
+        ),
+      ).toEqual([]);
+    });
+
     it("reports a failed child as idle, with the SDK's error", async () => {
       const updates = await run([
         { ...taskStarted("agent-42", "toolu_parent"), subagent_type: "Explore" },
