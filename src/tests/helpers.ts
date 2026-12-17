@@ -306,6 +306,42 @@ export function transcriptUser(uuid: string, content: string, extra: object = {}
   return { type: "user", uuid, message: { role: "user", content }, ...extra };
 }
 
+/** The `origin` Claude Code 2.1.351 stamps on a message that another session
+ *  sent with `SendMessage`, and the text the model reads. */
+export const CROSS_SESSION_ORIGIN = {
+  kind: "peer",
+  from: "uds:/run/user/1000/cc-socks/4242.sock",
+  verifiedPeerPid: 4242,
+  verifiedPeerProcStart: "1000",
+  msg_id: "00000000-0000-4000-8000-000000000001",
+  name: "Release notes",
+  fromMode: "prompting",
+  body: "The migration finished.",
+  verifiedLocal: true,
+};
+export const CROSS_SESSION_TEXT =
+  'Another Claude session sent a message:\n<cross-session-message from="uds:/run/user/1000/cc-socks/4242.sock" from-name="Release notes" from-mode="prompting">\nThe migration finished.\n</cross-session-message>\n\nThis came from another Claude session — not typed by your user, but very likely working on their behalf.';
+
+/** A message from another Claude Code session, as the transcript records it. */
+export function transcriptCrossSessionMessage(uuid: string, origin: object = CROSS_SESSION_ORIGIN) {
+  return transcriptUser(uuid, CROSS_SESSION_TEXT, {
+    session_id: "session",
+    parent_tool_use_id: null,
+    is_meta: true,
+    origin,
+  });
+}
+
+/** The update that shows {@link CROSS_SESSION_ORIGIN}'s message to a client. */
+export function crossSessionMessageShown(messageId: string) {
+  return {
+    sessionUpdate: "user_message_chunk",
+    messageId,
+    content: { type: "text", text: "Message from Release notes:\n\nThe migration finished." },
+    _meta: { "_claude/origin": CROSS_SESSION_ORIGIN },
+  };
+}
+
 /** A transcript record of an assistant text response. */
 export function transcriptAssistant(uuid: string, text: string) {
   return {
