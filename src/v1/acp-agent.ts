@@ -7599,20 +7599,23 @@ export class ClaudeAcpAgent {
               // Nested text/thinking stays internal for a client that does
               // not get subagent text, but for the thinking the stream held
               // (see StreamedBlock): it streams to such a client unless it is
-              // AIR, so it goes out here instead.
+              // AIR, so it goes out here instead, as it streamed.
               const streamed = streamedBlocksOf(message.parent_tool_use_id);
-              const held = new Set(
-                airClient ? [] : streamed.filter((block) => block.held).map((block) => block.text),
-              );
-              content = unstreamedRemainder(
-                message.message.content,
-                [],
-                narrationBlockIndexes(message),
-              ).filter(
-                (item) =>
-                  (item.type !== "text" && item.type !== "thinking") ||
-                  held.has(item.type === "text" ? item.text : item.thinking),
-              );
+              const held = airClient
+                ? []
+                : streamed
+                    .filter((block) => block.held)
+                    .map((block) => ({
+                      type: "thinking" as const,
+                      thinking: block.text,
+                      signature: "",
+                    }));
+              content = [
+                ...held,
+                ...message.message.content.filter(
+                  (item) => item.type !== "text" && item.type !== "thinking",
+                ),
+              ];
               streamed.length = 0;
             } else if (
               message.parent_tool_use_id !== null &&

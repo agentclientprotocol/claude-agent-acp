@@ -128,7 +128,8 @@ export function unstreamedRemainder<Block extends { type: string }>(
       streamPos++;
       const remainder = full.slice(streamed.text.length);
       if (remainder.length === 0) continue;
-      kept.push({ ...item, [item.type === "text" ? "text" : "thinking"]: remainder });
+      // The rest of a block goes out as what its start went out as.
+      kept.push({ ...original, [original.type === "text" ? "text" : "thinking"]: remainder });
       continue;
     }
     kept.push(item);

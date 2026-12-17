@@ -59,4 +59,17 @@ describe("narration", () => {
       ),
     ).toEqual([]);
   });
+
+  it("sends the rest of narration released as a thought as a thought", () => {
+    const streamed: StreamedBlock[] = [];
+    recordStreamedDelta(streamed, thinkingDelta(0, "Sum"));
+    releaseHeldThinking(streamed, blockStart(1));
+    expect(
+      unstreamedRemainder(
+        [{ type: "thinking", thinking: "Summary.", signature: "s" }],
+        streamed,
+        [0],
+      ),
+    ).toEqual([{ type: "thinking", thinking: "mary.", signature: "s" }]);
+  });
 });

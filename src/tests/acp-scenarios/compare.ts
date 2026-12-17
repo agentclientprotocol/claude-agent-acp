@@ -470,6 +470,10 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
       }
       continue;
     }
+    if (thought && redundant(wanted)) {
+      remember(updateOf(wanted));
+      continue;
+    }
     if (thought) {
       violations.push(
         `origin/main sent only "${thought}" of ${canonical(current[next] ?? null)} before ${canonical(wanted)}`,
