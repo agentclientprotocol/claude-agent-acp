@@ -1721,7 +1721,10 @@ export class NativeSubagentRuntime {
     }
     this.hiddenLaunches.delete(toolCallId);
     if (child?.announcePromise) await child.announcePromise;
-    const background = launch.background;
+    // Claude Code can run a launch in the background even when the input left
+    // `run_in_background` unset (issue #1502). Such a call's result is the
+    // async launch acknowledgement, not the child's report.
+    const background = launch.background || isAsyncLaunchResult(update);
     if (child?.announced) {
       const reply =
         update.status === "completed" && !background && !child.handedBack?.has(toolCallId)
@@ -2419,6 +2422,45 @@ function isBackgroundLaunch(rawInput: unknown): boolean {
     rawInput !== null &&
     (rawInput as { run_in_background?: unknown }).run_in_background === true
   );
+}
+
+/**
+ * Whether a completed Agent/Task call's result is Claude Code's launch
+ * acknowledgement for a run it backgrounded. Claude Code can background a
+ * launch whose input omitted `run_in_background` (issue #1502), so the input
+ * flag alone does not decide whether the result is the child's report. The
+ * transcript only keeps this text (see `isBackgroundLaunchResult`).
+ */
+function isAsyncLaunchResult(
+  update: Extract<
+    AcpSessionNotification["update"],
+    { sessionUpdate: "tool_call" | "tool_call_update" }
+  >,
+): boolean {
+  if (update.status !== "completed") return false;
+  const texts = (update.content ?? []).flatMap((item) =>
+    item.type === "content" && item.content.type === "text" ? [item.content.text] : [],
+  );
+  const raw = update.rawOutput;
+  if (typeof raw === "string") texts.push(raw);
+  else if (Array.isArray(raw)) {
+    for (const block of raw) {
+      if (
+        typeof block === "object" &&
+        block !== null &&
+        (block as { type?: unknown }).type === "text" &&
+        typeof (block as { text?: unknown }).text === "string"
+      ) {
+        texts.push((block as { text: string }).text);
+      }
+    }
+  }
+  return texts.some(isAsyncAgentLaunchText);
+}
+
+/** Whether `text` is Claude Code's answer to an Agent/Task call that it ran in the background. */
+function isAsyncAgentLaunchText(text: string): boolean {
+  return /^\s*Async agent launched\b/.test(text);
 }
 
 /** The RFD form: whether the child's foreground work is in progress. */

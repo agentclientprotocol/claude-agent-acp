@@ -1674,6 +1674,22 @@ describe("NativeSubagentRuntime in the RFD form", () => {
     expect(published).toHaveLength(before);
   });
 
+  it("reports no reply for a launch the CLI backgrounded with run_in_background unset", async () => {
+    const { runtime, published } = await runningWorker();
+    const before = published.length;
+
+    // Claude Code can background a launch whose input omitted the flag. Its
+    // result is then the async launch acknowledgement, not the child's report.
+    await expect(
+      runtime.route(
+        launchResult("launch-1", "completed", "Async agent launched successfully."),
+        async () => {},
+      ),
+    ).resolves.toBeNull();
+
+    expect(published).toHaveLength(before);
+  });
+
   it("recognizes the adapter's report that closes a hidden launch, which has no tool name", async () => {
     const { runtime, published } = await runningWorker();
     // The report that closes a call the cancel left open, for a v2 client.
