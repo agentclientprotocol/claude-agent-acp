@@ -116,10 +116,12 @@ export function unstreamedRemainder<Block extends { type: string }>(
     // A streamed block of the same type whose text is a prefix of this one
     // was already delivered, at least partly. A non-empty streamed text is
     // required so an empty or aborted streamed block does not swallow it.
+    // Narration released as a thought (see releaseHeldThinking) matches as
+    // the thinking it streamed as.
     const streamed = delivered[streamPos];
     if (
       streamed &&
-      streamed.type === item.type &&
+      streamed.type === original.type &&
       streamed.text.length > 0 &&
       full.startsWith(streamed.text)
     ) {

@@ -470,6 +470,13 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
       }
       continue;
     }
+    if (thought) {
+      violations.push(
+        `origin/main sent only "${thought}" of ${canonical(current[next] ?? null)} before ${canonical(wanted)}`,
+      );
+      thought = "";
+      next++;
+    }
     if (matches(wanted, current[next])) {
       remember(updateOf(wanted));
       next++;
