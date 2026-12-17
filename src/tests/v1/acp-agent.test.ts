@@ -19008,6 +19008,98 @@ describe("assembled assistant text fallback", () => {
     expect(thoughtChunkTexts(updates)).toEqual(["private reasoning"]);
   });
 
+  describe("narration", () => {
+    const event = (parent: string | null, ev: object) => ({
+      type: "stream_event" as const,
+      parent_tool_use_id: parent,
+      uuid: randomUUID(),
+      session_id: "test-session",
+      event: ev,
+    });
+    const thinking = (index: number, text: string, parent: string | null = null) =>
+      event(parent, {
+        type: "content_block_delta",
+        index,
+        delta: { type: "thinking_delta", thinking: text },
+      });
+    const start = (index: number, block: object) =>
+      event(null, { type: "content_block_start", index, content_block: block });
+    const text = (index: number, value: string) =>
+      event(null, {
+        type: "content_block_delta",
+        index,
+        delta: { type: "text_delta", text: value },
+      });
+    const narrated = (message: ReturnType<typeof assistantMessage>, indexes: number[]) => ({
+      ...message,
+      narration_block_indexes: indexes,
+    });
+
+    it("sends a narration thinking block as a message chunk", async () => {
+      const { agent, updates } = createMockAgentWithCapture();
+      injectSession(agent, [
+        messageStart("msg-narration"),
+        thinking(0, "The call is unchanged."),
+        narrated(
+          assistantMessage("msg-narration", [
+            { type: "thinking", thinking: "The call is unchanged.", signature: "s" },
+          ]),
+          [0],
+        ),
+        result(),
+        idle,
+      ]);
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+      expect(messageChunkTexts(updates)).toEqual(["The call is unchanged."]);
+      expect(thoughtChunkTexts(updates)).toEqual([]);
+    });
+
+    it("sends the reply once when narration and text are consolidated at the message's end", async () => {
+      const { agent, updates } = createMockAgentWithCapture();
+      injectSession(agent, [
+        messageStart("msg-mixed-narration"),
+        thinking(0, "Summary."),
+        start(1, { type: "text", text: "" }),
+        text(1, "Reply."),
+        narrated(
+          assistantMessage("msg-mixed-narration", [
+            { type: "thinking", thinking: "Summary.", signature: "s" },
+            { type: "text", text: "Reply." },
+          ]),
+          [0],
+        ),
+        result(),
+        idle,
+      ]);
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+      // The narration went out as a thought before the reply began; nothing repeats.
+      expect(thoughtChunkTexts(updates)).toEqual(["Summary."]);
+      expect(messageChunkTexts(updates)).toEqual(["Reply."]);
+    });
+
+    it("sends a subagent's held thinking to a client without subagent transcripts", async () => {
+      const { agent, updates } = createMockAgentWithCapture();
+      injectSession(agent, [
+        thinking(0, "Child reasoning.", "toolu_child"),
+        assistantMessage(
+          "msg-child",
+          [{ type: "thinking", thinking: "Child reasoning.", signature: "s" }],
+          "toolu_child",
+        ),
+        result(),
+        idle,
+      ]);
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+      expect(thoughtChunkTexts(updates)).toEqual(["Child reasoning."]);
+    });
+  });
+
   it("dedupes per block type: streamed text is dropped but an un-streamed thinking block in the same message is forwarded", async () => {
     const { agent, updates } = createMockAgentWithCapture();
     // Gateway streams the text live but delivers the thinking block only in the
