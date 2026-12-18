@@ -91,6 +91,7 @@ import {
   type SessionMode,
   type StartMode,
 } from "../session-mode.js";
+import { writePersistedSessionMode } from "../session-mode-persistence.js";
 import { noticeUpdate } from "../session-notices.js";
 import {
   createUltracodeConfigOption,
@@ -221,8 +222,8 @@ export class SessionConfig {
       sessionEndedMessage: "The session ended",
       updateConfigOption: async () => {},
       sessionUpdate: async (notification) => notify(notification),
-      // Every v2 client takes `notice` updates.
       supportsNotices: () => true,
+      persistMode: (sessionId, mode) => writePersistedSessionMode(sessionId, mode),
       logError: (...args) => logger.error(...args),
     });
   }
@@ -585,6 +586,10 @@ export class SessionConfig {
     const asked = this.rules.effectiveMode(this.session, requested);
     // The mode that Claude Code names in its answer, not always the one asked for.
     this.rules.syncConfig(this.session, await this.rules.setQueryMode(this.session, asked));
+    await this.rules.persistEffectiveMode(
+      this.sessionId,
+      this.session.modes.currentModeId as PermissionMode,
+    );
     if (asked !== requested) await this.warnOfFallback(duringSetup);
   }
 
@@ -595,11 +600,12 @@ export class SessionConfig {
   }
 
   /** Claude Code switched the mode itself. Returns whether the option changed. */
-  modeChanged(mode: PermissionMode): boolean {
+  async modeChanged(mode: PermissionMode): Promise<boolean> {
     if (this.session.modes.currentModeId === mode || !this.availableModeIds().includes(mode)) {
       return false;
     }
     this.rules.syncConfig(this.session, mode);
+    await this.rules.persistEffectiveMode(this.sessionId, mode);
     return true;
   }
 

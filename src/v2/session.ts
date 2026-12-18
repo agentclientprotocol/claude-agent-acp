@@ -1055,8 +1055,8 @@ export class V2Session implements RequestTarget {
     }
   }
 
-  modeChanged(mode: PermissionMode): void {
-    if (this.config.modeChanged(mode)) {
+  async modeChanged(mode: PermissionMode): Promise<void> {
+    if (await this.config.modeChanged(mode)) {
       this.send({ sessionUpdate: "config_option_update", configOptions: this.config.options() });
     }
   }
@@ -1190,12 +1190,12 @@ export class V2Session implements RequestTarget {
 
   /**
    * Handles one message. Only a `/mcp` turn's result, a result whose turn
-   * reads file-change reports, a subagent's restore from the history and the
-   * usage read of a rejected rate limit are awaited (see {@link result},
-   * {@link endTurn}, `SessionTasks.restored` and
-   * `QuotaStatusReporter.noteRateLimit`).
+   * reads file-change reports, a subagent's restore from the history, a mode
+   * report, and the usage read of a rejected rate limit are awaited (see
+   * {@link result}, {@link endTurn}, `SessionTasks.restored`,
+   * {@link modeChanged} and `QuotaStatusReporter.noteRateLimit`).
    */
-  private handle(message: SDKMessage): void | Promise<void> {
+  private async handle(message: SDKMessage): Promise<void> {
     if ((message as { type: string }).type === "command_lifecycle") {
       return this.lifecycle(message as unknown as CommandLifecycleFrame);
     }
@@ -1261,7 +1261,7 @@ export class V2Session implements RequestTarget {
         switch (message.subtype) {
           case "init":
             // Claude Code's report of the mode at the start of the turn.
-            if (message.permissionMode) this.modeChanged(message.permissionMode);
+            if (message.permissionMode) await this.modeChanged(message.permissionMode);
             if (message.capabilities?.includes("msg_lifecycle_v1")) this.lifecycleFrames = true;
             this.elicitations.init(message.capabilities);
             // A fresh init (such as after a reinitialize) can carry another Fast mode state.
@@ -1272,7 +1272,7 @@ export class V2Session implements RequestTarget {
             return;
           case "status":
             // Claude Code's report of the mode after a change, also one of its own.
-            if (message.permissionMode) this.modeChanged(message.permissionMode);
+            if (message.permissionMode) await this.modeChanged(message.permissionMode);
             // Each model request starts with one, which lists the prompts it serves.
             if (message.status === "requesting") {
               const prompts = (message as { user_message_uuids?: unknown }).user_message_uuids;
