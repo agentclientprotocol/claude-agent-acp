@@ -1745,6 +1745,19 @@ export class ClaudeAcpAgent {
   sessions: {
     [key: string]: Session;
   };
+  /** Serializes create/teardown for one `sessionId` so two racing calls (a
+   *  client retry after a reconnect whose response never arrived, `session/load`
+   *  racing `session/close`, etc.) can't both decide to tear down and recreate
+   *  the same session concurrently. Without this, both recreations spawn their
+   *  own Claude Agent subprocess, the second overwrites the first in
+   *  `this.sessions`, and the first is never reachable again to close -- an
+   *  orphan outliving even the SDK's own kill escalation.
+   *  See https://github.com/agentclientprotocol/claude-agent-acp/issues/1011. */
+  private readonly sessionLifecycleLocks = new Map<string, Promise<void>>();
+  /** Request order, including opens waiting on a provider update before they can take the query lock. */
+  private readonly lifecycleQueue = new Map<string, Promise<void>>();
+  private disposing = false;
+  private disposal?: Promise<void>;
   client: AcpClient;
   clientCapabilities?: ClientCapabilities;
   /** The tool call report choices, read once from {@link clientCapabilities} in `initialize`. */
@@ -1826,10 +1839,6 @@ export class ClaudeAcpAgent {
    * a prompt during a replacement checks after the new query started.
    */
   private readonly sessionStarts = new Map<string, Promise<void>>();
-  /** The last load, resume, close or delete of each session that runs now (see {@link inLifecycleQueue}). */
-  private readonly lifecycleQueue = new Map<string, Promise<void>>();
-  /** Set by {@link dispose}: a session start that ends later registers no session. */
-  private disposed = false;
   /** Counts the prompts `startTurn()` has received, across sessions. */
   private promptsReceived = 0;
   /** Per session, the `promptsReceived` count when its last cancel started.
@@ -2062,19 +2071,26 @@ export class ClaudeAcpAgent {
   }
 
   async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
+    this.assertAgentActive();
     // Without `configOptions`: a restart of the query restores the session's choices itself.
     const { configOptions, ...request } = params;
     const initial = initialConfigOptions(configOptions);
     const resume = (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.resume;
     const open = async () => {
       while (this.providerUpdate) await this.providerUpdate;
-      // The legacy resume answers as `session/resume` does: it reuses or
-      // replaces a session that is live here, and does not overwrite it.
-      const created =
-        resume === undefined
-          ? await this.createSession(request)
-          : await this.getOrCreateSession({ ...request, sessionId: resume });
-      const response = await this.withInitialConfigOptions(created, initial);
+      // Anonymous creations also need a lane that shutdown can drain.
+      const response = await this.withSessionLifecycleLock(resume ?? randomUUID(), async () => {
+        // A legacy resume reuses or replaces its live session just as session/resume does.
+        if (resume !== undefined) {
+          const created = await this.getOrCreateSessionLocked({ ...request, sessionId: resume });
+          return this.withInitialConfigOptions(created, initial);
+        }
+        const created = await this.createSession(request);
+        // The new session id becomes available only after creation.
+        return this.queueSessionLifecycle(created.sessionId, () =>
+          this.withInitialConfigOptions(created, initial),
+        );
+      });
       this.afterSetupResponse(response.sessionId, params.mcpServers);
       return response;
     };
@@ -2229,26 +2245,29 @@ export class ClaudeAcpAgent {
     // 64 KB of the transcript only. So the fork is held back by its id too.
     if (copied) this.sessionIndex.onForkCreated(params.sessionId, sessionId);
     return this.sessionReads.transition(sessionId, "open", async () => {
-      const created = await this.createSession(
-        {
-          cwd: params.cwd,
-          mcpServers: params.mcpServers ?? [],
-          additionalDirectories: params.additionalDirectories,
-          systemPrompt: params.systemPrompt,
-          _meta: params._meta,
-        },
-        {
-          ...(copied ? { resume: sessionId } : { reuseSessionId: sessionId }),
-          permissionMode: sourcePermissionMode,
-        },
-      );
-      // As after a restart (`restoreSessionChoices`): plan mode returns to
-      // the mode that the source left for it.
-      const fork = this.sessions[sessionId];
-      if (fork?.modes.currentModeId === "plan") fork.prePlanMode = sourcePrePlanMode;
-      const { modes, configOptions } = await this.withInitialConfigOptions(created, initial);
+      const response = await this.withSessionLifecycleLock(sessionId, async () => {
+        const created = await this.createSession(
+          {
+            cwd: params.cwd,
+            mcpServers: params.mcpServers ?? [],
+            additionalDirectories: params.additionalDirectories,
+            systemPrompt: params.systemPrompt,
+            _meta: params._meta,
+          },
+          {
+            ...(copied ? { resume: sessionId } : { reuseSessionId: sessionId }),
+            permissionMode: sourcePermissionMode,
+          },
+        );
+        // As after a restart (`restoreSessionChoices`): plan mode returns to
+        // the mode that the source left for it.
+        const fork = this.sessions[sessionId];
+        if (fork?.modes.currentModeId === "plan") fork.prePlanMode = sourcePrePlanMode;
+        const { modes, configOptions } = await this.withInitialConfigOptions(created, initial);
+        return { sessionId, modes, configOptions };
+      });
       this.afterSetupResponse(sessionId, params.mcpServers ?? []);
-      return { sessionId, modes, configOptions };
+      return response;
     });
   }
 
@@ -2285,7 +2304,8 @@ export class ClaudeAcpAgent {
 
   /**
    * Runs a rewind (see `session-rewind.ts`); `standard` is `session/rewind`.
-   * Queued with the session's configuration changes, so a mode or model change
+   * Queued with the session's lifecycle changes, so closing waits for the
+   * replacement, and with its configuration changes, so a mode or model change
    * sent meanwhile lands on the resumed query. A prompt sent meanwhile waits
    * for it in `startTurn`: the rewind closes the query the prompt would
    * otherwise run on.
@@ -2304,8 +2324,10 @@ export class ClaudeAcpAgent {
       await cancelled;
       // Outside the queue: a provider update queues its own restart there.
       while (this.providerUpdate) await this.providerUpdate;
-      return this.serializeConfigurationChange(sessionId, () =>
-        this.rewindLiveSession(params, standard),
+      return this.withSessionLifecycleLock(sessionId, () =>
+        this.serializeConfigurationChange(sessionId, () =>
+          this.rewindLiveSession(params, standard),
+        ),
       );
     })();
     const settled = rewind.then(
@@ -2417,71 +2439,49 @@ export class ClaudeAcpAgent {
   }
 
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+    this.assertAgentActive();
     return this.sessionReads.transition(params.sessionId, "open", () =>
-      this.inLifecycleQueue(params.sessionId, () => this.resumeNow(params)),
+      this.inLifecycleQueue(params.sessionId, async () => {
+        const initial = initialConfigOptions(params.configOptions);
+        while (this.providerUpdate) await this.providerUpdate;
+        const result = await this.withSessionLifecycleLock(params.sessionId, async () => {
+          await this.assertSoleWriter(params.sessionId);
+          const response = await this.getOrCreateSessionLocked(params);
+          return this.withInitialConfigOptions(response, initial);
+        });
+        this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
+        return result;
+      }),
     );
   }
 
-  private async resumeNow(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-    const initial = initialConfigOptions(params.configOptions);
-    while (this.providerUpdate) await this.providerUpdate;
-    await this.assertSoleWriter(params.sessionId);
-    const result = await this.withInitialConfigOptions(
-      await this.getOrCreateSession(params),
-      initial,
-    );
-    this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
-    return result;
-  }
-
-  /**
-   * Runs `request`, which starts or ends the query of `sessionId`, after the
-   * last such request of the session ends: a load, a resume, a close or a
-   * delete. A second load then finds the session of the first and starts no
-   * second Claude Code process, and a close ends the session that a running
-   * load starts. The mark is set before the first `await`.
-   */
-  private inLifecycleQueue<T>(sessionId: string, request: () => Promise<T>): Promise<T> {
-    const previous = this.lifecycleQueue.get(sessionId);
-    const run = previous ? previous.then(request) : request();
-    const settled = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.lifecycleQueue.set(sessionId, settled);
-    void settled.then(() => {
-      if (this.lifecycleQueue.get(sessionId) === settled) this.lifecycleQueue.delete(sessionId);
-    });
-    return run;
-  }
-
-  loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
+  async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
+    this.assertAgentActive();
     return this.sessionReads.transition(params.sessionId, "open", () =>
-      this.inLifecycleQueue(params.sessionId, () => this.loadAndReplay(params)),
+      this.inLifecycleQueue(params.sessionId, async () => {
+        const timing = new SessionTiming(this.logger, "load", params.sessionId);
+        const initial = initialConfigOptions(params.configOptions);
+        while (this.providerUpdate) await this.providerUpdate;
+        const result = await this.withSessionLifecycleLock(params.sessionId, async () => {
+          await this.assertSoleWriter(params.sessionId);
+          let response: NewSessionResponse;
+          if (this.sessions[params.sessionId]) {
+            const resumedSession = await readResumedSession(params.sessionId, this.logger);
+            response = await this.getOrCreateSessionLocked(params, { resumedSession });
+            timing.phase("session-ready");
+            await this.replaySessionHistory(params.sessionId, resumedSession.messages);
+          } else {
+            response = await this.createSessionWhileReplaying(params, timing);
+          }
+          timing.phase("replay");
+          return this.withInitialConfigOptions(response, initial);
+        });
+
+        // After the replay, so the commands do not interleave with the history.
+        this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
+        return result;
+      }),
     );
-  }
-
-  private async loadAndReplay(params: LoadSessionRequest): Promise<LoadSessionResponse> {
-    const timing = new SessionTiming(this.logger, "load", params.sessionId);
-    const initial = initialConfigOptions(params.configOptions);
-    while (this.providerUpdate) await this.providerUpdate;
-    await this.assertSoleWriter(params.sessionId);
-    let result: NewSessionResponse;
-    if (this.sessions[params.sessionId]) {
-      const resumedSession = await readResumedSession(params.sessionId, this.logger);
-      result = await this.getOrCreateSession(params, { resumedSession });
-      timing.phase("session-ready");
-      await this.replaySessionHistory(params.sessionId, resumedSession.messages);
-    } else {
-      result = await this.createSessionWhileReplaying(params, timing);
-    }
-    timing.phase("replay");
-    result = await this.withInitialConfigOptions(result, initial);
-
-    // After the replay, so the commands do not interleave with the history.
-    this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
-
-    return result;
   }
 
   readSession(params: unknown, signal?: AbortSignal): Promise<{ cursorId?: string }> {
@@ -2529,12 +2529,14 @@ export class ClaudeAcpAgent {
    */
   private async admitPromptWriter(sessionId: string): Promise<void> {
     if (!this.guardsWriters()) return;
-    try {
-      await this.assertSoleWriter(sessionId);
-    } catch (error) {
-      await this.teardownSession(sessionId);
-      throw error;
-    }
+    await this.withSessionLifecycleLock(sessionId, async () => {
+      try {
+        await this.assertSoleWriter(sessionId);
+      } catch (error) {
+        await this.teardownSession(sessionId);
+        throw error;
+      }
+    });
   }
 
   /** Whether the client declared `sessionWriterGuard`. */
@@ -3332,9 +3334,13 @@ export class ClaudeAcpAgent {
   }
 
   private async awaitSignOutRespawn(sessionId: string, session: Session): Promise<Session> {
-    const respawn = (session.signOutRespawn ??= this.recreateSignedOutQuery(
+    const respawn = (session.signOutRespawn ??= this.withSessionLifecycleLock(
       sessionId,
-      session,
+      async () => {
+        if (this.sessions[sessionId] === session && session.needsSignOutRespawn) {
+          await this.recreateSignedOutQuery(sessionId, session);
+        }
+      },
     ).finally(() => {
       session.signOutRespawn = undefined;
     }));
@@ -8444,6 +8450,55 @@ export class ClaudeAcpAgent {
     }
   }
 
+  /** Runs `fn` after any lifecycle operation already in flight for `sessionId`
+   *  settles, and lets the next one wait on this one in turn. Reentrant calls
+   *  for the same `sessionId` from inside an already-locked `fn` would deadlock
+   *  (the queue would wait on itself), so this must only be called from a
+   *  top-level request handler, never from `teardownSession` or other helpers
+   *  it already calls internally. */
+  private withSessionLifecycleLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    this.assertAgentActive();
+    return this.queueSessionLifecycle(sessionId, fn);
+  }
+
+  private assertAgentActive(): void {
+    if (this.disposing) {
+      throw RequestError.internalError(undefined, "Agent is shutting down");
+    }
+  }
+
+  /** Orders lifecycle requests before they await a provider update. The provider
+   * can acquire the query lock while an open request waits here. A following
+   * close or delete must wait for the open too. */
+  private inLifecycleQueue<T>(sessionId: string, request: () => Promise<T>): Promise<T> {
+    const previous = this.lifecycleQueue.get(sessionId);
+    const current = previous ? previous.then(request) : request();
+    return this.trackSessionOperation(this.lifecycleQueue, sessionId, current);
+  }
+
+  private queueSessionLifecycle<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.sessionLifecycleLocks.get(sessionId) ?? Promise.resolve();
+    return this.trackSessionOperation(this.sessionLifecycleLocks, sessionId, previous.then(fn));
+  }
+
+  private trackSessionOperation<T>(
+    queue: Map<string, Promise<void>>,
+    sessionId: string,
+    current: Promise<T>,
+  ): Promise<T> {
+    const settled = current.then(
+      () => {},
+      () => {},
+    );
+    queue.set(sessionId, settled);
+    void settled.then(() => {
+      if (queue.get(sessionId) === settled) {
+        queue.delete(sessionId);
+      }
+    });
+    return current;
+  }
+
   /** Mark a session's SDK query stream as permanently ended and release the
    *  resources tied to it: drop the consumer handle, dispose the settings
    *  watchers, end the input stream, and close the query (which terminates the
@@ -8558,11 +8613,30 @@ export class ClaudeAcpAgent {
   }
 
   /** Tear down all active sessions. Called when the ACP connection closes. */
-  async dispose(): Promise<void> {
-    this.disposed = true;
+  dispose(): Promise<void> {
+    if (this.disposal) return this.disposal;
+    this.disposing = true;
     this.sessionReads.dispose();
     this.sessionIndex.dispose();
-    await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
+    // Drain accepted creators and cancel current turns that a provider change
+    // may be waiting on, without allowing teardown to race a replacement.
+    const sessionIds = new Set([
+      ...Object.keys(this.sessions),
+      ...this.sessionLifecycleLocks.keys(),
+    ]);
+    const drains = [...sessionIds].map((id) =>
+      this.queueSessionLifecycle(id, () => this.teardownSession(id)),
+    );
+    this.disposal = (async () => {
+      await Promise.allSettled([
+        ...drains,
+        ...this.lifecycleQueue.values(),
+        ...(this.providerUpdate ? [this.providerUpdate] : []),
+      ]);
+      // An anonymous creator may have registered under a newly generated id.
+      await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
+    })();
+    return this.disposal;
   }
 
   /**
@@ -8581,10 +8655,15 @@ export class ClaudeAcpAgent {
 
   /** Idempotent: a session that is not loaded here is already closed. */
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
-    return this.sessionReads.transition(params.sessionId, "close", async () => {
-      await this.inLifecycleQueue(params.sessionId, () => this.endSession(params.sessionId));
-      return {};
-    });
+    this.assertAgentActive();
+    return this.sessionReads.transition(params.sessionId, "close", () =>
+      this.inLifecycleQueue(params.sessionId, async () => {
+        await this.withSessionLifecycleLock(params.sessionId, () =>
+          this.endSession(params.sessionId),
+        );
+        return {};
+      }),
+    );
   }
 
   /**
@@ -8608,8 +8687,13 @@ export class ClaudeAcpAgent {
 
   /** Per client: see {@link sessionIndex.V1SessionIndex.deleteSession}. */
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+    this.assertAgentActive();
     return this.sessionReads.transition(params.sessionId, "close", () =>
-      this.inLifecycleQueue(params.sessionId, () => this.sessionIndex.deleteSession(params)),
+      this.inLifecycleQueue(params.sessionId, () =>
+        this.withSessionLifecycleLock(params.sessionId, () =>
+          this.sessionIndex.deleteSession(params),
+        ),
+      ),
     );
   }
 
@@ -10768,6 +10852,29 @@ export class ClaudeAcpAgent {
       systemPrompt?: NewSessionRequest["systemPrompt"];
       _meta?: NewSessionRequest["_meta"];
     },
+    options: { resumedSession?: ResumedSessionSnapshot; optionsOnly?: boolean } = {},
+    initial: readonly InitialSessionConfigOption[] = [],
+  ): Promise<NewSessionResponse> {
+    // Locked so two concurrent calls for the same sessionId (e.g. a client
+    // retrying `session/load` after a dropped reconnect, without knowing the
+    // first attempt already landed) can't both read the same stale-fingerprint
+    // session, both tear it down, and both spawn a replacement -- see the lock's
+    // own doc comment for why that orphans a subprocess.
+    return this.withSessionLifecycleLock(params.sessionId, async () => {
+      const response = await this.getOrCreateSessionLocked(params, options);
+      return this.withInitialConfigOptions(response, initial);
+    });
+  }
+
+  private async getOrCreateSessionLocked(
+    params: {
+      sessionId: string;
+      cwd: string;
+      mcpServers?: NewSessionRequest["mcpServers"];
+      additionalDirectories?: NewSessionRequest["additionalDirectories"];
+      systemPrompt?: NewSessionRequest["systemPrompt"];
+      _meta?: NewSessionRequest["_meta"];
+    },
     {
       resumedSession,
       optionsOnly,
@@ -11674,7 +11781,7 @@ export class ClaudeAcpAgent {
         allowlistedModelInfo,
       );
 
-      if (this.disposed || creationOpts.replacingSession?.tornDown) {
+      if (this.disposing || creationOpts.replacingSession?.tornDown) {
         throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
       }
       this.sessions[sessionId] = {
@@ -11813,14 +11920,21 @@ export class ClaudeAcpAgent {
    * for its refresh (`startTurn`).
    */
   private async enqueueProviderUpdate(config: ProviderConfig | undefined): Promise<void> {
+    this.assertAgentActive();
     const previous = this.providerUpdate?.catch(() => undefined) ?? Promise.resolve();
+    // The request queue can hold an open waiting for this update. Only wait for
+    // the query operations that have already acquired or queued for its lock.
+    const pendingLifecycles = [...this.sessionLifecycleLocks.values()];
     const update = previous.then(async () => {
+      await Promise.all(pendingLifecycles);
+      if (this.disposing) return;
       // The listing runs in the queue, so `providers/set`, `providers/disable`
       // and logout apply in the order they arrived. A failed listing fails this
       // `providers/set` before the provider replaces the current one.
       if (config) {
         await withListedModels(config, this.providerConfig, this.logger);
       }
+      if (this.disposing) return;
       const inPlace = config !== undefined && refreshesModelsInPlace(this.providerConfig, config);
       const sessions = Object.entries(this.sessions);
       const activeTurns = sessions.flatMap(([, session]) =>
@@ -11833,29 +11947,34 @@ export class ClaudeAcpAgent {
         await Promise.all(activeTurns);
       }
 
+      if (this.disposing) return;
       this.providerConfig = config;
       // Another route bills another account: drop the old snapshot. An in-place
       // model list refresh keeps the route and its account.
       if (!inPlace) this.quotaStatus.reset();
       for (const [sessionId, session] of sessions) {
+        if (this.disposing) return;
         if (inPlace && this.claudeIsWorking(sessionId, session)) {
           this.deferredModelListRefreshes.defer(sessionId, async () => {
             await this.whenClaudeIdle(sessionId, session);
-            await this.serializeConfigurationChange(sessionId, async () => {
-              // A restart since then started the session under the provider in
-              // force. Else the session takes the model list in force now.
-              const provider = this.providerConfig;
-              if (this.sessions[sessionId] !== session || !provider) return;
-              await this.refreshModelList(sessionId, provider);
-            });
+            if (this.disposing) return;
+            await this.withSessionLifecycleLock(sessionId, () =>
+              this.serializeConfigurationChange(sessionId, async () => {
+                // The replacement query takes its own model list at startup.
+                const provider = this.providerConfig;
+                if (this.disposing || this.sessions[sessionId] !== session || !provider) return;
+                await this.refreshModelList(sessionId, provider);
+              }),
+            );
           });
           continue;
         }
-        await this.serializeConfigurationChange(sessionId, () =>
-          // The same route with another model list: the session keeps its query.
-          inPlace
-            ? this.refreshModelList(sessionId, config)
-            : this.restartSessionForProvider(sessionId),
+        await this.withSessionLifecycleLock(sessionId, () =>
+          this.serializeConfigurationChange(sessionId, async () => {
+            if (this.disposing) return;
+            if (inPlace) await this.refreshModelList(sessionId, config);
+            else await this.restartSessionForProvider(sessionId);
+          }),
         );
       }
     });
