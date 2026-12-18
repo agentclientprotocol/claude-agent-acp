@@ -1643,9 +1643,14 @@ describe("ACP v2 core", () => {
     });
 
     it.each([
-      ["answers a retry with the messageId of a message that the stored history holds", true],
-      ["inserts a prompt whose key the stored history does not hold", false],
-    ])("after a close and a resume, %s", async (_, stored) => {
+      [
+        "answers a retry with the messageId of a message that the stored history holds",
+        true,
+        false,
+      ],
+      ["recovers the original messageId after a failed history read", true, true],
+      ["inserts a prompt whose key the stored history does not hold", false, false],
+    ])("after a close and a resume, %s", async (_, stored, readFails) => {
       const client = v2Client();
       await client.connect(async (agent) => {
         const { response, claude } = await openSession(agent);
@@ -1661,6 +1666,16 @@ describe("ACP v2 core", () => {
         await agent.request(v2.methods.agent.session.close, { sessionId });
         await agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
         const resumed = sdk.processes[1];
+        if (readFails) {
+          vi.mocked(getSessionMessages).mockRejectedValueOnce(new Error("History unavailable"));
+          await expect(agent.request(v2.methods.agent.session.prompt, keyed)).rejects.toMatchObject(
+            {
+              code: -32603,
+              message: expect.stringContaining("same idempotencyKey"),
+            },
+          );
+          expect(resumed.prompts).toHaveLength(0);
+        }
         if (stored) {
           vi.mocked(getSessionMessages).mockResolvedValueOnce([
             {

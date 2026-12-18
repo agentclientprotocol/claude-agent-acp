@@ -679,7 +679,19 @@ export class V2Session implements RequestTarget {
         .then(async () => {
           if (answered()) return;
           if (stored) {
-            const messageId = await stored();
+            let messageId: string | undefined;
+            try {
+              messageId = await stored();
+            } catch {
+              this.failPrompt(
+                uuid,
+                RequestError.internalError(
+                  { sessionId: this.sessionId },
+                  "Could not read the session history. Retry the prompt with the same idempotencyKey.",
+                ),
+              );
+              return;
+            }
             if (answered()) return;
             if (messageId !== undefined) {
               this.pending.delete(uuid);

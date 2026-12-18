@@ -127,9 +127,8 @@ export class PromptKeys {
 
   /**
    * The `messageId` that the stored history holds for the uuid prefix of a
-   * key. The history is read once per started query. When reading it fails,
-   * the key counts as unused, so the session stays usable, and the next
-   * lookup reads again.
+   * key. The history is read once per started query. A failed read rejects
+   * the lookup because the message may already exist. The next lookup reads again.
    */
   private async storedMessage(prefix: string): Promise<string | undefined> {
     if (!this.stored) {
@@ -146,7 +145,7 @@ export class PromptKeys {
             error,
           );
           if (this.stored === read) this.stored = undefined;
-          return new Map<string, string>();
+          throw error;
         },
       );
       this.stored = read;
