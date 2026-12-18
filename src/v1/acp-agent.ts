@@ -418,6 +418,7 @@ import {
   SessionModeManager,
   startModeUnderPolicy,
 } from "../session-mode.js";
+import { writePersistedSessionMode } from "../session-mode-persistence.js";
 import {
   getAvailableModels,
   MODEL_CONFIG_ID,
@@ -1900,8 +1901,8 @@ export class ClaudeAcpAgent {
       updateConfigOption: (sessionId, configId, value) =>
         this.updateConfigOption(sessionId, configId, value),
       sessionUpdate: (params: SessionNotification) => this.client.sessionUpdate(params),
-      // Capabilities arrive at initialize, after this constructor runs.
       supportsNotices: () => clientSupportsNotices(this.clientCapabilities),
+      persistMode: (sessionId, mode) => writePersistedSessionMode(sessionId, mode),
       logError: (...args: unknown[]) => this.logger.error(...args),
     });
   }
@@ -8693,6 +8694,12 @@ export class ClaudeAcpAgent {
       effectiveValue,
       duringSetup,
     );
+    if (params.configId === MODE_CONFIG_ID) {
+      await this.sessionModes.persistEffectiveMode(
+        params.sessionId,
+        effectiveValue as PermissionMode,
+      );
+    }
 
     return { configOptions: session.configOptions };
   }
@@ -10153,6 +10160,7 @@ export class ClaudeAcpAgent {
           try {
             await this.sessionModes.publishCurrent(sessionId, modeUpdate.mode);
             await this.updateConfigOption(sessionId, MODE_CONFIG_ID, modeUpdate.mode);
+            await this.sessionModes.persistEffectiveMode(sessionId, modeUpdate.mode);
           } catch (error) {
             // The user already approved the plan; a failed notification must not
             // turn that approval into a failed permission request.

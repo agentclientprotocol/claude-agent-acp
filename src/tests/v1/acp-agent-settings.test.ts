@@ -431,7 +431,7 @@ describe("ClaudeAcpAgent settings", () => {
   });
 
   describe("on resume", () => {
-    const sessionId = "resumed-mode-session";
+    const sessionId = "e580e2ee-81dc-4874-bc5b-c470b5c9daf0";
 
     async function setup(records: unknown[], models?: unknown[]) {
       await fs.promises.writeFile(
@@ -567,6 +567,31 @@ describe("ClaudeAcpAgent settings", () => {
         ],
       });
       expect(setModelSpy).not.toHaveBeenCalled();
+    });
+
+    it("restores a mode changed after the transcript prompt on session/load", async () => {
+      const { agent, projectDir } = await setup([user("bypassPermissions")]);
+      await agent.resumeSession({ sessionId, cwd: projectDir, mcpServers: [] });
+      await agent.setSessionMode({ sessionId, modeId: "plan" });
+      await agent.dispose();
+
+      const {
+        agent: reloaded,
+        projectDir: reloadCwd,
+        getCapturedOptions,
+      } = await setup([user("bypassPermissions")]);
+      try {
+        const response = await reloaded.loadSession({
+          sessionId,
+          cwd: reloadCwd,
+          mcpServers: [],
+          _meta: { disableBuiltInTools: true },
+        });
+        expect(getCapturedOptions().permissionMode).toBe("plan");
+        expect(response.modes?.currentModeId).toBe("plan");
+      } finally {
+        await reloaded.dispose();
+      }
     });
 
     it("continues in the last permission mode on session/load", async () => {

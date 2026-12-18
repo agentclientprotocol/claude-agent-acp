@@ -9,6 +9,7 @@ import { open, readdir, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { isCompactSummaryMessage } from "./context-compaction.js";
 import { projectsRoot } from "./paths.js";
+import { readPersistedSessionMode } from "./session-mode-persistence.js";
 import { errorCode } from "./session-index/project-dirs.js";
 import { SessionTiming } from "./session-timing.js";
 import { withReplyBranches } from "./transcript-branches.js";
@@ -286,6 +287,10 @@ export async function readResumedTail(
     const filePath = await findTranscript(sessionId);
     if (filePath) {
       const tail = await lastTailRecords(filePath, withModel);
+      const persistedPermissionMode = await readPersistedSessionMode(sessionId, logger);
+      if (persistedPermissionMode !== undefined) {
+        tail.permissionMode = persistedPermissionMode;
+      }
       timing.phase(
         "read-transcript-tail",
         ` model=${tail.model ?? "unknown"} permissionMode=${tail.permissionMode ?? "unknown"}`,

@@ -42,7 +42,7 @@ export interface PermissionHost {
    */
   target(agentId: string | undefined): Promise<RequestTarget>;
   /** The user picked a mode in the answer, such as ExitPlanMode's "auto-accept edits". */
-  modeChanged(mode: PermissionMode): void;
+  modeChanged(mode: PermissionMode): Promise<void>;
   /** The mode the session left when it entered plan mode, while it is in plan. */
   prePlanMode(): string | undefined;
   /** An allowed answer, with a mode the model cannot serve set as its fallback (see `config.ts`). */
@@ -204,7 +204,7 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       const modeUpdate = permissionResult.updatedPermissions?.find(
         (update) => update.type === "setMode" && update.destination === "session",
       );
-      if (modeUpdate?.type === "setMode") host.modeChanged(modeUpdate.mode);
+      if (modeUpdate?.type === "setMode") await host.modeChanged(modeUpdate.mode);
     }
     return permissionResult;
   };
