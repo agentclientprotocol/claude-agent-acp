@@ -116,10 +116,12 @@ type V2DiffContent = v2.Diff & { type: "diff" };
  * sends the patch of the written file.
  *
  * `standard` is the form of a v1 client without `diffPatch`. Its Write tool
- * call has a diff with `oldText` null, which claims a creation, so a Write
- * gets the standard diff with the old text. An Edit gets no preview, and
- * neither does a Write over a file that the adapter cannot show: both keep
- * the tool call's content.
+ * call has a diff with `oldText` null, which claims a creation. So a Write
+ * gets the standard diff from the file's text, also when that text has CR
+ * line endings: CRLF is shown as LF, as Claude Code shows it. An Edit gets no
+ * preview, and neither does a Write over a file that is too large, binary or
+ * otherwise unreadable ({@link readPatchSource}): both keep the tool call's
+ * content.
  */
 export async function previewPatchContent(
   toolName: string,
@@ -170,9 +172,15 @@ export async function previewPatchContent(
     // approval is the only place that shows what the Write changes.
     const content = write.content;
     const filePath = resolveToolPath(write.file_path, cwd);
-    const oldText = await readPatchSource(filePath);
+    const oldText = await readPatchSource(filePath, form === "standard");
+    if (form === "standard") {
+      if (oldText === undefined) return undefined;
+      // Claude Code's own approval and the diff of the finished Write show
+      // CRLF as LF too. A Write of the same text shows no change, not a creation.
+      const shown = oldText?.replaceAll("\r\n", "\n") ?? null;
+      return [{ type: "diff", path: write.file_path, oldText: shown, newText: content }];
+    }
     if (oldText === undefined) {
-      if (form === "standard") return undefined;
       return [
         {
           type: "content",
@@ -189,7 +197,7 @@ export async function previewPatchContent(
         ? v2DiffContent(filePath, oldText === null ? "create" : "update")
         : { type: "diff", path: write.file_path, oldText, newText: content },
     ];
-    if (form === "standard" || !isPatchableText(content)) return standard;
+    if (!isPatchableText(content)) return standard;
     // A dense change can exceed the diff budget. The approval then shows the standard diff.
     return exactPatch(filePath, oldText, content, form) ?? standard;
   }
@@ -628,9 +636,12 @@ export function clearDiffMemo(): void {
  * Returns null when the file does not exist. Returns undefined when the file
  * cannot be read, is not a regular file, is larger than
  * {@link MAX_PATCH_FILE_BYTES}, is binary, is not valid UTF-8, or contains a
- * CR.
+ * CR. With `allowCr`, a CR is no reason to decline.
  */
-async function readPatchSource(filePath: string): Promise<string | null | undefined> {
+async function readPatchSource(
+  filePath: string,
+  allowCr = false,
+): Promise<string | null | undefined> {
   let handle: FileHandle;
   try {
     // O_NONBLOCK keeps the open of a FIFO from waiting for a writer. It does not change a regular file.
@@ -652,7 +663,7 @@ async function readPatchSource(filePath: string): Promise<string | null | undefi
     }
     if (length > stats.size) return undefined;
     const text = decodeFileText(buffer.subarray(0, length));
-    return text?.includes("\r") ? undefined : text;
+    return !allowCr && text?.includes("\r") ? undefined : text;
   } catch {
     return undefined;
   } finally {

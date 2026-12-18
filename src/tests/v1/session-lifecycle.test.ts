@@ -343,6 +343,88 @@ describe("session lifecycle serialization", () => {
     }
   });
 
+  it.each([
+    ["resume", "close"],
+    ["load", "close"],
+    ["legacy resume", "close"],
+    ["load", "delete"],
+  ] as const)("%s waiting on provider discovery ends before %s", async (operation, end) => {
+    const f = fixture();
+    const listing = gate();
+    const started = gate();
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      started.release();
+      await listing.promise;
+      return new Response(JSON.stringify({ data: [] }));
+    });
+    try {
+      const update = f.agent.unstable_setProvider({
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gateway.example/v1",
+      });
+      await started.promise;
+      const params = { sessionId: "s1", cwd: "/new", mcpServers: [] };
+      const open =
+        operation === "resume"
+          ? f.agent.resumeSession(params)
+          : operation === "load"
+            ? f.agent.loadSession(params)
+            : f.agent.newSession({
+                cwd: params.cwd,
+                mcpServers: params.mcpServers,
+                _meta: { claudeCode: { options: { resume: params.sessionId } } },
+              });
+      const closed =
+        end === "close"
+          ? f.agent.closeSession({ sessionId: params.sessionId })
+          : f.agent.deleteSession({ sessionId: params.sessionId });
+      listing.release();
+      f.creation.release();
+      await Promise.all([update, open, closed]);
+      expect(f.agent.sessions).toEqual({});
+      expect(f.create).toHaveBeenCalledOnce();
+      expect(f.queries[0].close).toHaveBeenCalledOnce();
+    } finally {
+      listing.release();
+      f.creation.release();
+      await f.agent.dispose();
+      fetch.mockRestore();
+    }
+  });
+
+  it("drains an open waiting for provider discovery on dispose", async () => {
+    const f = fixture();
+    const listing = gate();
+    const started = gate();
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      started.release();
+      await listing.promise;
+      return new Response(JSON.stringify({ data: [] }));
+    });
+    try {
+      const update = f.agent.unstable_setProvider({
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gateway.example/v1",
+      });
+      await started.promise;
+      const open = f.agent.resumeSession({ sessionId: "s1", cwd: "/new", mcpServers: [] });
+      const refused = expect(open).rejects.toThrow("Agent is shutting down");
+      const disposed = f.agent.dispose();
+      listing.release();
+      f.creation.release();
+      await Promise.all([update, refused, disposed]);
+      expect(f.agent.sessions).toEqual({});
+      expect(f.create).not.toHaveBeenCalled();
+    } finally {
+      listing.release();
+      f.creation.release();
+      await f.agent.dispose();
+      fetch.mockRestore();
+    }
+  });
+
   it("includes an accepted creation in a subsequent provider update", async () => {
     const f = fixture();
     try {
@@ -439,9 +521,9 @@ describe("session lifecycle serialization", () => {
     }
   });
 
-  it("closes an existing session before a legacy new-session resume", async () => {
+  it("closes an existing session before a legacy new-session resume with changed cwd", async () => {
     const f = fixture();
-    f.install("s1");
+    f.install("s1", "/old");
     try {
       const create = f.agent.newSession({
         cwd: "/new",

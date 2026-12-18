@@ -1753,7 +1753,9 @@ export class ClaudeAcpAgent {
    *  `this.sessions`, and the first is never reachable again to close -- an
    *  orphan outliving even the SDK's own kill escalation.
    *  See https://github.com/agentclientprotocol/claude-agent-acp/issues/1011. */
-  private sessionLifecycleLocks = new Map<string, Promise<void>>();
+  private readonly sessionLifecycleLocks = new Map<string, Promise<void>>();
+  /** Request order, including opens waiting on a provider update before they can take the query lock. */
+  private readonly lifecycleQueue = new Map<string, Promise<void>>();
   private disposing = false;
   private disposal?: Promise<void>;
   client: AcpClient;
@@ -2074,17 +2076,16 @@ export class ClaudeAcpAgent {
     const { configOptions, ...request } = params;
     const initial = initialConfigOptions(configOptions);
     const resume = (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.resume;
-    return this.sessionReads.transition(resume, "open", async () => {
+    const open = async () => {
       while (this.providerUpdate) await this.providerUpdate;
       // Anonymous creations also need a lane that shutdown can drain.
-      const response = await this.withSessionLifecycleLock(resume || randomUUID(), async () => {
-        if (resume && this.sessions[resume]) {
-          await this.validateCwd(params.cwd, params.additionalDirectories);
-          clientSystemPrompt(params.systemPrompt);
-          await this.teardownSession(resume);
+      const response = await this.withSessionLifecycleLock(resume ?? randomUUID(), async () => {
+        // A legacy resume reuses or replaces its live session just as session/resume does.
+        if (resume !== undefined) {
+          const created = await this.getOrCreateSessionLocked({ ...request, sessionId: resume });
+          return this.withInitialConfigOptions(created, initial);
         }
-        const created = await this.createSession(request, { resume });
-        if (resume) return this.withInitialConfigOptions(created, initial);
+        const created = await this.createSession(request);
         // The new session id becomes available only after creation.
         return this.queueSessionLifecycle(created.sessionId, () =>
           this.withInitialConfigOptions(created, initial),
@@ -2092,7 +2093,10 @@ export class ClaudeAcpAgent {
       });
       this.afterSetupResponse(response.sessionId, params.mcpServers);
       return response;
-    });
+    };
+    return this.sessionReads.transition(resume, "open", () =>
+      resume === undefined ? open() : this.inLifecycleQueue(resume, open),
+    );
   }
 
   /**
@@ -2436,44 +2440,48 @@ export class ClaudeAcpAgent {
 
   async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
     this.assertAgentActive();
-    return this.sessionReads.transition(params.sessionId, "open", async () => {
-      const initial = initialConfigOptions(params.configOptions);
-      while (this.providerUpdate) await this.providerUpdate;
-      const result = await this.withSessionLifecycleLock(params.sessionId, async () => {
-        await this.assertSoleWriter(params.sessionId);
-        const response = await this.getOrCreateSessionLocked(params);
-        return this.withInitialConfigOptions(response, initial);
-      });
-      this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
-      return result;
-    });
+    return this.sessionReads.transition(params.sessionId, "open", () =>
+      this.inLifecycleQueue(params.sessionId, async () => {
+        const initial = initialConfigOptions(params.configOptions);
+        while (this.providerUpdate) await this.providerUpdate;
+        const result = await this.withSessionLifecycleLock(params.sessionId, async () => {
+          await this.assertSoleWriter(params.sessionId);
+          const response = await this.getOrCreateSessionLocked(params);
+          return this.withInitialConfigOptions(response, initial);
+        });
+        this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
+        return result;
+      }),
+    );
   }
 
   async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
     this.assertAgentActive();
-    return this.sessionReads.transition(params.sessionId, "open", async () => {
-      const timing = new SessionTiming(this.logger, "load", params.sessionId);
-      const initial = initialConfigOptions(params.configOptions);
-      while (this.providerUpdate) await this.providerUpdate;
-      const result = await this.withSessionLifecycleLock(params.sessionId, async () => {
-        await this.assertSoleWriter(params.sessionId);
-        let response: NewSessionResponse;
-        if (this.sessions[params.sessionId]) {
-          const resumedSession = await readResumedSession(params.sessionId, this.logger);
-          response = await this.getOrCreateSessionLocked(params, { resumedSession });
-          timing.phase("session-ready");
-          await this.replaySessionHistory(params.sessionId, resumedSession.messages);
-        } else {
-          response = await this.createSessionWhileReplaying(params, timing);
-        }
-        timing.phase("replay");
-        return this.withInitialConfigOptions(response, initial);
-      });
+    return this.sessionReads.transition(params.sessionId, "open", () =>
+      this.inLifecycleQueue(params.sessionId, async () => {
+        const timing = new SessionTiming(this.logger, "load", params.sessionId);
+        const initial = initialConfigOptions(params.configOptions);
+        while (this.providerUpdate) await this.providerUpdate;
+        const result = await this.withSessionLifecycleLock(params.sessionId, async () => {
+          await this.assertSoleWriter(params.sessionId);
+          let response: NewSessionResponse;
+          if (this.sessions[params.sessionId]) {
+            const resumedSession = await readResumedSession(params.sessionId, this.logger);
+            response = await this.getOrCreateSessionLocked(params, { resumedSession });
+            timing.phase("session-ready");
+            await this.replaySessionHistory(params.sessionId, resumedSession.messages);
+          } else {
+            response = await this.createSessionWhileReplaying(params, timing);
+          }
+          timing.phase("replay");
+          return this.withInitialConfigOptions(response, initial);
+        });
 
-      // After the replay, so the commands do not interleave with the history.
-      this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
-      return result;
-    });
+        // After the replay, so the commands do not interleave with the history.
+        this.afterSetupResponse(params.sessionId, params.mcpServers ?? []);
+        return result;
+      }),
+    );
   }
 
   readSession(params: unknown, signal?: AbortSignal): Promise<{ cursorId?: string }> {
@@ -8459,17 +8467,33 @@ export class ClaudeAcpAgent {
     }
   }
 
+  /** Orders lifecycle requests before they await a provider update. The provider
+   * can acquire the query lock while an open request waits here. A following
+   * close or delete must wait for the open too. */
+  private inLifecycleQueue<T>(sessionId: string, request: () => Promise<T>): Promise<T> {
+    const previous = this.lifecycleQueue.get(sessionId);
+    const current = previous ? previous.then(request) : request();
+    return this.trackSessionOperation(this.lifecycleQueue, sessionId, current);
+  }
+
   private queueSessionLifecycle<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.sessionLifecycleLocks.get(sessionId) ?? Promise.resolve();
-    const current = previous.then(fn, fn);
+    return this.trackSessionOperation(this.sessionLifecycleLocks, sessionId, previous.then(fn));
+  }
+
+  private trackSessionOperation<T>(
+    queue: Map<string, Promise<void>>,
+    sessionId: string,
+    current: Promise<T>,
+  ): Promise<T> {
     const settled = current.then(
       () => {},
       () => {},
     );
-    this.sessionLifecycleLocks.set(sessionId, settled);
+    queue.set(sessionId, settled);
     void settled.then(() => {
-      if (this.sessionLifecycleLocks.get(sessionId) === settled) {
-        this.sessionLifecycleLocks.delete(sessionId);
+      if (queue.get(sessionId) === settled) {
+        queue.delete(sessionId);
       }
     });
     return current;
@@ -8604,7 +8628,11 @@ export class ClaudeAcpAgent {
       this.queueSessionLifecycle(id, () => this.teardownSession(id)),
     );
     this.disposal = (async () => {
-      await Promise.allSettled([...drains, ...(this.providerUpdate ? [this.providerUpdate] : [])]);
+      await Promise.allSettled([
+        ...drains,
+        ...this.lifecycleQueue.values(),
+        ...(this.providerUpdate ? [this.providerUpdate] : []),
+      ]);
       // An anonymous creator may have registered under a newly generated id.
       await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
     })();
@@ -8628,13 +8656,14 @@ export class ClaudeAcpAgent {
   /** Idempotent: a session that is not loaded here is already closed. */
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
     this.assertAgentActive();
-    return this.sessionReads.transition(params.sessionId, "close", async () => {
-      // A close waits for any in-flight load or resume of the same session.
-      await this.withSessionLifecycleLock(params.sessionId, () =>
-        this.endSession(params.sessionId),
-      );
-      return {};
-    });
+    return this.sessionReads.transition(params.sessionId, "close", () =>
+      this.inLifecycleQueue(params.sessionId, async () => {
+        await this.withSessionLifecycleLock(params.sessionId, () =>
+          this.endSession(params.sessionId),
+        );
+        return {};
+      }),
+    );
   }
 
   /**
@@ -8660,8 +8689,10 @@ export class ClaudeAcpAgent {
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     this.assertAgentActive();
     return this.sessionReads.transition(params.sessionId, "close", () =>
-      this.withSessionLifecycleLock(params.sessionId, () =>
-        this.sessionIndex.deleteSession(params),
+      this.inLifecycleQueue(params.sessionId, () =>
+        this.withSessionLifecycleLock(params.sessionId, () =>
+          this.sessionIndex.deleteSession(params),
+        ),
       ),
     );
   }
@@ -11750,7 +11781,7 @@ export class ClaudeAcpAgent {
         allowlistedModelInfo,
       );
 
-      if (creationOpts.replacingSession?.tornDown) {
+      if (this.disposing || creationOpts.replacingSession?.tornDown) {
         throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
       }
       this.sessions[sessionId] = {
@@ -11891,6 +11922,8 @@ export class ClaudeAcpAgent {
   private async enqueueProviderUpdate(config: ProviderConfig | undefined): Promise<void> {
     this.assertAgentActive();
     const previous = this.providerUpdate?.catch(() => undefined) ?? Promise.resolve();
+    // The request queue can hold an open waiting for this update. Only wait for
+    // the query operations that have already acquired or queued for its lock.
     const pendingLifecycles = [...this.sessionLifecycleLocks.values()];
     const update = previous.then(async () => {
       await Promise.all(pendingLifecycles);

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.118.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.118.0...v0.118.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* keep Markdown fences in tool errors inside the error block ([#1829](https://github.com/agentclientprotocol/claude-agent-acp/issues/1829)) ([0a46a91](https://github.com/agentclientprotocol/claude-agent-acp/commit/0a46a91b47190f8bd8ac09f203fbf14d6964eca3))
+* leave no orphaned Claude Code process when session requests overlap ([#1860](https://github.com/agentclientprotocol/claude-agent-acp/issues/1860)) ([46268be](https://github.com/agentclientprotocol/claude-agent-acp/commit/46268beda99b538c9f114a69ee517bdcf91f7f4f))
+* show a CRLF file's old text in the approval of a Write ([#1859](https://github.com/agentclientprotocol/claude-agent-acp/issues/1859)) ([ec54124](https://github.com/agentclientprotocol/claude-agent-acp/commit/ec5412459cf131af186af1006f70fc378e3f57fa))
+* show a Write's old text in the approval for clients without diffPatch ([#1857](https://github.com/agentclientprotocol/claude-agent-acp/issues/1857)) ([adad7f3](https://github.com/agentclientprotocol/claude-agent-acp/commit/adad7f3d2d3828415f53fa1a930affcf9cdb7f44))
+* show the model Claude Code runs on a fresh session ([#1832](https://github.com/agentclientprotocol/claude-agent-acp/issues/1832)) ([93ceeeb](https://github.com/agentclientprotocol/claude-agent-acp/commit/93ceeebfe7fbdc222e2aa2f777bc724dc5547c31))
+
 ## [0.118.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.117.1...v0.118.0) (2026-12-15)
 
 
