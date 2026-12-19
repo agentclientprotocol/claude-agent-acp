@@ -8,7 +8,7 @@ import {
   getSessionMessages,
   type SessionStoreEntry,
 } from "@anthropic-ai/claude-agent-sdk";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { loadFullSessionHistory } from "./resumed-session.js";
 import { forkPointOf } from "./session-cursors.js";
 import {
@@ -17,7 +17,7 @@ import {
   pendingRewindEnd,
   withoutRewoundBranch,
 } from "./session-rewind.js";
-import { assistantMessageText } from "./session-failure-extension.js";
+import { messageText } from "./session-failure-extension.js";
 import { SessionTiming } from "./session-timing.js";
 
 type ForkSessionMeta = {
@@ -42,6 +42,9 @@ type ForkSessionDependencies = {
     uuid?: string | null;
     message?: unknown;
   }) => string | undefined;
+  /** Whether the source runs here and may have no transcript yet
+   *  (`isUnwrittenSession`). Without it, no source is. */
+  sourceIsUnwritten?: () => boolean;
 };
 
 type ForkPoint = {
@@ -93,7 +96,7 @@ function assistantGroups(
     if (!messageId) continue;
     const group = groups.get(messageId) ?? { text: "" };
     if (typeof entry.uuid === "string" && entry.uuid.length > 0) group.uuid = entry.uuid;
-    group.text += assistantMessageText(entry.message) ?? "";
+    group.text += messageText(entry.message) ?? "";
     groups.set(messageId, group);
   }
   return groups;
@@ -188,6 +191,12 @@ function isUnknownSessionError(error: unknown, sessionId: string): boolean {
  * or with a `cursorId` the history before that session cursor (see
  * `session-cursors.ts`).
  *
+ * A fork of the whole of a source that runs here and was never prompted
+ * copies nothing, with `copied: false`: Claude Code writes a transcript at
+ * the first prompt, so the source has no history yet. The caller starts the
+ * fork as a new session under the returned id. A source that neither has a
+ * transcript nor runs here unprompted fails with -32002.
+ *
  * Fails with invalid params (-32602) for a `cursorId` that is no cursor of
  * the session's stored history. ACP forbids forking the whole session, or at
  * another position, in its place.
@@ -195,14 +204,17 @@ function isUnknownSessionError(error: unknown, sessionId: string): boolean {
 export async function forkSession(
   params: ForkSessionRequest,
   dependencies: ForkSessionDependencies,
-): Promise<ForkSessionResponse> {
+): Promise<{ sessionId: string; copied: boolean }> {
   try {
-    return await forkTranscript(params, dependencies);
+    return { ...(await forkTranscript(params, dependencies)), copied: true };
   } catch (error) {
-    if (isUnknownSessionError(error, params.sessionId)) {
-      throw RequestError.sessionNotFound(params.sessionId);
+    if (!isUnknownSessionError(error, params.sessionId)) throw error;
+    // Only once the copy failed: in its first turn the source is still
+    // unwritten, but its prompt is in the transcript.
+    if (!forkPoint(params._meta) && dependencies.sourceIsUnwritten?.()) {
+      return { sessionId: randomUUID(), copied: false };
     }
-    throw error;
+    throw RequestError.sessionNotFound(params.sessionId);
   }
 }
 

@@ -14,6 +14,11 @@
  * a gateway login also route the live sessions: each one's query restarts at
  * its next turn boundary (see `restarts.ts`). The request answers once the
  * sessions at a turn boundary restarted, and does not wait for the busy ones.
+ * A `providers/set` that keeps the env of the route and changes only the model
+ * list restarts no session at a turn boundary: its running query takes the new
+ * model list (`SessionRestarts.refreshModels`). These sessions restart
+ * instead: a busy one, one whose restart or model list refresh still runs,
+ * one whose refresh fails, and one whose setup has not answered yet.
  */
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
@@ -42,10 +47,11 @@ import {
   providerConfigFromSetRequest,
   type ProviderRouteSettings,
   providerRouteSettings,
+  refreshesModelsInPlace,
   validatedGatewayAuthRequest,
   withListedModels,
 } from "../providers.js";
-import { narrowToGatewayModels } from "../session-model.js";
+import { routedModels } from "../model-list.js";
 import { v2AuthMethod } from "./initialize.js";
 
 /** The route of a session that starts now. */
@@ -58,10 +64,20 @@ export interface SessionRouting {
    * Absent without a gateway login or a provider.
    */
   settings?: ProviderRouteSettings;
-  /** The models the session offers: those the provider's gateway listed. */
-  models(models: ModelInfo[]): ModelInfo[];
+  /**
+   * The models the session offers: those of the provider's model list or
+   * listing among `models`. `beforeAllowlist` has the rows before an
+   * `availableModels` allowlist, `undefined` without one (`sessionModelRows`).
+   */
+  models(models: ModelInfo[], beforeAllowlist: ModelInfo[] | undefined): ModelInfo[];
   /** Whether {@link models} narrows the models to a gateway's list. */
   narrowsModels: boolean;
+  /**
+   * The provider of `providers/set`, for a running session that takes its
+   * new model list (`refreshedSessionModels`). Absent without one, also
+   * under a gateway login.
+   */
+  provider?: ProviderConfig;
 }
 
 /** What the auth state tells the rest of the core. */
@@ -71,6 +87,17 @@ export interface AuthEvents {
    * boundary restarted (see `SessionRestarts.reroute`).
    */
   routeChanged(): Promise<void>;
+  /**
+   * The provider kept its route and got another model list: resolves once
+   * each live session took it, or once its restart ran or became due (see
+   * `SessionRestarts.refreshModels`).
+   */
+  modelListChanged(): Promise<void>;
+  /**
+   * The traffic bills another account: the reported identity changed, or the
+   * route changed. The quota snapshot is stale.
+   */
+  accountChanged(): void;
   /** An auth status probe read the identity `kind`. */
   probed(kind: AuthStatusKind): void;
 }
@@ -86,9 +113,11 @@ export class V2Auth {
   private readonly sessionSettings = new Map<string, AuthStatusSettings>();
   private readonly status: AuthStatusReporter;
   /**
-   * Counts the route changes that restarted the live sessions. A session
-   * whose start read {@link routing} before one is not live yet then, so it
-   * restarts once its setup answered (see `SessionRestarts.track`).
+   * Counts the route changes that reached the live sessions: a new route,
+   * which restarts them, and a new model list of the same route, which they
+   * take in place. A session whose start read {@link routing} before one is
+   * not live yet then, so it restarts once its setup answered (see
+   * `SessionRestarts.track`).
    */
   private routeChanges = 0;
 
@@ -104,6 +133,7 @@ export class V2Auth {
       gatewayLogin: () => this.gatewayLogin !== undefined,
       providerOverride: () => this.provider !== undefined,
       onProbe: (kind) => events.probed(kind),
+      onAccountChange: () => events.accountChanged(),
     });
   }
 
@@ -198,10 +228,20 @@ export class V2Auth {
 
   async setProvider(params: v2.SetProviderRequest): Promise<v2.SetProviderResponse> {
     const config = providerConfigFromSetRequest(params);
+    let inPlace = false;
     await this.updateProvider(async () => {
-      this.provider = await withListedModels(config, this.provider, this.logger);
+      const previous = this.provider;
+      this.provider = await withListedModels(config, previous, this.logger);
+      inPlace = refreshesModelsInPlace(previous, this.provider);
     });
-    await this.rerouted();
+    if (inPlace) {
+      // A session that is still starting read the previous model list: it
+      // restarts once its setup answered (see `SessionRestarts.track`).
+      this.routeChanges++;
+      await this.events.modelListChanged();
+    } else {
+      await this.rerouted();
+    }
     return {};
   }
 
@@ -231,6 +271,7 @@ export class V2Auth {
     // In the same call as the reroute's look at the live sessions: a session
     // either is among them or sees the new count when it is tracked.
     this.routeChanges++;
+    this.events.accountChanged();
     return this.events.routeChanged();
   }
 
@@ -239,17 +280,19 @@ export class V2Auth {
     await this.providerUpdate.catch(() => undefined);
   }
 
-  /** The route of a session that starts now: the provider, else the gateway login. */
+  /**
+   * The route of a session that starts now: the provider, else the gateway
+   * login.
+   */
   routing(): SessionRouting {
     const config = this.provider ?? gatewayRequestToProviderConfig(this.gatewayLogin);
-    const env = createEnvForProvider(config);
+    const providerEnv = createEnvForProvider(config);
     return {
-      env,
-      ...(config ? { settings: providerRouteSettings(env) } : {}),
-      models: (models) =>
-        config?.listedModels
-          ? narrowToGatewayModels(models, config.listedModels, config.bedrockRegionPrefix)
-          : models,
+      env: providerEnv,
+      ...(config ? { settings: providerRouteSettings(providerEnv, config) } : {}),
+      ...(this.provider ? { provider: this.provider } : {}),
+      models: (models, beforeAllowlist) =>
+        routedModels(config, models, this.logger, beforeAllowlist),
       narrowsModels: config?.listedModels !== undefined,
     };
   }

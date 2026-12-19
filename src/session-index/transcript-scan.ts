@@ -12,8 +12,10 @@
  * earlier scan (see `background-tasks.ts`).
  */
 
+import { createReadStream } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as readline from "node:readline";
 import { backgroundTasksOf, type BackgroundTasks } from "./background-tasks.js";
 import { firstPrompt, isUserPrompt, mediaPrompt, promptOf } from "./first-prompt.js";
 import { errorCode } from "./project-dirs.js";
@@ -651,6 +653,36 @@ export async function readSidecarTitle(
     return typeof title === "string" && title.trim() ? title : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * The title that a fork wrote when it copied its source session, if
+ * `filePath` holds a fork: `"<source title> (fork)"` by default.
+ *
+ * A fork writes the records it copied, each with `forkedFrom`, and then one
+ * `custom-title` record, before any record of its own. So this is the first
+ * `custom-title` record, if `forkedFrom` records come before it. The read
+ * stops at that record, or at the first user or assistant message without
+ * `forkedFrom`, which is where a session that is no fork stops.
+ */
+export async function readForkTitle(filePath: string): Promise<string | undefined> {
+  const input = createReadStream(filePath, { encoding: "utf8" });
+  const lines = readline.createInterface({ input, crlfDelay: Infinity });
+  let forked = false;
+  try {
+    for await (const line of lines) {
+      const entry = parseLine(line);
+      if (entry === undefined) continue;
+      if (entry.type === "custom-title") {
+        return forked ? (entry.customTitle as string) : undefined;
+      }
+      if (entry.forkedFrom) forked = true;
+      else if (entry.type === "user" || entry.type === "assistant") return undefined;
+    }
+    return undefined;
+  } finally {
+    input.destroy();
   }
 }
 

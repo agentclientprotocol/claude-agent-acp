@@ -46,7 +46,7 @@ import { UnansweredServerToolCalls } from "../tool-calls/server-tool-calls.js";
 import { AcpToolCallRenderer, progressToolCallId, V2_CANCELLED } from "../tool-calls/renderer.js";
 import { changedTaskPlanEntries, unregisterHookCallback, type TaskState } from "../tools.js";
 import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
-import { forkCursorUpdate, hasForkCursor } from "../session-cursors.js";
+import { forkCursorUpdate, hasForkCursor, withRewindCapability } from "../session-cursors.js";
 import { replayClear, type V2UpdateTranslator } from "./update-translator.js";
 
 /** Every v2 client gets the same tool call reports: v2 diffs and display terminals. */
@@ -93,7 +93,7 @@ export class SessionOutput {
   private readonly toolCallFields = new ToolCallFieldTracker();
   private readonly streamedToolInputs: StreamedToolInputCache = new Map();
   /** The session's Task* list (TaskCreate, TaskUpdate, TaskList), sent as plan updates. */
-  readonly taskState: TaskState = new Map();
+  readonly taskState: TaskState;
   /** The text and thinking that streamed as deltas since the last message started or ended. */
   private readonly streamedBlocks: StreamedBlock[] = [];
   /** The id of the assistant message that is streaming. */
@@ -131,11 +131,11 @@ export class SessionOutput {
   private replayUnfinished: Set<string> | undefined;
   /** Set by the session's tasks: rewrites the live updates (see {@link OutputRoute}). */
   route: OutputRoute | undefined;
-  /** Set by the session around one message: rewrites its updates before {@link route}. */
-  rewrite: ((notification: AcpSessionNotification) => AcpSessionNotification) | undefined;
   /** A subagent's own stream carries the launch call's `parent_tool_use_id`. */
   private readonly subagent: boolean;
   private readonly detached: boolean;
+  /** The client can rewind the session: a replayed cursor carries `rewind` where the rewind can act. */
+  private readonly rewind: boolean;
 
   constructor(
     readonly sessionId: string,
@@ -143,10 +143,23 @@ export class SessionOutput {
     private readonly translator: V2UpdateTranslator,
     private readonly send: (update: v2.SessionUpdate) => void,
     private readonly logger: Logger,
-    { subagent = false, detached = false }: { subagent?: boolean; detached?: boolean } = {},
+    {
+      subagent = false,
+      detached = false,
+      taskState = new Map(),
+      rewind = false,
+    }: {
+      subagent?: boolean;
+      detached?: boolean;
+      /** A child session's own list (see `childTaskState`). */
+      taskState?: TaskState;
+      rewind?: boolean;
+    } = {},
   ) {
     this.subagent = subagent;
     this.detached = detached;
+    this.taskState = taskState;
+    this.rewind = rewind;
   }
 
   /** Tool updates that a hook callback sends outside the stream (an Edit's diff). */
@@ -444,6 +457,9 @@ export class SessionOutput {
     this.replayCleared = new Set();
     this.replayHooks = hooks;
     const unfinished = (this.replayUnfinished = this.detached ? undefined : new Set<string>());
+    // Claude Code resumes a conversation from its newest compaction on, so a
+    // rewind can end with no entry before that summary.
+    const resumable = messages.findLastIndex(isCompactSummaryMessage);
     try {
       for (const [index, message] of messages.entries()) {
         if (message.parent_tool_use_id !== null || isReplayHiddenMetaMessage(message)) continue;
@@ -479,7 +495,8 @@ export class SessionOutput {
           );
           // The client cannot fork a subagent's session, so a child gets no cursors.
           if (!this.subagent && hasForkCursor(messages, index)) {
-            this.send(forkCursorUpdate(message.uuid));
+            const cursor = forkCursorUpdate(message.uuid);
+            this.send(this.rewind && index > resumable ? withRewindCapability(cursor) : cursor);
           }
         }
         hooks?.replayed(message);
@@ -675,8 +692,7 @@ export class SessionOutput {
     // Each update is routed once the ones before it went out: a route can
     // send updates of its own, such as a child's announcement or a
     // hand-back's two messages, which then keep their place.
-    for (const original of notifications) {
-      const notification = this.rewrite ? this.rewrite(original) : original;
+    for (const notification of notifications) {
       for (const { update } of route ? route(notification) : [notification]) this.sendOne(update);
     }
   }

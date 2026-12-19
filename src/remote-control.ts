@@ -13,8 +13,8 @@ import type {
   SDKControlInitializeResponse,
   SDKUserMessage,
   SDKUserMessageReplay,
-  SlashCommand,
 } from "@anthropic-ai/claude-agent-sdk";
+import { claudeCodeOffersCommand } from "./claude-code-commands.js";
 import type { Logger } from "./logger.js";
 import type { SessionNotice } from "./session-notices.js";
 
@@ -48,21 +48,6 @@ export function parseRemoteControlCommand(prompt: PromptContent): RemoteControlC
   const argument = match[1]?.trim();
   if (argument?.toLowerCase() === "off") return { action: "disconnect" };
   return argument ? { action: "connect", name: argument } : { action: "connect" };
-}
-
-/** Whether Claude Code offers a slash command of this name to an ACP client.
- *  This is the rule `getAvailableSlashCommands` applies when it lists the
- *  commands, so the adapter stands in for the command exactly when the client
- *  sees the adapter's entry: Claude Code's terminal-bound commands are not
- *  offered, and a user's own command or skill of the name is never shadowed. */
-export function claudeCodeOffersCommand(
-  commands: readonly SlashCommand[],
-  terminalCommands: readonly string[] | undefined,
-  name: string,
-): boolean {
-  return commands.some(
-    (command) => command.name === name && !terminalCommands?.includes(command.name),
-  );
 }
 
 /**

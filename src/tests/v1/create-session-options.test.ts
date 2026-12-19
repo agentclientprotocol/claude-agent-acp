@@ -16,6 +16,7 @@ import type { AcpSessionNotification } from "../../acp-subagents.js";
 import { ALLOW_BYPASS } from "../../permissions/modes.js";
 import { NativeSubagentRuntime } from "../../native-subagents.js";
 import { setModelRefusal, sideloadRefusal, startupFailure } from "../helpers.js";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -24,6 +25,8 @@ import * as path from "node:path";
 const FORK_ID = "3d0f7a52-9b1e-4c7d-8e2a-6f4b5c1d0e9a";
 
 let capturedOptions: Options | undefined;
+/** The queries that the SDK started, each one a Claude Code process. */
+let queryStarts: number;
 let contextUsageResult: (() => Promise<{ rawMaxTokens: number; model?: string }>) | undefined;
 let contextUsageCalls: Array<{ detail?: "summary" | "full" } | undefined> = [];
 let sessionMessages: Record<string, unknown>[];
@@ -50,6 +53,10 @@ let mcpAuthenticateImpl: (serverName: string) => Promise<{
 }>;
 /** `remote_control_auto_enable` of the `initialize` result; left out when unset. */
 let remoteControlAutoEnable: boolean | undefined;
+/** The pid that `query()` gives to the `onProcessSpawned` hook of its options, as the SDK does at the spawn; no call when unset. */
+let spawnPid: number | undefined;
+/** `pid` of the `initialize` result; left out when unset. */
+let initPid: number | undefined;
 /** The query's `enableRemoteControl`; left off the query when unset. */
 let enableRemoteControlImpl:
   ((enabled: boolean, name?: string) => Promise<{ session_url?: string }>) | undefined;
@@ -63,6 +70,11 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
     query: (args: { prompt: unknown; options: Options }) => {
       if (optionsRefusal) throw optionsRefusal;
       capturedOptions = args.options;
+      queryStarts++;
+      if (spawnPid !== undefined) {
+        const hooks = args.options as { onProcessSpawned?: (pid: number, info: object) => void };
+        hooks.onProcessSpawned?.(spawnPid, { spawnSyncMs: 0 });
+      }
       // Like Claude Code's, the stream stays open until the query is closed.
       let streamClosed = () => {};
       const closed = new Promise<void>((resolve) => (streamClosed = resolve));
@@ -116,6 +128,7 @@ function initializationResponse() {
     ...(remoteControlAutoEnable === undefined
       ? {}
       : { remote_control_auto_enable: remoteControlAutoEnable }),
+    ...(initPid === undefined ? {} : { pid: initPid }),
   };
 }
 
@@ -142,6 +155,7 @@ describe("createSession options merging", () => {
 
   beforeEach(async () => {
     capturedOptions = undefined;
+    queryStarts = 0;
     contextUsageResult = undefined;
     contextUsageCalls = [];
     sessionMessages = [];
@@ -165,6 +179,8 @@ describe("createSession options merging", () => {
     });
     remoteControlAutoEnable = undefined;
     enableRemoteControlImpl = undefined;
+    spawnPid = undefined;
+    initPid = undefined;
 
     vi.resetModules();
     const acpAgent = await import("../../v1/acp-agent.js");
@@ -722,19 +738,30 @@ describe("createSession options merging", () => {
     });
   });
 
-  it.each([
+  it.each<{ name: string; option: string; own?: unknown; byDefault?: unknown }>([
     { name: "sends MCP servers over stdin", option: "mcpServersDelivery" },
     { name: "lets a caller choose the MCP delivery", option: "mcpServersDelivery", own: "argv" },
     { name: "sends settings over stdin", option: "settingsDelivery" },
     { name: "lets a caller choose settings delivery", option: "settingsDelivery", own: "argv" },
-  ])("$name", async ({ option, own }) => {
+    {
+      name: "asks where auto mode cannot check",
+      option: "askWhenAutoModeCannotCheck",
+      byDefault: true,
+    },
+    {
+      name: "lets a caller keep such actions refused",
+      option: "askWhenAutoModeCannotCheck",
+      byDefault: true,
+      own: false,
+    },
+  ])("$name", async ({ option, own, byDefault = "initialize" }) => {
     await agent.newSession({
       cwd: process.cwd(),
       mcpServers: [],
-      ...(own && { _meta: { claudeCode: { options: { [option]: own } } } }),
+      ...(own !== undefined && { _meta: { claudeCode: { options: { [option]: own } } } }),
     });
 
-    expect((capturedOptions as Record<string, unknown>)[option]).toBe(own ?? "initialize");
+    expect((capturedOptions as Record<string, unknown>)[option]).toBe(own ?? byDefault);
   });
 
   it("defaults tools to claude_code preset when not provided", async () => {
@@ -1575,20 +1602,28 @@ describe("createSession options merging", () => {
     });
 
     it("answers session/options with what session/new returns, from a query that it closes", async () => {
+      const mcpServers = { docs: { command: "docs-server" } };
+      const settings = { disableAllHooks: false, env: { EXAMPLE: "1" } };
+      const managedSettings = { permissions: { deny: ["WebSearch"] } };
+      const clientOptions = { mcpServers, settings, managedSettings, strictMcpConfig: false };
       const context = {
         cwd,
         additionalDirectories: ["/extra"],
-        _meta: { claudeCode: { options: { mcpServers: { docs: { command: "docs-server" } } } } },
+        _meta: { claudeCode: { options: clientOptions } },
       };
       const options = await agent.sessionOptions(context);
 
       expect(capturedOptions).toMatchObject({
         cwd,
         additionalDirectories: ["/extra"],
-        mcpServers: {},
+        settingSources: ["user", "project", "local"],
+        settings: { disableAllHooks: true, env: settings.env },
+        managedSettings: { ...managedSettings, allowManagedHooksOnly: true },
         strictMcpConfig: true,
         persistSession: false,
       });
+      expect(capturedOptions!.mcpServers).toEqual({});
+      expect(capturedOptions!.hooks).toBeUndefined();
       expect(capturedOptions!.resume).toBeUndefined();
       expect(closeSpy).toHaveBeenCalledTimes(1);
       expect(agent.sessions).toEqual({});
@@ -1597,6 +1632,12 @@ describe("createSession options merging", () => {
       const { sessionId, ...created } = await agent.newSession({ ...context, mcpServers: [] });
       expect(sessionId).toBeDefined();
       expect(capturedOptions!.persistSession).toBeUndefined();
+      expect(capturedOptions!.managedSettings).toEqual({ permissions: { deny: ["WebSearch"] } });
+      expect(capturedOptions).toMatchObject({
+        settings: { disableAllHooks: false },
+        strictMcpConfig: false,
+        mcpServers,
+      });
       expect(options).toEqual(created);
     });
 
@@ -1670,6 +1711,83 @@ describe("createSession options merging", () => {
       expect(capturedOptions!.sessionId).toBeUndefined();
       expect(closeSpy).toHaveBeenCalledTimes(1);
       expect(agent.sessions).toEqual({});
+    });
+
+    /** Lets the agent guard the writers of a session, as AIR does. */
+    const guardWriters = () =>
+      agent.initialize({
+        protocolVersion: 1,
+        clientCapabilities: {
+          _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionWriterGuard"] } } },
+        },
+      });
+    /** The pid of a new live process. */
+    const live = async () => {
+      const child = spawn("sleep", ["30"]);
+      await new Promise((resolve) => child.once("spawn", resolve));
+      onTestFinished(() => void child.kill());
+      return child.pid!;
+    };
+
+    it("records the process of a session/options probe at its spawn, so a writer check skips its record", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await guardWriters();
+      // The probe resumes the session, and its process records it.
+      const probe = await live();
+      spawnPid = probe;
+      let records = [{ pid: probe, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      const writers = new SessionWriters({ recordsOf: async () => records });
+      (agent as any).sessionWriters = writers;
+
+      await agent.sessionOptions({ cwd, sessionId });
+      // The probe is closed and can still be alive, as right before a load.
+      await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
+
+      const terminal = await live();
+      records = [...records, { pid: terminal, sessionId, entrypoint: "cli", status: "busy" }];
+      await expect(writers.assertWritable(sessionId)).rejects.toMatchObject({
+        data: { reason: "thread_active_writer", held: { entrypoint: "cli", status: "busy" } },
+      });
+    });
+
+    it("records the pid of the initialize response of a probe when a wrapper executable has another pid", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await guardWriters();
+      // The SDK spawns the wrapper, and the wrapper starts Claude Code.
+      spawnPid = await live();
+      initPid = await live();
+      const records = [{ pid: initPid, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      const writers = new SessionWriters({ recordsOf: async () => records });
+      (agent as any).sessionWriters = writers;
+
+      await agent.sessionOptions({ cwd, sessionId });
+      await expect(writers.assertWritable(sessionId)).resolves.toBeUndefined();
+    });
+
+    it("skips the record of a session/options probe in a writer check before the probe answers initialize", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      await guardWriters();
+      spawnPid = await live();
+      const { SessionWriters } = await import("../../v1/session-writers.js");
+      // The probe process writes its record before it answers `initialize`.
+      const records = [{ pid: spawnPid, sessionId, entrypoint: "sdk-ts", status: "idle" }];
+      (agent as any).sessionWriters = new SessionWriters({ recordsOf: async () => records });
+      let release!: () => void;
+      initGate = new Promise<void>((resolve) => (release = resolve));
+
+      const probing = agent.sessionOptions({ cwd, sessionId });
+      try {
+        // The probe process is spawned and writes its record.
+        await vi.waitFor(() => expect(capturedOptions).toBeDefined());
+        await expect(
+          (agent as any).assertSoleWriter(sessionId) as Promise<void>,
+        ).resolves.toBeUndefined();
+      } finally {
+        release();
+        await probing;
+      }
     });
 
     it("fails session/options of an unknown session with -32002", async () => {
@@ -2048,6 +2166,24 @@ describe("createSession options merging", () => {
       });
     });
 
+    it("reports an unsupported Windows CLI before opening settings watchers", async () => {
+      vi.stubGlobal("process", { ...process, platform: "win32" });
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "custom.bat");
+      const { SettingsManager } = await import("../../settings.js");
+      const initialized = vi.spyOn(SettingsManager.prototype, "initialize");
+      onTestFinished(() => {
+        initialized.mockRestore();
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      });
+
+      await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toMatchObject({
+        code: RequestError.internalError().code,
+        message: expect.stringContaining("custom.bat"),
+      });
+      expect(initialized).not.toHaveBeenCalled();
+    });
+
     it("disposes the settings of a session whose options the SDK refuses", async () => {
       // What SDK 0.3.328 throws from `query()` for a hook matcher without `hooks`.
       optionsRefusal = new Error(
@@ -2209,6 +2345,54 @@ describe("createSession options merging", () => {
       expect(closed).toBe("closed");
       expect(closeSpy).toHaveBeenCalledOnce();
     });
+  });
+
+  describe("requests of one session that overlap", () => {
+    const params = { sessionId: "lifecycle-probe", cwd: process.cwd(), mcpServers: [] };
+
+    it.each(["loadSession", "resumeSession"] as const)(
+      "starts one Claude Code process for two %s calls in the same tick",
+      async (open) => {
+        await Promise.all([agent[open](params), agent[open](params)]);
+
+        expect(queryStarts).toBe(1);
+      },
+    );
+
+    it.each(["closeSession", "deleteSession"] as const)(
+      "%s ends the session that a running load starts",
+      async (end) => {
+        const loading = agent.loadSession(params);
+
+        await Promise.all([loading, agent[end]({ sessionId: params.sessionId })]);
+
+        expect(closeSpy).toHaveBeenCalledOnce();
+        expect((agent as unknown as { sessions: object }).sessions).toEqual({});
+      },
+    );
+
+    it("reuses a live session that a session/new resumes", async () => {
+      const cwd = process.cwd();
+      const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+
+      await agent.newSession({
+        cwd,
+        mcpServers: [],
+        _meta: { claudeCode: { options: { resume: sessionId } } },
+      });
+
+      expect(queryStarts).toBe(1);
+    });
+  });
+
+  it("closes the query of a session start that ends after dispose, and registers no session", async () => {
+    const starting = agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+
+    await agent.dispose();
+
+    await expect(starting).rejects.toThrow("session has ended");
+    expect(closeSpy).toHaveBeenCalledOnce();
+    expect((agent as unknown as { sessions: object }).sessions).toEqual({});
   });
 
   describe("Remote Control at session start", () => {

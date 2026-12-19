@@ -688,6 +688,26 @@ describe("Write tool calls for an existing file", () => {
     ]);
   });
 
+  it.each([
+    { change: "the changed line of a CRLF file", file: "one\r\ntwo\r\n", content: "one\nTWO\n" },
+    { change: "no change for the same text", file: "one\ntwo\n", content: "one\ntwo\n" },
+  ])("shows $change in the approval of a client without diffPatch", async ({ file, content }) => {
+    // Claude Code shows CRLF as LF, so only the lines that differ are a change.
+    const filePath = await temporaryFile(file);
+    const input = { file_path: filePath, content };
+
+    expect(await previewPatchContent("Write", input, undefined, "standard")).toEqual([
+      { type: "diff", path: filePath, oldText: "one\ntwo\n", newText: content },
+    ]);
+  });
+
+  it("keeps the tool call's content in the approval of a Write over a file it cannot show", async () => {
+    const filePath = await temporaryFile(Buffer.from([0x61, 0x00, 0x62, 0x0a]));
+    const input = { file_path: filePath, content: "text\n" };
+
+    expect(await previewPatchContent("Write", input, undefined, "standard")).toBeUndefined();
+  });
+
   it("shows the standard diff in the approval of a Write whose text cannot have a patch", async () => {
     const filePath = await temporaryFile("before\n");
     const input = { file_path: filePath, content: "a\r\nb\r\n" };

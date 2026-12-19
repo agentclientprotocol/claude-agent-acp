@@ -155,6 +155,7 @@ function scriptClaudeCode({
   responseTakesMs?: number;
 } = {}) {
   const received: string[] = [];
+  const origins: unknown[] = [];
   /** Resolves each time the consumer has handled an `idle` message. */
   let idleHandled = Promise.withResolvers<void>();
   sdk.run = async function* (prompts, options) {
@@ -164,6 +165,7 @@ function scriptClaudeCode({
       if (done) return;
       const text = (value.message.content as Array<{ text: string }>)[0].text;
       received.push(text);
+      origins.push(value.origin);
       if (text === "/compact") {
         yield system(options, "status", { status: "compacting" });
         if (compactResult === "success") {
@@ -176,7 +178,8 @@ function scriptClaudeCode({
           compact_result: compactResult,
           ...(compactResult === "failed" ? { compact_error: "too short" } : {}),
         });
-      } else if (text === "/clear") {
+      } else if (text === "Start over") {
+        // Claude Code resets, as for a /clear typed in a Remote Control client.
         yield echo(value, options);
         yield {
           type: "conversation_reset",
@@ -218,6 +221,8 @@ function scriptClaudeCode({
   };
   return {
     received,
+    /** The `origin` of each of them. */
+    origins,
     /** Waits until the consumer has handled an `idle`, then re-arms for the next. */
     async untilIdle() {
       await idleHandled.promise;
@@ -265,6 +270,8 @@ describe("idle compaction in the agent", () => {
     await vi.advanceTimersByTimeAsync(1);
 
     expect(claude.received).toEqual(["hi", "/compact"]);
+    // A person typed the client's prompt, not the adapter's `/compact`.
+    expect(claude.origins).toEqual([{ kind: "human" }, undefined]);
     await agent.dispose();
   });
 
@@ -370,19 +377,19 @@ describe("idle compaction in the agent", () => {
     await agent.dispose();
   });
 
-  /** A `/clear` during the wait forgets the request, so the next idle arms nothing. */
-  it("does not compact for a request that a /clear dropped", async () => {
+  /** A conversation reset during the wait forgets the request, so the next idle arms nothing. */
+  it("does not compact for a request that a conversation reset dropped", async () => {
     const claude = scriptClaudeCode();
     const { agent, sessionId } = await connect();
 
     await promptHi(agent, sessionId);
     await claude.untilIdle();
     await vi.advanceTimersByTimeAsync(10 * MINUTE_MS);
-    await agent.prompt({ sessionId, prompt: [{ type: "text", text: "/clear" }] });
+    await agent.prompt({ sessionId, prompt: [{ type: "text", text: "Start over" }] });
     await claude.untilIdle();
     await vi.advanceTimersByTimeAsync(3 * 60 * MINUTE_MS);
 
-    expect(claude.received).toEqual(["hi", "/clear"]);
+    expect(claude.received).toEqual(["hi", "Start over"]);
     await agent.dispose();
   });
 

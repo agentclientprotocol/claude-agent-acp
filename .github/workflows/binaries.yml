@@ -82,7 +82,7 @@ jobs:
           ref: ${{ steps.release.outputs.sha || github.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "lts/*"
           check-latest: true
@@ -95,13 +95,13 @@ jobs:
         with:
           bun-version: latest
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
 
       - name: Install the musl Claude CLI package
         if: ${{ matrix.musl }}
         run: |
           version="$(node -p "require('./node_modules/@anthropic-ai/claude-agent-sdk/package.json').version")"
-          npm install --no-save --force "@anthropic-ai/claude-agent-sdk-linux-${RUNNER_ARCH,,}-musl@$version"
+          npm install --no-save --force --ignore-scripts "@anthropic-ai/claude-agent-sdk-linux-${RUNNER_ARCH,,}-musl@$version"
 
       - name: Build
         run: |

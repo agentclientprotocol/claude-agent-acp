@@ -2,7 +2,13 @@ import type { ClientCapabilities, SessionNotification } from "@agentclientprotoc
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { AcpClient } from "../acp-client.js";
 import type { AcpSessionNotification } from "../acp-subagents.js";
-import { readSessionTranscript, SessionReads, type SessionReadFrame } from "../session-read.js";
+import {
+  readSessionTranscript,
+  SessionReads,
+  type SessionReadChild,
+  type SessionReadFrame,
+} from "../session-read.js";
+import type { SubagentStatus } from "../subagent-status.js";
 import { ChangedMetaFilter } from "./tool-calls/changed-meta-filter.js";
 
 /** A render whose updates are held until the read cursor is validated. */
@@ -12,6 +18,10 @@ export type DetachedReplay = {
   publish: AcpClient["sessionUpdate"];
   endHistory: () => void;
   signal: AbortSignal;
+  /** A child read: the replay reads only the transcripts that `child` expands. */
+  child?: SessionReadChild;
+  /** A status read: the replay reads no child transcript and reports each child to it. */
+  subagentStatus?: SubagentStatus;
 };
 
 export class V1SessionReads {
@@ -31,6 +41,8 @@ export class V1SessionReads {
     options: {
       capabilities: ClientCapabilities | undefined;
       airClient: boolean;
+      /** The subagent form of the client, undefined without native subagent sessions. */
+      subagentForm: "air" | "rfd" | undefined;
       signal?: AbortSignal;
       isOpen: (sessionId: string) => boolean;
       assertRoot: (sessionId: string) => void;
@@ -45,11 +57,22 @@ export class V1SessionReads {
       protocol: 1,
       capabilities: options.capabilities,
       cursors: options.capabilities?.session?.cursors != null,
+      subagents: options.subagentForm !== undefined,
       isOpen: options.isOpen,
       assertRoot: options.assertRoot,
       signal,
-      replay: async (sessionId, cwd, observeStorage) => {
-        const transcript = await readSessionTranscript(sessionId, cwd, observeStorage);
+      replay: async (sessionId, cwd, observeStorage, scope) => {
+        const transcript = await readSessionTranscript(
+          sessionId,
+          cwd,
+          observeStorage,
+          scope,
+          options.airClient,
+        );
+        const { child, subagentStatus } = transcript;
+        const form = options.subagentForm;
+        // `SessionReads` refuses a child read without native subagent sessions.
+        if (child && !form) throw new Error("A subagent read needs native subagent sessions");
         signal.throwIfAborted();
         const frames: SessionReadFrame[] = [];
         let historyEnd: number | undefined;
@@ -79,7 +102,11 @@ export class V1SessionReads {
         return {
           frames,
           cwd: transcript.cwd,
-          storage: transcript.storage,
+          storage: child
+            ? child.storage(transcript.transcript, transcript.rewound)
+            : transcript.storage,
+          ...(child && form ? { stream: child.streamId(form) } : {}),
+          ...(subagentStatus ? { status: subagentStatus } : {}),
           historyEnd,
           title: transcript.title === undefined ? undefined : options.clientTitle(transcript.title),
         };
