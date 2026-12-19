@@ -521,8 +521,10 @@ export class AsyncTaskRuntime {
     return this.autonomousTurn !== undefined;
   }
 
-  /** Ends the task of the autonomous turn that runs now, if there is one. */
-  async autonomousTurnEnded(state: "completed" | "failed"): Promise<void> {
+  /** Ends the task of the autonomous turn that runs now, if there is one:
+   *  `completed` at its result or idle, `failed` at an error result, and
+   *  `stopped` when the client cancels the turn. */
+  async autonomousTurnEnded(state: "completed" | "failed" | "stopped"): Promise<void> {
     const task = this.autonomousTurn;
     if (!task) return;
     this.autonomousTurn = undefined;
