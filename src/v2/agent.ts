@@ -1669,6 +1669,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         this.logger,
         querySettings,
         cliSettings,
+        options.model,
       );
     } catch (error) {
       // Claude Code refused a fresh session's model pin.
