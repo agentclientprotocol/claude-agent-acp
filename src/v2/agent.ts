@@ -73,7 +73,7 @@ import {
   resumedModelFromTranscript,
 } from "../resumed-session.js";
 import { mergeEffortSettings } from "../session-effort.js";
-import { configuredSettings, resolveThinkingConfig } from "../session-env.js";
+import { configuredSettings, createSessionEnv, resolveThinkingConfig } from "../session-env.js";
 import { resolveInitialPermissionMode, startModeUnderPolicy } from "../session-mode.js";
 import {
   SESSION_READ_METHOD,
@@ -114,7 +114,7 @@ import {
   parseRenameSessionRequest,
 } from "../session-index/service.js";
 import { SettingsManager } from "../settings.js";
-import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "../startup-failure.js";
+import { startupFailureError } from "../startup-failure.js";
 import { createPostToolUseHook } from "../tools.js";
 import { Pushable } from "../utils.js";
 import { V2_SESSION_CAPABILITIES } from "./initialize.js";
@@ -1573,15 +1573,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         ],
         ...reportHooks(session),
       }),
-      env: {
-        ...process.env,
-        ...client?.env,
-        // The gateway login or the provider (see `auth.ts`).
-        ...routing.env,
-        // `session_state_changed`, which is the session's state.
-        CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
-        ...STARTUP_FAILURE_RESULTS_ENV,
-      },
+      env: createSessionEnv(client?.env, routing.env),
       ...(resume !== undefined ? { resume } : { sessionId }),
       ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
       ...(optionsOnly && cliProbeOptions(querySettings, client?.managedSettings)),

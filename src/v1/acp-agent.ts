@@ -411,7 +411,7 @@ import { type PersistedTaskNotification, taskNotificationsOf } from "../task-not
 import { formatUsageResponse, isUsageCommandText, parseUsageResponse } from "../usage-markdown.js";
 
 import { parseMcpCommand, runMcpCommand } from "../mcp-command.js";
-import { configuredSettings, resolveThinkingConfig } from "../session-env.js";
+import { configuredSettings, createSessionEnv, resolveThinkingConfig } from "../session-env.js";
 import {
   MODE_CONFIG_ID,
   resolveInitialPermissionMode,
@@ -502,11 +502,7 @@ import {
   readContextWindow,
 } from "../context-window.js";
 import { isFailedResult, isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
-import {
-  STARTUP_FAILURE_RESULTS_ENV,
-  rejectSkippedSettings,
-  startupFailureError,
-} from "../startup-failure.js";
+import { rejectSkippedSettings, startupFailureError } from "../startup-failure.js";
 import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
 import { subagentHookOptions } from "../subagent-configuration.js";
 
@@ -11149,17 +11145,7 @@ export class ClaudeAcpAgent {
       ? providerRouteSettings(providerEnv, resolvedProvider)
       : undefined;
     const settings = sessionSettings(configuredSettingsObject, route, settingsManager);
-    const env = {
-      ...process.env,
-      ...userProvidedOptions?.env,
-      // Client-managed LLM routing: `providers/set` config wins, else the
-      // legacy gateway auth request. Routing is baked into the query at
-      // creation; provider updates recreate loaded queries between turns.
-      ...providerEnv,
-      // Opt-in to session state events like when the agent is idle
-      CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
-      ...STARTUP_FAILURE_RESULTS_ENV,
-    };
+    const env = createSessionEnv(userProvidedOptions?.env, providerEnv);
     // Scopes the context-window cache to this query's backend (see
     // `contextWindowCache`). Derived from the same `env` object handed to the
     // SDK, so per-session `_meta` env routing and ambient process-env routing

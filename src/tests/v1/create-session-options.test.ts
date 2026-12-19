@@ -709,6 +709,32 @@ describe("createSession options merging", () => {
     expect(capturedOptions?.env?.HOME).toBe("/custom/home");
   });
 
+  it.each([
+    [undefined, undefined, "1"],
+    ["0", undefined, "0"],
+    ["", undefined, ""],
+    ["1", "false", "false"],
+    ["0", "1", "1"],
+  ])(
+    "sets the todo tools switch with process %j and client %j",
+    async (inherited, client, expected) => {
+      vi.stubEnv("CLAUDE_CODE_ENABLE_TODO_TOOLS", inherited);
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const env = client === undefined ? {} : { CLAUDE_CODE_ENABLE_TODO_TOOLS: client };
+      await agent.newSession({
+        cwd: process.cwd(),
+        mcpServers: [],
+        _meta: { claudeCode: { options: { env } } },
+      });
+
+      expect(capturedOptions?.env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe(expected);
+      expect(process.env.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe(inherited);
+      expect(capturedOptions?.allowedTools).toBeUndefined();
+    },
+  );
+
   describe("the predicted follow-up prompt", () => {
     const AIR = { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } };
     const ADVERTISED = { session: { promptSuggestions: {} } };

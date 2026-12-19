@@ -1412,6 +1412,7 @@ describe("ACP v2 core", () => {
   });
 
   it("answers session/new with the model and mode options and the commands", async () => {
+    vi.stubEnv("CLAUDE_CODE_ENABLE_TODO_TOOLS", undefined);
     const client = v2Client();
     const { response, claude } = await client.connect((agent) => openSession(agent));
 
@@ -1431,6 +1432,40 @@ describe("ACP v2 core", () => {
     // Each prompt is echoed, and the session's state is reported.
     expect(claude.options.extraArgs).toMatchObject({ "replay-user-messages": "" });
     expect(claude.options.env?.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS).toBe("1");
+    expect(claude.options.env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe("1");
+    expect(claude.options.tools).toEqual({ type: "preset", preset: "claude_code" });
+    expect(claude.options.allowedTools).toBeUndefined();
+  });
+
+  it("preserves the client's todo tools switch and tool restrictions", async () => {
+    vi.stubEnv("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1");
+    const env = { CLAUDE_CODE_ENABLE_TODO_TOOLS: "", CLAUDE_CODE_ENABLE_TASKS: "0" };
+    const settings = { env: { CLAUDE_CODE_ENABLE_TODO_TOOLS: "false" } };
+    const options = {
+      env,
+      settings,
+      tools: ["Read"],
+      allowedTools: ["Read"],
+      disallowedTools: ["TaskCreate"],
+    };
+    await v2Client().connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+      });
+      await agent.request(v2.methods.agent.session.new, {
+        cwd,
+        _meta: { claudeCode: { options } },
+      });
+    });
+
+    const query = sdk.processes[0].options;
+    expect(query.env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe("");
+    expect(query.env?.CLAUDE_CODE_ENABLE_TASKS).toBe("0");
+    expect(query.settings).toMatchObject(settings);
+    expect(query.tools).toEqual(["Read"]);
+    expect(query.allowedTools).toEqual(["Read"]);
+    expect(query.disallowedTools).toContain("TaskCreate");
   });
 
   it.each<{ name: string; option: string; own?: unknown; byDefault?: unknown }>([

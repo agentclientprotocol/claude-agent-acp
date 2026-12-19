@@ -5,6 +5,39 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Options, Settings, ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
+import { STARTUP_FAILURE_RESULTS_ENV } from "./startup-failure.js";
+
+const TODO_TOOLS_KEY = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
+
+// On Windows, Node sorts environment keys and passes only the first spelling
+// to the child. Normalize this switch before merging so the client wins.
+function normalizeTodoToolsKey(env: Options["env"]): Options["env"] {
+  if (process.platform !== "win32" || !env) return env;
+  return Object.fromEntries(
+    Object.entries(env).map(([key, value]) => [
+      key.toUpperCase() === TODO_TOOLS_KEY ? TODO_TOOLS_KEY : key,
+      value,
+    ]),
+  );
+}
+
+export function createSessionEnv(
+  clientEnv: Options["env"],
+  providerEnv: Record<string, string>,
+): Record<string, string | undefined> {
+  return {
+    // The default preset can hide TaskCreate on models such as Opus 5.5.
+    // Let the process or client override the opt-in, even with "".
+    [TODO_TOOLS_KEY]: "1",
+    ...normalizeTodoToolsKey(process.env),
+    ...normalizeTodoToolsKey(clientEnv),
+    // The gateway login or provider takes precedence over client routing.
+    ...providerEnv,
+    // Claude Code reports the session's state in session_state_changed.
+    CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
+    ...STARTUP_FAILURE_RESULTS_ENV,
+  };
+}
 
 /** Translate the legacy `MAX_THINKING_TOKENS` env var, plus the optional
  *  `CLAUDE_CODE_THINKING_DISPLAY` env var, into the SDK's `thinking` option.
