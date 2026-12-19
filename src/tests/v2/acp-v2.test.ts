@@ -15,6 +15,7 @@ import {
   forkSession,
   getSessionInfo,
   getSessionMessages,
+  listSessions,
   type McpHttpServerConfig,
   type ModelInfo,
   type Options,
@@ -2102,6 +2103,49 @@ describe("ACP v2 sessions", () => {
     expect(sdk.queryOptions[1]).toMatchObject({
       resume: sdk.queryOptions[0].sessionId,
       additionalDirectories: [extra],
+    });
+  });
+
+  it.each([false, true])("marks team sessions in the SDK list (filtered=%s)", async (filtered) => {
+    const team = randomUUID();
+    const ordinary = randomUUID();
+    const project = await realpath(cwd);
+    const teamCwd = filtered ? tempDir : project;
+    for (const [id, recordedCwd] of [
+      [team, teamCwd],
+      [ordinary, tempDir],
+    ] as const) {
+      await writeTranscript(
+        path.join(
+          tempDir,
+          "claude",
+          "projects",
+          encodeProjectPath(filtered ? project : recordedCwd),
+        ),
+        id,
+        [
+          transcriptUser(randomUUID(), "Check the build", {
+            cwd: recordedCwd,
+            ...(id === team && { teamName: "builders" }),
+          }),
+        ],
+      );
+    }
+    const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
+      "@anthropic-ai/claude-agent-sdk",
+    );
+    vi.mocked(listSessions).mockImplementationOnce(actual.listSessions);
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const page = await agent.request(v2.methods.agent.session.list, filtered ? { cwd } : {});
+      expect(page.sessions).toHaveLength(2);
+      expect(page.sessions.find((row) => row.sessionId === team)).toMatchObject({
+        cwd: teamCwd,
+        _meta: { claudeCode: { background: true } },
+      });
+      expect(page.sessions.find((row) => row.sessionId === ordinary)).not.toHaveProperty("_meta");
+      await client.authUpdate(1);
     });
   });
 
