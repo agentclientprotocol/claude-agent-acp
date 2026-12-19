@@ -1370,6 +1370,7 @@ It ends `completed` at the result of the turn or at the SDK `idle` state, and `f
 A placeholder result (`num_turns: 0`) does not end it, because the result of a model call usually follows.
 When none follows, as for the notification that a forked session gets, the SDK `idle` state ends it.
 A prompt that the turn takes in ends the task, because that prompt owns the turn now.
+A `session/cancel` ends it `stopped`, before the adapter interrupts the query, so a CLI that sends no result or idle after going `running` cannot leave the task open.
 A stop request interrupts the turn instead of stopping an SDK task.
 A prompt that waits for its turn survives the stop and runs next.
 It returns `{ "stopped": false }` only while a prompt waits and either Claude Code already took it into the turn or the CLI sends no message lifecycle frames.

@@ -27968,6 +27968,56 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       ]);
     });
 
+    // Issue #1856: loading a session whose previous Claude Code process left
+    // background tasks can make the CLI report `running` and then send
+    // nothing: no assistant message, result or idle. The task it opened must
+    // not stay open once the client cancels.
+    it("ends the turn task at session/cancel when the CLI sends nothing after running", async () => {
+      const { agent, asyncTaskUpdates } = await airAgent();
+      let wake = () => {};
+      const woken = new Promise<void>((resolve) => (wake = resolve));
+      let release = () => {};
+      const released = new Promise<void>((resolve) => (release = resolve));
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          yield userEcho((await iter.next()).value);
+          yield running();
+          yield resultMessage();
+          yield idle();
+          await woken;
+          yield running();
+          await released;
+        }
+        return messageGenerator();
+      });
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+      wake();
+      await waitFor(() => asyncTaskUpdates().length === 1);
+      expect(asyncTaskUpdates()[0]).toMatchObject({
+        sessionUpdate: "async_task_spawned",
+        taskType: "turn",
+      });
+
+      const session = agent.sessions["test-session"]!;
+      const interrupt = Promise.withResolvers<void>();
+      vi.mocked(session.query.interrupt).mockReturnValue(interrupt.promise as any);
+      const cancelling = agent.cancel({ sessionId: "test-session" });
+      // The task ends on the cancel itself, without waiting for the interrupt
+      // to answer or for a result or idle that may never come.
+      await waitFor(() => asyncTaskUpdates().length === 2);
+      expect(asyncTaskUpdates().map((update) => update.state ?? update.sessionUpdate)).toEqual([
+        "async_task_spawned",
+        "stopped",
+      ]);
+      interrupt.resolve();
+      await cancelling;
+
+      release();
+      await session.consumer;
+    });
+
     describe("stop while a prompt waits", () => {
       /** An autonomous turn is running and a prompt waits behind it. `finish`
        *  lets the CLI emit the interrupted result, then the waiting prompt's

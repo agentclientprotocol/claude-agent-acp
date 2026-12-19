@@ -1420,7 +1420,8 @@ export type Session = {
    *  a held or settling turn itself. */
   closeCancelledToolCalls?: (turn: Turn) => Promise<void>;
   /** Session-owned async task controller. Prompt cancellation intentionally
-   *  does not finish it because background work may outlive a prompt. */
+   *  does not finish background tasks, which may outlive a prompt; it ends the
+   *  open autonomous-turn task, because the cancel stops that turn. */
   asyncTaskRuntime?: AsyncTaskRuntime;
   /** The consumer's compaction lifecycle, exposed so the PostCompact hook can
    *  hand it the retained summary. */
@@ -8044,6 +8045,13 @@ export class ClaudeAcpAgent {
     }
     for (const turn of session.turnQueue ?? []) turn.localCommandAbort?.abort();
     session.pendingExitPlanModeInterruption = undefined;
+    // A cancel stops an autonomous turn too. Its task ends before the
+    // interrupt is sent: Claude Code can report `running` and then send no
+    // result or idle at all (for example after loading a session whose
+    // previous process left background tasks), and a client stops the turn
+    // with `session/cancel`, not with `_session/async_task/stop`. Background
+    // tasks stay open: they may outlive the prompt.
+    await session.asyncTaskRuntime?.autonomousTurnEnded("stopped");
     // The stream already ended (see closeQueryStream): every in-flight turn was
     // settled when it closed, and there is no live query to interrupt. Calling
     // query.interrupt() on a finished iterator could reject and surface from
