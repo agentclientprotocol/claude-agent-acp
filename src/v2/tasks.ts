@@ -114,6 +114,7 @@ import { ChildConfigurations } from "./child-config.js";
 import { SessionOutput } from "./stream.js";
 import { REPLAY_COMPLETE } from "./setup.js";
 import { SubagentReplay } from "./subagent-replay.js";
+import { SubagentUsageTracker, type TokenUsageUpdate } from "./subagent-usage.js";
 
 /** What the tasks need of their root session. */
 export interface TaskHost {
@@ -243,6 +244,8 @@ type Child = {
   handedBack: Set<string>;
   /** Its tool calls that ended with a stop of its run: Claude Code's later results are dropped. */
   stopped: Set<string>;
+  /** Per-call and task-level token usage tracking for ACP v2 `token_usage` updates. */
+  usage: SubagentUsageTracker;
 };
 
 type ToolResultBlock = { type: "tool_result"; tool_use_id: string; is_error?: boolean };
@@ -1250,18 +1253,33 @@ export class SessionTasks {
     ) {
       return;
     }
+    if (child) {
+      child.usage.noteTaskNotification(message.usage?.total_tokens);
+      if (!child.working && child.announced && !this.heldEnds.has(message.task_id)) {
+        this.emitChildUsage(child, child.usage.flushFallback());
+      }
+    }
     this.taskEnded(message.task_id, message.status);
   }
 
   /**
-   * A task's progress report. A workflow's goes on its tool call, as its
-   * title and body (`workflowCard`), without changing its status. A report
-   * that comes before the call returns waits for the result (see
-   * {@link toolResults}), and a report without `workflow_progress` keeps the
-   * last phase and agent list. A report that changes nothing on the card
-   * sends nothing.
+   * A task's progress report. A subagent's feeds its fallback `token_usage`
+   * tracking when no streamed or assistant usage arrived in the run. A
+   * workflow's goes on its tool call, as its title and body (`workflowCard`),
+   * without changing its status. A report that comes before the call returns
+   * waits for the result (see {@link toolResults}), and a report without
+   * `workflow_progress` keeps the last phase and agent list. A report that
+   * changes nothing on the card sends nothing.
    */
   private taskProgress(message: Extract<SDKMessage, { subtype: "task_progress" }>): void {
+    const child = this.children.get(message.task_id);
+    if (child) {
+      this.emitChildUsage(
+        child,
+        child.usage.taskProgress(message.usage?.total_tokens, child.announced),
+      );
+      return;
+    }
     const task = this.level.get(message.task_id);
     if (!task || task.taskType !== "local_workflow") return;
     // The SDK does not type `workflow_progress`; see workflow-progress.ts.
@@ -1438,6 +1456,7 @@ export class SessionTasks {
       stopped: new Set(),
       endedRuns: new Set(),
       handedBack: new Set(),
+      usage: new SubagentUsageTracker(),
     };
     this.children.set(sessionId, child);
     return child;
@@ -1569,15 +1588,18 @@ export class SessionTasks {
           this.reportModel(child, message.event.message.model);
         }
         output.streamEvent(message);
+        this.emitChildUsage(child, child.usage.streamEvent(message));
         return;
       case "assistant":
         this.reportModel(child, message.message.model);
         output.assistant(message);
+        this.emitChildUsage(child, child.usage.assistant(message));
         return;
       case "tool_progress":
         output.toolProgress(message);
         return;
       case "user": {
+        this.emitChildUsage(child, child.usage.userMessage());
         // Its prompts are the delegations, which go out as session messages.
         // Its other text is Claude Code's, such as "[Request interrupted by
         // user]", which the child's session does not show.
@@ -1623,6 +1645,7 @@ export class SessionTasks {
     const pending = child.pending;
     child.pending = [];
     for (const message of pending) this.deliver(child, message);
+    this.emitChildUsage(child, child.usage.flushFallback());
     for (const waiting of [...this.children.values()]) {
       if (!waiting.announced && waiting.awaitedParent === child.sessionId) {
         waiting.awaitedParent = undefined;
@@ -1976,6 +1999,7 @@ export class SessionTasks {
     if (!child.working) {
       child.working = true;
       child.outcome = undefined;
+      child.usage.startRun();
       this.cancelledAgents.delete(child.sessionId);
       this.reportChild(child);
     }
@@ -2027,8 +2051,22 @@ export class SessionTasks {
     child.outcome = outcome;
     child.output!.cancelled = false;
     if (child.launchToolUseId !== undefined) child.endedRuns.add(child.launchToolUseId);
+    this.emitChildUsage(child, child.usage.endRun());
     this.reportChild(child);
     this.cancelledAgents.delete(child.sessionId);
+  }
+
+  private emitChildUsage(child: Child, updates: readonly TokenUsageUpdate[]): void {
+    if (!child.announced || updates.length === 0) return;
+    for (const update of updates) {
+      this.host.send({
+        sessionId: child.sessionId,
+        // SAFETY: `TokenUsageUpdate` matches the ACP v2 Token Usage RFD; `@agentclientprotocol/sdk`
+        // 2.15.0 omits `token_usage` from its TS union, while its JSON schema and Zod parser accept
+        // and preserve it via the open `SessionUpdate` variant.
+        update: update as unknown as v2.SessionUpdate,
+      });
+    }
   }
 
   /** The tool calls and terminals of `sessionId` that go on in the background. */

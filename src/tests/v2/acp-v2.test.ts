@@ -10053,6 +10053,7 @@ describe("ACP v2 requests that subagents make", () => {
           "abc123 session_message",
           "abc123 config_option_update",
           "abc123 agent_message_chunk",
+          "abc123 token_usage",
           "root subagent_update  idle",
         ]);
         expect(sessionMessages(client, sessionId)).toEqual([
@@ -10062,6 +10063,375 @@ describe("ACP v2 requests that subagents make", () => {
         expect(shownToolCalls(client)).toEqual([]);
       },
     );
+
+    it("emits per-subagent token_usage from streaming without double-counting assistant or task summaries", async () => {
+      const childStream = (options: Options, parent: string, event: Record<string, unknown>) => ({
+        type: "stream_event",
+        event,
+        parent_tool_use_id: parent,
+        uuid: randomUUID(),
+        session_id: options.sessionId,
+      });
+
+      scriptTurns(async function* (options) {
+        yield toolUseMessage(options, "toolu_sub", "Agent", {
+          description: "Inspect code",
+          prompt: "Inspect src",
+          subagent_type: "Explore",
+        });
+        yield taskStarted(options, "agent-usage", {
+          tool_use_id: "toolu_sub",
+          prompt: "Inspect src",
+          subagent_type: "Explore",
+        });
+        // Turn 1: message_start + per-block assistant + message_delta + message_stop + consolidated assistant
+        yield childStream(options, "toolu_sub", {
+          type: "message_start",
+          message: {
+            id: "msg_sub_1",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: {
+              input_tokens: 600,
+              output_tokens: 1,
+              cache_read_input_tokens: 4000,
+              cache_creation_input_tokens: 200,
+            },
+          },
+        });
+        yield childMessage(
+          options,
+          {
+            type: "assistant",
+            message: {
+              id: "msg_sub_1",
+              type: "message",
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              content: [{ type: "text", text: "Scanning" }],
+              stop_reason: null,
+              stop_sequence: null,
+              usage: {
+                input_tokens: 600,
+                output_tokens: 1,
+                cache_read_input_tokens: 4000,
+                cache_creation_input_tokens: 200,
+              },
+            },
+            uuid: randomUUID(),
+            session_id: options.sessionId,
+          },
+          "toolu_sub",
+        );
+        yield childStream(options, "toolu_sub", {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: { output_tokens: 250 },
+        });
+        yield childStream(options, "toolu_sub", { type: "message_stop" });
+        // task_progress and terminal task_notification carry cumulative totals already counted above.
+        yield {
+          type: "system",
+          subtype: "task_progress",
+          task_id: "agent-usage",
+          tool_use_id: "toolu_sub",
+          description: "Inspect code",
+          usage: { total_tokens: 5050, tool_uses: 1, duration_ms: 800 },
+          uuid: randomUUID(),
+          session_id: options.sessionId,
+        };
+        yield taskNotification(options, "agent-usage", {
+          tool_use_id: "toolu_sub",
+          usage: { total_tokens: 5050, tool_uses: 1, duration_ms: 1200 },
+        });
+        yield result(options);
+        yield idleState(options);
+      });
+
+      const client = await promptToIdle(v2Client());
+      const root = client.sessionUpdates.find(
+        ({ update }) => update.sessionUpdate === "user_message",
+      )!.sessionId;
+
+      const tokenUsageUpdates = client.sessionUpdates.filter(
+        ({ update }) => update.sessionUpdate === "token_usage",
+      );
+      expect(tokenUsageUpdates).toEqual([
+        {
+          sessionId: "agent-usage",
+          update: {
+            sessionUpdate: "token_usage",
+            model: "claude-sonnet-4-6",
+            usage: {
+              totalTokens: 5050,
+              inputTokens: 4800,
+              outputTokens: 250,
+              cachedReadTokens: 4000,
+              cachedWriteTokens: 200,
+            },
+          },
+        },
+      ]);
+      expect(tokenUsageUpdates.some(({ sessionId }) => sessionId === root)).toBe(false);
+    });
+
+    it("attributes token_usage independently across parallel subagents", async () => {
+      const childStream = (options: Options, parent: string, event: Record<string, unknown>) => ({
+        type: "stream_event",
+        event,
+        parent_tool_use_id: parent,
+        uuid: randomUUID(),
+        session_id: options.sessionId,
+      });
+
+      scriptTurns(async function* (options) {
+        yield {
+          type: "assistant",
+          message: {
+            id: "msg_launch_two",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_a",
+                name: "Agent",
+                input: { description: "Explore A", prompt: "Check A", subagent_type: "Explore" },
+              },
+              {
+                type: "tool_use",
+                id: "toolu_b",
+                name: "Agent",
+                input: { description: "Explore B", prompt: "Check B", subagent_type: "Explore" },
+              },
+            ],
+            stop_reason: "tool_use",
+            stop_sequence: null,
+            usage: { input_tokens: 10, output_tokens: 10 },
+          },
+          parent_tool_use_id: null,
+          uuid: randomUUID(),
+          session_id: options.sessionId,
+        };
+        yield taskStarted(options, "agent-a", {
+          tool_use_id: "toolu_a",
+          prompt: "Check A",
+          subagent_type: "Explore",
+        });
+        yield taskStarted(options, "agent-b", {
+          tool_use_id: "toolu_b",
+          prompt: "Check B",
+          subagent_type: "Explore",
+        });
+        // Interleave streaming events from both subagents.
+        yield childStream(options, "toolu_a", {
+          type: "message_start",
+          message: {
+            id: "msg_a_1",
+            type: "message",
+            role: "assistant",
+            model: "claude-haiku-4-5",
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 300, output_tokens: 1, cache_read_input_tokens: 1000 },
+          },
+        });
+        yield childStream(options, "toolu_b", {
+          type: "message_start",
+          message: {
+            id: "msg_b_1",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 700, output_tokens: 1, cache_creation_input_tokens: 500 },
+          },
+        });
+        yield childStream(options, "toolu_b", {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: { output_tokens: 400 },
+        });
+        yield childStream(options, "toolu_b", { type: "message_stop" });
+        yield childStream(options, "toolu_a", {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: { output_tokens: 120 },
+        });
+        yield childStream(options, "toolu_a", { type: "message_stop" });
+        yield taskNotification(options, "agent-b", {
+          tool_use_id: "toolu_b",
+          usage: { total_tokens: 1600, tool_uses: 0, duration_ms: 500 },
+        });
+        yield taskNotification(options, "agent-a", {
+          tool_use_id: "toolu_a",
+          usage: { total_tokens: 1420, tool_uses: 0, duration_ms: 600 },
+        });
+        yield result(options);
+        yield idleState(options);
+      });
+
+      const client = await promptToIdle(v2Client());
+      const bySession = (id: string) =>
+        client.sessionUpdates
+          .filter(
+            ({ sessionId, update }) => sessionId === id && update.sessionUpdate === "token_usage",
+          )
+          .map(({ update }) => update);
+
+      expect(bySession("agent-a")).toEqual([
+        {
+          sessionUpdate: "token_usage",
+          model: "claude-haiku-4-5",
+          usage: {
+            totalTokens: 1420,
+            inputTokens: 1300,
+            outputTokens: 120,
+            cachedReadTokens: 1000,
+          },
+        },
+      ]);
+      expect(bySession("agent-b")).toEqual([
+        {
+          sessionUpdate: "token_usage",
+          model: "claude-sonnet-4-6",
+          usage: {
+            totalTokens: 1600,
+            inputTokens: 1200,
+            outputTokens: 400,
+            cachedWriteTokens: 500,
+          },
+        },
+      ]);
+    });
+
+    it("falls back to incremental task_progress and task_notification totals when no child messages carry usage", async () => {
+      scriptTurns(async function* (options) {
+        yield toolUseMessage(options, "toolu_opaque", "Agent", {
+          description: "Opaque worker",
+          prompt: "Work",
+          subagent_type: "general-purpose",
+        });
+        yield taskStarted(options, "agent-opaque", {
+          tool_use_id: "toolu_opaque",
+          prompt: "Work",
+          subagent_type: "general-purpose",
+        });
+        yield {
+          type: "system",
+          subtype: "task_progress",
+          task_id: "agent-opaque",
+          tool_use_id: "toolu_opaque",
+          description: "Opaque worker",
+          usage: { total_tokens: 2000, tool_uses: 1, duration_ms: 500 },
+          uuid: randomUUID(),
+          session_id: options.sessionId,
+        };
+        // Duplicate unchanged total emits nothing.
+        yield {
+          type: "system",
+          subtype: "task_progress",
+          task_id: "agent-opaque",
+          tool_use_id: "toolu_opaque",
+          description: "Opaque worker",
+          usage: { total_tokens: 2000, tool_uses: 1, duration_ms: 700 },
+          uuid: randomUUID(),
+          session_id: options.sessionId,
+        };
+        // Terminal task_updated before task_notification still allows task_notification to reconcile the remaining delta.
+        yield {
+          type: "system",
+          subtype: "task_updated",
+          task_id: "agent-opaque",
+          patch: { status: "completed" },
+          uuid: randomUUID(),
+          session_id: options.sessionId,
+        };
+        yield taskNotification(options, "agent-opaque", {
+          tool_use_id: "toolu_opaque",
+          usage: { total_tokens: 3400, tool_uses: 2, duration_ms: 1100 },
+        });
+        yield result(options);
+        yield idleState(options);
+      });
+
+      const client = await promptToIdle(v2Client());
+      const updates = client.sessionUpdates
+        .filter(
+          ({ sessionId, update }) =>
+            sessionId === "agent-opaque" && update.sessionUpdate === "token_usage",
+        )
+        .map(({ update }) => update);
+
+      expect(updates).toEqual([
+        { sessionUpdate: "token_usage", usage: { totalTokens: 2000 } },
+        { sessionUpdate: "token_usage", usage: { totalTokens: 1400 } },
+      ]);
+    });
+
+    it("prefers held child message usage over task_notification fallback for a forked skill", async () => {
+      scriptTurns(async function* (options) {
+        yield taskStarted(options, "agent-fork", {
+          tool_use_id: undefined,
+          description: "code-review",
+          subagent_type: "general-purpose",
+          is_backgrounded: false,
+        });
+        // Forked skill task_notification arrives before its held assistant message.
+        yield taskNotification(options, "agent-fork", {
+          tool_use_id: undefined,
+          usage: { total_tokens: 1500, tool_uses: 0, duration_ms: 400 },
+        });
+        yield {
+          type: "assistant",
+          message: {
+            id: "msg_fork_1",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "text", text: "Looks good." }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 400, cache_read_input_tokens: 800, output_tokens: 300 },
+          },
+          parent_tool_use_id: "forked-command-code-review",
+          agent_id: "agent-fork",
+          uuid: randomUUID(),
+          session_id: options.sessionId,
+        };
+        yield result(options);
+        yield idleState(options);
+      });
+
+      const client = await promptToIdle(v2Client());
+      const updates = client.sessionUpdates
+        .filter(
+          ({ sessionId, update }) =>
+            sessionId === "agent-fork" && update.sessionUpdate === "token_usage",
+        )
+        .map(({ update }) => update);
+
+      expect(updates).toEqual([
+        {
+          sessionUpdate: "token_usage",
+          model: "claude-sonnet-4-6",
+          usage: {
+            totalTokens: 1500,
+            inputTokens: 1200,
+            outputTokens: 300,
+            cachedReadTokens: 800,
+          },
+        },
+      ]);
+    });
   });
 
   it("shows a subagent's checklist in the subagent's session, apart from the root's", async () => {
