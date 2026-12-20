@@ -778,6 +778,20 @@ export async function lastTimestamp(filePath: string, size: number): Promise<num
   return undefined;
 }
 
+/** When the session of a transcript was last active, epoch ms: its last
+ *  message (`lastMessageAt` if the caller has it, else {@link lastTimestamp}),
+ *  never later than the mtime. The mtime alone also moves with records that
+ *  are no activity, such as the `last-prompt` and `cost-state` records the CLI
+ *  appends when it resumes a session. */
+export async function transcriptUpdatedAt(
+  filePath: string,
+  stats: { size: number; mtimeMs: number },
+  lastMessageAt?: number,
+): Promise<number> {
+  const at = lastMessageAt ?? (await lastTimestamp(filePath, stats.size)) ?? stats.mtimeMs;
+  return Math.min(at, stats.mtimeMs);
+}
+
 const CONTINUED_IN_MARKER = '"type":"continued-in"';
 
 /**
