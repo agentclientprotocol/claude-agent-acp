@@ -2446,6 +2446,33 @@ describe("ACP v2 core", () => {
     expect(sdk.processes).toHaveLength(3);
   });
 
+  it("starts a session once when multiple resumes wait for a start that failed", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      await openSession(agent);
+      const started = Promise.withResolvers<void>();
+      sdk.startGate = started.promise;
+      sdk.startFailure = new Error("Claude Code process exited with code 1");
+      const sessionId = randomUUID();
+      const failed = agent
+        .request(v2.methods.agent.session.resume, { sessionId, cwd })
+        .catch((error: unknown) => error);
+      await vi.waitFor(() => expect(sdk.processes).toHaveLength(2));
+      const waiters = [1, 2].map(() =>
+        agent.request(v2.methods.agent.session.resume, { sessionId, cwd }),
+      );
+      // Both waiters reach the agent while the first start waits.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      started.resolve();
+      expect(await failed).toMatchObject({ code: -32603 });
+      sdk.startFailure = undefined;
+      await Promise.all(waiters);
+    });
+
+    // 1 initial openSession + 1 failed resume + 1 shared recovery start (no duplicate).
+    expect(sdk.processes).toHaveLength(3);
+  });
+
   it("closes a session that session/close found still starting", async () => {
     const client = v2Client();
     const error = await client.connect(async (agent) => {

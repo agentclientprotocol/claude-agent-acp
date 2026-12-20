@@ -778,10 +778,21 @@ class V2Agent implements AgentHandle, SessionConnection {
       messages.catch(() => {});
       return messages;
     };
-    await this.restarts.settled(sessionId);
-    // A concurrent resume of this session started its query: this one then
-    // attaches to the session that it started.
-    await this.startSettled(sessionId);
+    // Serialize against any in-flight restart or start. Re-check synchronously
+    // after each await so multiple resumes waking from a failed start do not
+    // both fall through and launch duplicate queries.
+    for (;;) {
+      const restart = this.restarts.settled(sessionId);
+      if (restart) {
+        await restart;
+        continue;
+      }
+      if (this.starting.has(sessionId)) {
+        await this.startSettled(sessionId);
+        continue;
+      }
+      break;
+    }
     let session = this.sessions.get(sessionId);
     let replayed: Promise<SessionMessage[]> | undefined;
     if (session) {
