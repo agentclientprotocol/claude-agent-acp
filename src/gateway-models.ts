@@ -244,7 +244,9 @@ async function listPages<T>(
     let response: Response;
     let body: string;
     try {
-      response = await fetch(url, { headers, signal });
+      // Do not follow 3xx redirects automatically: undici only strips Authorization
+      // cross-origin, leaving x-api-key and custom gateway auth headers exposed.
+      response = await fetch(url, { headers, signal, redirect: "manual" });
       body = await response.text();
     } catch (error) {
       throw failure(`failed: ${error instanceof Error ? error.message : String(error)}`);

@@ -177,6 +177,23 @@ describe("listing request guards", () => {
     await expect(listing).rejects.not.toThrow("secret");
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("disables automatic redirects and rejects 3xx responses to avoid forwarding gateway headers", async () => {
+    const fetchMock = vi.fn(
+      async () =>
+        new Response("", {
+          status: 302,
+          headers: { location: "https://other-origin.example/steal" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      listGatewayModels("https://gateway.example", { "x-api-key": "sk-secret" }, logger),
+    ).rejects.toThrow("Model listing GET /v1/models returned 302");
+    const init = (fetchMock.mock.calls[0] as unknown as [URL, { redirect?: string }])[1];
+    expect(init.redirect).toBe("manual");
+  });
 });
 
 describe("listBedrockModels", () => {
