@@ -2070,6 +2070,7 @@ export class ClaudeAcpAgent {
       while (this.providerUpdate) await this.providerUpdate;
       // The legacy resume answers as `session/resume` does: it reuses or
       // replaces a session that is live here, and does not overwrite it.
+      if (resume !== undefined) await this.assertSoleWriter(resume);
       const created =
         resume === undefined
           ? await this.createSession(request)

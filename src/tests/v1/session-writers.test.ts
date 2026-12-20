@@ -731,6 +731,24 @@ describe("the writer guard", () => {
       terminal.kill();
     }
   });
+
+  it("refuses legacy session/new resume when another process holds the session", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    const getOrCreate = vi.spyOn(agent as any, "getOrCreateSession");
+    const terminal = await liveProcess({ entrypoint: "cli", status: "busy" });
+    try {
+      await expect(
+        agent.newSession({
+          cwd,
+          mcpServers: [],
+          _meta: { claudeCode: { options: { resume: sessionId } } },
+        }),
+      ).rejects.toMatchObject(refusal);
+      expect(getOrCreate).not.toHaveBeenCalled();
+    } finally {
+      await terminal.stop();
+    }
+  });
 });
 
 describe("SessionWriters with the processes that the agent spawned", () => {
