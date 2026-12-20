@@ -1880,7 +1880,7 @@ export class ClaudeAcpAgent {
      */
     private readonly mcp = new McpOverAcp(),
   ) {
-    this.sessions = {};
+    this.sessions = Object.create(null);
     this.sessionReads = new V1SessionReads(client);
     this.client = new ChangedMetaClient(
       client,
