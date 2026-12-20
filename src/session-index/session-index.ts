@@ -345,6 +345,23 @@ async function sameDirOnDisk(dirName: string, cwd: string): Promise<boolean> {
   }
 }
 
+/** The first candidate that encodes to `dirName`, or, on macOS, that
+ *  encodes to a name the file system resolves to `dirName` (it differs in
+ *  case only). A directory name is never decoded. */
+export async function recoverProjectCwd(
+  dirName: string,
+  candidates: readonly (string | undefined)[],
+): Promise<string | undefined> {
+  for (const candidate of candidates) {
+    if (!candidate || !path.isAbsolute(candidate)) continue;
+    if (projectDirMatches(dirName, candidate)) return candidate;
+    if (isExactProjectDir(dirName, candidate) && (await sameDirOnDisk(dirName, candidate))) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
 /** Whether paths are compared ignoring case, as the SDK does on macOS and
  *  Windows. */
 const CASE_INSENSITIVE_PATHS = process.platform === "darwin" || process.platform === "win32";
@@ -1125,7 +1142,7 @@ export class SessionIndex {
     const facts = await this.withAllBackgroundTasks(candidate, scanned);
     // The last relocation names the session's cwd, as the SDK reads it; the
     // messages before it keep the old one.
-    const fileCwd = await this.recoverCwd(candidate.dirName, [
+    const fileCwd = await recoverProjectCwd(candidate.dirName, [
       relocatedCwd(headTail.tail),
       facts.headCwd,
       ...(facts.tailCwd ? pathAndAncestors(facts.tailCwd) : []),
@@ -1178,22 +1195,5 @@ export class SessionIndex {
   private async continuedElsewhere(candidate: TranscriptCandidate, metadata: TranscriptMetadata) {
     if (!metadata.continuedIn) return false;
     return hasHistory(path.join(path.dirname(candidate.filePath), `${metadata.continuedIn}.jsonl`));
-  }
-
-  /** The first candidate that encodes to `dirName`, or, on macOS, that
-   *  encodes to a name the file system resolves to `dirName` (it differs in
-   *  case only). A directory name is never decoded. */
-  private async recoverCwd(
-    dirName: string,
-    candidates: (string | undefined)[],
-  ): Promise<string | undefined> {
-    for (const candidate of candidates) {
-      if (!candidate || !path.isAbsolute(candidate)) continue;
-      if (projectDirMatches(dirName, candidate)) return candidate;
-      if (isExactProjectDir(dirName, candidate) && (await sameDirOnDisk(dirName, candidate))) {
-        return candidate;
-      }
-    }
-    return undefined;
   }
 }

@@ -167,6 +167,7 @@ import type {
   ListSubscribeRequest,
   ListUnsubscribeRequest,
 } from "../session-index/list-subscriptions.js";
+import { recoverListedCwd } from "../session-index/listed-cwd.js";
 import {
   AsyncTaskRuntime,
   backgroundBashTaskFromToolResult,
@@ -2572,10 +2573,13 @@ export class ClaudeAcpAgent {
     const page = this.sessionIndex.hideArchived(sdkSessions.slice(0, SESSION_LIST_PAGE_SIZE));
     const visible = [];
     for (const session of page) {
-      if (!session.cwd) continue;
+      // The SDK reads the cwd from the head of the transcript only.
+      const cwd =
+        session.cwd || (await recoverListedCwd(session.sessionId, params.cwd ?? undefined));
+      if (!cwd) continue;
       visible.push({
         sessionId: session.sessionId,
-        cwd: session.cwd,
+        cwd,
         title: sanitizeTitle(session.summary),
         updatedAt: new Date(session.lastModified).toISOString(),
       });

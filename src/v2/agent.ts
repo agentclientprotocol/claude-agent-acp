@@ -89,6 +89,7 @@ import {
 } from "../session-rewind.js";
 import { sanitizeTitle } from "../session-titles.js";
 import { renameSession } from "../session-index/rename.js";
+import { recoverListedCwd } from "../session-index/listed-cwd.js";
 import { V2SessionIndex } from "./session-index.js";
 import {
   LIST_CHANGES_METHOD,
@@ -922,18 +923,19 @@ class V2Agent implements AgentHandle, SessionConnection {
       limit: SESSION_LIST_PAGE_SIZE + 1,
       offset,
     });
-    const sessions = stored.slice(0, SESSION_LIST_PAGE_SIZE).flatMap((session) =>
-      session.cwd
-        ? [
-            {
-              sessionId: session.sessionId,
-              cwd: session.cwd,
-              title: sanitizeTitle(session.summary),
-              updatedAt: new Date(session.lastModified).toISOString(),
-            },
-          ]
-        : [],
-    );
+    const sessions = [];
+    for (const session of stored.slice(0, SESSION_LIST_PAGE_SIZE)) {
+      // The SDK reads the cwd from the head of the transcript only.
+      const cwd =
+        session.cwd || (await recoverListedCwd(session.sessionId, params.cwd ?? undefined));
+      if (!cwd) continue;
+      sessions.push({
+        sessionId: session.sessionId,
+        cwd,
+        title: sanitizeTitle(session.summary),
+        updatedAt: new Date(session.lastModified).toISOString(),
+      });
+    }
     return stored.length > SESSION_LIST_PAGE_SIZE
       ? { sessions, nextCursor: `offset:${offset + SESSION_LIST_PAGE_SIZE}` }
       : { sessions };

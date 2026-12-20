@@ -91,6 +91,7 @@ import { createHash, randomUUID } from "crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { encodeProjectPath } from "../../session-index/project-dirs.js";
 import {
   mockSessionState,
   successfulResultMessage,
@@ -3893,6 +3894,74 @@ describe("session/list", () => {
       [{ dir: "/workspace", includeWorktrees: false, limit: 1001, offset: 0 }],
       [{ dir: "/workspace", includeWorktrees: false, limit: 1001, offset: 1000 }],
     ]);
+  });
+
+  it("recovers the cwd that the SDK finds no room for in the head", async () => {
+    const configDir = await mkdtemp(path.join(os.tmpdir(), "list-cwd-cfg-"));
+    const workspace = path.join(os.tmpdir(), "list-cwd-workspace");
+    const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    try {
+      const sessionId = "6f4c1a52-3d0e-4c7b-9a51-0e2f8d4b7c13";
+      const projectDir = path.join(configDir, "projects", encodeProjectPath(workspace));
+      await mkdir(projectDir, { recursive: true });
+      // A first prompt with an image larger than the SDK's 64 KB head.
+      const image = "A".repeat(100_000);
+      const lines = [
+        { type: "queue-operation", operation: "enqueue", sessionId },
+        {
+          type: "user",
+          sessionId,
+          cwd: workspace,
+          message: {
+            role: "user",
+            content: [
+              { type: "text", text: "What is on this screenshot?" },
+              { type: "image", source: { type: "base64", media_type: "image/png", data: image } },
+            ],
+          },
+        },
+        {
+          type: "assistant",
+          sessionId,
+          cwd: workspace,
+          message: { role: "assistant", content: [{ type: "text", text: "A dialog." }] },
+        },
+      ];
+      await writeFile(
+        path.join(projectDir, `${sessionId}.jsonl`),
+        lines.map((line) => JSON.stringify(line)).join("\n") + "\n",
+      );
+      vi.mocked(listSessions).mockResolvedValueOnce([
+        {
+          sessionId,
+          summary: "Screenshot",
+          lastModified: Date.UTC(2026, 11, 20),
+          fileSize: 100_500,
+        },
+        {
+          sessionId: "6f4c1a52-3d0e-4c7b-9a51-0e2f8d4b7c14",
+          summary: "Gone",
+          lastModified: 0,
+          fileSize: 1,
+        },
+      ]);
+
+      const listed = await agent().listSessions({});
+
+      expect(listed.sessions).toEqual([
+        {
+          sessionId,
+          cwd: workspace,
+          title: "Screenshot",
+          updatedAt: new Date(Date.UTC(2026, 11, 20)).toISOString(),
+        },
+      ]);
+    } finally {
+      if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+      await rm(configDir, { recursive: true, force: true });
+    }
   });
 
   it("rejects a relative cwd", async () => {
