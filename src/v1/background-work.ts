@@ -165,6 +165,32 @@ export class SessionBackgroundWork {
 type Send = (notification: AcpSessionNotification) => Promise<void>;
 
 /**
+ * The Monitor call among the tool results in `content` whose task still runs,
+ * with that task. Its terminal then runs until the task ends, as a command's
+ * that went to the background (see {@link SessionBackgroundWork.terminalStarted}).
+ *
+ * Relies on Claude Code sending the monitor's `task_started` before the
+ * Monitor tool result, which it does because the tool returns once the task
+ * is spawned.
+ */
+export function liveMonitorTask(
+  content: unknown,
+  owner: Pick<ForegroundCommandOwner, "liveBackgroundTasks" | "toolUseCache">,
+): { taskId: string; toolCallId: string } | undefined {
+  if (!Array.isArray(content)) return undefined;
+  for (const block of content) {
+    const toolCallId: unknown =
+      block?.type === "tool_result" && block.is_error !== true ? block.tool_use_id : undefined;
+    if (typeof toolCallId !== "string") continue;
+    if (owner.toolUseCache[toolCallId]?.name !== "Monitor") continue;
+    for (const [taskId, task] of owner.liveBackgroundTasks) {
+      if (task.parentToolUseId === toolCallId) return { taskId, toolCallId };
+    }
+  }
+  return undefined;
+}
+
+/**
  * The display terminal of the foreground command that the task `started`
  * runs (see `foregroundCommandToolCall`), or undefined when it runs none that
  * the client shows: a task of another kind, one of a tool call that the client

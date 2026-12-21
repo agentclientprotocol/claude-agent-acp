@@ -173,7 +173,7 @@ import {
   backgroundedBashToolCallIds,
   clientSupportsAsyncTasks,
 } from "../async-tasks.js";
-import { SessionBackgroundWork } from "./background-work.js";
+import { liveMonitorTask, SessionBackgroundWork } from "./background-work.js";
 import {
   ASYNC_TASK_STOP_METHOD,
   parseAsyncTaskStopRequest,
@@ -389,6 +389,7 @@ import { previewPatchContent } from "../diff.js";
 import {
   backgroundedBashToolCall,
   type StreamedTerminals,
+  withMonitorTerminal,
   withRunningTerminal,
   withStreamedTerminal,
 } from "../tool-calls/background.js";
@@ -7614,6 +7615,7 @@ export class ClaudeAcpAgent {
             observeExitPlanToolResults(message, content, session);
             let backgroundedToolCalls: ReadonlySet<string> = new Set();
             let runningTerminal: string | undefined;
+            let monitorTerminal: string | undefined;
             let streamedTerminals: StreamedTerminals = new Map();
             if (message.type === "user") {
               rememberResolvedToolNames(session, content);
@@ -7647,18 +7649,24 @@ export class ClaudeAcpAgent {
                 backgrounded: backgroundBashTask?.toolCallId,
                 toolResultMeta: (message as { tool_result_meta?: unknown }).tool_result_meta,
               });
-              // The command's terminal runs until its task ends, unless the
-              // task has ended already (a fast command can end before the tool
-              // result comes).
-              const terminalId = backgroundBashTask?.toolCallId;
+              // The terminal of a command that went to the background, or of a
+              // Monitor's watch, runs until its task ends, unless the task has
+              // ended already (a fast command can end before the tool result
+              // comes).
+              const monitorTask = backgroundBashTask
+                ? undefined
+                : liveMonitorTask(content, session);
+              const heldTask = backgroundBashTask ?? monitorTask;
+              const terminalId = heldTask?.toolCallId;
               if (
                 terminalId &&
                 this.toolCallCapabilities.terminalOutput &&
                 !this.toolCallCapabilities.air.client &&
-                session.liveBackgroundTasks.has(backgroundBashTask.taskId)
+                session.liveBackgroundTasks.has(heldTask.taskId)
               ) {
                 runningTerminal = terminalId;
-                session.background.terminalStarted(backgroundBashTask.taskId, {
+                if (monitorTask) monitorTerminal = terminalId;
+                session.background.terminalStarted(heldTask.taskId, {
                   toolCallId: terminalId,
                   ...(message.parent_tool_use_id
                     ? { parentToolUseId: message.parent_tool_use_id }
@@ -7728,16 +7736,19 @@ export class ClaudeAcpAgent {
               // (e.g. a subagent image) carry the stamped parentToolUseId
               // meta and are excluded there.
               await sendUpdate(
-                withRunningTerminal(
-                  withStreamedTerminal(
-                    backgroundedBashToolCall(
-                      notification,
-                      backgroundedToolCalls,
-                      asyncTasks.enabled,
+                withMonitorTerminal(
+                  withRunningTerminal(
+                    withStreamedTerminal(
+                      backgroundedBashToolCall(
+                        notification,
+                        backgroundedToolCalls,
+                        asyncTasks.enabled,
+                      ),
+                      streamedTerminals,
                     ),
-                    streamedTerminals,
+                    runningTerminal,
                   ),
-                  runningTerminal,
+                  monitorTerminal,
                 ),
               );
             }
