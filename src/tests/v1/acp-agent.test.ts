@@ -3911,24 +3911,30 @@ describe("session/list", () => {
   });
 
   it("lists a session whose cwd lies past the part of the transcript that the SDK reads", async () => {
-    const sessionId = randomUUID();
-    // As Claude Code stores a first prompt with an image: the record names its
-    // cwd after the message, and the SDK looks for it in the first 64 KB only.
-    const source = { type: "base64", media_type: "image/png", data: "A".repeat(100_000) };
-    const content = [
-      { type: "text", text: "What is on this screenshot?" },
-      { type: "image", source },
-    ];
-    await writeTranscript(
-      path.join(process.env.CLAUDE_CONFIG_DIR!, "projects", "-screenshots"),
-      sessionId,
-      [{ type: "user", uuid: "u1", message: { role: "user", content }, cwd: "/screenshots" }],
-    );
+    // Its own config folder: a real-CLI run (`RUN_INTEGRATION_TESTS`) sets none.
+    const configDir = await mkdtemp(path.join(os.tmpdir(), "session-list-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    try {
+      const sessionId = randomUUID();
+      // As Claude Code stores a first prompt with an image: the record names its
+      // cwd after the message, and the SDK looks for it in the first 64 KB only.
+      const source = { type: "base64", media_type: "image/png", data: "A".repeat(100_000) };
+      const content = [
+        { type: "text", text: "What is on this screenshot?" },
+        { type: "image", source },
+      ];
+      await writeTranscript(path.join(configDir, "projects", "-screenshots"), sessionId, [
+        { type: "user", uuid: "u1", message: { role: "user", content }, cwd: "/screenshots" },
+      ]);
 
-    // The SDK itself lists the stored session, without a cwd.
-    const { sessions } = await agent().listSessions({});
+      // The SDK itself lists the stored session, without a cwd.
+      const { sessions } = await agent().listSessions({});
 
-    expect(sessions).toMatchObject([{ sessionId, cwd: "/screenshots" }]);
+      expect(sessions).toMatchObject([{ sessionId, cwd: "/screenshots" }]);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(configDir, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
 
   it("rejects a relative cwd", async () => {
