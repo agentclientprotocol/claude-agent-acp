@@ -1,12 +1,13 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { nodeToWebReadable, nodeToWebWritable } from "../../utils.js";
 
@@ -399,6 +400,34 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
       for (const server of servers) server.close();
     }
   }, 180_000);
+
+  // Claude Code gets no prompt: it costs no API usage.
+  it("runs no helper command of the folder's settings for session/options", async () => {
+    const helper = path.join(cwd, "helper.js");
+    await writeFile(
+      helper,
+      'require("node:fs").writeFileSync(process.argv[2], "");\nprocess.stdout.write("sk-ant-none");\n',
+    );
+    /** Has the folder's settings name the helper, which then creates `ran` when it runs. */
+    const nameHelper = (ran: string) =>
+      writeFile(
+        path.join(cwd, ".claude", "settings.json"),
+        JSON.stringify({ apiKeyHelper: `"${process.execPath}" "${helper}" "${ran}"` }),
+      );
+    const inProbe = path.join(cwd, "ran-in-probe");
+    const inSession = path.join(cwd, "ran-in-session");
+    await mkdir(path.join(cwd, ".claude"));
+
+    await nameHelper(inProbe);
+    await agent.request(v2.methods.agent.session.options, { cwd });
+    // A session of the folder runs the helper. Its run comes after any run of
+    // the probe, whose Claude Code has exited.
+    await nameHelper(inSession);
+    await agent.request(v2.methods.agent.session.new, { cwd });
+    await vi.waitFor(() => expect(existsSync(inSession)).toBe(true), { timeout: 30_000 });
+
+    expect(existsSync(inProbe)).toBe(false);
+  }, 120_000);
 
   it("starts a session without the MCP servers that managed settings keep out, and says so", async () => {
     const { sessionId } = await agent.request(v2.methods.agent.session.new, {
