@@ -203,3 +203,26 @@ describe("isRemoteSession", () => {
     expect(isRemoteSession(extraArgs)).toBe(remote);
   });
 });
+
+describe("cliProbeOptions", () => {
+  it("sets each helper setting to its value in the settings, else the user's, else off", async () => {
+    const { cliProbeOptions } = await load();
+
+    const { settings } = cliProbeOptions(
+      { apiKeyHelper: "inline-helper", awsAuthRefresh: "" },
+      undefined,
+      { apiKeyHelper: "user-helper", awsAuthRefresh: "user-refresh", gcpAuthRefresh: "user-gcp" },
+    );
+
+    expect(settings).toEqual({
+      apiKeyHelper: "inline-helper",
+      awsAuthRefresh: "",
+      gcpAuthRefresh: "user-gcp",
+      customHeadersHelper: "",
+      proxyAuthHelper: "",
+      awsCredentialExport: "",
+      otelHeadersHelper: "",
+      disableAllHooks: true,
+    });
+  });
+});

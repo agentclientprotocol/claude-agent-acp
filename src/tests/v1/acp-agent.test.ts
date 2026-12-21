@@ -62,6 +62,7 @@ import {
   heldRequest,
   initializeClient,
   makeMockQuery,
+  thinkingSignature,
   transcriptAssistant,
   transcriptCompactBoundary,
   transcriptCompactSummary,
@@ -91,7 +92,6 @@ import { createHash, randomUUID } from "crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { encodeProjectPath } from "../../session-index/project-dirs.js";
 import {
   mockSessionState,
   successfulResultMessage,
@@ -3896,72 +3896,18 @@ describe("session/list", () => {
     ]);
   });
 
-  it("recovers the cwd that the SDK finds no room for in the head", async () => {
-    const configDir = await mkdtemp(path.join(os.tmpdir(), "list-cwd-cfg-"));
-    const workspace = path.join(os.tmpdir(), "list-cwd-workspace");
-    const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
-    process.env.CLAUDE_CONFIG_DIR = configDir;
-    try {
-      const sessionId = "6f4c1a52-3d0e-4c7b-9a51-0e2f8d4b7c13";
-      const projectDir = path.join(configDir, "projects", encodeProjectPath(workspace));
-      await mkdir(projectDir, { recursive: true });
-      // A first prompt with an image larger than the SDK's 64 KB head.
-      const image = "A".repeat(100_000);
-      const lines = [
-        { type: "queue-operation", operation: "enqueue", sessionId },
-        {
-          type: "user",
-          sessionId,
-          cwd: workspace,
-          message: {
-            role: "user",
-            content: [
-              { type: "text", text: "What is on this screenshot?" },
-              { type: "image", source: { type: "base64", media_type: "image/png", data: image } },
-            ],
-          },
-        },
-        {
-          type: "assistant",
-          sessionId,
-          cwd: workspace,
-          message: { role: "assistant", content: [{ type: "text", text: "A dialog." }] },
-        },
-      ];
-      await writeFile(
-        path.join(projectDir, `${sessionId}.jsonl`),
-        lines.map((line) => JSON.stringify(line)).join("\n") + "\n",
-      );
-      vi.mocked(listSessions).mockResolvedValueOnce([
-        {
-          sessionId,
-          summary: "Screenshot",
-          lastModified: Date.UTC(2026, 11, 20),
-          fileSize: 100_500,
-        },
-        {
-          sessionId: "6f4c1a52-3d0e-4c7b-9a51-0e2f8d4b7c14",
-          summary: "Gone",
-          lastModified: 0,
-          fileSize: 1,
-        },
-      ]);
+  it.each([
+    { params: { cwd: "/local/project" }, expectedCwd: "/local/project" },
+    { params: {}, expectedCwd: "/workspace" },
+  ])("reports the SDK session directory for $params", async ({ params, expectedCwd }) => {
+    const recorded = sdkSession(0);
+    vi.mocked(listSessions).mockResolvedValueOnce([recorded, { ...sdkSession(1), cwd: undefined }]);
 
-      const listed = await agent().listSessions({});
+    const { sessions } = await agent().listSessions(params);
 
-      expect(listed.sessions).toEqual([
-        {
-          sessionId,
-          cwd: workspace,
-          title: "Screenshot",
-          updatedAt: new Date(Date.UTC(2026, 11, 20)).toISOString(),
-        },
-      ]);
-    } finally {
-      if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-      else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
-      await rm(configDir, { recursive: true, force: true });
-    }
+    expect(sessions.map(({ sessionId, cwd }) => ({ sessionId, cwd }))).toEqual([
+      { sessionId: recorded.sessionId, cwd: expectedCwd },
+    ]);
   });
 
   it("rejects a relative cwd", async () => {
@@ -19400,6 +19346,82 @@ describe("assembled assistant text fallback", () => {
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
 
     expect(messageChunkTexts(updates)).toEqual(["answer", "answer"]);
+  });
+
+  describe("a thinking block", () => {
+    const thinking = "I'll run the tests.\n\n";
+
+    function streamEvent(event: object) {
+      return {
+        type: "stream_event" as const,
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        event,
+      };
+    }
+
+    // The frames of Claude Code 2.1.347 for one block: its consolidated
+    // message follows its signature and precedes its content_block_stop.
+    it.each([
+      ["narration", "agent_message_chunk", [thinking], []],
+      ["thinking", "agent_thought_chunk", [], [thinking]],
+    ] as const)("of the %s kind streams as one %s", async (kind, _update, messages, thoughts) => {
+      const { agent, updates } = createMockAgentWithCapture();
+      const signature = thinkingSignature(kind);
+      injectSession(agent, [
+        messageStart("msg-thinking"),
+        streamEvent({
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "thinking", thinking: "", signature: "" },
+        }),
+        thinkingDelta("I'll run "),
+        thinkingDelta("the tests.\n\n"),
+        streamEvent({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "signature_delta", signature },
+        }),
+        {
+          ...assistantMessage("msg-thinking", [{ type: "thinking", thinking, signature }]),
+          ...(kind === "narration" && { narration_block_indexes: [0] }),
+        },
+        streamEvent({ type: "content_block_stop", index: 0 }),
+        result(),
+        idle,
+      ]);
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+      expect(messageChunkTexts(updates)).toEqual(messages);
+      expect(thoughtChunkTexts(updates)).toEqual(thoughts);
+    });
+
+    it("of the narration kind replays as an agent_message_chunk", async () => {
+      const { agent, updates } = createMockAgentWithCapture();
+      vi.mocked(getSessionMessages).mockResolvedValueOnce([
+        {
+          type: "assistant",
+          uuid: "a1",
+          session_id: "s1",
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+          message: {
+            id: "msg_a",
+            role: "assistant",
+            content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+          },
+        },
+      ] as Awaited<ReturnType<typeof getSessionMessages>>);
+
+      await (
+        agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+      ).replaySessionHistory("s1");
+
+      expect(messageChunkTexts(updates)).toEqual([thinking]);
+      expect(thoughtChunkTexts(updates)).toEqual([]);
+    });
   });
 
   // A cache-replayed turn reports output_tokens: 0 and, on some CLIs, carries

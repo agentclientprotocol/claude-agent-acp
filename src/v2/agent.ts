@@ -80,6 +80,7 @@ import {
   SESSION_READ_SUBAGENTS_CAPABILITY,
   SessionReads,
 } from "../session-read.js";
+import { mapSdkSessionList } from "../session-list.js";
 import {
   cutAtRewindPoint,
   loadRewindableHistory,
@@ -87,9 +88,7 @@ import {
   rewindRefusedError,
   rewindSession,
 } from "../session-rewind.js";
-import { sanitizeTitle } from "../session-titles.js";
 import { renameSession } from "../session-index/rename.js";
-import { recoverListedCwd } from "../session-index/listed-cwd.js";
 import { V2SessionIndex } from "./session-index.js";
 import {
   LIST_CHANGES_METHOD,
@@ -923,19 +922,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       limit: SESSION_LIST_PAGE_SIZE + 1,
       offset,
     });
-    const sessions = [];
-    for (const session of stored.slice(0, SESSION_LIST_PAGE_SIZE)) {
-      // The SDK reads the cwd from the head of the transcript only.
-      const cwd =
-        session.cwd || (await recoverListedCwd(session.sessionId, params.cwd ?? undefined));
-      if (!cwd) continue;
-      sessions.push({
-        sessionId: session.sessionId,
-        cwd,
-        title: sanitizeTitle(session.summary),
-        updatedAt: new Date(session.lastModified).toISOString(),
-      });
-    }
+    const sessions = mapSdkSessionList(stored.slice(0, SESSION_LIST_PAGE_SIZE), params.cwd);
     return stored.length > SESSION_LIST_PAGE_SIZE
       ? { sessions, nextCursor: `offset:${offset + SESSION_LIST_PAGE_SIZE}` }
       : { sessions };
@@ -1586,7 +1573,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       },
       ...(resume !== undefined ? { resume } : { sessionId }),
       ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
-      ...(optionsOnly && cliProbeOptions(querySettings, client?.managedSettings)),
+      ...(optionsOnly &&
+        cliProbeOptions(querySettings, client?.managedSettings, settings.getUserSettings())),
     };
     // The SDK calls `onProcessExit`, which its typings do not have, when the
     // process that it spawned exits. It does not for the process of a

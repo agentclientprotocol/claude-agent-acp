@@ -39,6 +39,20 @@ To try changes that have landed on `main` but are not released yet, install from
 npm install @agentclientprotocol/claude-agent-acp@preview
 ```
 
+### Reuse an installed Claude Code with npm
+
+With Node.js 22 or newer and a compatible Claude Code, you can skip the SDK's
+Claude Code download. Check `minimumClaudeCodeVersion` in the adapter's
+[`package.json`](package.json), then run this in a dedicated directory.
+
+```sh
+npm install --omit=optional @agentclientprotocol/claude-agent-acp
+```
+
+Run `node_modules/.bin/claude-agent-acp` with `CLAUDE_CODE_EXECUTABLE` set to
+the path of your Claude Code executable. To switch back to the SDK's copy,
+run `npm install --include=optional` there and unset `CLAUDE_CODE_EXECUTABLE`.
+
 ### Standalone executables
 
 Each release attaches archives for Linux (glibc and musl), macOS and Windows, on
@@ -119,6 +133,19 @@ cursor, with a different `cursorId`: the client uses the latest.
 v2 is served by the v2 agent in `src/v2/`, which runs straight on Claude
 Code instead of translating to v1. A v2 client that declares JetBrains AIR
 (`_meta.jetbrains.air`) also gets the AIR extensions that ACP v2 does not cover.
+
+### Trusted folders
+
+The adapter starts Claude Code without its workspace trust dialog, as `claude -p` does. A session
+applies the settings files of its `cwd` (`.claude/settings.json`, `.claude/settings.local.json`) and
+runs the commands that they name, such as hooks and an `apiKeyHelper`. A client that has a trust
+step of its own should send session requests only for a folder that the user trusts.
+
+That includes `session/options`, which starts Claude Code in the folder to read its options. For
+that start the adapter turns off hooks, MCP servers and the helper commands that the folder's
+settings files name (`apiKeyHelper`, `customHeadersHelper`, `proxyAuthHelper`,
+`awsCredentialExport`, `awsAuthRefresh`, `gcpAuthRefresh`, `otelHeadersHelper`). The rest of those
+files applies, so this is a precaution and not a trust boundary.
 
 ## Contribution Policy
 

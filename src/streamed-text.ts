@@ -5,13 +5,23 @@
  */
 import type { SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
 
-/** Text or thinking that streamed live as deltas, accumulated per block. */
-export type StreamedBlock = { index: number; type: "text" | "thinking"; text: string };
+/**
+ * Text or thinking that streamed live as deltas, accumulated per block.
+ * Thinking is `held` while its block streams: nothing of it has gone out
+ * (see `completedThinking`).
+ */
+export type StreamedBlock = {
+  index: number;
+  type: "text" | "thinking";
+  text: string;
+  held: boolean;
+};
 
 /**
  * Records the text or thinking that `event` streamed in `streamedBlocks`.
  * Contiguous deltas of the same block (same index and type) extend the
- * current entry; anything else opens a new one. Other events change nothing.
+ * current entry; anything else opens a new one, held if it is thinking.
+ * Other events change nothing.
  */
 export function recordStreamedDelta(
   streamedBlocks: StreamedBlock[],
@@ -34,8 +44,31 @@ export function recordStreamedDelta(
   if (last && last.index === event.index && last.type === chunk.type) {
     last.text += chunk.text;
   } else {
-    streamedBlocks.push({ index: event.index, type: chunk.type, text: chunk.text });
+    streamedBlocks.push({ index: event.index, ...chunk, held: chunk.type === "thinking" });
   }
+}
+
+/**
+ * The held thinking block that `event` completes, to send whole. Thinking
+ * does not go out delta by delta: only the signature at the end of its block
+ * tells narration, which goes out as the reply, from the model's reasoning
+ * (see `isNarration`). The signature completes the block, or the end of a
+ * block that got none.
+ */
+export function completedThinking(
+  streamedBlocks: StreamedBlock[],
+  event: SDKPartialAssistantMessage["event"],
+): { type: "thinking"; thinking: string; signature: string } | undefined {
+  const signature =
+    event.type === "content_block_stop"
+      ? ""
+      : event.type === "content_block_delta" && event.delta.type === "signature_delta"
+        ? event.delta.signature
+        : undefined;
+  const last = streamedBlocks[streamedBlocks.length - 1];
+  if (signature === undefined || !last?.held) return undefined;
+  last.held = false;
+  return { type: "thinking", thinking: last.text, signature };
 }
 
 /**
@@ -47,12 +80,14 @@ export function recordStreamedDelta(
  * the whole block if it never streamed (a non-streaming gateway), and just the
  * tail if the stream was cut short mid-block. Matching on content rather than
  * the message id keeps the dedupe robust for gateways without a stable id.
- * Tool-use and other blocks pass through untouched.
+ * Held thinking has not gone out, so its block is forwarded whole. Tool-use
+ * and other blocks pass through untouched.
  */
 export function unstreamedRemainder<Block extends { type: string }>(
   blocks: Block[],
   streamedBlocks: StreamedBlock[],
 ): Block[] {
+  const delivered = streamedBlocks.filter((block) => !block.held);
   const kept: Block[] = [];
   let streamPos = 0;
   for (const item of blocks) {
@@ -67,7 +102,7 @@ export function unstreamedRemainder<Block extends { type: string }>(
     // A streamed block of the same type whose text is a prefix of this one
     // was already delivered, at least partly. A non-empty streamed text is
     // required so an empty or aborted streamed block does not swallow it.
-    const streamed = streamedBlocks[streamPos];
+    const streamed = delivered[streamPos];
     if (
       streamed &&
       streamed.type === item.type &&
