@@ -62,6 +62,7 @@ import {
   heldRequest,
   initializeClient,
   makeMockQuery,
+  thinkingSignature,
   transcriptAssistant,
   transcriptCompactBoundary,
   transcriptCompactSummary,
@@ -19345,6 +19346,82 @@ describe("assembled assistant text fallback", () => {
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
 
     expect(messageChunkTexts(updates)).toEqual(["answer", "answer"]);
+  });
+
+  describe("a thinking block", () => {
+    const thinking = "I'll run the tests.\n\n";
+
+    function streamEvent(event: object) {
+      return {
+        type: "stream_event" as const,
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        event,
+      };
+    }
+
+    // The frames of Claude Code 2.1.347 for one block: its consolidated
+    // message follows its signature and precedes its content_block_stop.
+    it.each([
+      ["narration", "agent_message_chunk", [thinking], []],
+      ["thinking", "agent_thought_chunk", [], [thinking]],
+    ] as const)("of the %s kind streams as one %s", async (kind, _update, messages, thoughts) => {
+      const { agent, updates } = createMockAgentWithCapture();
+      const signature = thinkingSignature(kind);
+      injectSession(agent, [
+        messageStart("msg-thinking"),
+        streamEvent({
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "thinking", thinking: "", signature: "" },
+        }),
+        thinkingDelta("I'll run "),
+        thinkingDelta("the tests.\n\n"),
+        streamEvent({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "signature_delta", signature },
+        }),
+        {
+          ...assistantMessage("msg-thinking", [{ type: "thinking", thinking, signature }]),
+          ...(kind === "narration" && { narration_block_indexes: [0] }),
+        },
+        streamEvent({ type: "content_block_stop", index: 0 }),
+        result(),
+        idle,
+      ]);
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+      expect(messageChunkTexts(updates)).toEqual(messages);
+      expect(thoughtChunkTexts(updates)).toEqual(thoughts);
+    });
+
+    it("of the narration kind replays as an agent_message_chunk", async () => {
+      const { agent, updates } = createMockAgentWithCapture();
+      vi.mocked(getSessionMessages).mockResolvedValueOnce([
+        {
+          type: "assistant",
+          uuid: "a1",
+          session_id: "s1",
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+          message: {
+            id: "msg_a",
+            role: "assistant",
+            content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+          },
+        },
+      ] as Awaited<ReturnType<typeof getSessionMessages>>);
+
+      await (
+        agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+      ).replaySessionHistory("s1");
+
+      expect(messageChunkTexts(updates)).toEqual([thinking]);
+      expect(thoughtChunkTexts(updates)).toEqual([]);
+    });
   });
 
   // A cache-replayed turn reports output_tokens: 0 and, on some CLIs, carries

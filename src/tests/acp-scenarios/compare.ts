@@ -18,6 +18,10 @@
  *   `compaction_summary_chunk` text that went out before it.
  * - A subagent message or thought is not sent again in full when the chunks
  *   of the same message that went out before it hold the same text.
+ * - A thought goes out as one chunk when its thinking block ends, where
+ *   origin/main sent one chunk for each delta: only the signature at the end
+ *   of the block tells narration, which is part of the reply, from reasoning
+ *   (see {@link withJoinedThoughts}).
  * - An `available_commands_update` also lists the `mcp` and `plugin`
  *   commands of the adapter (see {@link ADAPTER_COMMANDS}), when origin/main
  *   did not list them. The adapter replaces the text of `/mcp` for every
@@ -184,6 +188,26 @@ function updateOf(record: Recorded): Json | undefined {
   return (record.payload as { update: Json }).update;
 }
 
+/** `records` with each run of thought chunks of one message joined into one chunk. */
+function withJoinedThoughts(records: Recorded[]): Recorded[] {
+  const joined: Recorded[] = [];
+  let last: Json | undefined;
+  for (const record of structuredClone(records)) {
+    const update = updateOf(record);
+    if (
+      update?.sessionUpdate === "agent_thought_chunk" &&
+      last?.sessionUpdate === "agent_thought_chunk" &&
+      last.messageId === update.messageId
+    ) {
+      (last.content as { text: string }).text += (update.content as { text: string }).text;
+    } else {
+      joined.push(record);
+      last = update;
+    }
+  }
+  return joined;
+}
+
 /** Changes only a baseline tool call's title, not its name or raw input. */
 function withMcpToolTitle(record: Recorded): Recorded {
   if (record.kind !== "sessionUpdate" && record.kind !== "requestPermission") return record;
@@ -319,7 +343,7 @@ function withoutSessionReadCapability(record: Recorded): Recorded {
  * the compatibility rule does not allow. An empty list means compatible.
  */
 export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): string[] {
-  const expected = baseline
+  const expected = withJoinedThoughts(baseline)
     .map((record) =>
       withoutSessionCapabilities(withoutAirOnlyKeys(record) as Recorded, ["subagents"]),
     )

@@ -508,7 +508,7 @@ import {
   rejectSkippedSettings,
   startupFailureError,
 } from "../startup-failure.js";
-import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
+import { unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
 import { subagentHookOptions } from "../subagent-configuration.js";
 
 import type { AcpClient } from "../acp-client.js";
@@ -7137,12 +7137,6 @@ export class ClaudeAcpAgent {
             if (droppedStreams.has(streamKey)) {
               break;
             }
-            // Accumulate the text/thinking actually streamed live, so the
-            // `assistant` case below can diff its assembled blocks against what
-            // already reached the client as chunks and forward only the
-            // remainder. Each stream (top level or one subagent) keeps its own
-            // record, so a subagent cannot attribute content to another stream.
-            recordStreamedDelta(streamedBlocksOf(message.parent_tool_use_id), message.event);
             // The stream sees a tool_use first, so the tool's PostToolUse hook
             // is registered here, and publishes through this client: a
             // subagent's hook update must reach the child session too.
@@ -7162,6 +7156,9 @@ export class ClaudeAcpAgent {
                 toolCallFields: toolCallFieldsOf(session),
                 messageId: currentStreamMessageId,
                 streamedToolInputs,
+                // Each stream (top level or one subagent) keeps its own
+                // record, so a subagent cannot attribute content to another.
+                streamedBlocks: streamedBlocksOf(message.parent_tool_use_id),
               },
             )) {
               // Nested text stays internal for an AIR client that does not

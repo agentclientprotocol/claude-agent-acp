@@ -301,6 +301,27 @@ export function heldRequest<T>(_params?: unknown, signal?: AbortSignal): Promise
   });
 }
 
+/**
+ * A thinking block's signature, laid out like the ones Claude Code gets from
+ * the API: base64 of a protobuf message whose field 2 holds a header in its
+ * field 1 and the encrypted part after it. The header's field 8 is the kind:
+ * "narration" for the server's summary of the prose between tool calls,
+ * "thinking" for the model's reasoning.
+ */
+export function thinkingSignature(kind: "narration" | "thinking"): string {
+  const varint = (value: number): number[] =>
+    value < 0x80 ? [value] : [(value & 0x7f) | 0x80, ...varint(value >>> 7)];
+  const bytes = (field: number, value: Iterable<number>) => [
+    (field << 3) | 2,
+    ...varint([...value].length),
+    ...value,
+  ];
+  // 0x08, 0x18 and 0x38 open the number fields 1, 3 and 7.
+  const header = [0x08, 36, 0x18, 2, 0x38, 1, ...bytes(8, Buffer.from(kind))];
+  const envelope = [...bytes(1, header), ...bytes(5, Buffer.alloc(1500))];
+  return Buffer.from([0x08, 4, ...bytes(2, envelope), 0x18, 1]).toString("base64");
+}
+
 /** A transcript record of a user message. */
 export function transcriptUser(uuid: string, content: string, extra: object = {}) {
   return { type: "user", uuid, message: { role: "user", content }, ...extra };

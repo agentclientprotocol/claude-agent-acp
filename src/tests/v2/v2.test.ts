@@ -34,6 +34,7 @@ import {
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
+  thinkingSignature,
   transcriptAssistant,
   transcriptCompactBoundary,
   transcriptCompactSummary,
@@ -3470,6 +3471,46 @@ describe("ACP v2 core", () => {
       { sessionUpdate: "replay_complete" },
       // A snapshot, not a completion: no stop reason.
       { sessionUpdate: "state_update", state: "idle", background: [] },
+    ]);
+  });
+
+  it("replays a narration block as an agent_message", async () => {
+    const thinking = "I'll run the tests.\n\n";
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([
+      {
+        type: "assistant",
+        uuid: "a1",
+        session_id: "s",
+        parent_tool_use_id: null,
+        parent_agent_id: null,
+        message: {
+          id: "msg_a",
+          role: "assistant",
+          content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+        },
+      },
+    ]);
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+        capabilities: {},
+      });
+      await agent.request(v2.methods.agent.session.resume, {
+        sessionId: randomUUID(),
+        cwd,
+        replayFrom: { type: "start" },
+      });
+    });
+
+    expect(client.sessionUpdates.slice(0, 2)).toEqual([
+      { sessionUpdate: "agent_message", messageId: "msg_a", content: [] },
+      {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg_a",
+        content: { type: "text", text: thinking },
+      },
     ]);
   });
 
