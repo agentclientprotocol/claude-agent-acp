@@ -3895,6 +3895,20 @@ describe("session/list", () => {
     ]);
   });
 
+  it.each([
+    { params: { cwd: "/local/project" }, expectedCwd: "/local/project" },
+    { params: {}, expectedCwd: "/workspace" },
+  ])("reports the SDK session directory for $params", async ({ params, expectedCwd }) => {
+    const recorded = sdkSession(0);
+    vi.mocked(listSessions).mockResolvedValueOnce([recorded, { ...sdkSession(1), cwd: undefined }]);
+
+    const { sessions } = await agent().listSessions(params);
+
+    expect(sessions.map(({ sessionId, cwd }) => ({ sessionId, cwd }))).toEqual([
+      { sessionId: recorded.sessionId, cwd: expectedCwd },
+    ]);
+  });
+
   it("rejects a relative cwd", async () => {
     vi.mocked(listSessions).mockClear();
     await expect(agent().listSessions({ cwd: "workspace" })).rejects.toMatchObject({
