@@ -3,6 +3,7 @@ import { open } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
+import packageJson from "../package.json" with { type: "json" };
 
 const CLI_FILE_NAME = process.platform === "win32" ? "claude.exe" : "claude";
 
@@ -137,7 +138,7 @@ export function outdatedCliError(error: unknown): RequestError | undefined {
   if (!named || !(error instanceof Error) || !OUTDATED_CLI.test(error.message)) return undefined;
   return RequestError.internalError(
     { details: error.message },
-    `The Claude Code that CLAUDE_CODE_EXECUTABLE names (${named}) is too old: it cannot take a session's MCP servers and settings over stdin. Update it to 2.1.327 or newer, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.`,
+    `The Claude Code that CLAUDE_CODE_EXECUTABLE names (${named}) is too old: it cannot take a session's MCP servers and settings over stdin. Update it to ${packageJson.minimumClaudeCodeVersion} or newer, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.`,
   );
 }
 
