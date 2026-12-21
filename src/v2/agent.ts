@@ -922,7 +922,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       limit: SESSION_LIST_PAGE_SIZE + 1,
       offset,
     });
-    const sessions = mapSdkSessionList(stored.slice(0, SESSION_LIST_PAGE_SIZE), params.cwd);
+    const sessions = await mapSdkSessionList(stored.slice(0, SESSION_LIST_PAGE_SIZE), params.cwd);
     return stored.length > SESSION_LIST_PAGE_SIZE
       ? { sessions, nextCursor: `offset:${offset + SESSION_LIST_PAGE_SIZE}` }
       : { sessions };
