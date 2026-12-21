@@ -99,14 +99,38 @@ export function cliDelivery(
   };
 }
 
+/** The settings that name a command Claude Code runs for credentials or request headers. */
+const HELPER_SETTINGS = [
+  "apiKeyHelper",
+  "customHeadersHelper",
+  "proxyAuthHelper",
+  "awsCredentialExport",
+  "awsAuthRefresh",
+  "gcpAuthRefresh",
+  "otelHeadersHelper",
+] as const;
+
 /**
  * SDK overrides for `session/options` and model discovery. Apply them last.
  * Each probe keeps its own settings sources. Managed hooks still apply.
+ *
+ * They turn off the helper commands that the settings files of the probe's
+ * folder name (`.claude/settings.json`, `.claude/settings.local.json`): each
+ * key of {@link HELPER_SETTINGS} is set to its value in `settings`, else in
+ * `userSettings` (`SettingsManager.getUserSettings`), else to "", which turns
+ * the helper off. A helper of the managed settings still runs: they outrank
+ * the `settings` option.
  */
-export function cliProbeOptions(settings?: Settings, managedSettings?: Settings) {
+export function cliProbeOptions(
+  settings?: Settings,
+  managedSettings?: Settings,
+  userSettings?: Settings,
+) {
+  const helpers: Settings = {};
+  for (const key of HELPER_SETTINGS) helpers[key] = settings?.[key] ?? userSettings?.[key] ?? "";
   return {
     persistSession: false,
-    settings: { ...settings, disableAllHooks: true },
+    settings: { ...settings, ...helpers, disableAllHooks: true },
     // Where policy accepts parent settings, this applies even when the CLI
     // skips invalid inline settings.
     managedSettings: { ...managedSettings, allowManagedHooksOnly: true },

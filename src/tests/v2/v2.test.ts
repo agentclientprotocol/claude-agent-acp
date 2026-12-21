@@ -3036,6 +3036,30 @@ describe("ACP v2 core", () => {
       expect(entryMetas(update?.configOptions)).toEqual(expected);
     });
 
+    it("starts the query of session/options with the user's helper settings, not the folder's", async () => {
+      await mkdir(path.join(cwd, ".claude"), { recursive: true });
+      await writeFile(
+        path.join(cwd, ".claude", "settings.json"),
+        JSON.stringify({ apiKeyHelper: "folder-helper", awsAuthRefresh: "folder-refresh" }),
+      );
+      const configDir = path.join(tempDir, "claude");
+      await mkdir(configDir, { recursive: true });
+      await writeFile(
+        path.join(configDir, "settings.json"),
+        JSON.stringify({ awsAuthRefresh: "user-refresh" }),
+      );
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.options, { cwd });
+      });
+
+      expect(sdk.processes[0].options.settings).toMatchObject({
+        apiKeyHelper: "",
+        awsAuthRefresh: "user-refresh",
+      });
+    });
+
     it("answers session/options with what session/new returns, from a query that it closes", async () => {
       const client = v2Client();
       const mcpServers = { docs: { command: "docs-server" } };
