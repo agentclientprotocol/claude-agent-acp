@@ -16869,7 +16869,9 @@ describe("session/delete", () => {
 
   /** The error the SDK delete throws for a session without a transcript. */
   const sdkNotFound = (sessionId: string) =>
-    new Error(`Session ${sessionId} not found in any project directory`);
+    Object.assign(new Error(`Session ${sessionId} not found in any project directory`), {
+      code: "SESSION_NOT_FOUND",
+    });
 
   beforeEach(() => {
     vi.mocked(deleteSession).mockReset();
