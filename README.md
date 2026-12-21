@@ -39,6 +39,20 @@ To try changes that have landed on `main` but are not released yet, install from
 npm install @agentclientprotocol/claude-agent-acp@preview
 ```
 
+### Reuse an installed Claude Code with npm
+
+With Node.js 22 or newer and a compatible Claude Code, you can skip the SDK's
+Claude Code download. Check `minimumClaudeCodeVersion` in the adapter's
+[`package.json`](package.json), then run this in a dedicated directory.
+
+```sh
+npm install --omit=optional @agentclientprotocol/claude-agent-acp
+```
+
+Run `node_modules/.bin/claude-agent-acp` with `CLAUDE_CODE_EXECUTABLE` set to
+the path of your Claude Code executable. To switch back to the SDK's copy,
+run `npm install --include=optional` there and unset `CLAUDE_CODE_EXECUTABLE`.
+
 ### Standalone executables
 
 Each release attaches archives for Linux (glibc and musl), macOS and Windows, on
