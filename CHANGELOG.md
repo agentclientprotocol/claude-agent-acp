@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.119.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.118.1...v0.119.0) (2026-12-21)
+
+
+### Features
+
+* declare the minimum supported Claude Code version ([#1884](https://github.com/agentclientprotocol/claude-agent-acp/issues/1884)) ([37db7fe](https://github.com/agentclientprotocol/claude-agent-acp/commit/37db7fecb1d9ca4a8844f25d9b7a91803bca251a))
+
+
+### Bug Fixes
+
+* list sessions whose cwd lies past the transcript head ([#1879](https://github.com/agentclientprotocol/claude-agent-acp/issues/1879)) ([f184435](https://github.com/agentclientprotocol/claude-agent-acp/commit/f1844357d0cf6741308dc9832ad3d66c89f9a161))
+* report the requested cwd in filtered session lists ([#1822](https://github.com/agentclientprotocol/claude-agent-acp/issues/1822)) ([624c3ca](https://github.com/agentclientprotocol/claude-agent-acp/commit/624c3ca05119065846ff8abe057e9f7ba0d3a191))
+* send narration between tool calls as part of the reply ([#1885](https://github.com/agentclientprotocol/claude-agent-acp/issues/1885)) ([3a99fd4](https://github.com/agentclientprotocol/claude-agent-acp/commit/3a99fd4b84421079716d319c37e605f53375cac4))
+* skip the helper commands of a folder's settings in session/options ([#1883](https://github.com/agentclientprotocol/claude-agent-acp/issues/1883)) ([597869a](https://github.com/agentclientprotocol/claude-agent-acp/commit/597869a0841d4ed4e4c3729f327381450b472bf8))
+* update to @anthropic-ai/claude-agent-sdk 0.3.353 ([#1887](https://github.com/agentclientprotocol/claude-agent-acp/issues/1887)) ([742e94e](https://github.com/agentclientprotocol/claude-agent-acp/commit/742e94ee966dd09506f68ae952f232c912250556))
+
 ## [0.118.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.118.0...v0.118.1) (2026-12-16)
 
 
