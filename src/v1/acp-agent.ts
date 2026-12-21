@@ -11390,7 +11390,11 @@ export class ClaudeAcpAgent {
       ...(creationOpts.forkSession !== undefined && { forkSession: creationOpts.forkSession }),
       abortController,
       ...(creationOpts.optionsOnly &&
-        cliProbeOptions(settings, userProvidedOptions?.managedSettings)),
+        cliProbeOptions(
+          settings,
+          userProvidedOptions?.managedSettings,
+          settingsManager.getUserSettings(),
+        )),
     };
 
     // Prefer the official ACP `additionalDirectories` field. Fall back to the

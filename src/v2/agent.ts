@@ -1573,7 +1573,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       },
       ...(resume !== undefined ? { resume } : { sessionId }),
       ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
-      ...(optionsOnly && cliProbeOptions(querySettings, client?.managedSettings)),
+      ...(optionsOnly &&
+        cliProbeOptions(querySettings, client?.managedSettings, settings.getUserSettings())),
     };
     // The SDK calls `onProcessExit`, which its typings do not have, when the
     // process that it spawned exits. It does not for the process of a
