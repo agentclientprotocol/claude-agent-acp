@@ -480,28 +480,6 @@ export async function writeTranscript(
   await writeFile(path.join(directory, `${sessionId}.jsonl`), lines.join("\n") + "\n");
 }
 
-/**
- * Stores a session as Claude Code does when its first prompt holds a 100 KB
- * image: each record names its `cwd` after its message, so no `cwd` lies in
- * the first 64 KB, where the SDK `listSessions` looks for it.
- */
-export async function writeImagePromptTranscript(
-  directory: string,
-  sessionId: string,
-  cwd: string,
-): Promise<void> {
-  const source = { type: "base64", media_type: "image/png", data: "A".repeat(100_000) };
-  const prompt = [
-    { type: "text", text: "What is on this screenshot?" },
-    { type: "image", source },
-  ];
-  const reply = [{ type: "text", text: "A dialog." }];
-  await writeTranscript(directory, sessionId, [
-    { type: "user", uuid: "u1", message: { role: "user", content: prompt }, cwd },
-    { type: "assistant", uuid: "a1", message: { role: "assistant", content: reply }, cwd },
-  ]);
-}
-
 /** The `_meta` of every MCP 2026-07-28 request of Claude Code 2.1.325, as its HTTP client sends it. */
 const CLAUDE_CODE_MCP_META = {
   "io.modelcontextprotocol/protocolVersion": "2026-07-28",

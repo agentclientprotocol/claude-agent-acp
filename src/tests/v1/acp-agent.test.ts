@@ -33,7 +33,6 @@ import { computeSessionFingerprint } from "../../v1/session-fingerprint.js";
 import type { SteerRequest } from "../../v1/steering.js";
 import { buildConfigOptions, discoverCustomAgents } from "../../session-config-options.js";
 import { createFastModeConfigOption } from "../../session-fast-mode.js";
-import { encodeProjectPath } from "../../session-index/project-dirs.js";
 import {
   toAcpNotifications,
   streamEventToAcpNotifications,
@@ -69,7 +68,6 @@ import {
   transcriptCompactSummary,
   transcriptUser,
   usageRead,
-  writeImagePromptTranscript,
   writeTranscript,
 } from "../helpers.js";
 import { acpProtocolRouter } from "../../serve.js";
@@ -3914,17 +3912,23 @@ describe("session/list", () => {
 
   it("lists a session whose cwd lies past the part of the transcript that the SDK reads", async () => {
     const sessionId = randomUUID();
-    const cwd = path.join(os.tmpdir(), "screenshots");
-    await writeImagePromptTranscript(
-      path.join(process.env.CLAUDE_CONFIG_DIR!, "projects", encodeProjectPath(cwd)),
+    // As Claude Code stores a first prompt with an image: the record names its
+    // cwd after the message, and the SDK looks for it in the first 64 KB only.
+    const source = { type: "base64", media_type: "image/png", data: "A".repeat(100_000) };
+    const content = [
+      { type: "text", text: "What is on this screenshot?" },
+      { type: "image", source },
+    ];
+    await writeTranscript(
+      path.join(process.env.CLAUDE_CONFIG_DIR!, "projects", "-screenshots"),
       sessionId,
-      cwd,
+      [{ type: "user", uuid: "u1", message: { role: "user", content }, cwd: "/screenshots" }],
     );
 
     // The SDK itself lists the stored session, without a cwd.
     const { sessions } = await agent().listSessions({});
 
-    expect(sessions).toMatchObject([{ sessionId, cwd }]);
+    expect(sessions).toMatchObject([{ sessionId, cwd: "/screenshots" }]);
   });
 
   it("rejects a relative cwd", async () => {
