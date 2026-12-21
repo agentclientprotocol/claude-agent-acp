@@ -267,7 +267,7 @@ describe("model option currentValue is one of its options", () => {
       false,
     );
     expect(option.currentValue).toBe("claude-haiku-9");
-    expect(values(option)).toEqual(["default", "opus[1m]", "sonnet", "claude-haiku-9"]);
+    expect(values(option)).toEqual(["opus[1m]", "sonnet", "claude-haiku-9"]);
   });
 
   it("adds no entry while the current model is listed", () => {
@@ -276,7 +276,7 @@ describe("model option currentValue is one of its options", () => {
       listed,
       false,
     );
-    expect(values(option)).toEqual(["default", "opus[1m]", "sonnet"]);
+    expect(values(option)).toEqual(["opus[1m]", "sonnet"]);
   });
 
   it("maps a current default onto the listed recommended model", () => {

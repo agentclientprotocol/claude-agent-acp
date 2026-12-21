@@ -177,7 +177,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | ------------------------ | ------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
 | `diffPatch`              | yes                 | Sends an exact Git patch in the diff block of an Edit or a Write.                                               | [Diff patch](#diff-patch)                               |
 | `sessionFailure`         | yes                 | Sends warnings and errors as typed transcript records.                                                          | [Session failure](#session-failure)                     |
-| `recommendedValue`       | yes                 | Replaces the `default` model and effort rows with concrete values and a recommendation.                         | [Recommended config values](#recommended-config-values) |
+| `recommendedValue`       | yes                 | Names a recommendation for the model and effort options and applies the recommended effort.                     | [Recommended config values](#recommended-config-values) |
 | `asyncTasks`             | yes                 | Publishes background work that is not a subagent as async tasks.                                                | [Async tasks](#async-tasks)                             |
 | `agentFileChangeReport`  | yes                 | Accepts a report request on `session/prompt` and sends the changed file list.                                   | [Agent file-change report](#agent-file-change-report)   |
 | `nativeSubagentSessions` | yes                 | Reports an Agent or Task subagent as a native ACP child session.                                                | [Native subagent sessions](#native-subagent-sessions)   |
@@ -921,13 +921,14 @@ A caller can turn the whole feature off with `_meta.claudeCode.options.promptSug
 
 ## Recommended config values
 
-The `recommendedValue` extension lets a client show concrete model and effort choices without an ambiguous `default` row.
+Every client gets concrete model and effort values, without an ambiguous `default` row (see [Model](#model) and [Effort](#effort)).
+The `recommendedValue` extension adds the recommendation at `_meta.jetbrains.air.recommendedValue`, and has the adapter apply the recommended effort.
 Permission modes and the other config options are outside this extension.
 
 ### Activation
 
 The adapter enables the extension only when the client declares `recommendedValue`.
-Otherwise it keeps the `default` rows, the current values, and the metadata exactly as before.
+Otherwise the options carry no `recommendedValue`, and the adapter applies no effort of its own.
 
 ### Config option metadata
 
@@ -954,7 +955,7 @@ It is independent of `currentValue`. An explicit user choice stays current.
 
 The SDK `default` model entry can carry a `resolvedModel` that names the model that Claude recommends.
 The adapter matches that id exactly to a named model. It accepts the `-1m` and `[1m]` suffix spellings as equal.
-It then removes the `default` row and sends the named value as `recommendedValue`.
+It then removes the `default` row, for every client, and sends the named value as `recommendedValue` to a client with the extension.
 When the session still uses the SDK default, the same value is the `currentValue`.
 
 If the adapter cannot map the recommendation to a named model, it keeps the `default` row and omits `recommendedValue`.
@@ -969,7 +970,7 @@ This label change applies to every client.
 
 ### Effort
 
-When the current model supports effort, the adapter removes the `default` effort row and recommends `medium`.
+When the current model supports effort, the effort option has no `default` row, for every client, and the adapter recommends `medium`.
 An explicit or settings effort stays the `currentValue`.
 An absent or `default` current effort shows as `medium`.
 
@@ -978,7 +979,8 @@ The selection then matches the effort that Claude uses.
 An explicit SDK `options.effort` and a picker choice stay pinned across model switches while the new model supports them.
 Otherwise each switch reads the settings of the new model again and then falls back to the recommendation.
 A switch to a model without effort support clears the override.
-A client without the capability still lets the SDK choose the effort.
+A client without the capability still lets the SDK choose the effort: nothing is applied, and the option shows the level that Claude Code reports it runs (`applied.effort` of `get_settings`).
+Neither option lists `default` any more, but `session/set_config_option` still takes it from a client that restores it: as a model it runs Claude Code's default model, and as an effort it clears the pin. The option then shows the concrete value.
 
 If the effort sync fails after the model switched, the adapter reports the new model.
 It never shows the unapplied effort as current.

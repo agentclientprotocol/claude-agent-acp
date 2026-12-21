@@ -16,7 +16,13 @@ import {
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
   clientSupportsAirCapability,
 } from "./air-extension.js";
-import { AGENT_CONFIG_ID, DEFAULT_AGENT_ID, EFFORT_CONFIG_ID } from "./session-config-ids.js";
+import {
+  AGENT_CONFIG_ID,
+  DEFAULT_AGENT_ID,
+  DEFAULT_EFFORT_VALUE,
+  DEFAULT_MODEL_ID,
+  EFFORT_CONFIG_ID,
+} from "./session-config-ids.js";
 import { buildEffortConfigOption } from "./session-effort.js";
 import {
   createFastModeConfigOption,
@@ -105,8 +111,9 @@ export function clientSupportsBooleanConfigOptions(
 }
 
 /** Whether the Client advertised the AIR `recommendedValue` capability for
- *  select-style model and effort options. Missing or malformed AIR metadata
- *  retains the legacy `default` entries. */
+ *  select-style model and effort options. Every client gets concrete model and
+ *  effort values; this adds the recommendation `_meta` and has the adapter
+ *  apply the recommended effort. */
 export function clientSupportsRecommendedConfigValue(
   clientCapabilities?: ClientCapabilities | null,
 ): boolean {
@@ -114,8 +121,9 @@ export function clientSupportsRecommendedConfigValue(
 }
 
 export type ConfigOptionPresentation = {
-  /** Replace ambiguous `default` rows with concrete values and advertise the
-   *  SDK/adapter recommendation as `_meta.jetbrains.air.recommendedValue`. */
+  /** Advertise the SDK/adapter recommendation as
+   *  `_meta.jetbrains.air.recommendedValue`. Model and effort show concrete
+   *  values for every client. */
   useRecommendedValue: boolean;
   /** The client is AIR: each `model` option entry names its model's effort
    *  levels at `_meta.jetbrains.air.reasoningEfforts`. */
@@ -300,6 +308,20 @@ export function configOptionValue(
     if (!validValue && passUnlisted && requested.trim() !== "") {
       return { value: requested.trim(), unlisted: true };
     }
+  }
+  // Older adapters listed a `default` model and effort row, and a client may
+  // restore that value. `default` runs Claude Code's default model, and as an
+  // effort it clears the pin. Neither option lists it any more.
+  if (!validValue && params.configId === EFFORT_CONFIG_ID && requested === DEFAULT_EFFORT_VALUE) {
+    return { value: requested };
+  }
+  if (
+    !validValue &&
+    params.configId === MODEL_CONFIG_ID &&
+    requested === DEFAULT_MODEL_ID &&
+    modelInfos.some((model) => model.value === DEFAULT_MODEL_ID)
+  ) {
+    return { value: requested };
   }
   if (!validValue) {
     throw RequestError.invalidParams(

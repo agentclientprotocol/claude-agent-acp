@@ -518,7 +518,8 @@ describe("session config options", () => {
 
       const effortOption = response.configOptions.find((o) => o.id === "effort");
       expect(effortOption).toBeDefined();
-      expect(effortOption?.currentValue).toBe("default");
+      // The new model shows a concrete level; the cleared flag hands effort to Claude Code.
+      expect(effortOption?.currentValue).toBe("medium");
       expect(applyFlagSettingsSpy).toHaveBeenCalledWith({ effortLevel: null });
     });
 
@@ -998,8 +999,8 @@ describe("session config options", () => {
 
       const effortOption = response.configOptions.find((o) => o.id === "effort");
       expect(effortOption).toBeDefined();
-      // No previous effort, so defaults to "default" (no effort override)
-      expect(effortOption?.currentValue).toBe("default");
+      // No previous effort and no override: the option shows the recommended level.
+      expect(effortOption?.currentValue).toBe("medium");
     });
 
     it("clamps effort to valid value when new model has different supported levels", async () => {
@@ -1035,8 +1036,9 @@ describe("session config options", () => {
 
       const effortOption = response.configOptions.find((o) => o.id === "effort");
       expect(effortOption).toBeDefined();
-      // "max" is not in sonnet's levels, so should fall back to "default" (no effort override)
-      expect(effortOption?.currentValue).toBe("default");
+      // "max" is not in sonnet's levels, so the pin is cleared and the option
+      // shows the recommended level
+      expect(effortOption?.currentValue).toBe("medium");
       // SDK should be told to clear the effort override
       expect(applyFlagSettingsSpy).toHaveBeenCalledWith({ effortLevel: null });
     });

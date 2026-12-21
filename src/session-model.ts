@@ -289,7 +289,9 @@ export function buildModelConfigOption(
           canonicalizeModelId(defaultResolved),
       ) ?? null)
     : null;
-  const concreteRecommendation = useRecommendedValue && recommended !== null;
+  // The `default` row is dropped when it runs a listed model: that model's row
+  // stands in for it. A `default` that resolves to no listed model stays.
+  const concreteRecommendation = recommended !== null;
   const available = concreteRecommendation
     ? models.availableModels.filter((model) => model.modelId !== "default")
     : models.availableModels;
@@ -350,7 +352,7 @@ export function buildModelConfigOption(
     category: "model",
     type: "select",
     currentValue,
-    ...(concreteRecommendation
+    ...(useRecommendedValue && concreteRecommendation
       ? {
           _meta: withAirMeta(undefined, AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY, recommended.value),
         }

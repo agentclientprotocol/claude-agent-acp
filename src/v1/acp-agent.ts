@@ -465,6 +465,7 @@ import {
   settleEffortAfterModelSwitch,
   settingsEffortForModel,
   withEffortInEffect,
+  withEffortSet,
   withoutEffort,
 } from "../session-effort.js";
 import {
@@ -10601,9 +10602,7 @@ export class ClaudeAcpAgent {
       // Apply first so a rejected control request cannot leave the displayed
       // value ahead of the SDK flag layer.
       await session.query.applyFlagSettings(effortFlagSettings(value, session.ultracodeEnabled));
-      session.configOptions = session.configOptions.map((o) =>
-        o.id === configId && typeof o.currentValue === "string" ? { ...o, currentValue: value } : o,
-      );
+      session.configOptions = await withEffortSet(session.query, session.configOptions, value);
       session.appliedEffortLevel = value !== "default" ? value : undefined;
       // "Default" clears the flag layer (toSdkEffortLevel → null), handing
       // effort back to the CLI's persisted per-model resolution — so it

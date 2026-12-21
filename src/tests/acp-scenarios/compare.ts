@@ -58,6 +58,10 @@
  *   only its final `status` once its permission request is answered. The
  *   callback runs nothing, so origin/main never settled the call (see
  *   {@link withoutSandboxNetworkSettlements}).
+ * - A `model` or `effort` select has no `default` row where origin/main
+ *   listed one, and shows a listed value where origin/main showed `default`
+ *   (see {@link withConcreteConfigValues}). Every client gets the model that
+ *   Claude Code's default runs and the effort level in effect.
  * - A `terminal_exit` has a `null` exit code where origin/main sent a code
  *   that the tool result does not say (see `CommandOutput.exitCode`): 1 for a
  *   failure that names no code or an interrupted command, 0 for a
@@ -255,6 +259,62 @@ function withoutAdapterCommands(want: Json, got: Json): Json {
   };
 }
 
+const CONCRETE_CONFIG_IDS = new Set(["model", "effort"]);
+
+/** The `configOptions` arrays of `value`, at any depth. */
+function configOptionLists(value: unknown): Json[][] {
+  if (Array.isArray(value)) return value.flatMap(configOptionLists);
+  if (!value || typeof value !== "object") return [];
+  return Object.entries(value as Json).flatMap(([key, entry]) =>
+    key === "configOptions" && Array.isArray(entry)
+      ? [entry as Json[], ...configOptionLists(entry)]
+      : configOptionLists(entry),
+  );
+}
+
+/**
+ * `wanted` with its `model` and `effort` selects as `actual` shows them, when
+ * the only difference is that origin/main listed a `default` row: the row is
+ * gone, and a `default` current value is the listed value that `actual` shows.
+ */
+function withConcreteConfigValues(wanted: Recorded, actual: Recorded): Recorded {
+  const shown = new Map<unknown, Json>();
+  for (const list of configOptionLists(actual.payload)) {
+    for (const option of list) if (!shown.has(option.id)) shown.set(option.id, option);
+  }
+  const concrete = (option: Json): Json => {
+    const entries = option.options as Json[] | undefined;
+    const got = shown.get(option.id);
+    if (
+      !CONCRETE_CONFIG_IDS.has(option.id as string) ||
+      option.type !== "select" ||
+      !Array.isArray(entries) ||
+      !entries.some((entry) => entry.value === "default") ||
+      !got
+    ) {
+      return option;
+    }
+    const listed = entries.filter((entry) => entry.value !== "default");
+    const current =
+      option.currentValue === "default" && listed.some((entry) => entry.value === got.currentValue)
+        ? got.currentValue
+        : option.currentValue;
+    return { ...option, currentValue: current, options: listed };
+  };
+  const walk = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(walk);
+    if (!value || typeof value !== "object") return value;
+    return Object.fromEntries(
+      Object.entries(value as Json).map(([key, entry]) =>
+        key === "configOptions" && Array.isArray(entry)
+          ? [key, (entry as Json[]).map(concrete)]
+          : [key, walk(entry)],
+      ),
+    );
+  };
+  return { ...wanted, payload: walk(wanted.payload) } as Recorded;
+}
+
 /**
  * `wanted` with the unknown exit code of `actual`, when origin/main sent a code
  * in the `terminal_exit` of the same tool call.
@@ -399,6 +459,7 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
   const matches = (wanted: Recorded, actual: Recorded | undefined): boolean => {
     if (!actual || actual.kind !== wanted.kind) return false;
     if (canonical(actual) === canonical(wanted)) return true;
+    if (canonical(actual) === canonical(withConcreteConfigValues(wanted, actual))) return true;
     const want = updateOf(wanted);
     const got = updateOf(actual);
     if (!want || !got || want.sessionUpdate !== got.sessionUpdate) return false;

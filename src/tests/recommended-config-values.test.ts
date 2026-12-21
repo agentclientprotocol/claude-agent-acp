@@ -4,10 +4,11 @@ import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import {
   buildConfigOptions,
   clientSupportsRecommendedConfigValue,
+  configOptionValue,
   orderedConfigOptions,
 } from "../session-config-options.js";
 import { AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY } from "../air-extension.js";
-import { recommendedEffortLevel } from "../session-effort.js";
+import { recommendedEffortLevel, withEffortSet } from "../session-effort.js";
 
 const MODES = {
   currentModeId: "default",
@@ -117,19 +118,19 @@ describe("recommended config value capability", () => {
 });
 
 describe("buildConfigOptions recommended values presentation", () => {
-  it("retains default model and effort entries without the capability", () => {
+  it("shows concrete model and effort values without the capability, with no recommendation _meta", () => {
     const options = buildConfigOptions(MODES, MODELS, MODEL_INFOS, undefined);
 
     const model = selectOption(options, "model");
-    expect(model.currentValue).toBe("default");
-    expect(model.options).toEqual(
+    expect(model.currentValue).toBe("sonnet");
+    expect(model.options).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ value: "default" })]),
     );
     expect(model._meta).toBeUndefined();
 
     const effort = selectOption(options, "effort");
-    expect(effort.currentValue).toBe("default");
-    expect(effort.options).toEqual(
+    expect(effort.currentValue).toBe("medium");
+    expect(effort.options).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ value: "default" })]),
     );
     expect(effort._meta).toBeUndefined();
@@ -365,7 +366,7 @@ describe("model reasoning efforts", () => {
     expect(entry(options, "opus")).not.toHaveProperty("_meta");
   });
 
-  it("gives the default row the efforts of the model it resolves to", () => {
+  it("gives the row that stands in for the default row the efforts of its model", () => {
     const options = buildConfigOptions(
       MODES,
       MODELS,
@@ -376,12 +377,13 @@ describe("model reasoning efforts", () => {
       undefined,
       EFFORTS_PRESENTATION,
     );
-    expect(entry(options, "default")?._meta).toEqual(
+    // The listed model the default runs stands in for the `default` row.
+    expect(entry(options, "default")).toBeUndefined();
+    expect(entry(options, "sonnet")?._meta).toEqual(
       effortsMeta(["low", "medium", "high"], "medium"),
     );
-    // The effort option's levels have a `default` row; the entry has none.
     const effort = selectOption(options, "effort");
-    expect(effort.options).toEqual(
+    expect(effort.options).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ value: "default" })]),
     );
   });
@@ -540,5 +542,46 @@ describe("config option order", () => {
       "zeta",
       "alpha",
     ]);
+  });
+});
+
+describe("the legacy default value", () => {
+  const options = buildConfigOptions(MODES, MODELS, MODEL_INFOS, undefined);
+  const set = (configId: string, value: string, infos: ModelInfo[] = MODEL_INFOS) =>
+    configOptionValue(
+      options.find((option) => option.id === configId)!,
+      { sessionId: "session", configId, value },
+      infos,
+    );
+
+  it("is accepted for model and effort, though neither option lists it", () => {
+    expect(set("model", "default")).toEqual({ value: "default" });
+    expect(set("effort", "default")).toEqual({ value: "default" });
+  });
+
+  it("is refused for the model when Claude Code has no default model", () => {
+    expect(() =>
+      set(
+        "model",
+        "default",
+        MODEL_INFOS.filter((model) => model.value !== "default"),
+      ),
+    ).toThrow("Invalid value for config option model: default");
+  });
+
+  it("shows the effort that Claude Code runs once the pin is cleared", async () => {
+    const pinned = options.map((option) =>
+      option.id === "effort" && option.type === "select"
+        ? { ...option, currentValue: "high" }
+        : option,
+    );
+    const effort = (shown: SessionConfigOption[]) =>
+      shown.find((option) => option.id === "effort")?.currentValue;
+
+    const query = { getSettings: async () => ({ applied: { effort: "low" } }) };
+    expect(effort(await withEffortSet(query, pinned, "default"))).toBe("low");
+    // Claude Code reports no level: the recommendation.
+    expect(effort(await withEffortSet({}, pinned, "default"))).toBe("medium");
+    expect(effort(await withEffortSet(query, pinned, "high"))).toBe("high");
   });
 });

@@ -78,6 +78,59 @@ describe("compareWithBaseline", () => {
     });
   });
 
+  describe("model and effort config options", () => {
+    const options = (model: string, effort: string, withDefault: boolean) =>
+      update({
+        sessionUpdate: "config_option_update",
+        configOptions: [
+          {
+            id: "model",
+            type: "select",
+            currentValue: model,
+            options: [
+              ...(withDefault ? [{ value: "default", name: "Default" }] : []),
+              { value: "opus", name: "Opus" },
+              { value: "sonnet", name: "Sonnet" },
+            ],
+          },
+          {
+            id: "effort",
+            type: "select",
+            currentValue: effort,
+            options: [
+              ...(withDefault ? [{ value: "default", name: "Default" }] : []),
+              { value: "low", name: "Low" },
+              { value: "medium", name: "Medium" },
+            ],
+          },
+        ],
+      });
+
+    it("accepts concrete values where origin/main showed a default row", () => {
+      expect(
+        compareWithBaseline(
+          [options("default", "default", true)],
+          [options("opus", "medium", false)],
+        ),
+      ).toEqual([]);
+      expect(
+        compareWithBaseline([options("sonnet", "low", true)], [options("sonnet", "low", false)]),
+      ).toEqual([]);
+    });
+
+    it("reports a value that origin/main did not list, or a changed pick", () => {
+      expect(
+        compareWithBaseline(
+          [options("default", "default", true)],
+          [options("haiku", "medium", false)],
+        ),
+      ).not.toEqual([]);
+      expect(
+        compareWithBaseline([options("sonnet", "low", true)], [options("opus", "low", false)]),
+      ).not.toEqual([]);
+    });
+  });
+
   describe("available_commands_update", () => {
     const commands = (...names: string[]) =>
       update({

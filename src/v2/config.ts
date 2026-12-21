@@ -10,8 +10,9 @@
  * modules (`session-config-options.ts`, `session-effort.ts`,
  * `session-fast-mode.ts`, `session-ultracode.ts`, `session-model.ts`,
  * `session-mode.ts`). Fast mode and ultracode are boolean options: every v2
- * client takes them. For an AIR client that declares `recommendedValue`, the
- * model and effort options carry no `default` row and name a recommendation
+ * client takes them. The model and effort options show concrete values, with
+ * no `default` row when Claude Code's default runs a listed model. For an AIR
+ * client that declares `recommendedValue`, they also name a recommendation
  * (`_meta.jetbrains.air.recommendedValue`), and the effort they show is set
  * on the query at the start and at each model switch, as on v1. For every
  * AIR client, each entry of the model option names its model's effort levels
@@ -63,6 +64,7 @@ import {
   settleEffortAfterModelSwitch,
   settingsEffortForModel,
   withEffortInEffect,
+  withEffortSet,
   type EffortState,
 } from "../session-effort.js";
 import {
@@ -563,7 +565,11 @@ export class SessionConfig {
         await this.session.query.applyFlagSettings(
           effortFlagSettings(value, this.ultracodeEnabled),
         );
-        this.setCurrentValue(EFFORT_CONFIG_ID, value);
+        this.session.configOptions = await withEffortSet(
+          this.session.query,
+          this.session.configOptions,
+          value,
+        );
         // "Default" hands effort back to the CLI's per-model settings: it un-pins.
         this.effort =
           value !== "default"
