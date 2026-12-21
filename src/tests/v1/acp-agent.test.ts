@@ -33,6 +33,7 @@ import { computeSessionFingerprint } from "../../v1/session-fingerprint.js";
 import type { SteerRequest } from "../../v1/steering.js";
 import { buildConfigOptions, discoverCustomAgents } from "../../session-config-options.js";
 import { createFastModeConfigOption } from "../../session-fast-mode.js";
+import { encodeProjectPath } from "../../session-index/project-dirs.js";
 import {
   toAcpNotifications,
   streamEventToAcpNotifications,
@@ -68,6 +69,7 @@ import {
   transcriptCompactSummary,
   transcriptUser,
   usageRead,
+  writeImagePromptTranscript,
   writeTranscript,
 } from "../helpers.js";
 import { acpProtocolRouter } from "../../serve.js";
@@ -3908,6 +3910,21 @@ describe("session/list", () => {
     expect(sessions.map(({ sessionId, cwd }) => ({ sessionId, cwd }))).toEqual([
       { sessionId: recorded.sessionId, cwd: expectedCwd },
     ]);
+  });
+
+  it("lists a session whose cwd lies past the part of the transcript that the SDK reads", async () => {
+    const sessionId = randomUUID();
+    const cwd = path.join(os.tmpdir(), "screenshots");
+    await writeImagePromptTranscript(
+      path.join(process.env.CLAUDE_CONFIG_DIR!, "projects", encodeProjectPath(cwd)),
+      sessionId,
+      cwd,
+    );
+
+    // The SDK itself lists the stored session, without a cwd.
+    const { sessions } = await agent().listSessions({});
+
+    expect(sessions).toMatchObject([{ sessionId, cwd }]);
   });
 
   it("rejects a relative cwd", async () => {

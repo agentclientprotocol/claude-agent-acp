@@ -25,6 +25,7 @@ import {
 import { McpOverAcp } from "../../mcp-servers.js";
 import { acpProtocolRouter } from "../../serve.js";
 import { validateV2Notification } from "../acp-scenarios/schema.js";
+import { encodeProjectPath } from "../../session-index/project-dirs.js";
 import { writeRewindPoint } from "../../session-rewind.js";
 import { SettingsManager } from "../../settings.js";
 import type { AgentHandle } from "../../v2/agent.js";
@@ -39,6 +40,7 @@ import {
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
+  writeImagePromptTranscript,
   writeTranscript,
   sideloadRefusal,
 } from "../helpers.js";
@@ -3411,6 +3413,26 @@ describe("ACP v2 core", () => {
     });
 
     expect(error).toMatchObject({ code: -32602 });
+  });
+
+  it("lists a session whose cwd lies past the part of the transcript that the SDK reads", async () => {
+    const sessionId = randomUUID();
+    await writeImagePromptTranscript(
+      path.join(tempDir, "claude", "projects", encodeProjectPath(cwd)),
+      sessionId,
+      cwd,
+    );
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+        capabilities: {},
+      });
+      // The SDK itself lists the stored session, without a cwd.
+      const { sessions } = await agent.request(v2.methods.agent.session.list, {});
+      expect(sessions).toMatchObject([{ sessionId, cwd }]);
+    });
   });
 
   it("replays the stored history, ends it with replay_complete, then sends the state, before the resume response", async () => {
