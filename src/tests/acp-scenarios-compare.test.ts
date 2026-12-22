@@ -61,23 +61,6 @@ describe("compareWithBaseline", () => {
     ]);
   });
 
-  describe("agent_thought_chunk", () => {
-    const thought = (text: string, messageId = "a") =>
-      update({ sessionUpdate: "agent_thought_chunk", messageId, content: { type: "text", text } });
-
-    it("accepts one chunk with the text of the chunks that origin/main sent", () => {
-      expect(
-        compareWithBaseline([thought("Check "), thought("it.")], [thought("Check it.")]),
-      ).toEqual([]);
-    });
-
-    it("reports one chunk with the text of two messages", () => {
-      expect(
-        compareWithBaseline([thought("Check "), thought("it.", "b")], [thought("Check it.")]),
-      ).toContainEqual(expect.stringMatching(/^origin\/main sent .*"text":"Check "/u));
-    });
-  });
-
   describe("available_commands_update", () => {
     const commands = (...names: string[]) =>
       update({

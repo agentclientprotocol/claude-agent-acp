@@ -1,4 +1,13 @@
 /**
+ * How long a thinking block can be open and still be narration. Narration
+ * arrives in one burst, from the start of its block to its signature: 1 ms at
+ * the median and 72 ms at most in 1,114 blocks. Reasoning opens its block and
+ * then takes time: its first text came 776 ms after the start at the earliest
+ * (measured with Claude Code 2.1.355 and `thinking.display: "summarized"`).
+ */
+export const NARRATION_BLOCK_MS = 250;
+
+/**
  * Whether a thinking block is narration: the server's summary of the prose
  * Claude wrote between tool calls, sent in place of a text block. Claude
  * Code's terminal UI draws it as the reply, not as thinking, and so does the

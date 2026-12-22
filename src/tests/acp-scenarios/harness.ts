@@ -813,6 +813,9 @@ export function* streamMessage(
         },
         parent,
       );
+      // Reasoning takes time before its first text (see NARRATION_BLOCK_MS).
+      const firstTextAt = performance.now() + 1000;
+      performance.now = () => firstTextAt;
       for (const piece of halves(block.thinking)) {
         yield streamEvent(
           {
