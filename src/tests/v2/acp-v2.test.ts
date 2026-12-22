@@ -2119,6 +2119,9 @@ describe("ACP v2 sessions", () => {
           },
         ],
       });
+      // A list for a cwd reports that cwd, not the one the transcript recorded.
+      const filtered = await agent.request(v2.methods.agent.session.list, { cwd });
+      expect(filtered.sessions.map((session) => session.cwd)).toEqual([cwd]);
 
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
       await agent.request(v2.methods.agent.session.close, { sessionId });

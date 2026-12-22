@@ -1641,6 +1641,35 @@ describe("createSession options merging", () => {
       expect(options).toEqual(created);
     });
 
+    it("starts the query of session/options with the user's helper settings, not the folder's", async () => {
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), "probe-helpers-"));
+      const folder = path.join(temp, "folder");
+      const configDir = path.join(temp, "user");
+      // Its own user tier: a run against the real CLI has no isolated one.
+      vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+        fs.rmSync(temp, { recursive: true, force: true });
+      });
+      fs.mkdirSync(path.join(folder, ".claude"), { recursive: true });
+      fs.mkdirSync(configDir);
+      fs.writeFileSync(
+        path.join(folder, ".claude", "settings.local.json"),
+        JSON.stringify({ apiKeyHelper: "folder-helper", awsAuthRefresh: "folder-refresh" }),
+      );
+      fs.writeFileSync(
+        path.join(configDir, "settings.json"),
+        JSON.stringify({ awsAuthRefresh: "user-refresh" }),
+      );
+
+      await agent.sessionOptions({ cwd: folder });
+
+      expect(capturedOptions!.settings).toMatchObject({
+        apiKeyHelper: "",
+        awsAuthRefresh: "user-refresh",
+      });
+    });
+
     it("lists the options of session/new as model, effort, mode", async () => {
       const created = await agent.newSession({ cwd, mcpServers: [] });
       // The client lists them in this order.
