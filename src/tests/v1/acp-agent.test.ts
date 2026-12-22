@@ -18903,7 +18903,7 @@ describe("assembled assistant text fallback", () => {
 
   const idle = { type: "system", subtype: "session_state_changed", state: "idle" };
 
-  function injectSession(agent: ClaudeAcpAgent, messages: any[]) {
+  function injectSession(agent: ClaudeAcpAgent, messages: Iterable<any>) {
     const input = new Pushable<any>();
     async function* messageGenerator() {
       const iter = input[Symbol.asyncIterator]();
@@ -19422,35 +19422,42 @@ describe("assembled assistant text fallback", () => {
     // The frames of Claude Code 2.1.347 for one block: its consolidated
     // message follows its signature and precedes its content_block_stop.
     it.each([
-      ["narration", "agent_message_chunk", [thinking], []],
-      ["thinking", "agent_thought_chunk", [], [thinking]],
-    ] as const)("of the %s kind streams as one %s", async (kind, _update, messages, thoughts) => {
+      ["narration", "in one burst", [thinking], []],
+      ["thinking", "in one burst", [], [thinking]],
+      ["thinking", "slowly", [], ["I'll run ", "the tests.\n\n"]],
+      ["narration", "slowly", [thinking], ["I'll run ", "the tests.\n\n"]],
+    ] as const)("of the %s kind streams %s", async (kind, pace, messages, thoughts) => {
       const { agent, updates } = createMockAgentWithCapture();
       const signature = thinkingSignature(kind);
-      injectSession(agent, [
-        messageStart("msg-thinking"),
-        streamEvent({
+      const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+      function* frames() {
+        yield messageStart("msg-thinking");
+        yield streamEvent({
           type: "content_block_start",
           index: 0,
           content_block: { type: "thinking", thinking: "", signature: "" },
-        }),
-        thinkingDelta("I'll run "),
-        thinkingDelta("the tests.\n\n"),
-        streamEvent({
+        });
+        yield thinkingDelta("I'll ");
+        if (pace === "slowly") clock.mockReturnValue(1000);
+        yield thinkingDelta("run ");
+        yield thinkingDelta("the tests.\n\n");
+        yield streamEvent({
           type: "content_block_delta",
           index: 0,
           delta: { type: "signature_delta", signature },
-        }),
-        {
+        });
+        yield {
           ...assistantMessage("msg-thinking", [{ type: "thinking", thinking, signature }]),
           ...(kind === "narration" && { narration_block_indexes: [0] }),
-        },
-        streamEvent({ type: "content_block_stop", index: 0 }),
-        result(),
-        idle,
-      ]);
+        };
+        yield streamEvent({ type: "content_block_stop", index: 0 });
+        yield result();
+        yield idle;
+      }
+      injectSession(agent, frames());
 
       await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+      clock.mockRestore();
 
       expect(messageChunkTexts(updates)).toEqual(messages);
       expect(thoughtChunkTexts(updates)).toEqual(thoughts);
