@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import type { ClaudeAcpAgent as ClaudeAcpAgentType } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
-import { cliSettingsReport, makeMockQuery } from "../helpers.js";
+import { catalogRows, cliSettingsReport, makeMockQuery } from "../helpers.js";
 
 const { querySpy } = vi.hoisted(() => ({
   querySpy: vi.fn(),
@@ -686,6 +686,26 @@ describe("ClaudeAcpAgent settings", () => {
     // Settings resolution drops the bad mode; session creation must not throw.
     expect(getCapturedOptions().permissionMode).toBe("auto");
     expect(response.modes.currentModeId).toBe("auto");
+  });
+
+  it("keeps the model that the client passes to a new session over `settings.model`", async () => {
+    await fs.promises.writeFile(
+      path.join(tempDir, "settings.json"),
+      JSON.stringify({ model: "opus[1m]" }),
+    );
+    const { setModelSpy } = mockQuery(catalogRows({}));
+    const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
+    const agent = new ClaudeAcpAgent(createMockClient());
+    const response = await (agent as any).createSession({
+      cwd: tempDir,
+      mcpServers: [],
+      _meta: { claudeCode: { options: { model: "sonnet" } } },
+    });
+
+    expect(response.configOptions.find((option: any) => option.id === "model").currentValue).toBe(
+      "sonnet",
+    );
+    expect(setModelSpy).not.toHaveBeenCalled();
   });
 
   it("reports the CLI's managed model instead of the host resolver's user model", async () => {
