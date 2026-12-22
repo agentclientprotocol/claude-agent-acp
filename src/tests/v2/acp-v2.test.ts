@@ -9992,6 +9992,19 @@ describe("ACP v2 requests that subagents make", () => {
       },
     );
 
+    it("sends no reply for a child that runs in the background", async () => {
+      scriptTurns(async function* (options) {
+        yield toolUseMessage(options, "toolu_agent-1", "Agent", { description: "Explore" });
+        yield taskStarted(options, "agent-1", { is_backgrounded: true });
+        yield toolResultMessage(options, "toolu_agent-1", { content: "Async agent launched." });
+        yield result(options);
+        yield idleState(options);
+      });
+      const client = await promptToIdle(v2Client());
+
+      expect(client.updates("session_message")).toEqual([]);
+    });
+
     it("references an announced child from a TaskStop call that names it by its agent id", async () => {
       scriptTurns(async function* (options) {
         // No child is announced yet: a call that names one references nothing.

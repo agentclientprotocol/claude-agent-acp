@@ -5149,13 +5149,14 @@ describe("subagent transcript replay", () => {
             records: [user("s1", "Sleep")],
           },
           open1: {
-            meta: { toolUseId: "toolu_open", requestShape: "background" },
+            // It moved to the background after its launch.
+            meta: { toolUseId: "toolu_open", requestShape: "foreground" },
             records: [user("o1", "Wait")],
           },
         },
       );
 
-      expect(trace.filter((line) => line.includes("idle"))).toEqual([
+      expect(trace.filter((line) => /idle|:reply/.test(line))).toEqual([
         'root subagent_update open1 {"state":"idle"}',
         'root subagent_update stopped1 {"state":"idle","stopReason":"cancelled"}',
       ]);
@@ -8582,6 +8583,31 @@ describe("subagent permission attribution (issue #851)", () => {
           },
         },
       ]);
+    });
+
+    it("sends no reply for a child that moved to the background", async () => {
+      const updates = await run([
+        { ...taskStarted("agent-42", "toolu_parent"), subagent_type: "Explore" },
+        taskUpdated({ is_backgrounded: true }),
+        {
+          type: "user",
+          uuid: randomUUID(),
+          session_id: "test-session",
+          parent_tool_use_id: null,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "toolu_parent",
+                content: "Async agent launched successfully.",
+              },
+            ],
+          },
+        },
+      ]);
+
+      expect(updates.map(({ update }) => update.sessionUpdate)).not.toContain("session_message");
     });
 
     it("reports a failed child as idle, with the SDK's error", async () => {
