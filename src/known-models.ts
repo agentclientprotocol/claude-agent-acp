@@ -23,7 +23,7 @@ import {
   type Options,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { claudeCliPath, cliDelivery } from "./claude-cli.js";
+import { claudeCliPath, cliDelivery, cliProbeOptions } from "./claude-cli.js";
 import type { Logger } from "./logger.js";
 import { versionedModelDisplayName } from "./session-model.js";
 import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "./startup-failure.js";
@@ -60,7 +60,7 @@ export type KnownCandidate = { id: string; knownId: string };
 export type ProviderModelsRequest = { candidateModels?: string[] };
 
 /** The answer of {@link PROVIDER_MODELS_METHOD}. */
-export type ProviderModelsResponse = KnownModels;
+export type ProviderModelsResponse = Pick<KnownModels, "knownModels" | "knownCandidates">;
 
 /** What a probe needs beyond the models to test. */
 export type ProbeOptions = {
@@ -78,6 +78,12 @@ export type KnownModels = {
   knownModels: KnownModel[];
   /** Each candidate that Claude Code knows, once, in the order of the request. */
   knownCandidates: KnownCandidate[];
+  /**
+   * The probe row of each probed ID that has one: the row that Claude Code
+   * gives the ID as a picker row of its own, with the settings of its model.
+   * A built-in ID has none.
+   */
+  rows: ReadonlyMap<string, ModelInfo>;
 };
 
 /**
@@ -117,7 +123,11 @@ export async function providerModels(
   options: ProbeOptions = {},
 ): Promise<ProviderModelsResponse> {
   try {
-    return await probeKnownModels(request.candidateModels ?? [], options);
+    const { knownModels, knownCandidates } = await probeKnownModels(
+      request.candidateModels ?? [],
+      options,
+    );
+    return { knownModels, knownCandidates };
   } catch (error) {
     logger.error(`[${PROVIDER_MODELS_METHOD}] The probe of Claude Code failed:`, error);
     throw (
@@ -202,7 +212,7 @@ export async function probeKnownModels(
     }
     knownCandidates.push({ id, knownId });
   }
-  return { knownModels, knownCandidates };
+  return { knownModels, knownCandidates, rows: rowById };
 }
 
 /**
@@ -311,11 +321,10 @@ async function probeRows(
     const probeOptions: Options = {
       ...cliDelivery(undefined),
       settingSources: [],
-      persistSession: false,
-      ...(ids !== undefined ? { settings: pickerSettings(ids) } : {}),
       env: { ...process.env, ...STARTUP_FAILURE_RESULTS_ENV },
       pathToClaudeCodeExecutable: await claudeCliPath(),
       abortController,
+      ...cliProbeOptions(ids !== undefined ? pickerSettings(ids) : undefined),
     };
     q = query({ prompt: prompt(), options: probeOptions });
     return (await q.initializationResult()).models;

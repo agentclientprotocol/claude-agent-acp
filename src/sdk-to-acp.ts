@@ -16,10 +16,12 @@ import type { AcpClient } from "./acp-client.js";
 import { clientSupportsSubagents } from "./acp-subagents.js";
 import { approvedPlan, planModeUpdate } from "./exit-plan.js";
 import type { Logger } from "./logger.js";
+import { isNarration } from "./narration.js";
 import { checklistPlanUpdate, todoWritePlanUpdate, type SubagentChecklists } from "./plans.js";
 import { ClientCapabilities as ToolCallClientCapabilities } from "./tool-calls/client-capabilities.js";
 import type { ToolCallFieldTracker } from "./tool-calls/field-tracker.js";
 import { AcpToolCallRenderer, type ToolUpdateMeta } from "./tool-calls/renderer.js";
+import { recordStreamedDelta, releasedDelta, type StreamedBlock } from "./streamed-text.js";
 import { parseToolResultMeta } from "./tool-result-meta.js";
 import {
   applyTaskCreate,
@@ -232,7 +234,7 @@ function toolCallRenderer(options?: {
  * Only handles text, image, and thinking chunks for now.
  */
 export function toAcpNotifications(
-  content: string | ContentBlockParam[] | BetaContentBlock[] | BetaRawContentBlockDelta[],
+  content: string | (ContentBlockParam | BetaContentBlock | BetaRawContentBlockDelta)[],
   role: "assistant" | "user",
   sessionId: string,
   toolUseCache: ToolUseCache,
@@ -286,6 +288,9 @@ export function toAcpNotifications(
     cancelled?: boolean;
     // True when the content comes from the history of a loaded session.
     replay?: boolean;
+    // Whether the command of the Bash call `toolCallId` still runs in the
+    // background. Its terminal then stays open after its result.
+    commandRuns?: (toolCallId: string) => boolean | undefined;
   },
 ): SessionNotification[] {
   const taskState = options?.taskState ?? new Map();
@@ -362,7 +367,8 @@ export function toAcpNotifications(
         // signature-only thinking blocks whose text is empty.
         if (chunk.thinking) {
           update = {
-            sessionUpdate: "agent_thought_chunk",
+            // Narration is part of the reply, as in Claude Code's terminal UI.
+            sessionUpdate: isNarration(chunk) ? "agent_message_chunk" : "agent_thought_chunk",
             content: {
               type: "text",
               text: chunk.thinking,
@@ -631,6 +637,7 @@ export function toAcpNotifications(
               structured: toolUseResult,
               nonExecution,
               cancelled: options?.cancelled,
+              running: options?.commandRuns?.(chunk.tool_use_id),
             })
             .reverse();
           for (const outputUpdate of rest.reverse()) {
@@ -640,10 +647,7 @@ export function toAcpNotifications(
             output.push({ sessionId, update: outputUpdate });
           }
           // An approved plan of the main conversation becomes the session's
-          // markdown plan, after the tool call's result. An approval that
-          // clears the context ends the tool with an error result instead, and
-          // the restart into the fresh context publishes that plan (see
-          // ExitPlanCoordinator.restart).
+          // markdown plan, after the tool call's result.
           if (
             toolUse.name === "ExitPlanMode" &&
             options?.clientCapabilities?.plan &&
@@ -730,11 +734,16 @@ export function streamEventToAcpNotifications(
     toolCallFields?: ToolCallFieldTracker;
     messageId?: string;
     streamedToolInputs?: StreamedToolInputCache;
+    // The stream's record for unstreamedRemainder, updated in place. With it,
+    // a thinking block is held while it can be narration (see releasedDelta).
+    streamedBlocks?: StreamedBlock[];
   },
 ): SessionNotification[] {
   const event = message.event;
   const streamKey = message.parent_tool_use_id ?? "";
   const streamedToolInputs = options?.streamedToolInputs;
+  const streamedBlocks = options?.streamedBlocks;
+  if (streamedBlocks) recordStreamedDelta(streamedBlocks, event);
   const forwardedOptions = {
     clientCapabilities: options?.clientCapabilities,
     toolCallCapabilities: options?.toolCallCapabilities,
@@ -815,8 +824,10 @@ export function streamEventToAcpNotifications(
         if (options?.toolCallFields && !options.toolCallFields.apply(update)) return [];
         return [{ sessionId, update }];
       }
+      const delta = streamedBlocks ? releasedDelta(streamedBlocks, event.delta) : event.delta;
+      if (!delta) return [];
       return toAcpNotifications(
-        [event.delta],
+        [delta],
         "assistant",
         sessionId,
         toolUseCache,

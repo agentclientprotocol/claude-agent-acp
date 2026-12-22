@@ -196,10 +196,13 @@ describe("probeKnownModels", () => {
     for (const probe of options) {
       expect(probe).toMatchObject({
         settingSources: [],
+        settings: { disableAllHooks: true },
+        strictMcpConfig: true,
         persistSession: false,
         pathToClaudeCodeExecutable: "/fake/claude",
         settingsDelivery: "initialize",
       });
+      expect(probe.mcpServers).toEqual({});
       expect(probe.env).toMatchObject({ USER_VAR: "1", CLAUDE_CODE_STARTUP_FAILURE_RESULTS: "1" });
     }
   });

@@ -16,7 +16,13 @@ import {
 import { exitPlanModeRawOutput } from "../exit-plan.js";
 import { isAbortedToolResult, type ToolResultMeta } from "../tool-result-meta.js";
 import { ClientCapabilities } from "./client-capabilities.js";
-import { resultText, textContent, toAcpContentUpdate, toolResponseMarkers } from "./content.js";
+import {
+  markdownEscape,
+  resultText,
+  textContent,
+  toAcpContentUpdate,
+  toolResponseMarkers,
+} from "./content.js";
 import type { ToolResultContext, ToolResultFacts, ToolUse, ToolUseFacts } from "./facts.js";
 import { reporterFor } from "./reporters/index.js";
 import { mcpToolName, resolveSkillPath } from "./reporters/interaction.js";
@@ -383,12 +389,18 @@ export class AcpToolCallRenderer {
   }
 
   /** The facts of a tool result. */
-  resultFacts(toolUse: ToolUse, result: ResultBlock, structured?: unknown): ToolResultFacts {
+  resultFacts(
+    toolUse: ToolUse,
+    result: ResultBlock,
+    structured?: unknown,
+    running?: boolean,
+  ): ToolResultFacts {
     const reporter = reporterFor(toolUse.name);
     const context: ToolResultContext = {
       toolUse,
       result,
       structured,
+      running,
       capabilities: this.capabilities,
     };
     const content = result.content;
@@ -459,7 +471,7 @@ export class AcpToolCallRenderer {
               type: "content",
               content: {
                 type: "text",
-                text: `\`\`\`console\n${command.output.trimEnd()}\n\`\`\``,
+                text: markdownEscape(command.output.trimEnd(), "console"),
               },
             },
           ],
@@ -476,9 +488,14 @@ export class AcpToolCallRenderer {
   result(
     toolUse: ToolUse,
     result: ResultBlock,
-    options: { structured?: unknown; nonExecution?: ToolResultMeta; cancelled?: boolean } = {},
+    options: {
+      structured?: unknown;
+      nonExecution?: ToolResultMeta;
+      cancelled?: boolean;
+      running?: boolean;
+    } = {},
   ): ToolCallUpdate[] {
-    const facts = this.resultFacts(toolUse, result, options.structured);
+    const facts = this.resultFacts(toolUse, result, options.structured, options.running);
     const { _meta: resultMeta, ...fields } = this.fieldsOfResult(toolUse, result, facts);
     // AIR shows a read or a search that names a path as the list of viewed
     // files. That view does not show the text of the result, so it stays out.
@@ -523,7 +540,9 @@ export class AcpToolCallRenderer {
     updates.push({
       _meta: {
         claudeCode: { toolName: toolUse.name, ...(options.nonExecution ?? {}) },
-        ...(resultMeta?.terminal_exit ? { terminal_exit: resultMeta.terminal_exit } : {}),
+        ...(resultMeta?.terminal_exit && !options.running
+          ? { terminal_exit: resultMeta.terminal_exit }
+          : {}),
       } satisfies ToolUpdateMeta,
       toolCallId: toolUse.id,
       sessionUpdate: "tool_call_update",

@@ -389,6 +389,25 @@ describe("/plugin", () => {
   });
 });
 
+describe("/clear", () => {
+  it("refuses a prompt and a steer of /clear and sends Claude Code nothing", async () => {
+    const { agent, push, sessionUpdate } = createAgent();
+
+    await expect(agent.prompt(prompt("/clear"))).rejects.toMatchObject({
+      code: -32600,
+      message:
+        "Invalid request: /clear would start a new conversation that this session can't follow. Start a new session to clear the context.",
+    });
+    await expect(agent.steer(prompt("/reset"))).rejects.toMatchObject({
+      code: -32600,
+      message: expect.stringContaining("/reset would start a new conversation"),
+    });
+
+    expect(push).not.toHaveBeenCalled();
+    expect(sessionUpdate).not.toHaveBeenCalled();
+  });
+});
+
 function remoteParams() {
   return {
     cwd: "/test",

@@ -6,6 +6,7 @@ import {
   CreateElicitationResponse,
   McpServerAcp,
   methods,
+  QuotaStatusUpdateNotification,
   ReadTextFileRequest,
   ReadTextFileResponse,
   RequestPermissionRequest,
@@ -73,6 +74,10 @@ export class ClientConnection implements AcpClient {
     return this.ctx.notify(methods.client.auth.statusUpdate, params);
   }
 
+  quotaStatusUpdate(params: QuotaStatusUpdateNotification): Promise<void> {
+    return this.ctx.notify(methods.client.quota.statusUpdate, params);
+  }
+
   extNotification(method: string, params: Record<string, unknown>): Promise<void> {
     return this.ctx.notify(method, params);
   }
@@ -134,6 +139,10 @@ export class ChangedMetaClient implements AcpClient {
 
   authStatusUpdate(params: AuthStatusUpdateNotification): Promise<void> {
     return this.inner.authStatusUpdate(params);
+  }
+
+  quotaStatusUpdate(params: QuotaStatusUpdateNotification): Promise<void> {
+    return this.inner.quotaStatusUpdate(params);
   }
 
   extNotification(method: string, params: Record<string, unknown>): Promise<void> {

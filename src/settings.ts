@@ -70,7 +70,7 @@ export class SettingsManager {
   private managedModelSettings: ModelSelectionSettings = {};
   private managedApiKeyHelper?: string;
   private managedCompactionSettings: CompactionSettings = {};
-  private managedShowClearContextOnPlanAccept?: boolean;
+  private userSettings: Settings = {};
   /** Asked at every load once the session's CLI runs (see {@link followCliPolicy}). */
   private readCliPolicy?: CliPolicyReader;
   /** Whether the last load resolved with a policy tier that the CLI reported. */
@@ -195,9 +195,7 @@ export class SettingsManager {
           ?.autoCompactEnabled,
         env: Object.assign({}, ...managed.map((tier) => tier.env)),
       };
-      this.managedShowClearContextOnPlanAccept = managed.findLast(
-        (tier) => tier.showClearContextOnPlanAccept !== undefined,
-      )?.showClearContextOnPlanAccept;
+      this.userSettings = resolved.sources.find((entry) => entry.source === "user")?.settings ?? {};
     } catch (error) {
       this.logger.error("Failed to resolve settings:", error);
       this.effective = {};
@@ -205,7 +203,7 @@ export class SettingsManager {
       this.managedModelSettings = {};
       this.managedApiKeyHelper = undefined;
       this.managedCompactionSettings = {};
-      this.managedShowClearContextOnPlanAccept = undefined;
+      this.userSettings = {};
     }
   }
 
@@ -292,6 +290,15 @@ export class SettingsManager {
   }
 
   /**
+   * The settings of the user's own file (`settings.json` in the Claude config
+   * directory), without those of the session's folder (`.claude/settings.json`
+   * and `.claude/settings.local.json`).
+   */
+  getUserSettings(): Settings {
+    return this.userSettings;
+  }
+
+  /**
    * The `apiKeyHelper` the CLI runs: managed settings outrank the `--settings`
    * override, which outranks the user/project/local files.
    */
@@ -344,21 +351,6 @@ export class SettingsManager {
         this.effective.autoCompactEnabled,
       env,
     };
-  }
-
-  /**
-   * Whether an approved plan may be continued in a fresh context, as the CLI
-   * resolves `showClearContextOnPlanAccept`: managed settings outrank the
-   * `--settings` override, which outranks the user/project/local files. Off
-   * unless one of them sets it, like the CLI.
-   */
-  getShowClearContextOnPlanAccept(settingsOverride?: Settings): boolean {
-    return (
-      this.managedShowClearContextOnPlanAccept ??
-      settingsOverride?.showClearContextOnPlanAccept ??
-      this.effective.showClearContextOnPlanAccept ??
-      false
-    );
   }
 
   /**

@@ -177,7 +177,7 @@ describe("provider updates preserve session configuration", { timeout: 10_000 },
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.clearAllMocks();
-    await rm(cwd, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true, maxRetries: 10 });
   });
 
   function refresh() {

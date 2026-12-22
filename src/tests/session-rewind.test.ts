@@ -13,6 +13,7 @@ import {
   pendingRewindEnd,
   prepareRewoundResume,
   readRewindPoint,
+  rewindRefusedError,
   rewindSession,
   withoutRewoundBranch,
   writeRewindPoint,
@@ -83,10 +84,9 @@ function fakeHost(
 ) {
   const replaceQuery = vi.fn<SessionRewindHost["replaceQuery"]>(async () => {});
   const rewound = vi.fn<SessionRewindHost["rewound"]>();
-  const abandon = vi.fn<SessionRewindHost["abandon"]>(async (error) => error);
+  const abandon = vi.fn<NonNullable<SessionRewindHost["abandon"]>>(async (error) => error);
   const host: SessionRewindHost = {
     logger: { log: vi.fn(), error: vi.fn() },
-    clearedContext: false,
     claudeIsWorking: () => false,
     hasBackgroundWork: () => false,
     loadHistory: async () => history,
@@ -237,7 +237,6 @@ describe("rewindSession", () => {
     it.each([
       ["busy", { claudeIsWorking: () => true }],
       ["backgroundWork", { hasBackgroundWork: () => true }],
-      ["clearedContext", { clearedContext: true }],
     ] as const)("answers %s without touching anything", async (reason, overrides) => {
       const host = fakeHost(overrides);
       expect(await rewind(host, "before:u2")).toEqual({ rewound: false, reason });
@@ -500,6 +499,16 @@ describe("isRewindRefusal", () => {
   });
 });
 
+describe("rewindRefusedError", () => {
+  it.each([
+    ["beforeCompaction", -32602],
+    ["providerRefused", -32603],
+  ] as const)("fails a %s refusal with %i", (reason, code) => {
+    const request = { sessionId: SESSION_ID, cursorId: "before:u2" };
+    expect(rewindRefusedError(request, reason)).toMatchObject({ code });
+  });
+});
+
 describe("activeSessionMessages", () => {
   const history = visible.slice(0, 4);
 
@@ -686,7 +695,7 @@ describe("prepareRewoundResume with trailing metadata and failures", () => {
     it("fails the resume, and leaves the transcript and the point alone", async () => {
       const before = await readFile(transcript(), "utf8");
       await expect(prepareRewoundResume(SESSION_ID)).rejects.toMatchObject({
-        message: expect.stringContaining("rewind point cannot be read"),
+        message: expect.stringContaining("Repair rewind.json or its permissions, then retry"),
       });
       expect(await readFile(transcript(), "utf8")).toBe(before);
       expect(await exists(rewindFile())).toBe(true);

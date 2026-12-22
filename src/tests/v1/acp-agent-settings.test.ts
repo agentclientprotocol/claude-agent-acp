@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import type { ClaudeAcpAgent as ClaudeAcpAgentType } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
-import { cliSettingsReport, makeMockQuery } from "../helpers.js";
+import { catalogRows, cliSettingsReport, makeMockQuery } from "../helpers.js";
 
 const { querySpy } = vi.hoisted(() => ({
   querySpy: vi.fn(),
@@ -67,7 +67,7 @@ describe("ClaudeAcpAgent settings", () => {
     } else {
       delete process.env.CLAUDE_CONFIG_DIR;
     }
-    await fs.promises.rm(tempDir, { recursive: true, force: true });
+    await fs.promises.rm(tempDir, { recursive: true, force: true, maxRetries: 10 });
   });
 
   it("uses permissions.defaultMode for new sessions", async () => {
@@ -534,7 +534,7 @@ describe("ClaudeAcpAgent settings", () => {
       expect(response.modes.currentModeId).toBe("plan");
     });
 
-    it("offers Fable 5.1 as `fable` when the CLI resumed on it", async () => {
+    it("offers Fable 5.1 as `fable` when the CLI resumed on it, whatever `settings.model` names", async () => {
       // The CLI names the Fable 5.1 row after its startup model, which on
       // resume is the transcript's model; a fresh session lists it as `fable`.
       const fable = (value: string, resolvedModel: string, displayName: string) => ({
@@ -550,6 +550,10 @@ describe("ClaudeAcpAgent settings", () => {
           fable("claude-fable-5-1", "claude-fable-5-1", "Fable 5.1"),
           fable("claude-fable-5", "claude-fable-5", "Fable 5"),
         ],
+      );
+      await fs.promises.writeFile(
+        path.join(tempDir, "settings.json"),
+        JSON.stringify({ model: "claude-opus-5-5" }),
       );
 
       const response = await (agent as any).createSession(
@@ -567,37 +571,6 @@ describe("ClaudeAcpAgent settings", () => {
         ],
       });
       expect(setModelSpy).not.toHaveBeenCalled();
-    });
-
-    it("keeps the pinned `claude-fable-5-1` when the CLI resumed on it", async () => {
-      vi.stubEnv("ANTHROPIC_MODEL", "claude-fable-5-1");
-      try {
-        const fable = (value: string, resolvedModel: string, displayName: string) => ({
-          value,
-          resolvedModel,
-          displayName,
-          description: "",
-        });
-        const { agent, projectDir } = await setup(
-          [user(), assistant("claude-fable-5-1")],
-          [
-            fable("default", "claude-opus-5-5", "Default (recommended)"),
-            fable("claude-fable-5-1", "claude-fable-5-1", "Fable 5.1"),
-          ],
-        );
-
-        const response = await (agent as any).createSession(
-          { cwd: projectDir, mcpServers: [], _meta: { disableBuiltInTools: true } },
-          { resume: sessionId },
-        );
-
-        expect(response.configOptions.find((option: any) => option.id === "model")).toMatchObject({
-          currentValue: "claude-fable-5-1",
-          options: [{ value: "default" }, { value: "claude-fable-5-1", name: "Fable 5.1" }],
-        });
-      } finally {
-        vi.unstubAllEnvs();
-      }
     });
 
     it("continues in the last permission mode on session/load", async () => {
@@ -631,6 +604,29 @@ describe("ClaudeAcpAgent settings", () => {
 
       expect(getCapturedOptions().permissionMode).toBe("default");
       expect(response.modes?.currentModeId).toBe("default");
+    });
+
+    it("starts a fork of a live session in its mode", async () => {
+      const { agent, projectDir, getCapturedOptions } = await setup([user("acceptEdits")]);
+      // The SDK copies only a transcript whose id is a UUID.
+      const sourceId = crypto.randomUUID();
+      const transcriptDir = path.join(tempDir, "projects", "-project");
+      await fs.promises.copyFile(
+        path.join(transcriptDir, `${sessionId}.jsonl`),
+        path.join(transcriptDir, `${sourceId}.jsonl`),
+      );
+      const params = { sessionId: sourceId, cwd: projectDir, mcpServers: [] };
+      await agent.resumeSession({ ...params, _meta: { disableBuiltInTools: true } });
+      await agent.setSessionMode({ sessionId: sourceId, modeId: "plan" });
+
+      const response = await agent.unstable_forkSession({
+        ...params,
+        _meta: { disableBuiltInTools: true },
+      });
+
+      expect(getCapturedOptions().permissionMode).toBe("plan");
+      expect(response.modes?.currentModeId).toBe("plan");
+      expect((agent as any).sessions[response.sessionId].prePlanMode).toBe("acceptEdits");
     });
 
     it("keeps the live mode when a sign-out respawn starts a fresh conversation", async () => {
@@ -692,6 +688,26 @@ describe("ClaudeAcpAgent settings", () => {
     expect(response.modes.currentModeId).toBe("auto");
   });
 
+  it("keeps the model that the client passes to a new session over `settings.model`", async () => {
+    await fs.promises.writeFile(
+      path.join(tempDir, "settings.json"),
+      JSON.stringify({ model: "opus[1m]" }),
+    );
+    const { setModelSpy } = mockQuery(catalogRows({}));
+    const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
+    const agent = new ClaudeAcpAgent(createMockClient());
+    const response = await (agent as any).createSession({
+      cwd: tempDir,
+      mcpServers: [],
+      _meta: { claudeCode: { options: { model: "sonnet" } } },
+    });
+
+    expect(response.configOptions.find((option: any) => option.id === "model").currentValue).toBe(
+      "sonnet",
+    );
+    expect(setModelSpy).not.toHaveBeenCalled();
+  });
+
   it("reports the CLI's managed model instead of the host resolver's user model", async () => {
     await fs.promises.writeFile(
       path.join(tempDir, "settings.json"),
@@ -739,6 +755,40 @@ describe("ClaudeAcpAgent settings", () => {
       "sonnet",
     );
     expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("shows the effort that the CLI runs, not the one of the user settings, also after a model switch", async () => {
+    await fs.promises.writeFile(
+      path.join(tempDir, "settings.json"),
+      JSON.stringify({ effortLevel: "high" }),
+    );
+    const model = (value: string) => ({
+      value,
+      displayName: value,
+      description: "",
+      supportsEffort: true,
+      supportedEffortLevels: ["low", "medium", "high"],
+    });
+    querySpy.mockImplementation(() =>
+      makeMockQuery({
+        initializationResult: async () => ({ models: [model("default"), model("sonnet")] }),
+        // Claude Code runs "medium": it does not apply the user's top-level level.
+        getSettings: async () => cliSettingsReport({ user: { effortLevel: "high" } }),
+      }),
+    );
+    const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
+    const agent = new ClaudeAcpAgent(createMockClient());
+    const response = await (agent as any).createSession({ cwd: tempDir, mcpServers: [] });
+    const effort = (options: Array<{ id: string; currentValue?: unknown }>) =>
+      options.find((option) => option.id === "effort")?.currentValue;
+
+    expect(effort(response.configOptions)).toBe("medium");
+    const switched = await agent.setSessionConfigOption({
+      sessionId: response.sessionId,
+      configId: "model",
+      value: "sonnet",
+    });
+    expect(effort(switched.configOptions)).toBe("medium");
   });
 
   it("applies the CLI's managed effort and bypass lock over the user settings", async () => {

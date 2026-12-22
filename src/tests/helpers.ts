@@ -13,6 +13,7 @@ import type {
   HookCallbackMatcher,
   ModelInfo,
   Options,
+  SDKControlGetUsageResponse,
   Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -33,6 +34,9 @@ const CATALOG: Record<string, string> = {
   "anthropic/claude-opus-4.8": "Opus 4.8",
   "claude-opus-4-8": "Opus 4.8",
   "anthropic/claude-sonnet-4.6": "Sonnet 4.6",
+  "anthropic/claude-sonnet-5": "Sonnet 5",
+  "claude-fable-4": "Fable 4",
+  "claude-opus-4-6[1m]": "Opus 4.6 (1M context)",
 };
 
 /**
@@ -94,26 +98,51 @@ export function pickerModels(options: Options): string[] {
  * already has (its `value` or `resolvedModel`) gets no row, and neither do
  * the models of `NO_ROW`. A known model gets its catalog name, an unknown
  * model (`default` too) its own ID. A picker row resolves to its own ID,
- * and `default` to the default model.
+ * and `default` to the default model. `builtInRows` replaces the built-in
+ * rows of the real CLI, for a test with its own; the first is the default.
  */
-export function catalogRows(options: Options): ModelInfo[] {
+export function catalogRows(
+  options: Options,
+  builtInRows: ModelInfo[] = BUILT_IN_ROWS,
+): ModelInfo[] {
   const builtInNames = new Set(
-    BUILT_IN_ROWS.filter((row) => row.value !== "default").flatMap((row) => [
-      row.value,
-      row.resolvedModel ?? row.value,
-    ]),
+    builtInRows
+      .filter((row) => row.value !== "default")
+      .flatMap((row) => [row.value, row.resolvedModel ?? row.value]),
   );
   return [
-    ...BUILT_IN_ROWS,
+    ...builtInRows,
     ...pickerModels(options)
       .filter((model) => !NO_ROW.has(model) && !builtInNames.has(model))
       .map((model) => ({
         value: model,
-        resolvedModel: model === "default" ? BUILT_IN_ROWS[0].resolvedModel : model,
+        resolvedModel: model === "default" ? builtInRows[0]?.resolvedModel : model,
         displayName: CATALOG[model] ?? model,
         description: `Custom model (${model})`,
       })),
   ];
+}
+
+/**
+ * What the usage read (`usage_EXPERIMENTAL_…({ skipBehaviors: true })`)
+ * answers. `rateLimits` null is an account without plan limits, such as an
+ * API key.
+ */
+export function usageRead(rateLimits: Record<string, unknown> | null): SDKControlGetUsageResponse {
+  return {
+    session: {
+      total_cost_usd: 0,
+      total_api_duration_ms: 0,
+      total_duration_ms: 0,
+      total_lines_added: 0,
+      total_lines_removed: 0,
+      model_usage: {},
+    },
+    subscription_type: rateLimits ? "max" : null,
+    rate_limits_available: rateLimits !== null,
+    rate_limits: rateLimits,
+    behaviors: null,
+  } as SDKControlGetUsageResponse;
 }
 
 /**
@@ -155,6 +184,9 @@ export function makeMockQuery(overrides: Record<string, unknown> = {}) {
  * `user` is the user settings tier, `policy` the managed one, which wins in
  * `effective`, and `model` the resolved id of the model that the session
  * runs (`claude-sonnet-5-5` for a `claude-sonnet-5-5[1m]` pin).
+ * `applied.effort` is the policy's `effortLevel`, else the model's own
+ * "medium": Claude Code 2.1.341 does not apply a top-level `effortLevel` of
+ * the user settings.
  */
 export function cliSettingsReport(
   report: { user?: Settings; policy?: Settings; model?: string } = {},
@@ -175,7 +207,7 @@ export function cliSettingsReport(
     served_settings_state: "ineligible",
     applied: {
       model: report.model ?? "claude-opus-5-5",
-      effort: "medium",
+      effort: report.policy?.effortLevel ?? "medium",
       advisor: null,
       ultracode: false,
       ultracodeRequested: false,
@@ -222,8 +254,13 @@ export function sideloadRefusal(): Error {
  * `error_code`, such as `not_found` for "Model 'gpt-4' not found".
  */
 export function setModelRefusal(message: string, errorCode: string): Error {
+  return controlRequestRefusal("set_model", message, errorCode);
+}
+
+/** A CLI control refusal, distinct from an SDK transport or process error. */
+export function controlRequestRefusal(subtype: string, message: string, errorCode?: string): Error {
   return Object.assign(new Error(message), {
-    telemetryMessage: "Claude Code control request failed (set_model)",
+    telemetryMessage: `Claude Code control request failed (${subtype})`,
     errorClass: "control_request_failed",
     errorCode,
   });
@@ -262,6 +299,27 @@ export function heldRequest<T>(_params?: unknown, signal?: AbortSignal): Promise
     if (signal?.aborted) cancel();
     else signal?.addEventListener("abort", cancel, { once: true });
   });
+}
+
+/**
+ * A thinking block's signature, laid out like the ones Claude Code gets from
+ * the API: base64 of a protobuf message whose field 2 holds a header in its
+ * field 1 and the encrypted part after it. The header's field 8 is the kind:
+ * "narration" for the server's summary of the prose between tool calls,
+ * "thinking" for the model's reasoning.
+ */
+export function thinkingSignature(kind: "narration" | "thinking"): string {
+  const varint = (value: number): number[] =>
+    value < 0x80 ? [value] : [(value & 0x7f) | 0x80, ...varint(value >>> 7)];
+  const bytes = (field: number, value: Iterable<number>) => [
+    (field << 3) | 2,
+    ...varint([...value].length),
+    ...value,
+  ];
+  // 0x08, 0x18 and 0x38 open the number fields 1, 3 and 7.
+  const header = [0x08, 36, 0x18, 2, 0x38, 1, ...bytes(8, Buffer.from(kind))];
+  const envelope = [...bytes(1, header), ...bytes(5, Buffer.alloc(1500))];
+  return Buffer.from([0x08, 4, ...bytes(2, envelope), 0x18, 1]).toString("base64");
 }
 
 /** A transcript record of a user message. */

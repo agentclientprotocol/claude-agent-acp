@@ -1,8 +1,13 @@
 /**
- * `_session/rewind` (AIR -> agent): removes a user message and everything after
- * it from the context of the same Claude session, the one the client holds. A
- * fork would answer the same intent with a second session, so the edited
- * message would no longer run in the conversation that the user is looking at.
+ * `session/rewind` (the session rewind RFD, see `docs/session-rewind.md`) and
+ * AIR's `_session/rewind`: remove a user message and everything after it from
+ * the context of the same Claude session, the one the client holds. A fork
+ * would answer the same intent with a second session, so the edited message
+ * would no longer run in the conversation that the user is looking at.
+ *
+ * `_session/rewind` refuses while Claude works or background work runs, and
+ * answers a refusal as a result. `session/rewind` stops that work first, and
+ * fails with the error of {@link rewindRefusedError}.
  *
  * The position is a session cursor (see `session-cursors.ts`): the one before
  * the user message to drop. The adapter resumes the stored conversation of the
@@ -55,17 +60,42 @@ export type SessionRewindRefusal =
   | "backgroundWork"
   /** The message is before the newest compaction of the conversation. */
   | "beforeCompaction"
-  /** The session's context was cleared into another Claude session. */
-  | "clearedContext"
   /** Claude Code refused the cut. The session goes on as it was. */
   | "providerRefused"
   /** The rewind point could not be written. Nothing changed. */
   | "persistFailed";
 
-export type SessionRewindResponse = {
-  rewound: boolean;
-  reason?: SessionRewindRefusal;
+export type SessionRewindResponse =
+  { rewound: true } | { rewound: false; reason: SessionRewindRefusal };
+
+/** Why a rewind that a retry can make did not happen, for {@link rewindRefusedError}. */
+const NOT_REWOUND: Record<Exclude<SessionRewindRefusal, "beforeCompaction">, string> = {
+  busy: "Claude started working again. Try again.",
+  backgroundWork: "a background task or subagent is running. Try again when it ended.",
+  providerRefused: "Claude Code could not resume at the cursor. Try again.",
+  persistFailed: "the rewind point could not be written. Try again.",
 };
+
+/**
+ * The error that `session/rewind` fails with when the rewind left the
+ * conversation as it was: invalid params (-32602) for a cursor that no retry
+ * can rewind to, an internal error (-32603) otherwise.
+ */
+export function rewindRefusedError(
+  { sessionId, cursorId }: SessionRewindRequest,
+  reason: SessionRewindRefusal,
+): RequestError {
+  if (reason === "beforeCompaction") {
+    return RequestError.invalidParams(
+      { cursorId },
+      `Cursor ${cursorId} lies before the newest compaction of session ${sessionId}, where Claude Code cannot resume. Rewind to a later cursor, or fork the session at this one.`,
+    );
+  }
+  return RequestError.internalError(
+    { sessionId },
+    `Session ${sessionId} was not rewound: ${NOT_REWOUND[reason]}`,
+  );
+}
 
 export function parseSessionRewindRequest(params: unknown): SessionRewindRequest {
   if (!params || typeof params !== "object") {
@@ -96,27 +126,35 @@ export type RewindableHistory = {
 /** What the rewind needs from the agent that holds the session. */
 export type SessionRewindHost = {
   logger: Logger;
-  /** The context of the session was cleared into another Claude session. */
-  clearedContext: boolean;
   /** Whether Claude works, or a prompt is queued: `startTurn`'s check. */
   claudeIsWorking(): boolean;
-  /** Whether a background task or subagent runs. Closing the query ends it. */
+  /**
+   * Whether a background task or subagent runs that the rewind must not end.
+   * Closing the query ends that work, so `session/rewind`, which stops it,
+   * answers false.
+   */
   hasBackgroundWork(): boolean;
   loadHistory(): Promise<RewindableHistory>;
   /**
-   * Closes the query and recreates the same session by resuming its
-   * conversation, stopped at `resumeAt.resumeSessionAt` when it is set. Restores
-   * the user's model, mode, agent, effort and Fast mode, and starts the reader.
+   * Replaces the query by one that resumes the session's conversation,
+   * stopped at `resumeAt.resumeSessionAt` when it is set. The old query ends,
+   * and with it its background tasks and subagents. Restores the user's
+   * model, mode, agent, effort and Fast mode, and starts the reader.
    */
   replaceQuery(resumeAt?: { resumeSessionAt: string; resumeDropsTurn?: string }): Promise<void>;
   /**
    * The session is rewound to `cursorId`. The next prompt's cursor anchors to
-   * the entity that the client held before that cursor.
+   * the entity that the client held before that cursor. `session/rewind`
+   * sends its `session_rewound` here, before the response.
    */
-  rewound(cursorId: string): void;
-  /** Deals with a session whose query is closed and could not be resumed,
-   *  and returns the error the rewind fails with. */
-  abandon(error: unknown): Promise<unknown>;
+  rewound(cursorId: string): void | Promise<void>;
+  /**
+   * Deals with a session whose query is closed and could not be resumed,
+   * and returns the error the rewind fails with. Absent when a `replaceQuery`
+   * that rejects leaves the session's query running: the rewind then has
+   * nothing to resume.
+   */
+  abandon?(error: unknown): Promise<unknown>;
 };
 
 /**
@@ -145,8 +183,9 @@ export async function rewindSession(
     host.logger.log(`Rewind of session ${sessionId} refused: ${reason}`);
     return { rewound: false, reason };
   };
-  // AIR stops the turn before it rewinds. Work still running here would be
-  // killed with the query.
+  // AIR stops the turn before `_session/rewind`, and work still running here
+  // would be killed with the query. `session/rewind` stopped the work before
+  // this call, so it is refused only for work that started since.
   const busy = (): SessionRewindResponse | undefined =>
     host.claudeIsWorking()
       ? refuse("busy")
@@ -155,10 +194,6 @@ export async function rewindSession(
         : undefined;
   const refusal = busy();
   if (refusal) return refusal;
-  // The transcript of the session holds the conversation from before the
-  // clear, which the cursor would be resolved against.
-  if (host.clearedContext) return refuse("clearedContext");
-
   const history = await host.loadHistory();
   const resumeSessionAt = forkPointOf(cursorId, history.visible);
   const droppedPromptUuid = cursorMessageId(cursorId);
@@ -211,7 +246,9 @@ export async function rewindSession(
     );
   // Claude Code can start a cycle on its own while the transcript is read,
   // prepared or the point is written. Nothing is awaited between this check
-  // and `replaceQuery`, whose first statement closes the query synchronously.
+  // and `replaceQuery`. v1 closes the query in its first statement. v2 starts
+  // the new query first: a cycle that starts on the old one meanwhile ends
+  // with it, in the dropped branch.
   const lateRefusal = busy();
   if (lateRefusal) {
     if (!(await restorePoint())) throw pointNotRemoved();
@@ -225,28 +262,30 @@ export async function rewindSession(
     });
   } catch (error) {
     // Claude Code refuses a cut deterministically, so retrying fails again.
-    // Recover once into the conversation as it was: the query of the session is
-    // already closed, and a session the client cannot prompt is worse than one
-    // that was not rewound.
     host.logger.log(
-      `Rewind of session ${sessionId} ${isRewindRefusal(error) ? "was refused by Claude Code" : `failed: ${error}`}; resuming the conversation as it was`,
+      `Rewind of session ${sessionId} ${isRewindRefusal(error) ? "was refused by Claude Code" : `failed: ${error}`}; the conversation stays as it was`,
     );
     // Before the recovery resume, which reads `rewind.json` and would stop at
     // the new point. If the file cannot be restored, only the earlier cut is used.
     const restored = await restorePoint();
-    try {
-      const recoveredCut = restored
-        ? ((await prepareRewoundResume(sessionId, host.logger)) ?? earlierCut)
-        : earlierCut;
-      await host.replaceQuery(recoveredCut ? { resumeSessionAt: recoveredCut } : undefined);
-    } catch (recoveryError) {
-      throw await host.abandon(recoveryError);
+    // Recover once into the conversation as it was, where the failed
+    // replacement closed the session's query: a session the client cannot
+    // prompt is worse than one that was not rewound.
+    if (host.abandon) {
+      try {
+        const recoveredCut = restored
+          ? ((await prepareRewoundResume(sessionId, host.logger)) ?? earlierCut)
+          : earlierCut;
+        await host.replaceQuery(recoveredCut ? { resumeSessionAt: recoveredCut } : undefined);
+      } catch (recoveryError) {
+        throw await host.abandon(recoveryError);
+      }
     }
     // After the recovery, so the session can be prompted.
     if (!restored) throw pointNotRemoved();
     return { rewound: false, reason: "providerRefused" };
   }
-  host.rewound(cursorId);
+  await host.rewound(cursorId);
   return { rewound: true };
 }
 
@@ -370,7 +409,7 @@ export type RewindPoint = {
 /** `<projectDir>/<sessionId>/rewind.json`, beside the session's `subagents/`. */
 async function rewindPointFile(sessionId: string): Promise<string | undefined> {
   const transcript = await findTranscript(sessionId);
-  return transcript && path.join(path.dirname(transcript), sessionId, "rewind.json");
+  return transcript && rewindPointPath(sessionId, transcript);
 }
 
 /** Records the last rewind of a session. */
@@ -393,6 +432,8 @@ export async function writeRewindPoint(sessionId: string, point: RewindPoint): P
  * `rewind.json`, ENOENT). A record that cannot be read (EACCES, EISDIR) or
  * parsed fails with an internal error: reading it as "no rewind" would show or
  * resume the dropped turns. The file stays, so the client can retry.
+ * `{ transcript }` skips discovery and preserves a raw Error with the failing
+ * `.path`; its caller maps the error for its request.
  */
 export async function readRewindPoint(
   sessionId: string,
@@ -401,7 +442,7 @@ export async function readRewindPoint(
 ): Promise<RewindPoint | undefined> {
   try {
     const file = options
-      ? path.join(path.dirname(options.transcript), sessionId, "rewind.json")
+      ? rewindPointPath(sessionId, options.transcript)
       : await rewindPointFile(sessionId);
     if (!file) return undefined;
     let point: Partial<RewindPoint>;
@@ -417,18 +458,45 @@ export async function readRewindPoint(
     }
     return { resumeSessionAt, droppedPromptUuid };
   } catch (error) {
-    if (options) {
+    if (typeof options === "object") {
       if (typeof (error as { path?: unknown } | null)?.path === "string") throw error;
       throw Object.assign(new Error("Failed to read the rewind point", { cause: error }), {
-        path: path.join(path.dirname(options.transcript), sessionId, "rewind.json"),
+        path: rewindPointPath(sessionId, options.transcript),
       });
     }
     logger?.error(`Failed to read the rewind point of session ${sessionId}:`, error);
-    throw RequestError.internalError(
-      undefined,
-      `Session ${sessionId} was rewound, but its rewind point cannot be read (${error instanceof Error ? error.message : String(error)}). Try again.`,
+    throw (
+      rewindPointReadError(sessionId, undefined, error) ?? unreadableRewindPoint(sessionId, error)
     );
   }
+}
+
+function rewindPointPath(sessionId: string, transcript: string): string {
+  return path.join(path.dirname(transcript), sessionId, "rewind.json");
+}
+
+/** Maps a raw rewind-sidecar failure; unrelated transcript errors stay with the caller. */
+export function rewindPointReadError(
+  sessionId: string,
+  transcript: string | undefined,
+  error: unknown,
+): RequestError | undefined {
+  const file = (error as { path?: unknown } | null)?.path;
+  if (typeof file !== "string") return undefined;
+  if (
+    transcript !== undefined
+      ? file !== rewindPointPath(sessionId, transcript)
+      : path.basename(file) !== "rewind.json" || path.basename(path.dirname(file)) !== sessionId
+  )
+    return undefined;
+  return unreadableRewindPoint(sessionId, error);
+}
+
+function unreadableRewindPoint(sessionId: string, error: unknown): RequestError {
+  return RequestError.internalError(
+    undefined,
+    `Session ${sessionId} was rewound, but its rewind point cannot be read (${error instanceof Error ? error.message : String(error)}). Repair rewind.json or its permissions, then retry.`,
+  );
 }
 
 /** Removes the record of the last rewind. */

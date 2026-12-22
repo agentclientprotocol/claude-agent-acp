@@ -7,7 +7,7 @@ import {
   type AdapterCommandContext,
 } from "../adapter-command.js";
 
-const text = (value: string) => [{ type: "text", text: value }];
+const text = (value: string) => [{ type: "text" as const, text: value }];
 const slash = (name: string): SlashCommand =>
   ({ name, description: "", argumentHint: "" }) as SlashCommand;
 
@@ -19,6 +19,23 @@ function fakeQuery(commands: string[], remoteControl = true): Query {
       : {}),
   } as unknown as Query;
 }
+
+/** Claude Code's `/clear`, as Claude Code 2.1.341 lists it. */
+const CLAUDE_CODE_CLEAR: SlashCommand = {
+  name: "clear",
+  description: "Start a new session with empty context",
+  argumentHint: "[name]",
+  aliases: ["reset", "new"],
+  builtin: true,
+};
+/** A query whose Claude Code lists `commands`. */
+const listing = (commands: SlashCommand[]) =>
+  ({ supportedCommands: async () => commands }) as unknown as Query;
+type ClearCase = [
+  label: string,
+  prompt: Parameters<typeof adapterCommand>[0],
+  commands?: SlashCommand[],
+];
 
 const context = (remoteSession = false): AdapterCommandContext => ({
   cwd: "/tmp",
@@ -102,6 +119,40 @@ describe("adapterCommand", () => {
 
   it.each(["/review", "plugin", "/pluginx", "/remote-controls"])("passes %s on", async (prompt) => {
     expect(await adapterCommand(text(prompt), fakeQuery([]), undefined, context())).toBeNull();
+  });
+
+  // What Claude Code 2.1.341 runs as its `/clear`, checked against the real CLI.
+  it.each<ClearCase>([
+    ["/clear", text("/clear")],
+    ["/clear with a name", text("/clear my name")],
+    ["/clear after a text", [...text("context"), ...text("/clear")]],
+    // Claude Code then lists the user's /clear only, but /reset still runs its own.
+    ["/reset beside the user's /clear", text("/reset"), [slash("clear")]],
+  ])("refuses %s", async (_label, prompt, commands = [CLAUDE_CODE_CLEAR]) => {
+    await expect(
+      adapterCommand(prompt, listing(commands), undefined, context()),
+    ).rejects.toMatchObject({
+      code: -32600,
+      message: expect.stringContaining("Start a new session to clear the context."),
+    });
+  });
+
+  it.each<ClearCase>([
+    ["/clear before a text", [...text("/clear"), ...text("more")]],
+    // The resource's text goes after the prompt's last block.
+    [
+      "/clear after a resource",
+      [
+        { type: "resource", resource: { uri: "file:///notes.md", text: "notes" } },
+        ...text("/clear"),
+      ],
+    ],
+    ["/clear after whitespace", text("  /clear")],
+    ["/resetx", text("/resetx")],
+    // The user's own command of that name runs instead.
+    ["the user's /clear", text("/clear"), [slash("clear")]],
+  ])("passes %s on", async (_label, prompt, commands = [CLAUDE_CODE_CLEAR]) => {
+    expect(await adapterCommand(prompt, listing(commands), undefined, context())).toBeNull();
   });
 });
 

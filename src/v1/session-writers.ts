@@ -156,16 +156,13 @@ export class SessionWriters {
   /**
    * Refuses a second writer of `sessionId`: a live record of the session of
    * a process that this agent did not spawn. A Claude Code version that
-   * writes no record is never refused.
-   *
-   * `claudeSessionId` is the Claude Code session that the processes record:
-   * after a clear-context restart it is not `sessionId`. The refusal names
-   * `sessionId`, the session of the client, and the newest other record.
+   * writes no record is never refused. The refusal names the newest other
+   * record.
    */
-  async assertWritable(sessionId: string, claudeSessionId: string = sessionId): Promise<void> {
+  async assertWritable(sessionId: string): Promise<void> {
     // A process of this agent can exit during the read and keep its record.
     const before = new Map(this.started);
-    const records = await this.records(claudeSessionId);
+    const records = await this.records(sessionId);
     const own = await Promise.all(records.map((record) => this.isOwn(record, before)));
     const others = records.filter((_, index) => !own[index]);
     const held = heldBy(others);

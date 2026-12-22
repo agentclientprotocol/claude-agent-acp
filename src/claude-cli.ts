@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { open } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import type { Options } from "@anthropic-ai/claude-agent-sdk";
+import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
+import packageJson from "../package.json" with { type: "json" };
 
 const CLI_FILE_NAME = process.platform === "win32" ? "claude.exe" : "claude";
 
@@ -23,8 +25,11 @@ export function useBundledClaudeCli(directory: string): void {
  * shipped next to the executable, then the SDK's platform-specific package.
  */
 export async function claudeCliPath(): Promise<string> {
-  if (process.env.CLAUDE_CODE_EXECUTABLE) {
-    return process.env.CLAUDE_CODE_EXECUTABLE;
+  const named = process.env.CLAUDE_CODE_EXECUTABLE;
+  if (named) {
+    if (process.platform === "win32" && /\.(cmd|bat)$/i.test(named))
+      return windowsBatchCliPath(named);
+    return named;
   }
   if (bundledCliDirectory !== undefined) {
     return bundledClaudeCliPath(bundledCliDirectory);
@@ -32,8 +37,30 @@ export async function claudeCliPath(): Promise<string> {
   return installedClaudeCliPath();
 }
 
-/** How an option reaches the Claude CLI: in a flag, or over stdin in the SDK's initialize request. */
-type Delivery = NonNullable<Options["mcpServersDelivery"]>;
+// Node can't spawn a batch file (EINVAL). npm's `claude.cmd` only runs the
+// package's `bin/claude.exe`, which npm installs at a fixed path from the shim:
+// `node_modules\` beside a global shim, `..\` from a project's `node_modules\.bin\`.
+// Another batch file may set up the environment or select a different CLI.
+async function windowsBatchCliPath(named: string): Promise<string> {
+  if (basename(named).toLowerCase() === "claude.cmd") {
+    for (const modules of ["node_modules", ".."]) {
+      const exe = join(dirname(named), modules, "@anthropic-ai/claude-code/bin/claude.exe");
+      try {
+        // A skipped Claude Code postinstall leaves a text placeholder at bin/claude.exe.
+        const file = await open(exe);
+        const header = Buffer.alloc(2);
+        await file.read(header).finally(() => file.close());
+        if (header.toString() === "MZ") return exe;
+      } catch {
+        // No Claude Code install at this path.
+      }
+    }
+  }
+  throw RequestError.internalError(
+    undefined,
+    `Cannot launch the Windows batch file named by CLAUDE_CODE_EXECUTABLE (${named}). Set CLAUDE_CODE_EXECUTABLE to the native claude.exe, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.`,
+  );
+}
 
 /** Whether the client's `extraArgs` name `sdk-url`: a remote session. */
 export function isRemoteSession(clientExtraArgs: Options["extraArgs"]): boolean {
@@ -47,7 +74,7 @@ export function isRemoteSession(clientExtraArgs: Options["extraArgs"]): boolean 
  * reach the CLI of {@link claudeCliPath}. A client's own options replace them.
  *
  * - `'initialize'`: over stdin, in the SDK's initialize request. That needs
- *   Claude Code 2.1.326 for the MCP servers and 2.1.328 for the settings. The
+ *   Claude Code 2.1.326 for the MCP servers and 2.1.327 for the settings. The
  *   CLI that the adapter ships is newer. An older CLI that
  *   `CLAUDE_CODE_EXECUTABLE` names fails the session at startup, with the
  *   error of {@link outdatedCliError}.
@@ -59,17 +86,13 @@ export function isRemoteSession(clientExtraArgs: Options["extraArgs"]): boolean 
  *   request at launch, and the SDK sends its MCP servers in the flag for the
  *   same reason.
  *
- * The SDK reads `settingsDelivery` (0.3.328) but does not declare it in
- * `sdk.d.ts`, so nothing fails to compile if a later SDK drops it. The v2
- * integration tests check the delivery against the real CLI.
- *
- * `mcpServersDelivery` is set although `'initialize'` is the SDK's default
- * since 0.3.333: the delivery then does not change with the SDK's default.
+ * Both are set whatever the SDK's defaults are (`'initialize'` for the MCP
+ * servers since 0.3.333, `'argv'` for the settings in 0.3.347, to change in a
+ * later release): the delivery then does not change with them.
  */
-export function cliDelivery(clientExtraArgs: Options["extraArgs"]): {
-  mcpServersDelivery: Delivery;
-  settingsDelivery: Delivery;
-} {
+export function cliDelivery(
+  clientExtraArgs: Options["extraArgs"],
+): Required<Pick<Options, "mcpServersDelivery" | "settingsDelivery">> {
   const settingsInFlag = "settings" in (clientExtraArgs ?? {}) || isRemoteSession(clientExtraArgs);
   return {
     mcpServersDelivery: "initialize",
@@ -77,12 +100,53 @@ export function cliDelivery(clientExtraArgs: Options["extraArgs"]): {
   };
 }
 
+/** The settings that name a command Claude Code runs for credentials or request headers. */
+const HELPER_SETTINGS = [
+  "apiKeyHelper",
+  "customHeadersHelper",
+  "proxyAuthHelper",
+  "awsCredentialExport",
+  "awsAuthRefresh",
+  "gcpAuthRefresh",
+  "otelHeadersHelper",
+] as const;
+
+/**
+ * SDK overrides for `session/options` and model discovery. Apply them last.
+ * Each probe keeps its own settings sources. Managed hooks still apply.
+ *
+ * They turn off the helper commands that the settings files of the probe's
+ * folder name (`.claude/settings.json`, `.claude/settings.local.json`): each
+ * key of {@link HELPER_SETTINGS} is set to its value in `settings`, else in
+ * `userSettings` (`SettingsManager.getUserSettings`), else to "", which turns
+ * the helper off. A helper of the managed settings still runs: they outrank
+ * the `settings` option.
+ */
+export function cliProbeOptions(
+  settings?: Settings,
+  managedSettings?: Settings,
+  userSettings?: Settings,
+) {
+  const helpers: Settings = {};
+  for (const key of HELPER_SETTINGS) helpers[key] = settings?.[key] ?? userSettings?.[key] ?? "";
+  return {
+    persistSession: false,
+    settings: { ...settings, ...helpers, disableAllHooks: true },
+    // Where policy accepts parent settings, this applies even when the CLI
+    // skips invalid inline settings.
+    managedSettings: { ...managedSettings, allowManagedHooksOnly: true },
+    hooks: undefined,
+    strictMcpConfig: true,
+    mcpServers: {},
+  } satisfies Options;
+}
+
 /**
  * How the start of a Claude Code that cannot take a session's MCP servers or
  * settings over stdin fails:
  * - before 2.1.326, with MCP servers: the SDK ends the session, "This Claude
  *   Code (version 2.1.323) is too old to read MCP servers over stdin, …";
- * - before 2.1.328, with settings: the CLI exits, "error: unknown option
+ * - before 2.1.327, with settings: the CLI exits, "error: unknown option
  *   '--initialize-fields=settings'".
  */
 const OUTDATED_CLI = /is too old to read MCP servers|unknown option '--initialize-fields/;
@@ -98,7 +162,7 @@ export function outdatedCliError(error: unknown): RequestError | undefined {
   if (!named || !(error instanceof Error) || !OUTDATED_CLI.test(error.message)) return undefined;
   return RequestError.internalError(
     { details: error.message },
-    `The Claude Code that CLAUDE_CODE_EXECUTABLE names (${named}) is too old: it cannot take a session's MCP servers and settings over stdin. Update it to 2.1.328 or newer, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.`,
+    `The Claude Code that CLAUDE_CODE_EXECUTABLE names (${named}) is too old: it cannot take a session's MCP servers and settings over stdin. Update it to ${packageJson.minimumClaudeCodeVersion} or newer, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.`,
   );
 }
 

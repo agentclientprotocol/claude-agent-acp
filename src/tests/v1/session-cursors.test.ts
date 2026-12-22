@@ -6,7 +6,11 @@ import {
 import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
-import { LastReportedEntity } from "../../session-cursors.js";
+import {
+  isShownUserMessage,
+  LastReportedEntity,
+  shownUserMessageContent,
+} from "../../session-cursors.js";
 import { Pushable } from "../../utils.js";
 import { initializeClient, isCursorBeforeMessage } from "../helpers.js";
 import {
@@ -118,6 +122,18 @@ beforeEach(() => {
 });
 
 describe("session cursors on v1", () => {
+  it.each([
+    [null, true],
+    [undefined, true],
+    ["toolu_child", false],
+  ])("shares visible user content for parent_tool_use_id=%s", (parent, visible) => {
+    const message = user("u1", "Hello<system-reminder>hidden</system-reminder>", {
+      parent_tool_use_id: parent,
+    }) as unknown as History[number];
+    expect(shownUserMessageContent(message)).toBe(visible ? "Hello" : undefined);
+    expect(isShownUserMessage(message)).toBe(visible);
+  });
+
   describe("replay", () => {
     it("announces a cursor right after each user message that a fork can start before", async () => {
       const { updates, cursors, replay, ready } = setup(WITH_CURSORS);
@@ -265,7 +281,7 @@ describe("session cursors on v1", () => {
       const { agent, replay, allCursors: cursors, ready } = setup(WITH_CURSORS);
       await ready();
       vi.spyOn(agent as any, "validateCwd").mockResolvedValue(undefined);
-      vi.spyOn(agent as any, "getOrCreateSession").mockResolvedValue({
+      vi.spyOn(agent as any, "createSession").mockResolvedValue({
         sessionId: "forked",
         modes: null,
         configOptions: [],

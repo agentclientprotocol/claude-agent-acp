@@ -25,6 +25,7 @@ import {
   mergeAuthStatus,
   parseCliAuthStatus,
   sameAuthStatus,
+  sameIdentity,
   toAcpAuthStatus,
 } from "./auth-status.js";
 import { claudeCliPath } from "./claude-cli.js";
@@ -55,6 +56,12 @@ export interface AuthStatusReporterOptions {
   providerOverride: () => boolean;
   /** A completed probe read `kind`. */
   onProbe?: (kind: AuthStatusKind) => void;
+  /**
+   * The reported login changed ({@link sameIdentity}). Not called for the first
+   * identity, or for another read of the same login: the CLI probe reports the
+   * plan as "max" and a session as "Claude Ultra".
+   */
+  onAccountChange?: () => void;
 }
 
 export class AuthStatusReporter {
@@ -111,8 +118,11 @@ export class AuthStatusReporter {
       return;
     }
     if (!sameAuthStatus(this.current, next)) {
-      // The built-in models of Claude Code can depend on the account.
-      if (this.current) forgetKnownModels();
+      // The built-in models and the quota of Claude Code depend on the account.
+      if (this.current) {
+        forgetKnownModels();
+        if (!sameIdentity(this.current, next)) this.options.onAccountChange?.();
+      }
       this.current = next;
       // Older clients still get the actual identity, including one the guard refused.
       void Promise.resolve()

@@ -1,5 +1,117 @@
 # Changelog
 
+## [0.119.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.119.0...v0.119.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* name the model's version in the default row's description ([#1897](https://github.com/agentclientprotocol/claude-agent-acp/issues/1897)) ([87d1d6c](https://github.com/agentclientprotocol/claude-agent-acp/commit/87d1d6c45b41cadb8b03d7dd204477038f56a940))
+* **session:** reject path-traversing sessionIds in findTranscript ([#1876](https://github.com/agentclientprotocol/claude-agent-acp/issues/1876)) ([9dfe2aa](https://github.com/agentclientprotocol/claude-agent-acp/commit/9dfe2aa450a79efedccd5097a1f48ff4fe003c9e))
+* update to @anthropic-ai/claude-agent-sdk 0.3.355 ([#1898](https://github.com/agentclientprotocol/claude-agent-acp/issues/1898)) ([6398ba4](https://github.com/agentclientprotocol/claude-agent-acp/commit/6398ba47cbe0f648c7448b9d5ff8e1c5b38b6e23))
+* **v1:** use null-prototype object for sessions map to prevent Object.prototype pollution ([#1874](https://github.com/agentclientprotocol/claude-agent-acp/issues/1874)) ([625759d](https://github.com/agentclientprotocol/claude-agent-acp/commit/625759d3978919a37b9613620e7aeaf2f7c896bb))
+* **v2:** serialize concurrent session/resume waiters after a failed start ([#1878](https://github.com/agentclientprotocol/claude-agent-acp/issues/1878)) ([5739754](https://github.com/agentclientprotocol/claude-agent-acp/commit/573975400c1f15dcac01cedcbfe623f8e62816ee))
+
+## [0.119.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.118.1...v0.119.0) (2026-12-21)
+
+
+### Features
+
+* declare the minimum supported Claude Code version ([#1884](https://github.com/agentclientprotocol/claude-agent-acp/issues/1884)) ([37db7fe](https://github.com/agentclientprotocol/claude-agent-acp/commit/37db7fecb1d9ca4a8844f25d9b7a91803bca251a))
+
+
+### Bug Fixes
+
+* list sessions whose cwd lies past the transcript head ([#1879](https://github.com/agentclientprotocol/claude-agent-acp/issues/1879)) ([f184435](https://github.com/agentclientprotocol/claude-agent-acp/commit/f1844357d0cf6741308dc9832ad3d66c89f9a161))
+* report the requested cwd in filtered session lists ([#1822](https://github.com/agentclientprotocol/claude-agent-acp/issues/1822)) ([624c3ca](https://github.com/agentclientprotocol/claude-agent-acp/commit/624c3ca05119065846ff8abe057e9f7ba0d3a191))
+* send narration between tool calls as part of the reply ([#1885](https://github.com/agentclientprotocol/claude-agent-acp/issues/1885)) ([3a99fd4](https://github.com/agentclientprotocol/claude-agent-acp/commit/3a99fd4b84421079716d319c37e605f53375cac4))
+* skip the helper commands of a folder's settings in session/options ([#1883](https://github.com/agentclientprotocol/claude-agent-acp/issues/1883)) ([597869a](https://github.com/agentclientprotocol/claude-agent-acp/commit/597869a0841d4ed4e4c3729f327381450b472bf8))
+* update to @anthropic-ai/claude-agent-sdk 0.3.353 ([#1887](https://github.com/agentclientprotocol/claude-agent-acp/issues/1887)) ([742e94e](https://github.com/agentclientprotocol/claude-agent-acp/commit/742e94ee966dd09506f68ae952f232c912250556))
+
+## [0.118.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.118.0...v0.118.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* keep Markdown fences in tool errors inside the error block ([#1829](https://github.com/agentclientprotocol/claude-agent-acp/issues/1829)) ([0a46a91](https://github.com/agentclientprotocol/claude-agent-acp/commit/0a46a91b47190f8bd8ac09f203fbf14d6964eca3))
+* leave no orphaned Claude Code process when session requests overlap ([#1860](https://github.com/agentclientprotocol/claude-agent-acp/issues/1860)) ([46268be](https://github.com/agentclientprotocol/claude-agent-acp/commit/46268beda99b538c9f114a69ee517bdcf91f7f4f))
+* show a CRLF file's old text in the approval of a Write ([#1859](https://github.com/agentclientprotocol/claude-agent-acp/issues/1859)) ([ec54124](https://github.com/agentclientprotocol/claude-agent-acp/commit/ec5412459cf131af186af1006f70fc378e3f57fa))
+* show a Write's old text in the approval for clients without diffPatch ([#1857](https://github.com/agentclientprotocol/claude-agent-acp/issues/1857)) ([adad7f3](https://github.com/agentclientprotocol/claude-agent-acp/commit/adad7f3d2d3828415f53fa1a930affcf9cdb7f44))
+* show the model Claude Code runs on a fresh session ([#1832](https://github.com/agentclientprotocol/claude-agent-acp/issues/1832)) ([93ceeeb](https://github.com/agentclientprotocol/claude-agent-acp/commit/93ceeebfe7fbdc222e2aa2f777bc724dc5547c31))
+
+## [0.118.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.117.1...v0.118.0) (2026-12-15)
+
+
+### Features
+
+* add session/rewind for ACP v1 and v2 ([#1848](https://github.com/agentclientprotocol/claude-agent-acp/issues/1848)) ([a49083f](https://github.com/agentclientprotocol/claude-agent-acp/commit/a49083fd85a14759d4659be3060a23702acf5429))
+* link the plan quota pool to the Claude usage settings ([#1850](https://github.com/agentclientprotocol/claude-agent-acp/issues/1850)) ([b87a7cd](https://github.com/agentclientprotocol/claude-agent-acp/commit/b87a7cd02cc0c2b2ce79196d1629427af4a2e7f0))
+* tell AIR when a refused quota resets in its session failure record ([#1828](https://github.com/agentclientprotocol/claude-agent-acp/issues/1828)) ([c0afbf7](https://github.com/agentclientprotocol/claude-agent-acp/commit/c0afbf7fe8d93a6b4524edda5cfa130e009d5a1f))
+
+
+### Bug Fixes
+
+* end subagents as cancelled on a v1 session/rewind ([#1853](https://github.com/agentclientprotocol/claude-agent-acp/issues/1853)) ([b8b8e67](https://github.com/agentclientprotocol/claude-agent-acp/commit/b8b8e6701be439d41e44d10f362e175d846b3276))
+* fork a session that was never prompted into a new session ([#1840](https://github.com/agentclientprotocol/claude-agent-acp/issues/1840)) ([f8fd2ca](https://github.com/agentclientprotocol/claude-agent-acp/commit/f8fd2ca1582aa1f1925dc652cdd6647dbdb57a8f))
+* keep each subagent's tasks in its own session's plan ([#1841](https://github.com/agentclientprotocol/claude-agent-acp/issues/1841)) ([13000f1](https://github.com/agentclientprotocol/claude-agent-acp/commit/13000f19d6d31ea5781da0348d7a6c2ea7c0fd2c))
+* keep fresh quota warnings ahead of older usage reads ([#1831](https://github.com/agentclientprotocol/claude-agent-acp/issues/1831)) ([b3b0d79](https://github.com/agentclientprotocol/claude-agent-acp/commit/b3b0d791ba248cd53052c4a07599e0eaa125ee16))
+* launch npm-installed Claude Code from claude.cmd on Windows ([#1752](https://github.com/agentclientprotocol/claude-agent-acp/issues/1752)) ([9aa5619](https://github.com/agentclientprotocol/claude-agent-acp/commit/9aa5619b94537667ec7499b93d25c61b9a077cfa))
+* report every window a rate_limit_event measured ([#1839](https://github.com/agentclientprotocol/claude-agent-acp/issues/1839)) ([6c17c77](https://github.com/agentclientprotocol/claude-agent-acp/commit/6c17c774520e3889b75b7f97438f4ba5b0dff816)), closes [#1830](https://github.com/agentclientprotocol/claude-agent-acp/issues/1830)
+* skip session hooks and MCP startup in discovery probes ([#1836](https://github.com/agentclientprotocol/claude-agent-acp/issues/1836)) ([88c4221](https://github.com/agentclientprotocol/claude-agent-acp/commit/88c42212ec0068937520465d3a11f012d65f65b2))
+* title each forked session from its own prompts ([#1826](https://github.com/agentclientprotocol/claude-agent-acp/issues/1826)) ([2a7e145](https://github.com/agentclientprotocol/claude-agent-acp/commit/2a7e145bf8440fb7bca378b5f40c2a595101758d))
+* update to @anthropic-ai/claude-agent-sdk 0.3.347 ([#1849](https://github.com/agentclientprotocol/claude-agent-acp/issues/1849)) ([164a326](https://github.com/agentclientprotocol/claude-agent-acp/commit/164a32633eb7cd92557c869f4697ba26531be11d))
+
+## [0.117.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.117.0...v0.117.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* name the plan window that resets last in a quota error ([#1821](https://github.com/agentclientprotocol/claude-agent-acp/issues/1821)) ([1a75c30](https://github.com/agentclientprotocol/claude-agent-acp/commit/1a75c30057010e977fb8bed7861cca38c7ce8088))
+* refuse /clear, whose new conversation a session/load can't find ([#1824](https://github.com/agentclientprotocol/claude-agent-acp/issues/1824)) ([f609676](https://github.com/agentclientprotocol/claude-agent-acp/commit/f6096762e019d5edf1a207c2fedef92d6b7d3836))
+* remove the plan approval's clear-context option ([#1825](https://github.com/agentclientprotocol/claude-agent-acp/issues/1825)) ([69af87f](https://github.com/agentclientprotocol/claude-agent-acp/commit/69af87f149ffee1acd0984b494293da60f1976d3)), closes [#1724](https://github.com/agentclientprotocol/claude-agent-acp/issues/1724)
+* report a 403 as a refused request, not as a sign-out ([#1818](https://github.com/agentclientprotocol/claude-agent-acp/issues/1818)) ([a87b15e](https://github.com/agentclientprotocol/claude-agent-acp/commit/a87b15e747562f29eb04a0ae5eb02acc5d8d06cb))
+* show the effort level that Claude Code runs ([#1816](https://github.com/agentclientprotocol/claude-agent-acp/issues/1816)) ([56fe5b6](https://github.com/agentclientprotocol/claude-agent-acp/commit/56fe5b6511ac80919b8b9c75f2c27521e968548d))
+* start a fork in the permission mode of its live source session ([#1755](https://github.com/agentclientprotocol/claude-agent-acp/issues/1755)) ([dcbd412](https://github.com/agentclientprotocol/claude-agent-acp/commit/dcbd412433d6fbb5f816efa31cd9dca0ac9b7125))
+
+## [0.117.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.116.0...v0.117.0) (2026-12-10)
+
+
+### Features
+
+* ask the user about an action that auto mode cannot check ([#1814](https://github.com/agentclientprotocol/claude-agent-acp/issues/1814)) ([e7fec4f](https://github.com/agentclientprotocol/claude-agent-acp/commit/e7fec4f43e67268aacdf599ebf765e2f30043f08))
+* offer every model of a gateway listing with x_air (IJAI-7611) ([#1750](https://github.com/agentclientprotocol/claude-agent-acp/issues/1750)) ([3c7a142](https://github.com/agentclientprotocol/claude-agent-acp/commit/3c7a142793731741f773868fdc7f7dfa11501a0f))
+* support the Air session index and transcript text on ACP v1 and v2 ([#1715](https://github.com/agentclientprotocol/claude-agent-acp/issues/1715)) ([fed81bb](https://github.com/agentclientprotocol/claude-agent-acp/commit/fed81bbf7fc778abba884300a90f7b5fc2fc6c0b))
+
+
+### Bug Fixes
+
+* honor ANTHROPIC_MODEL from settings.env during model selection ([#1767](https://github.com/agentclientprotocol/claude-agent-acp/issues/1767)) ([2a1040a](https://github.com/agentclientprotocol/claude-agent-acp/commit/2a1040a3b3339c0d074a985e42aa51c25c8ae0b1))
+* keep an AIR subagent that waits on its own background task in one session ([#1795](https://github.com/agentclientprotocol/claude-agent-acp/issues/1795)) ([06f79a8](https://github.com/agentclientprotocol/claude-agent-acp/commit/06f79a8516c2b17ed8c4c4036a317e2c4ede920c))
+* keep command output that contains a code fence inside its console block ([#1801](https://github.com/agentclientprotocol/claude-agent-acp/issues/1801)) ([70df05a](https://github.com/agentclientprotocol/claude-agent-acp/commit/70df05afab4900c46a55d9aecbc6276df5e4c66f))
+* keep the reported plan when a session names it by its label ([#1807](https://github.com/agentclientprotocol/claude-agent-acp/issues/1807)) ([3959003](https://github.com/agentclientprotocol/claude-agent-acp/commit/395900397574e4073789794801c36340f0717993))
+* publish the session title when the CLI renames it mid-run ([#1804](https://github.com/agentclientprotocol/claude-agent-acp/issues/1804)) ([aff273f](https://github.com/agentclientprotocol/claude-agent-acp/commit/aff273f6cd24184f2bfc17fc87d76406d6ec65c4))
+* steer at the next tool boundary instead of interrupting ([#1809](https://github.com/agentclientprotocol/claude-agent-acp/issues/1809)) ([4727429](https://github.com/agentclientprotocol/claude-agent-acp/commit/4727429c0b6845395d7745cedeaf62dfc6577dfb))
+* update to @agentclientprotocol/sdk 2.14.0 ([#1805](https://github.com/agentclientprotocol/claude-agent-acp/issues/1805)) ([6d444e0](https://github.com/agentclientprotocol/claude-agent-acp/commit/6d444e03780bac045866b6b4a9bc7a0ae2558c5a))
+* update to @anthropic-ai/claude-agent-sdk 0.3.341 ([#1813](https://github.com/agentclientprotocol/claude-agent-acp/issues/1813)) ([c52bf4f](https://github.com/agentclientprotocol/claude-agent-acp/commit/c52bf4f0bac1b4d79e95e355f40d73ec752cbe2b))
+* **v1:** do not resolve a scoped skill name to an unscoped skill ([#1475](https://github.com/agentclientprotocol/claude-agent-acp/issues/1475)) ([#1776](https://github.com/agentclientprotocol/claude-agent-acp/issues/1776)) ([f627231](https://github.com/agentclientprotocol/claude-agent-acp/commit/f627231cc27b18a3363d0474f8f387ea6755e56a))
+* **v1:** keep ReportFindings results from overwriting the findings list ([#1468](https://github.com/agentclientprotocol/claude-agent-acp/issues/1468)) ([#1774](https://github.com/agentclientprotocol/claude-agent-acp/issues/1774)) ([b483825](https://github.com/agentclientprotocol/claude-agent-acp/commit/b483825c2b8ed1c82515cdff0a9c56ecf1e81d18))
+* **v1:** keep server_tool_use out of the dispatched tool set ([#1486](https://github.com/agentclientprotocol/claude-agent-acp/issues/1486)) ([#1773](https://github.com/agentclientprotocol/claude-agent-acp/issues/1773)) ([a13dbcb](https://github.com/agentclientprotocol/claude-agent-acp/commit/a13dbcbcc4a2fef248b55452250e562663e70cad))
+* **v1:** list installed marketplaces once per command-list pass ([#1476](https://github.com/agentclientprotocol/claude-agent-acp/issues/1476)) ([#1775](https://github.com/agentclientprotocol/claude-agent-acp/issues/1775)) ([2593492](https://github.com/agentclientprotocol/claude-agent-acp/commit/2593492ea16bfdd96d2190409d88692852f210da))
+* warn of a refused API key while Claude Code retries it ([#1800](https://github.com/agentclientprotocol/claude-agent-acp/issues/1800)) ([808a748](https://github.com/agentclientprotocol/claude-agent-acp/commit/808a748a5945b19eec6804be128b786645d51a0a))
+
+## [0.116.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.115.1...v0.116.0) (2026-12-08)
+
+
+### Features
+
+* announce a session cursor for the end of the conversation ([#1792](https://github.com/agentclientprotocol/claude-agent-acp/issues/1792)) ([c94ba9e](https://github.com/agentclientprotocol/claude-agent-acp/commit/c94ba9e31134568551781f197c2348e887fd397c))
+* refuse a second writer of a held session, and end a background subagent at its task notification ([#1759](https://github.com/agentclientprotocol/claude-agent-acp/issues/1759)) ([ccd6c6c](https://github.com/agentclientprotocol/claude-agent-acp/commit/ccd6c6cf98e745bc5ced4506b71ae44a42d25e70))
+
+
+### Bug Fixes
+
+* report a sign-out when the auth status read after a logout times out ([#1788](https://github.com/agentclientprotocol/claude-agent-acp/issues/1788)) ([529d952](https://github.com/agentclientprotocol/claude-agent-acp/commit/529d952eca5290ecd8852be45326d578dc3127d3))
+* update to @agentclientprotocol/sdk 2.13.2 ([#1790](https://github.com/agentclientprotocol/claude-agent-acp/issues/1790)) ([92b3392](https://github.com/agentclientprotocol/claude-agent-acp/commit/92b3392c385acf9218786b810e33a8e69933c474))
+
 ## [0.115.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.115.0...v0.115.1) (2026-12-07)
 
 
