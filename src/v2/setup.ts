@@ -23,6 +23,7 @@ import {
 } from "../air-extension.js";
 import {
   getAvailableModels,
+  modelToAlias,
   type SessionModelState,
   sessionModelRows,
   withCurrentModelInfo,
@@ -75,17 +76,24 @@ export async function sessionModels(
   clientModel?: string,
 ): Promise<{
   models: SessionModelState;
+  aliasedModel: string | undefined;
   modelInfos: ModelInfo[];
   currentModelInfo: ModelInfo | undefined;
   allowlistedModelInfo: ModelInfo | undefined;
 }> {
-  // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new session does.
+  // A resumed Fable 5.2 session lists Fable 5.2 as a new session does: as
+  // `fable`, or under the id that a pin names.
+  const aliasedModel = modelToAlias(
+    resumed?.model,
+    cliSettings?.effective ?? settings.getSettings(),
+    clientModel,
+  );
   const { models: narrowed, sdkModels: listed } = await sessionModelRows(
     sdkModels,
     settings,
     configuredSettings,
     narrow,
-    resumed?.model,
+    aliasedModel,
   );
   const models = await getAvailableModels(
     query,
@@ -100,7 +108,7 @@ export async function sessionModels(
     cliSettings,
     clientModel,
   );
-  return { models, ...withCurrentModelInfo(narrowed, listed, models.currentModelId) };
+  return { models, aliasedModel, ...withCurrentModelInfo(narrowed, listed, models.currentModelId) };
 }
 
 /**

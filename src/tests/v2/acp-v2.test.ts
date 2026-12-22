@@ -2844,7 +2844,7 @@ describe("ACP v2 sessions", () => {
     expect(setModel).not.toHaveBeenCalled();
   });
 
-  it("offers a resumed Fable 5.2 session's model as `fable`, as a new session lists it, whatever `settings.model` names", async () => {
+  it("offers a resumed Fable 5.2 session's model as `fable`, as a new session lists it, when `settings.model` names another model", async () => {
     // On resume, the CLI lists the transcript's Fable row under its id, with no `fable` row.
     const row = (value: string, resolvedModel: string, displayName: string) => ({
       value,
@@ -14245,7 +14245,10 @@ describe("ACP v2 providers", () => {
       });
     });
 
-    it("keeps the `fable` row of a resumed Fable 5.2 session", async () => {
+    it.each([
+      { pin: undefined, value: "fable" },
+      { pin: "claude-fable-5-2", value: "claude-fable-5-2" },
+    ])("keeps the $value row of a resumed session with the pin $pin", async ({ pin, value }) => {
       // On resume, the CLI lists the transcript's Fable row under its id, with no `fable` row.
       const fable = {
         resolvedModel: "claude-fable-5-2",
@@ -14267,6 +14270,8 @@ describe("ACP v2 providers", () => {
             ),
         ),
       );
+      sdk.getSettings = async () =>
+        cliSettingsReport({ user: { model: pin }, model: "claude-fable-5-2" });
       const setModel = vi.fn(sdkDefaults.setModel);
       const client = v2Client();
       await client.app.connectWith(connectRouter(), async (agent) => {
@@ -14287,7 +14292,7 @@ describe("ACP v2 providers", () => {
           cwd,
           replayFrom: { type: "start" },
         });
-        expect(modelOption(resumed.configOptions)?.currentValue).toBe("fable");
+        expect(modelOption(resumed.configOptions)?.currentValue).toBe(value);
         sdk.setModel = setModel;
 
         await setModelList(agent, 2);
@@ -14295,8 +14300,8 @@ describe("ACP v2 providers", () => {
         expect(setModel).not.toHaveBeenCalled();
         const update = client.updates("config_option_update").at(-1);
         expect(modelOption(update?.configOptions)).toMatchObject({
-          currentValue: "fable",
-          options: [{ value: "default" }, { value: "fable" }],
+          currentValue: value,
+          options: [{ value: "default" }, { value }],
         });
         await client.authUpdate(1);
       });
