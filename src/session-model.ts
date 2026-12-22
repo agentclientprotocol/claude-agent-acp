@@ -402,9 +402,10 @@ function familyVersionOf(id: string): { family: string; major: number; minor: nu
  * runs its family's newest model). Every other row is returned as it is.
  *
  * The CLI lists a row the same way when `ANTHROPIC_MODEL` or `settings.model`
- * pins `claude-fable-5-2`. Those rows keep the pinned id, so a client's choice
- * stays on that version after a newer Fable becomes `fable`. A resumed Fable
- * 5.1 session keeps `claude-fable-5-1` too, because Fable 5.2 is newer.
+ * pins `claude-fable-5-2`. Those rows keep the pinned id (`modelToAlias`), so
+ * a client's choice stays on that version after a newer Fable becomes `fable`.
+ * A resumed Fable 5.1 session keeps `claude-fable-5-1` too, because Fable 5.2
+ * is newer.
  */
 export function aliasResumedModelRow(
   models: ModelInfo[],
@@ -438,6 +439,27 @@ export function aliasResumedModelRow(
     values.add(version.family);
     return { ...model, value: version.family };
   });
+}
+
+/**
+ * The model for `aliasResumedModelRow`: the resumed one, or none when the
+ * query's `model` option, `ANTHROPIC_MODEL` or `settings.model` pins exactly
+ * that id. A new session lists the row under the pinned id too. It lists the
+ * pin `Claude-Fable-5-2` as `fable`, so the case counts.
+ */
+export function modelToAlias(
+  resumedModel: string | undefined,
+  settings: Settings,
+  clientModel: string | undefined,
+): string | undefined {
+  const pin = clientModel || envModelOf(settings) || settings.model;
+  return pin === resumedModel ? undefined : resumedModel;
+}
+
+/** `ANTHROPIC_MODEL`: the settings' `env` block wins over the launch env. */
+function envModelOf(settings: Settings): string | undefined {
+  const model = settings.env?.ANTHROPIC_MODEL ?? process.env.ANTHROPIC_MODEL;
+  return typeof model === "string" && model.trim() ? model : undefined;
 }
 
 /** A model id without the spellings that name the same model: provider
@@ -783,8 +805,7 @@ export async function getAvailableModels(
   // 3. the resumed session's model
   // 4. settings.model, from any tier
   // 5. models[0] (default first model)
-  const rawEnvModel = settings.env?.ANTHROPIC_MODEL ?? process.env.ANTHROPIC_MODEL;
-  const envModel = typeof rawEnvModel === "string" && rawEnvModel.trim() ? rawEnvModel : undefined;
+  const envModel = envModelOf(settings);
   if (envModel && !clientModel) {
     const match = resolveModelPreference(models, envModel);
     if (match) {

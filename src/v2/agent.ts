@@ -1691,7 +1691,7 @@ class V2Agent implements AgentHandle, SessionConnection {
           recommendedValue: this.air.recommendedValue,
           airClient: this.air.client,
           narrowsModels: routing.narrowsModels,
-          modelSelection: { settings, configured, resumedModel: resumed?.model },
+          modelSelection: { settings, configured, resumedModel: models.aliasedModel },
         },
         (notification) => session.output.emitV1([notification]),
         this.logger,

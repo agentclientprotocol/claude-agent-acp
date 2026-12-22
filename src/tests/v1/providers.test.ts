@@ -1352,7 +1352,10 @@ describe("providers", () => {
         ]);
       });
 
-      it("keeps the `fable` row of a resumed Fable 5.2 session", async () => {
+      it.each([
+        { pin: undefined, value: "fable" },
+        { pin: "claude-fable-5-2", value: "claude-fable-5-2" },
+      ])("keeps the $value row of a resumed session with the pin $pin", async ({ pin, value }) => {
         const [agent, sessionUpdate] = await createAgentWithUpdates();
         // On resume, the CLI lists the transcript's Fable row under its id, with no `fable` row.
         const setModel = mockQueryWithModels(mockQuery, [
@@ -1376,18 +1379,22 @@ describe("providers", () => {
         await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
         await setModelList(agent, 1);
         const session = await (agent as any).createSession(
-          { cwd: process.cwd(), mcpServers: [] },
+          {
+            cwd: process.cwd(),
+            mcpServers: [],
+            _meta: { claudeCode: { options: { model: pin } } },
+          },
           { resume: "0d9c0a5e-6d0b-4d53-9a55-6f4f7a3c1e11", resumedModelHint: "claude-fable-5-2" },
         );
-        expect(agent.sessions[session.sessionId]!.models.currentModelId).toBe("fable");
+        expect(agent.sessions[session.sessionId]!.models.currentModelId).toBe(value);
         setModel.mockClear();
 
         await setModelList(agent, 2);
 
         expect(setModel).not.toHaveBeenCalled();
         const option = lastModelOption(sessionUpdate, session.sessionId);
-        expect(option.currentValue).toBe("fable");
-        expect(option.options.map((entry: any) => entry.value)).toEqual(["default", "fable"]);
+        expect(option.currentValue).toBe(value);
+        expect(option.options.map((entry: any) => entry.value)).toEqual(["default", value]);
       });
 
       it("seeds the context window of the model that the session switched to", async () => {

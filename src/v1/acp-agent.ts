@@ -423,6 +423,7 @@ import {
   MODEL_CONFIG_ID,
   modelDisplayName,
   modelEntryFor,
+  modelToAlias,
   resolveModelPreference,
   sessionModelRows,
   type SessionModelState,
@@ -1121,8 +1122,9 @@ export type Session = {
   prePlanMode?: string;
   models: SessionModelState;
   modelInfos: ModelInfo[];
-  /** The model of the transcript that the session resumed: a model list refresh
-   *  lists its row as the setup did (`sessionModelRows`). */
+  /** The model of the transcript that the session resumed, unless it is pinned
+   *  (`modelToAlias`): a model list refresh lists its row as the setup did
+   *  (`sessionModelRows`). */
   resumedModel?: string;
   /** Prevents the model-specific Auto fallback from spamming the transcript. */
   autoModeFallbackWarningShown?: boolean;
@@ -11507,16 +11509,21 @@ export class ClaudeAcpAgent {
       // resolver, and the stored modelInfos consistent with what the user
       // configured. Then keep only the models of the `providers/set` gateway:
       // its model list, else the models it listed (`sessionModelRows`).
-      // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new
-      // session does (see `aliasResumedModelRow`).
+      // A resumed Fable 5.2 session lists Fable 5.2 as a new session does: as
+      // `fable`, or under the id that a pin names (see `modelToAlias`).
       const resumedModel = creationOpts.resume !== undefined ? await resumedModelHint : undefined;
+      const aliasedModel = modelToAlias(
+        resumedModel,
+        cliSettings?.effective ?? settingsManager.getSettings(),
+        options.model,
+      );
       const { models: allowedModels, sdkModels } = await sessionModelRows(
         initializationResult.models,
         settingsManager,
         settings,
         (models, beforeAllowlist) =>
           routedModels(resolvedProvider, models, this.logger, beforeAllowlist),
-        resumedModel,
+        aliasedModel,
       );
 
       const models = await getAvailableModels(
@@ -11684,7 +11691,7 @@ export class ClaudeAcpAgent {
         modes,
         models,
         modelInfos,
-        resumedModel,
+        resumedModel: aliasedModel,
         autoModeFallbackWarningShown: false,
         autoModeFallbackWarningPending,
         configOptions,
