@@ -4,29 +4,35 @@
  * core and the v2 core.
  */
 import type { SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { BetaRawContentBlockDelta } from "@anthropic-ai/sdk/resources/beta.mjs";
+import { isNarration, NARRATION_BLOCK_MS } from "./narration.js";
 
-/**
- * Text or thinking that streamed live as deltas, accumulated per block.
- * Thinking is `held` while its block streams: nothing of it has gone out
- * (see `completedThinking`).
- */
+/** Text or thinking that streamed live as deltas, accumulated per block. */
 export type StreamedBlock = {
   index: number;
   type: "text" | "thinking";
   text: string;
-  held: boolean;
+  /**
+   * When a thinking block started (`performance.now()`), until `releasedDelta`
+   * lets it out: nothing of it has gone out.
+   */
+  heldSince?: number;
 };
 
 /**
  * Records the text or thinking that `event` streamed in `streamedBlocks`.
  * Contiguous deltas of the same block (same index and type) extend the
- * current entry; anything else opens a new one, held if it is thinking.
- * Other events change nothing.
+ * current entry; anything else opens a new one. The start of a thinking block
+ * opens a held one. Other events change nothing.
  */
 export function recordStreamedDelta(
   streamedBlocks: StreamedBlock[],
   event: SDKPartialAssistantMessage["event"],
 ): void {
+  if (event.type === "content_block_start" && event.content_block.type === "thinking") {
+    const heldSince = performance.now();
+    streamedBlocks.push({ index: event.index, type: "thinking", text: "", heldSince });
+  }
   if (event.type !== "content_block_delta") return;
   const delta = event.delta;
   const chunk =
@@ -43,31 +49,33 @@ export function recordStreamedDelta(
   if (last && last.index === event.index && last.type === chunk.type) {
     last.text += chunk.text;
   } else {
-    streamedBlocks.push({ index: event.index, ...chunk, held: chunk.type === "thinking" });
+    streamedBlocks.push({ index: event.index, ...chunk });
   }
 }
 
 /**
- * The held thinking block that `event` completes, to send whole. Thinking
- * does not go out delta by delta: only the signature at the end of its block
- * tells narration, which goes out as the reply, from the model's reasoning
- * (see `isNarration`). The signature completes the block, or the end of a
- * block that got none.
+ * What goes out for `delta`, which `streamedBlocks` has recorded. Only the
+ * signature at the end of a thinking block tells narration, which goes out as
+ * the reply, from the model's reasoning (see `isNarration`), so a block is held
+ * while it can be narration, and goes out whole at its signature. Text that
+ * arrives after `NARRATION_BLOCK_MS` is reasoning: the held text goes out with
+ * it, and the rest of the block streams delta by delta.
+ *
+ * Narration that arrived so slowly that it went out as a thought goes out again
+ * at its signature, so that the reply has it.
  */
-export function completedThinking(
-  streamedBlocks: StreamedBlock[],
-  event: SDKPartialAssistantMessage["event"],
-): { type: "thinking"; thinking: string; signature: string } | undefined {
-  const signature =
-    event.type === "content_block_stop"
-      ? ""
-      : event.type === "content_block_delta" && event.delta.type === "signature_delta"
-        ? event.delta.signature
-        : undefined;
-  const last = streamedBlocks[streamedBlocks.length - 1];
-  if (signature === undefined || !last?.held) return undefined;
-  last.held = false;
-  return { type: "thinking", thinking: last.text, signature };
+export function releasedDelta(streamedBlocks: StreamedBlock[], delta: BetaRawContentBlockDelta) {
+  const block = streamedBlocks[streamedBlocks.length - 1];
+  const signature = delta.type === "signature_delta" ? delta.signature : "";
+  if (!block?.text) return delta;
+  const whole = { type: "thinking" as const, thinking: block.text, signature };
+  if (block.heldSince === undefined) {
+    if (!isNarration(whole)) return delta;
+  } else if (!signature && performance.now() - block.heldSince < NARRATION_BLOCK_MS) {
+    return undefined;
+  }
+  block.heldSince = undefined;
+  return whole;
 }
 
 /**
@@ -94,7 +102,7 @@ export function unstreamedRemainder<Block extends { type: string }>(
   streamedBlocks: StreamedBlock[],
   streamedMessageId: string | undefined,
 ): Block[] {
-  const delivered = streamedBlocks.filter((block) => !block.held);
+  const delivered = streamedBlocks.filter((block) => block.heldSince === undefined);
   const kept: Block[] = [];
   let streamPos = 0;
   for (const item of message.content) {
