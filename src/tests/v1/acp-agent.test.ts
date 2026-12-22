@@ -19000,6 +19000,34 @@ describe("assembled assistant text fallback", () => {
     expect(messageChunkTexts(updates)).toEqual(["hello ", "world"]);
   });
 
+  it.each([
+    {
+      sends: "nothing of a block that a MessageDisplay hook rewrote after it streamed",
+      id: "msg-streamed",
+      consolidated: "[11:05:31] Done.",
+      chunks: ["Done."],
+    },
+    {
+      sends: "the whole answer that Claude Code requested after the stream broke",
+      id: "msg-retried",
+      consolidated: "All done.",
+      chunks: ["Done.", "All done."],
+    },
+  ])("sends $sends", async ({ id, consolidated, chunks }) => {
+    const { agent, updates } = createMockAgentWithCapture();
+    injectSession(agent, [
+      messageStart("msg-streamed"),
+      textDelta("Done."),
+      assistantMessage(id, [{ type: "text", text: consolidated }]),
+      result(),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    expect(messageChunkTexts(updates)).toEqual(chunks);
+  });
+
   it("dedupes streamed text even when the stream arrives before the user echo", async () => {
     const { agent, updates } = createMockAgentWithCapture();
     // Production ordering: the SDK emits the assistant's stream events before it

@@ -3804,13 +3804,8 @@ export class ClaudeAcpAgent {
     // The text/thinking blocks that have actually streamed live as
     // `stream_event` deltas for the message the next consolidated `assistant`
     // will repeat, in stream order, each accumulated to its full streamed text.
-    // The consolidated handler diffs each assembled block against these and
-    // forwards only the un-streamed remainder — nothing if it streamed in full
-    // (the common case), the whole block if it never streamed (a non-streaming
-    // gateway), or just the tail if the stream was cut short mid-block. Matching
-    // on content rather than the Anthropic message id makes dedupe robust to
-    // gateways that don't carry a stable/matching id across the stream and the
-    // consolidated message. Reset after each consolidated message consumes it.
+    // The consolidated handler forwards only what they lack (see
+    // unstreamedRemainder). Reset after each consolidated message consumes it.
     //
     // Keyed by the parent tool use of the stream ("" for the top level), so a
     // subagent message gets the same remainder diff as a top-level message.
@@ -7116,9 +7111,9 @@ export class ClaudeAcpAgent {
             // message, or when a consolidated message consumes the record. If
             // the next prompt's echo ends the window mid-block, the record then
             // stays empty and the consolidated message delivers the block's
-            // whole text once. A record holding only the block's tail is not a
-            // prefix of the text, so the text would be sent again (see
-            // unstreamedRemainder).
+            // whole text once. A record holding only the block's tail would
+            // make the block look like one that Claude Code rewrote, and its
+            // start would never be sent (see unstreamedRemainder).
             const streamKey = message.parent_tool_use_id ?? "";
             const stoppedWorkOutput =
               this.dropsStoppedWorkOutput(params.sessionId, session) &&
@@ -7572,7 +7567,7 @@ export class ClaudeAcpAgent {
               // reset the record of the stream so the next message starts
               // fresh.
               const streamed = streamedBlocksOf(message.parent_tool_use_id);
-              content = unstreamedRemainder(message.message.content, streamed);
+              content = unstreamedRemainder(message.message, streamed, currentStreamMessageId);
               streamed.length = 0;
               droppedStreams.delete(message.parent_tool_use_id ?? "");
             } else if (message.type === "assistant") {

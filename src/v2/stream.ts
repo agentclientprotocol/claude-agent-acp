@@ -224,7 +224,7 @@ export class SessionOutput {
     }
     const ownText = message.parent_tool_use_id === null || this.subagent;
     const content = ownText
-      ? unstreamedRemainder(message.message.content, this.streamedBlocks)
+      ? unstreamedRemainder(message.message, this.streamedBlocks, this.streamingMessageId)
       : message.message.content.filter(
           (block) => block.type !== "text" && block.type !== "thinking",
         );
