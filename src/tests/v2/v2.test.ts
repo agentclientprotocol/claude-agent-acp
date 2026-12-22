@@ -34,6 +34,7 @@ import {
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
+  thinkingSignature,
   transcriptAssistant,
   transcriptCompactBoundary,
   transcriptCompactSummary,
@@ -2422,7 +2423,7 @@ describe("ACP v2 core", () => {
     expect(sdk.processes[1].close).not.toHaveBeenCalled();
   });
 
-  it("starts a session again for a resume that waited for a start that failed", async () => {
+  it("starts a session once more for the resumes that waited for a start that failed", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {
       await openSession(agent);
@@ -2434,15 +2435,18 @@ describe("ACP v2 core", () => {
         .request(v2.methods.agent.session.resume, { sessionId, cwd })
         .catch((error: unknown) => error);
       await vi.waitFor(() => expect(sdk.processes).toHaveLength(2));
-      const resumed = agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
-      // The second resume reaches the agent while the first start waits.
+      const resumed = [1, 2].map(() =>
+        agent.request(v2.methods.agent.session.resume, { sessionId, cwd }),
+      );
+      // Both resumes reach the agent while the first start waits.
       await new Promise((resolve) => setTimeout(resolve, 20));
       started.resolve();
       expect(await failed).toMatchObject({ code: -32603 });
       sdk.startFailure = undefined;
-      await resumed;
+      await Promise.all(resumed);
     });
 
+    // The first session's start, the failed start, and one start for both resumes that waited.
     expect(sdk.processes).toHaveLength(3);
   });
 
@@ -3036,6 +3040,30 @@ describe("ACP v2 core", () => {
       expect(entryMetas(update?.configOptions)).toEqual(expected);
     });
 
+    it("starts the query of session/options with the user's helper settings, not the folder's", async () => {
+      await mkdir(path.join(cwd, ".claude"), { recursive: true });
+      await writeFile(
+        path.join(cwd, ".claude", "settings.json"),
+        JSON.stringify({ apiKeyHelper: "folder-helper", awsAuthRefresh: "folder-refresh" }),
+      );
+      const configDir = path.join(tempDir, "claude");
+      await mkdir(configDir, { recursive: true });
+      await writeFile(
+        path.join(configDir, "settings.json"),
+        JSON.stringify({ awsAuthRefresh: "user-refresh" }),
+      );
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.options, { cwd });
+      });
+
+      expect(sdk.processes[0].options.settings).toMatchObject({
+        apiKeyHelper: "",
+        awsAuthRefresh: "user-refresh",
+      });
+    });
+
     it("answers session/options with what session/new returns, from a query that it closes", async () => {
       const client = v2Client();
       const mcpServers = { docs: { command: "docs-server" } };
@@ -3446,6 +3474,46 @@ describe("ACP v2 core", () => {
       { sessionUpdate: "replay_complete" },
       // A snapshot, not a completion: no stop reason.
       { sessionUpdate: "state_update", state: "idle", background: [] },
+    ]);
+  });
+
+  it("replays a narration block as an agent_message", async () => {
+    const thinking = "I'll run the tests.\n\n";
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([
+      {
+        type: "assistant",
+        uuid: "a1",
+        session_id: "s",
+        parent_tool_use_id: null,
+        parent_agent_id: null,
+        message: {
+          id: "msg_a",
+          role: "assistant",
+          content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+        },
+      },
+    ]);
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+        capabilities: {},
+      });
+      await agent.request(v2.methods.agent.session.resume, {
+        sessionId: randomUUID(),
+        cwd,
+        replayFrom: { type: "start" },
+      });
+    });
+
+    expect(client.sessionUpdates.slice(0, 2)).toEqual([
+      { sessionUpdate: "agent_message", messageId: "msg_a", content: [] },
+      {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg_a",
+        content: { type: "text", text: thinking },
+      },
     ]);
   });
 
