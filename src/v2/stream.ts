@@ -240,11 +240,13 @@ export class SessionOutput {
    * A user message that Claude Code adds: the results of tool uses. Its other
    * blocks (command output, reminders, a prompt's echo) are not output.
    * `transform` rewrites each update before it goes out, such as a background
-   * command's result, whose terminal keeps running.
+   * command's streamed output. `commandRuns` tells which commands still run
+   * in the background (see `toAcpNotifications`).
    */
   toolResults(
     message: SDKUserMessage,
     transform: (notification: AcpSessionNotification) => AcpSessionNotification = (n) => n,
+    commandRuns?: (toolCallId: string) => boolean,
   ): void {
     if (!Array.isArray(message.message.content)) return;
     const all = message.message.content.filter((block) => block.type === "tool_result");
@@ -264,6 +266,7 @@ export class SessionOutput {
         toolUseResult: results.length === all.length ? message.tool_use_result : undefined,
         toolResultMeta: (message as { tool_result_meta?: unknown }).tool_result_meta,
         cancelled: this.cancelled,
+        commandRuns,
       },
       transform,
     );
@@ -490,7 +493,7 @@ export class SessionOutput {
             content as UserContent,
             "user",
             null,
-            { messageId: message.uuid, replay: true },
+            { messageId: message.uuid, replay: true, commandRuns: (id) => live.has(id) },
             running,
           );
           // The client cannot fork a subagent's session, so a child gets no cursors.
@@ -548,6 +551,7 @@ export class SessionOutput {
       toolResultMeta?: unknown;
       cancelled?: boolean;
       replay?: boolean;
+      commandRuns?: (toolCallId: string) => boolean;
     },
     transform: (notification: AcpSessionNotification) => AcpSessionNotification = (n) => n,
   ): void {

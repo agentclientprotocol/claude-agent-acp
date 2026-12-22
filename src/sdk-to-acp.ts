@@ -288,6 +288,9 @@ export function toAcpNotifications(
     cancelled?: boolean;
     // True when the content comes from the history of a loaded session.
     replay?: boolean;
+    // Whether the command of the Bash call `toolCallId` still runs in the
+    // background. Its terminal then stays open after its result.
+    commandRuns?: (toolCallId: string) => boolean | undefined;
   },
 ): SessionNotification[] {
   const taskState = options?.taskState ?? new Map();
@@ -634,6 +637,7 @@ export function toAcpNotifications(
               structured: toolUseResult,
               nonExecution,
               cancelled: options?.cancelled,
+              running: options?.commandRuns?.(chunk.tool_use_id),
             })
             .reverse();
           for (const outputUpdate of rest.reverse()) {

@@ -8,7 +8,6 @@ import { toAcpNotifications, ToolUseCache } from "../../sdk-to-acp.js";
 import { ClientCapabilities as ToolCallCapabilities } from "../../tool-calls/client-capabilities.js";
 import {
   backgroundedBashToolCall,
-  withRunningTerminal,
   streamedTerminals,
   withStreamedTerminal,
 } from "../../tool-calls/background.js";
@@ -829,31 +828,6 @@ describe("background Bash", () => {
 
   it("sends no marker to a client without the asyncTasks capability", () => {
     expect(backgroundedBashToolCall(completed, new Set(["t"]), false)).toBe(completed);
-  });
-
-  const exit = { terminal_id: "t", exit_code: null, signal: null };
-
-  it("keeps the terminal of a command in the background running", () => {
-    const withExit = {
-      ...completed,
-      update: {
-        ...completed.update,
-        _meta: { claudeCode: { toolName: "Bash" }, terminal_exit: exit },
-      },
-    };
-    expect(withRunningTerminal(withExit, "t")).toEqual({
-      ...completed,
-      update: { ...completed.update, _meta: { claudeCode: { toolName: "Bash" } } },
-    });
-    expect(withRunningTerminal(withExit, "other")).toBe(withExit);
-  });
-
-  it("leaves out a `_meta` that held only the terminal's exit, which v2 would store as empty", () => {
-    const onlyExit = {
-      ...completed,
-      update: { ...completed.update, _meta: { terminal_exit: exit } },
-    };
-    expect(withRunningTerminal(onlyExit, "t")).toEqual(completed);
   });
 
   describe("the result of a command whose terminal showed output as the command ran", () => {
