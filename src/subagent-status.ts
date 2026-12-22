@@ -144,6 +144,7 @@ export class SubagentStatus {
     child: {
       sessionId: string;
       reconstructable: boolean;
+      ended?: SubagentState;
       terminalState?: SubagentState;
       notifiedState?: SubagentState;
     },
@@ -151,7 +152,8 @@ export class SubagentStatus {
   ): SubagentStatusEntry {
     const record = this.history.agents.get(launchId);
     const end = child.reconstructable
-      ? (child.notifiedState ??
+      ? (child.ended ??
+        child.notifiedState ??
         (record?.stoppedByUser ? "cancelled" : undefined) ??
         (record?.background ? undefined : child.terminalState))
       : "disconnected";
