@@ -5965,7 +5965,18 @@ describe("ACP v2 prompts", () => {
     ]);
   });
 
-  it("sends the tail of a text block whose stream was cut short from the consolidated message", async () => {
+  it.each([
+    {
+      sends: "the tail of a text block whose stream was cut short",
+      consolidated: "Here is the answer.",
+      chunks: ["Here is", " the answer."],
+    },
+    {
+      sends: "nothing of a text block that a MessageDisplay hook rewrote",
+      consolidated: "[11:05:31] Here is",
+      chunks: ["Here is"],
+    },
+  ])("sends $sends from the consolidated message", async ({ consolidated, chunks }) => {
     scriptTurns(async function* (options) {
       yield stream(options, {
         type: "message_start",
@@ -5981,8 +5992,7 @@ describe("ACP v2 prompts", () => {
         index: 0,
         delta: { type: "text_delta", text: "Here is" },
       });
-      // The stream loses the rest of the block, and the consolidated message holds it.
-      yield assistantText(options, "Here is the answer.");
+      yield assistantText(options, consolidated);
       yield result(options);
     });
     const client = v2Client();
@@ -5999,10 +6009,7 @@ describe("ACP v2 prompts", () => {
         messageId: update.messageId,
         text: (update.content as { text: string }).text,
       })),
-    ).toEqual([
-      { messageId: "msg_answer", text: "Here is" },
-      { messageId: "msg_answer", text: " the answer." },
-    ]);
+    ).toEqual(chunks.map((chunk) => ({ messageId: "msg_answer", text: chunk })));
   });
 
   it("drops the consolidated messages of the work a cancel stops, except the results of its shown tool calls", async () => {

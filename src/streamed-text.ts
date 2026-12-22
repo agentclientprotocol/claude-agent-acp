@@ -35,10 +35,9 @@ export function recordStreamedDelta(
       : delta.type === "thinking_delta"
         ? { type: "thinking" as const, text: delta.thinking }
         : undefined;
-  // Skip empty deltas (some gateways emit empty thinking chunks — #793):
-  // appending "" is a no-op, but pushing a "" entry would create a block the
-  // `text.length > 0` guard of `unstreamedRemainder` can never consume,
-  // stalling the diff cursor and re-emitting the next block as a duplicate.
+  // Skip empty deltas (some gateways emit empty thinking chunks — #793): an
+  // entry for one would stall the diff cursor of `unstreamedRemainder`, which
+  // then re-emits the next block as a duplicate.
   if (!chunk?.text) return;
   const last = streamedBlocks[streamedBlocks.length - 1];
   if (last && last.index === event.index && last.type === chunk.type) {
@@ -80,17 +79,25 @@ export function completedThinking(
  * the whole block if it never streamed (a non-streaming gateway), and just the
  * tail if the stream was cut short mid-block. Matching on content rather than
  * the message id keeps the dedupe robust for gateways without a stable id.
+ *
+ * Claude Code can rewrite a block after it streamed: it applies a
+ * `MessageDisplay` hook and removes `<cc-memory>` tags. Nothing is left of such
+ * a block if its message has the id that streamed (`streamedMessageId`).
+ * Without that id, it can be another answer, which Claude Code requested after
+ * the stream broke, and is forwarded whole.
+ *
  * Held thinking has not gone out, so its block is forwarded whole. Tool-use
  * and other blocks pass through untouched.
  */
 export function unstreamedRemainder<Block extends { type: string }>(
-  blocks: Block[],
+  message: { id: string; content: Block[] },
   streamedBlocks: StreamedBlock[],
+  streamedMessageId: string | undefined,
 ): Block[] {
   const delivered = streamedBlocks.filter((block) => !block.held);
   const kept: Block[] = [];
   let streamPos = 0;
-  for (const item of blocks) {
+  for (const item of message.content) {
     if (item.type !== "text" && item.type !== "thinking") {
       kept.push(item);
       continue;
@@ -99,18 +106,14 @@ export function unstreamedRemainder<Block extends { type: string }>(
     const full = (item.type === "text" ? block.text : block.thinking) ?? "";
     // Empty assembled blocks carry nothing: drop them.
     if (full.length === 0) continue;
-    // A streamed block of the same type whose text is a prefix of this one
-    // was already delivered, at least partly. A non-empty streamed text is
-    // required so an empty or aborted streamed block does not swallow it.
+    // A streamed block of the same type whose text is a prefix of this one,
+    // or that this one rewrites, was already delivered, at least partly.
     const streamed = delivered[streamPos];
-    if (
-      streamed &&
-      streamed.type === item.type &&
-      streamed.text.length > 0 &&
-      full.startsWith(streamed.text)
-    ) {
+    const extendsStreamed = streamed && full.startsWith(streamed.text);
+    const sameMessage = message.id && message.id === streamedMessageId;
+    if (streamed?.type === item.type && (extendsStreamed || sameMessage)) {
       streamPos++;
-      const remainder = full.slice(streamed.text.length);
+      const remainder = extendsStreamed ? full.slice(streamed.text.length) : "";
       if (remainder.length === 0) continue;
       kept.push({ ...item, [item.type === "text" ? "text" : "thinking"]: remainder });
       continue;
