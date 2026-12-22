@@ -16774,6 +16774,7 @@ describe("session/close", () => {
     const agent = createMockAgent();
 
     await expect(agent.closeSession({ sessionId: "non-existent" })).resolves.toEqual({});
+    await expect(agent.closeSession({ sessionId: "__proto__" })).resolves.toEqual({});
     injectSession(agent, "session-1");
     await agent.closeSession({ sessionId: "session-1" });
     await expect(agent.closeSession({ sessionId: "session-1" })).resolves.toEqual({});
