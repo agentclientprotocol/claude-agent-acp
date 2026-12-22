@@ -924,7 +924,7 @@ describe("ACP v2 core", () => {
         baseUrl: "https://gateway.example.com",
       });
       await expect(agent.request(v2.methods.agent.session.new, { cwd })).rejects.toMatchObject({
-        code: -32603,
+        code: -32012,
         message: expect.stringContaining(
           "The selected provider offers no compatible Claude models.",
         ),
@@ -1330,9 +1330,9 @@ describe("ACP v2 core", () => {
         await expect(
           agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT }),
         ).rejects.toMatchObject({
-          code: -32603,
+          code: -32012,
           message:
-            "Internal error: The selected provider offers no compatible Claude models. Choose a different provider and try again. Then resume the session to continue.",
+            "The selected provider offers no compatible Claude models. Choose a different provider and try again. Then resume the session to continue.",
           data: { providerId: "main" },
         });
         expect(sdk.processes.every((process) => process.prompts.length === 0)).toBe(true);
@@ -1348,7 +1348,7 @@ describe("ACP v2 core", () => {
         await expect(
           agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT }),
         ).rejects.toMatchObject({
-          code: -32603,
+          code: -32012,
           message: expect.stringContaining("Then resume the session to continue."),
           data: { providerId: "main" },
         });

@@ -932,7 +932,7 @@ describe("providers", () => {
       });
 
       await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toMatchObject({
-        code: -32603,
+        code: -32012,
         message: expect.stringContaining(
           "The selected provider offers no compatible Claude models.",
         ),

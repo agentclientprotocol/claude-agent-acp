@@ -672,15 +672,22 @@ export function narrowToGatewayModels(
   return noCompatibleModels(models);
 }
 
+/** The code of a refusal because the provider serves no compatible model. */
+export const NO_MODEL_PROVIDER_CODE = -32012;
+
 /**
  * The result when the provider serves none of `models`: session setup fails
  * when every row has a nonempty `resolvedModel`, else no row is offered.
+ *
+ * A client can tell from the code `-32012` that another provider can open the
+ * same session.
  */
 export function noCompatibleModels(models: ModelInfo[]): ModelInfo[] {
   if (models.length > 0 && models.every((model) => model.resolvedModel?.trim())) {
-    throw RequestError.internalError(
-      { providerId: PROVIDER_ID },
+    throw new RequestError(
+      NO_MODEL_PROVIDER_CODE,
       "The selected provider offers no compatible Claude models. Choose a different provider and try again.",
+      { providerId: PROVIDER_ID },
     );
   }
   return [];
