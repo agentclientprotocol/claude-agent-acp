@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.119.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.119.0...v0.119.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* name the model's version in the default row's description ([#1897](https://github.com/agentclientprotocol/claude-agent-acp/issues/1897)) ([87d1d6c](https://github.com/agentclientprotocol/claude-agent-acp/commit/87d1d6c45b41cadb8b03d7dd204477038f56a940))
+* **session:** reject path-traversing sessionIds in findTranscript ([#1876](https://github.com/agentclientprotocol/claude-agent-acp/issues/1876)) ([9dfe2aa](https://github.com/agentclientprotocol/claude-agent-acp/commit/9dfe2aa450a79efedccd5097a1f48ff4fe003c9e))
+* update to @anthropic-ai/claude-agent-sdk 0.3.355 ([#1898](https://github.com/agentclientprotocol/claude-agent-acp/issues/1898)) ([6398ba4](https://github.com/agentclientprotocol/claude-agent-acp/commit/6398ba47cbe0f648c7448b9d5ff8e1c5b38b6e23))
+* **v1:** use null-prototype object for sessions map to prevent Object.prototype pollution ([#1874](https://github.com/agentclientprotocol/claude-agent-acp/issues/1874)) ([625759d](https://github.com/agentclientprotocol/claude-agent-acp/commit/625759d3978919a37b9613620e7aeaf2f7c896bb))
+* **v2:** serialize concurrent session/resume waiters after a failed start ([#1878](https://github.com/agentclientprotocol/claude-agent-acp/issues/1878)) ([5739754](https://github.com/agentclientprotocol/claude-agent-acp/commit/573975400c1f15dcac01cedcbfe623f8e62816ee))
+
 ## [0.119.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.118.1...v0.119.0) (2026-12-21)
 
 
