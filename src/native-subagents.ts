@@ -92,12 +92,16 @@ export type NativeSubagentSession = {
   nativeSubagentTaskIdByToolUseId?: Map<string, string>;
   nativeSubagentParentByToolUseId?: Map<string, string>;
   /**
-   * The session's live background tasks, by task id, with the subagent task
-   * that launched each one (`task_started.parent_task_id`). An entry with
-   * `endedPerLevel` is kept only for attribution: Claude Code no longer lists
-   * the task. See {@link NativeSubagentRuntime.finishTask}.
+   * The session's live tasks, by task id, with whether each one runs in the
+   * background and the subagent task that launched it
+   * (`task_started.parent_task_id`). An entry with `endedPerLevel` is kept only
+   * for attribution: Claude Code no longer lists the task. See
+   * {@link NativeSubagentRuntime.finishTask}.
    */
-  liveBackgroundTasks?: ReadonlyMap<string, { parentTaskId?: string; endedPerLevel?: unknown }>;
+  liveBackgroundTasks?: ReadonlyMap<
+    string,
+    { backgrounded?: boolean; parentTaskId?: string; endedPerLevel?: unknown }
+  >;
 };
 
 type Publish = (notification: AcpSessionNotification) => Promise<void>;
@@ -278,7 +282,7 @@ export class NativeSubagentRuntime {
    * their final update. Kept by id because the adapter's own report that
    * closes an unfinished call has no `toolName` to recognize it by.
    */
-  private readonly hiddenLaunches = new Map<string, { background: boolean }>();
+  private readonly hiddenLaunches = new Set<string>();
   /**
    * The RFD form: the SendMessage calls that the client is not shown, until
    * their final update, with their first report and the session that made
@@ -1696,8 +1700,10 @@ export class NativeSubagentRuntime {
    * which the parent's session messages replace. Only a launch whose child
    * was never exposed stays a tool call of the parent, with its final status,
    * since the RFD lets the Agent represent unexposed work through the parent.
-   * A background launch completes before its child starts, so its completion
-   * is not such a case.
+   * The result of a background child's launch is no reply, but Claude Code's
+   * note that the child started ("Async agent launched"). `task_started`, which
+   * comes before it, tells which children those are. The input does not: the
+   * child of a call without `run_in_background` can run in the background too.
    */
   private async routeRfdLaunch(
     notification: AcpSessionNotification,
@@ -1713,27 +1719,22 @@ export class NativeSubagentRuntime {
     // A permission request already showed the call to the client, so it
     // keeps getting its updates.
     if (forcedSessionId) return { ...notification, sessionId: forcedSessionId };
-    const launch = this.hiddenLaunches.get(toolCallId) ?? { background: false };
-    if (isBackgroundLaunch(update.rawInput)) launch.background = true;
     if (!isFinalToolCallStatus(update.status)) {
-      this.hiddenLaunches.set(toolCallId, launch);
+      this.hiddenLaunches.add(toolCallId);
       return null;
     }
     this.hiddenLaunches.delete(toolCallId);
     if (child?.announcePromise) await child.announcePromise;
-    // Claude Code can run a launch in the background even when the input left
-    // `run_in_background` unset (issue #1502). Such a call's result is the
-    // async launch acknowledgement, not the child's report.
-    const background = launch.background || isAsyncLaunchResult(update);
     if (child?.announced) {
       const reply =
-        update.status === "completed" && !background && !child.handedBack?.has(toolCallId)
+        update.status === "completed" &&
+        !this.session.liveBackgroundTasks?.get(child.sessionId)?.backgrounded &&
+        !child.handedBack?.has(toolCallId)
           ? launchReply(toolCallId, child.sessionId, child.parentSessionId, update)
           : undefined;
       if (reply) await this.publish(reply);
       return null;
     }
-    if (background && update.status === "completed") return null;
     this.takePending(toolCallId);
     const initial = this.controlByToolUse.get(toolCallId);
     this.cleanupControl(toolCallId);
@@ -2413,54 +2414,6 @@ function replyContent(
       ? [{ type: "text" as const, text: item.content.text }]
       : [],
   );
-}
-
-/** Whether an Agent/Task call's input runs its child in the background. */
-function isBackgroundLaunch(rawInput: unknown): boolean {
-  return (
-    typeof rawInput === "object" &&
-    rawInput !== null &&
-    (rawInput as { run_in_background?: unknown }).run_in_background === true
-  );
-}
-
-/**
- * Whether a completed Agent/Task call's result is Claude Code's launch
- * acknowledgement for a run it backgrounded. Claude Code can background a
- * launch whose input omitted `run_in_background` (issue #1502), so the input
- * flag alone does not decide whether the result is the child's report. The
- * transcript only keeps this text (see `isBackgroundLaunchResult`).
- */
-function isAsyncLaunchResult(
-  update: Extract<
-    AcpSessionNotification["update"],
-    { sessionUpdate: "tool_call" | "tool_call_update" }
-  >,
-): boolean {
-  if (update.status !== "completed") return false;
-  const texts = (update.content ?? []).flatMap((item) =>
-    item.type === "content" && item.content.type === "text" ? [item.content.text] : [],
-  );
-  const raw = update.rawOutput;
-  if (typeof raw === "string") texts.push(raw);
-  else if (Array.isArray(raw)) {
-    for (const block of raw) {
-      if (
-        typeof block === "object" &&
-        block !== null &&
-        (block as { type?: unknown }).type === "text" &&
-        typeof (block as { text?: unknown }).text === "string"
-      ) {
-        texts.push((block as { text: string }).text);
-      }
-    }
-  }
-  return texts.some(isAsyncAgentLaunchText);
-}
-
-/** Whether `text` is Claude Code's answer to an Agent/Task call that it ran in the background. */
-function isAsyncAgentLaunchText(text: string): boolean {
-  return /^\s*Async agent launched\b/.test(text);
 }
 
 /** The RFD form: whether the child's foreground work is in progress. */

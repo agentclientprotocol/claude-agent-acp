@@ -186,8 +186,6 @@ type Launch = {
   /** The output of the session that made the call. */
   output: SessionOutput;
   identity: SubagentIdentity | undefined;
-  /** Whether the call ran its child in the background (`run_in_background`). */
-  background: boolean;
   /** The call's first report, for the call of a child that is never exposed. */
   initial: AcpSessionNotification | undefined;
   /** Whether the call reached its final status. */
@@ -1766,7 +1764,6 @@ export class SessionTasks {
         toolUseId: update.toolCallId,
         output,
         identity: undefined,
-        background: false,
         initial: undefined,
         ended: false,
       };
@@ -1778,9 +1775,9 @@ export class SessionTasks {
   /**
    * An update of an Agent or Task call. Its child, if it started, is
    * announced at the call's first update. The call goes out only once it
-   * ends without an announced child, except a background launch that
-   * completed: its child starts after it. A foreground child's answer, the
-   * completed result, is its reply to the parent.
+   * ends without an announced child. A foreground child's answer, the
+   * completed result, is its reply to the parent. The result of a background
+   * launch is no answer (see `NativeSubagentRuntime.routeRfdLaunch`).
    */
   private launchUpdate(
     launch: Launch,
@@ -1793,9 +1790,6 @@ export class SessionTasks {
     if (update.sessionUpdate === "tool_call") launch.initial ??= notification;
     const identity = subagentIdentity(update.rawInput);
     if (identity) launch.identity = mergeSubagentIdentity(launch.identity, identity);
-    if ((update.rawInput as { run_in_background?: unknown } | null)?.run_in_background === true) {
-      launch.background = true;
-    }
     const child = this.childByToolUse.get(launch.toolUseId);
     if (child && !child.announced) this.announce(child, launch.output.sessionId);
     if (!FINAL_STATUSES.has(update.status) || launch.ended) return [];
@@ -1804,7 +1798,7 @@ export class SessionTasks {
       // A run that handed back its report has none in its result.
       if (
         update.status !== "completed" ||
-        launch.background ||
+        this.agents.get(child.sessionId)?.background ||
         child.handedBack.has(launch.toolUseId)
       ) {
         return [];
@@ -1814,7 +1808,6 @@ export class SessionTasks {
     }
     // No child came, or it ended unexposed: its messages are dropped with it.
     this.pendingByLaunch.delete(launch.toolUseId);
-    if (launch.background && update.status === "completed") return [];
     return [unexposedControlFallback(launch.initial, notification, launch.output.sessionId)];
   }
 

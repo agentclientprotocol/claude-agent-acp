@@ -1004,6 +1004,8 @@ export async function* toolCall(
     parent?: Parent;
     /** The agent id that Claude Code passes to `canUseTool` inside a subagent. */
     agentID?: string;
+    /** The `task_started` of the task that the call starts, which comes before the result. */
+    started?: ReturnType<typeof system>;
   },
 ) {
   const parent = outcome.parent ?? null;
@@ -1018,6 +1020,7 @@ export async function* toolCall(
       outcome.agentID ? { agentID: outcome.agentID } : {},
     );
   }
+  if (outcome.started) yield outcome.started;
   yield toolResult(tool.id, outcome.content, {
     isError: outcome.isError,
     structured: outcome.structured,
