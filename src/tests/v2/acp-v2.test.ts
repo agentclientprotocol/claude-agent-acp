@@ -2822,6 +2822,28 @@ describe("ACP v2 sessions", () => {
     });
   });
 
+  it("keeps the model that the client passes to a new session over `settings.model`", async () => {
+    sdk.initializationResult = async () => ({ models: catalogRows({}) });
+    sdk.getSettings = async () =>
+      cliSettingsReport({ user: { model: "opus[1m]" }, model: "claude-sonnet-5-5" });
+    const setModel = vi.fn(sdkDefaults.setModel);
+    sdk.setModel = setModel;
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { configOptions } = await agent.request(v2.methods.agent.session.new, {
+        cwd,
+        _meta: { claudeCode: { options: { model: "sonnet" } } },
+      });
+      expect(configOptions?.find((option) => option.configId === "model")).toMatchObject({
+        currentValue: "sonnet",
+      });
+      await client.authUpdate(1);
+    });
+
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
   it("offers a resumed Fable 5.2 session's model as `fable`, as a new session lists it, whatever `settings.model` names", async () => {
     // On resume, the CLI lists the transcript's Fable row under its id, with no `fable` row.
     const row = (value: string, resolvedModel: string, displayName: string) => ({
