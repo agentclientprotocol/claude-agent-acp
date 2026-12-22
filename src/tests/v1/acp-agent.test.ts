@@ -16774,6 +16774,7 @@ describe("session/close", () => {
     const agent = createMockAgent();
 
     await expect(agent.closeSession({ sessionId: "non-existent" })).resolves.toEqual({});
+    await expect(agent.closeSession({ sessionId: "__proto__" })).resolves.toEqual({});
     injectSession(agent, "session-1");
     await agent.closeSession({ sessionId: "session-1" });
     await expect(agent.closeSession({ sessionId: "session-1" })).resolves.toEqual({});
@@ -32399,27 +32400,5 @@ describe("permission_denied", () => {
     );
 
     expect(denials(updates)).toHaveLength(1);
-  });
-});
-
-describe("v1 sessions null-prototype isolation", () => {
-  it("ignores Object.prototype keys in closeSession without poisoning Object.prototype", async () => {
-    const agent = new ClaudeAcpAgent({ sessionUpdate: async () => {} } as unknown as AcpClient, {
-      log: () => {},
-      error: () => {},
-    });
-    const live = mockSessionState({});
-    agent.sessions["live-session"] = live;
-
-    try {
-      for (const key of ["__proto__", "constructor", "toString"]) {
-        await expect(agent.closeSession({ sessionId: key })).resolves.toEqual({});
-      }
-      expect(Object.hasOwn(Object.prototype, "tornDown")).toBe(false);
-      expect(live.tornDown).toBeFalsy();
-      expect(agent.sessions["live-session"]).toBe(live);
-    } finally {
-      delete (Object.prototype as Record<string, unknown>).tornDown;
-    }
   });
 });

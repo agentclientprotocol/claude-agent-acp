@@ -1881,6 +1881,7 @@ export class ClaudeAcpAgent {
      */
     private readonly mcp = new McpOverAcp(),
   ) {
+    // No prototype: the client's session id `__proto__` must not name `Object.prototype`.
     this.sessions = Object.create(null);
     this.sessionReads = new V1SessionReads(client);
     this.client = new ChangedMetaClient(
