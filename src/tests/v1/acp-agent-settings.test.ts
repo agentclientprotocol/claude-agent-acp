@@ -534,7 +534,7 @@ describe("ClaudeAcpAgent settings", () => {
       expect(response.modes.currentModeId).toBe("plan");
     });
 
-    it("offers Fable 5.1 as `fable` when the CLI resumed on it", async () => {
+    it("offers Fable 5.1 as `fable` when the CLI resumed on it, whatever `settings.model` names", async () => {
       // The CLI names the Fable 5.1 row after its startup model, which on
       // resume is the transcript's model; a fresh session lists it as `fable`.
       const fable = (value: string, resolvedModel: string, displayName: string) => ({
@@ -550,6 +550,10 @@ describe("ClaudeAcpAgent settings", () => {
           fable("claude-fable-5-1", "claude-fable-5-1", "Fable 5.1"),
           fable("claude-fable-5", "claude-fable-5", "Fable 5"),
         ],
+      );
+      await fs.promises.writeFile(
+        path.join(tempDir, "settings.json"),
+        JSON.stringify({ model: "claude-opus-5-5" }),
       );
 
       const response = await (agent as any).createSession(

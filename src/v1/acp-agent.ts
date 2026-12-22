@@ -11514,17 +11514,16 @@ export class ClaudeAcpAgent {
       // resolver, and the stored modelInfos consistent with what the user
       // configured. Then keep only the models of the `providers/set` gateway:
       // its model list, else the models it listed (`sessionModelRows`).
-      const resumedModel = await resumedModelHint;
       // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new
       // session does (see `aliasResumedModelRow`).
-      const resumedRowModel = creationOpts.resume !== undefined ? resumedModel : undefined;
+      const resumedModel = creationOpts.resume !== undefined ? await resumedModelHint : undefined;
       const { models: allowedModels, sdkModels } = await sessionModelRows(
         initializationResult.models,
         settingsManager,
         settings,
         (models, beforeAllowlist) =>
           routedModels(resolvedProvider, models, this.logger, beforeAllowlist),
-        resumedRowModel,
+        resumedModel,
       );
 
       const models = await getAvailableModels(
@@ -11691,7 +11690,7 @@ export class ClaudeAcpAgent {
         modes,
         models,
         modelInfos,
-        resumedModel: resumedRowModel,
+        resumedModel,
         autoModeFallbackWarningShown: false,
         autoModeFallbackWarningPending,
         configOptions,

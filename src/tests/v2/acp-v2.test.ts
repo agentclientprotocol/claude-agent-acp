@@ -2822,7 +2822,7 @@ describe("ACP v2 sessions", () => {
     });
   });
 
-  it("offers a resumed Fable 5.2 session's model as `fable`, as a new session lists it", async () => {
+  it("offers a resumed Fable 5.2 session's model as `fable`, as a new session lists it, whatever `settings.model` names", async () => {
     // On resume, the CLI lists the transcript's Fable row under its id, with no `fable` row.
     const row = (value: string, resolvedModel: string, displayName: string) => ({
       value,
@@ -2845,6 +2845,8 @@ describe("ACP v2 sessions", () => {
       await initializeV2(agent);
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
       await agent.request(v2.methods.agent.session.close, { sessionId });
+      sdk.getSettings = async () =>
+        cliSettingsReport({ user: { model: "claude-opus-5-5" }, model: "claude-fable-5-2" });
       vi.mocked(getSessionMessages).mockResolvedValueOnce([
         transcriptEntry("assistant", randomUUID(), {
           id: "msg_fable",
