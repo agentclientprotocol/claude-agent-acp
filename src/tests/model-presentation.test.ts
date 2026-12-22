@@ -4,6 +4,7 @@ import {
   applyAvailableModelsAllowlist,
   buildModelConfigOption,
   getAvailableModels,
+  modelRows,
 } from "../session-model.js";
 import { cliSettingsReport } from "./helpers.js";
 
@@ -155,6 +156,36 @@ describe("versioned model display names", () => {
       "model-presentation-test",
     );
     expect(state.availableModels.map((model) => model.name)).toEqual(["Opus (1M context)", "Opus"]);
+  });
+
+  it("describes the default row by the versioned name of the model it runs", () => {
+    // The rows of Claude Code 2.1.355 for an API key.
+    const models: ModelInfo[] = [
+      {
+        value: "default",
+        resolvedModel: "claude-opus-5-6",
+        displayName: "Default (recommended)",
+        description: "Use the default model (currently Opus 5.6) · $4/$20 per Mtok",
+      },
+      {
+        value: "opus",
+        resolvedModel: "claude-opus-5-6",
+        displayName: "Opus",
+        description: "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok",
+      },
+    ];
+    expect(
+      buildModelConfigOption(
+        { availableModels: modelRows(models), currentModelId: "default" },
+        models,
+        false,
+      ),
+    ).toMatchObject({
+      options: [
+        { value: "default", name: "Default (recommended)", description: "Opus 5.6" },
+        { value: "opus", name: "Opus 5.6" },
+      ],
+    });
   });
 
   it("distinguishes allowlisted aliases and pins that inherit the same SDK label", async () => {
