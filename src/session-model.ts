@@ -308,7 +308,9 @@ export function buildModelConfigOption(
       return {
         value: model.modelId,
         name: model.name,
-        description: defaultTarget?.displayName ?? defaultInfo.resolvedModel,
+        description: defaultTarget
+          ? versionedModelDisplayName(defaultTarget)
+          : defaultInfo.resolvedModel,
       };
     }
     return {
@@ -400,9 +402,10 @@ function familyVersionOf(id: string): { family: string; major: number; minor: nu
  * runs its family's newest model). Every other row is returned as it is.
  *
  * The CLI lists a row the same way when `ANTHROPIC_MODEL` or `settings.model`
- * pins `claude-fable-5-2`. Those rows keep the pinned id, so a client's choice
- * stays on that version after a newer Fable becomes `fable`. A resumed Fable
- * 5.1 session keeps `claude-fable-5-1` too, because Fable 5.2 is newer.
+ * pins `claude-fable-5-2`. Those rows keep the pinned id (`modelToAlias`), so
+ * a client's choice stays on that version after a newer Fable becomes `fable`.
+ * A resumed Fable 5.1 session keeps `claude-fable-5-1` too, because Fable 5.2
+ * is newer.
  */
 export function aliasResumedModelRow(
   models: ModelInfo[],
@@ -436,6 +439,27 @@ export function aliasResumedModelRow(
     values.add(version.family);
     return { ...model, value: version.family };
   });
+}
+
+/**
+ * The model for `aliasResumedModelRow`: the resumed one, or none when the
+ * query's `model` option, `ANTHROPIC_MODEL` or `settings.model` pins exactly
+ * that id. A new session lists the row under the pinned id too. It lists the
+ * pin `Claude-Fable-5-2` as `fable`, so the case counts.
+ */
+export function modelToAlias(
+  resumedModel: string | undefined,
+  settings: Settings,
+  clientModel: string | undefined,
+): string | undefined {
+  const pin = clientModel || envModelOf(settings) || settings.model;
+  return pin === resumedModel ? undefined : resumedModel;
+}
+
+/** `ANTHROPIC_MODEL`: the settings' `env` block wins over the launch env. */
+function envModelOf(settings: Settings): string | undefined {
+  const model = settings.env?.ANTHROPIC_MODEL ?? process.env.ANTHROPIC_MODEL;
+  return typeof model === "string" && model.trim() ? model : undefined;
 }
 
 /** A model id without the spellings that name the same model: provider
@@ -738,14 +762,17 @@ export async function getAvailableModels(
   narrowedByGateway = false,
   /** Claude Code's `get_settings` answer for this query, read after `initialize`. */
   cliSettings?: QuerySettings,
+  /** The query's `model` option. */
+  clientModel?: string,
 ): Promise<SessionModelState> {
+  const namedModel = clientModel || resumedModelHint;
   // A gateway that lists none of the SDK's models leaves none to offer
   // (`narrowToGatewayModels`). The session stays on the model the SDK runs,
   // and the gateway refuses its requests.
   if (models.length === 0) {
     return {
       availableModels: [],
-      currentModelId: (isResumedSession && resumedModelHint) || sdkModels[0]?.value || "default",
+      currentModelId: namedModel || sdkModels[0]?.value || "default",
     };
   }
 
@@ -758,22 +785,34 @@ export async function getAvailableModels(
       ? cliSettings.applied.model
       : undefined;
 
-  let currentModel = models[0];
+  // The model that the session runs, when the query's `model` option or the
+  // resumed transcript names one. Claude Code's report differs from that when
+  // a managed `deniedModels` bars the model. The CLI has restored the
+  // transcript's model before it answers `get_settings` (seen on 2.1.327 and
+  // 2.1.355, with transcripts of up to 100 MB); nothing here enforces that
+  // order.
+  const runningModel = namedModel && (appliedModel ?? namedModel);
+
+  // No `setModel` for this model: the CLI already runs it, and pushing a
+  // picker alias back (e.g. "opus[1m]") could change the live model rather
+  // than describe it.
+  const startModel = runningModel ? matchResumedModel(models, runningModel) : models[0];
+  let currentModel = startModel;
   let resolvedFromInput: string | undefined;
-  // Model priority (highest to lowest):
-  // 1. ANTHROPIC_MODEL environment variable (settings `env` block wins over launch env)
-  // 2. settings.model (user configuration)
-  // 3. the resumed session's live model (resumed sessions only)
-  // 4. models[0] (default first model)
-  const rawEnvModel = settings.env?.ANTHROPIC_MODEL ?? process.env.ANTHROPIC_MODEL;
-  const envModel = typeof rawEnvModel === "string" && rawEnvModel.trim() ? rawEnvModel : undefined;
-  if (envModel) {
+  // Model priority (highest to lowest), as in Claude Code:
+  // 1. the query's `model` option
+  // 2. ANTHROPIC_MODEL environment variable (settings `env` block wins over launch env)
+  // 3. the resumed session's model
+  // 4. settings.model, from any tier
+  // 5. models[0] (default first model)
+  const envModel = envModelOf(settings);
+  if (envModel && !clientModel) {
     const match = resolveModelPreference(models, envModel);
     if (match) {
       currentModel = match;
       resolvedFromInput = envModel;
     }
-  } else if (typeof settings.model === "string") {
+  } else if (!runningModel && typeof settings.model === "string") {
     const match = resolveSettingsModel(models, settings.model, logger);
     if (match) {
       currentModel = match;
@@ -781,18 +820,8 @@ export async function getAvailableModels(
     }
   }
 
-  // A resumed session restores the model from its last real assistant
-  // transcript record. Use that same local record instead of getContextUsage:
-  // the latter is a control request to the live CLI process and can add tens
-  // of seconds to session/load before its first turn. No `setModel` here: the
-  // SDK is already running this model, and pushing a picker alias back (e.g.
-  // "opus[1m]") could change the live model rather than describe it.
-  if (resolvedFromInput === undefined && isResumedSession) {
-    currentModel = resumedModelHint ? matchResumedModel(models, resumedModelHint) : currentModel;
-  }
-
   // A fresh session can run a model that effective settings do not show
-  // (e.g. the query's `model` option). Report the listed row the CLI runs;
+  // (e.g. the one of the query's `agent`). Report the listed row the CLI runs;
   // keep `default` when it resolves to that applied model. No `setModel`:
   // the CLI already runs it.
   if (
@@ -810,52 +839,47 @@ export async function getAvailableModels(
   // Skip the setModel round-trip when we can prove the SDK has already landed
   // on the same model. Three cases qualify:
   //  (a) No override applied — currentModel is the SDK's own default, the row
-  //      that `applied.model` names (fresh sessions), or, on resume, the live
-  //      model read back from the SDK above; nothing to sync.
+  //      that `applied.model` names (fresh sessions), or `startModel`;
+  //      nothing to sync.
   //  (b) The resolver returned the user's input verbatim AND that value exists
   //      in the SDK's original model list — meaning no fuzzy match or
   //      allowlist rewrite was involved, and the SDK (which reads the same
   //      ANTHROPIC_MODEL / settings.json) will have arrived at the same entry.
-  //      This only holds for fresh sessions: a resumed session lands on the
-  //      transcript's model regardless of env/settings, so the override must
-  //      be re-asserted to keep the reported model truthful.
+  //      Fresh sessions only: on a resumed one, (c) decides for a pin.
   //  (c) The CLI reports that it runs the model that `currentModel` resolves
   //      to (`cliRunsSelectedModel` below), on a fresh or a resumed session.
   // Anything else (fuzzy match, allowlist-synthesized value, alias) gets a
   // setModel call so we don't drift from the user's intended pin.
   // Case (a) does not hold when `narrowToGatewayModels` left the SDK on a
   // model the gateway does not list: the dropped `default` row of a fresh or
-  // transcript-less session, or a resumed transcript model outside the list.
-  // Such a session switches to models[0].
+  // transcript-less session, or a running model outside the list. Such a
+  // session switches to the row of `settings.model`, else to models[0].
   const sdkSawSameValue = sdkModels.some((m) => m.value === currentModel.value);
   const sdkDefault = sdkModels.find((m) => m.value === "default");
   const sdkDefaultDropped = sdkDefault !== undefined && !models.some((m) => m.value === "default");
   let switchToListed = false;
   if (resolvedFromInput === undefined) {
-    if (!isResumedSession || !resumedModelHint) {
+    if (!runningModel) {
       switchToListed = sdkDefaultDropped;
     } else if (
       narrowedByGateway &&
       (!models.some((m) => m.value === currentModel.value) ||
-        // A loose match can map the transcript's model onto a listed row of
-        // another version, which the CLI does not resume on.
+        // A loose match can map the running model onto a listed row of
+        // another version, which the CLI does not run.
         (currentModel.resolvedModel !== undefined &&
-          normalizeModelId(currentModel.resolvedModel) !== normalizeModelId(resumedModelHint)))
+          normalizeModelId(currentModel.resolvedModel) !== normalizeModelId(runningModel)))
     ) {
-      currentModel = models[0];
+      currentModel = resolveSettingsModel(models, settings.model, logger) ?? models[0];
       switchToListed = true;
     }
   }
   // When the switch fails, the SDK stays on the model it ran before it.
-  const modelBeforeSwitch = (): ModelInfo =>
-    switchToListed && sdkDefault !== undefined ? sdkDefault : models[0];
+  const modelBeforeSwitch = (!runningModel && switchToListed && sdkDefault) || startModel;
   // `applied.model` is the model that the CLI runs: `claude-sonnet-5-5` for a
   // `claude-sonnet-5-5[1m]` pin (it drops the hint of a model whose only
   // window is 1M), `claude-sonnet-4-6[1m]` for the 1M lane of a model that
   // also has a 200k one. The ids are compared with their hints, so a session
-  // on the 200k lane still gets a `[1m]` row set. On a resumed session the
-  // CLI has restored the transcript's model before it answers `get_settings`
-  // (seen on 2.1.333); nothing here enforces that order.
+  // on the 200k lane still gets a `[1m]` row set.
   const cliRunsSelectedModel =
     appliedModel !== undefined &&
     sdkSawSameValue &&
@@ -877,12 +901,11 @@ export async function getAvailableModels(
         `[session/models] sessionId=${sessionId} phase=set-model durationMs=${Math.round(performance.now() - setModelStartedAt)} model=${currentModel.value} outcome=error`,
       );
       // On a fresh session the pin is a defining option — fail loudly. A
-      // resumed session already runs fine on the transcript's model, so
+      // resumed session already runs fine on the model it resumed on, so
       // failing the whole session/load over the re-assert would be worse
       // than loading with the pin unapplied (mirrors the setPermissionMode
-      // containment in createSession). The SDK then stayed on the
-      // transcript's model, so read that back rather than reporting the
-      // pin the session isn't running.
+      // containment in createSession). The SDK then stayed on the resumed
+      // model, so report that rather than the pin the session isn't running.
       //
       // One fresh-session failure is advisory, not defining: a
       // user-configured PreModelSwitch hook can veto the pin (CLI 2.1.251+;
@@ -899,16 +922,13 @@ export async function getAvailableModels(
         // the model the SDK runs and reports it.
         if (!switchToListed && !isPreModelSwitchHookBlock(error)) throw error;
         logger.error(
-          `Model switch to "${currentModel.value}" failed or was vetoed by a PreModelSwitch hook; staying on the default model:`,
+          `Model switch to "${currentModel.value}" failed or was vetoed by a PreModelSwitch hook; staying on "${modelBeforeSwitch.value}":`,
           error,
         );
-        currentModel = modelBeforeSwitch();
       } else {
         logger.error(`Failed to re-assert model "${currentModel.value}" on resume:`, error);
-        currentModel = resumedModelHint
-          ? matchResumedModel(models, resumedModelHint)
-          : modelBeforeSwitch();
       }
+      currentModel = modelBeforeSwitch;
     }
   }
 

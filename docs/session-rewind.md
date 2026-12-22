@@ -37,7 +37,7 @@ Also:
 ## Background work
 
 The end of the old query ends the session's background work. The agent reports it before `session_rewound`.
-On v2 the agent closes the old Claude Code process once the new query started. It waits for the exit of that process, for at most 10 seconds, before it sends `session_rewound` and responds. On v1 it closes the old process before it starts the new query, and does not wait for the exit.
+On v2 the agent closes the old Claude Code process once the new query started. It waits for the exit of that process, for at most 10 seconds, before it sends `session_rewound` and responds. On v1 it closes the old process before it starts the new query, and waits for its exit too, for about 2 seconds at most.
 
 - The display terminal of a command that went to the background exits.
 - A [subagent session](subagent-sessions.md) that still worked is `idle` with the `cancelled` stop reason.
