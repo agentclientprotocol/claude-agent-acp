@@ -308,7 +308,9 @@ export function buildModelConfigOption(
       return {
         value: model.modelId,
         name: model.name,
-        description: defaultTarget?.displayName ?? defaultInfo.resolvedModel,
+        description: defaultTarget
+          ? versionedModelDisplayName(defaultTarget)
+          : defaultInfo.resolvedModel,
       };
     }
     return {
