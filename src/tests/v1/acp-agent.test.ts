@@ -62,6 +62,7 @@ import {
   heldRequest,
   initializeClient,
   makeMockQuery,
+  thinkingSignature,
   transcriptAssistant,
   transcriptCompactBoundary,
   transcriptCompactSummary,
@@ -3893,6 +3894,47 @@ describe("session/list", () => {
       [{ dir: "/workspace", includeWorktrees: false, limit: 1001, offset: 0 }],
       [{ dir: "/workspace", includeWorktrees: false, limit: 1001, offset: 1000 }],
     ]);
+  });
+
+  it.each([
+    { params: { cwd: "/local/project" }, expectedCwd: "/local/project" },
+    { params: {}, expectedCwd: "/workspace" },
+  ])("reports the SDK session directory for $params", async ({ params, expectedCwd }) => {
+    const recorded = sdkSession(0);
+    vi.mocked(listSessions).mockResolvedValueOnce([recorded, { ...sdkSession(1), cwd: undefined }]);
+
+    const { sessions } = await agent().listSessions(params);
+
+    expect(sessions.map(({ sessionId, cwd }) => ({ sessionId, cwd }))).toEqual([
+      { sessionId: recorded.sessionId, cwd: expectedCwd },
+    ]);
+  });
+
+  it("lists a session whose cwd lies past the part of the transcript that the SDK reads", async () => {
+    // Its own config folder: a real-CLI run (`RUN_INTEGRATION_TESTS`) sets none.
+    const configDir = await mkdtemp(path.join(os.tmpdir(), "session-list-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    try {
+      const sessionId = randomUUID();
+      // As Claude Code stores a first prompt with an image: the record names its
+      // cwd after the message, and the SDK looks for it in the first 64 KB only.
+      const source = { type: "base64", media_type: "image/png", data: "A".repeat(100_000) };
+      const content = [
+        { type: "text", text: "What is on this screenshot?" },
+        { type: "image", source },
+      ];
+      await writeTranscript(path.join(configDir, "projects", "-screenshots"), sessionId, [
+        { type: "user", uuid: "u1", message: { role: "user", content }, cwd: "/screenshots" },
+      ]);
+
+      // The SDK itself lists the stored session, without a cwd.
+      const { sessions } = await agent().listSessions({});
+
+      expect(sessions).toMatchObject([{ sessionId, cwd: "/screenshots" }]);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(configDir, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
 
   it("rejects a relative cwd", async () => {
@@ -16732,6 +16774,7 @@ describe("session/close", () => {
     const agent = createMockAgent();
 
     await expect(agent.closeSession({ sessionId: "non-existent" })).resolves.toEqual({});
+    await expect(agent.closeSession({ sessionId: "__proto__" })).resolves.toEqual({});
     injectSession(agent, "session-1");
     await agent.closeSession({ sessionId: "session-1" });
     await expect(agent.closeSession({ sessionId: "session-1" })).resolves.toEqual({});
@@ -16833,7 +16876,9 @@ describe("session/delete", () => {
 
   /** The error the SDK delete throws for a session without a transcript. */
   const sdkNotFound = (sessionId: string) =>
-    new Error(`Session ${sessionId} not found in any project directory`);
+    Object.assign(new Error(`Session ${sessionId} not found in any project directory`), {
+      code: "SESSION_NOT_FOUND",
+    });
 
   beforeEach(() => {
     vi.mocked(deleteSession).mockReset();
@@ -18955,6 +19000,34 @@ describe("assembled assistant text fallback", () => {
     expect(messageChunkTexts(updates)).toEqual(["hello ", "world"]);
   });
 
+  it.each([
+    {
+      sends: "nothing of a block that a MessageDisplay hook rewrote after it streamed",
+      id: "msg-streamed",
+      consolidated: "[11:05:31] Done.",
+      chunks: ["Done."],
+    },
+    {
+      sends: "the whole answer that Claude Code requested after the stream broke",
+      id: "msg-retried",
+      consolidated: "All done.",
+      chunks: ["Done.", "All done."],
+    },
+  ])("sends $sends", async ({ id, consolidated, chunks }) => {
+    const { agent, updates } = createMockAgentWithCapture();
+    injectSession(agent, [
+      messageStart("msg-streamed"),
+      textDelta("Done."),
+      assistantMessage(id, [{ type: "text", text: consolidated }]),
+      result(),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    expect(messageChunkTexts(updates)).toEqual(chunks);
+  });
+
   it("dedupes streamed text even when the stream arrives before the user echo", async () => {
     const { agent, updates } = createMockAgentWithCapture();
     // Production ordering: the SDK emits the assistant's stream events before it
@@ -19331,6 +19404,82 @@ describe("assembled assistant text fallback", () => {
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
 
     expect(messageChunkTexts(updates)).toEqual(["answer", "answer"]);
+  });
+
+  describe("a thinking block", () => {
+    const thinking = "I'll run the tests.\n\n";
+
+    function streamEvent(event: object) {
+      return {
+        type: "stream_event" as const,
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        event,
+      };
+    }
+
+    // The frames of Claude Code 2.1.347 for one block: its consolidated
+    // message follows its signature and precedes its content_block_stop.
+    it.each([
+      ["narration", "agent_message_chunk", [thinking], []],
+      ["thinking", "agent_thought_chunk", [], [thinking]],
+    ] as const)("of the %s kind streams as one %s", async (kind, _update, messages, thoughts) => {
+      const { agent, updates } = createMockAgentWithCapture();
+      const signature = thinkingSignature(kind);
+      injectSession(agent, [
+        messageStart("msg-thinking"),
+        streamEvent({
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "thinking", thinking: "", signature: "" },
+        }),
+        thinkingDelta("I'll run "),
+        thinkingDelta("the tests.\n\n"),
+        streamEvent({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "signature_delta", signature },
+        }),
+        {
+          ...assistantMessage("msg-thinking", [{ type: "thinking", thinking, signature }]),
+          ...(kind === "narration" && { narration_block_indexes: [0] }),
+        },
+        streamEvent({ type: "content_block_stop", index: 0 }),
+        result(),
+        idle,
+      ]);
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+      expect(messageChunkTexts(updates)).toEqual(messages);
+      expect(thoughtChunkTexts(updates)).toEqual(thoughts);
+    });
+
+    it("of the narration kind replays as an agent_message_chunk", async () => {
+      const { agent, updates } = createMockAgentWithCapture();
+      vi.mocked(getSessionMessages).mockResolvedValueOnce([
+        {
+          type: "assistant",
+          uuid: "a1",
+          session_id: "s1",
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+          message: {
+            id: "msg_a",
+            role: "assistant",
+            content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+          },
+        },
+      ] as Awaited<ReturnType<typeof getSessionMessages>>);
+
+      await (
+        agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+      ).replaySessionHistory("s1");
+
+      expect(messageChunkTexts(updates)).toEqual([thinking]);
+      expect(thoughtChunkTexts(updates)).toEqual([]);
+    });
   });
 
   // A cache-replayed turn reports output_tokens: 0 and, on some CLIs, carries

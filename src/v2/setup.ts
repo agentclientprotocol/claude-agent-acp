@@ -54,8 +54,8 @@ export function withClientHooks(
  * a resumed session's model row under its family alias (`aliasResumedModelRow`),
  * narrowed by the `availableModels` allowlist of `configuredSettings`, the
  * settings that the query got, and then by the provider (`narrow`, see
- * `sessionModelRows`), with the current model from the fresh query's startup
- * model, `ANTHROPIC_MODEL`, the settings' `model`, or a resumed transcript
+ * `sessionModelRows`), with the current model from `ANTHROPIC_MODEL`, the
+ * resumed session, or the settings' `model`
  * (`getAvailableModels`, which sets it on the query when needed), and the
  * current model's capabilities, also for a resumed model outside the
  * allowlist (`withCurrentModelInfo`).
@@ -72,7 +72,6 @@ export async function sessionModels(
   configuredSettings?: Settings,
   /** Claude Code's `get_settings` answer for this query (see `followQueryPolicy`). */
   cliSettings?: QuerySettings,
-  startupModel?: string,
 ): Promise<{
   models: SessionModelState;
   modelInfos: ModelInfo[];
@@ -98,7 +97,6 @@ export async function sessionModels(
     resumed?.model,
     narrowedByProvider,
     cliSettings,
-    startupModel,
   );
   return { models, ...withCurrentModelInfo(narrowed, listed, models.currentModelId) };
 }

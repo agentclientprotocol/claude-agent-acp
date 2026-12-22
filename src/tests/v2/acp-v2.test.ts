@@ -665,47 +665,6 @@ const SESSION_COMMANDS: v2.AvailableCommand[] = [
 ];
 
 describe("ACP v2 sessions", () => {
-  it("reports the explicit startup model in a new session", async () => {
-    vi.stubEnv("ANTHROPIC_MODEL", undefined);
-    sdk.initializationResult = async () => ({
-      models: [
-        { value: "default", displayName: "Default", description: "" },
-        {
-          value: "sonnet",
-          resolvedModel: "claude-sonnet-5-5",
-          displayName: "Sonnet",
-          description: "",
-        },
-        {
-          value: "opus",
-          resolvedModel: "claude-opus-5-5",
-          displayName: "Opus",
-          description: "",
-        },
-      ],
-    });
-    sdk.getSettings = async () =>
-      cliSettingsReport({ user: { model: "opus[1m]" }, model: "claude-sonnet-5-5" });
-    const setModel = vi.fn();
-    sdk.setModel = setModel;
-    const client = v2Client();
-    const response = await client.app.connectWith(connectRouter(), async (agent) => {
-      await initializeV2(agent);
-      const created = await agent.request(v2.methods.agent.session.new, {
-        cwd,
-        _meta: { claudeCode: { options: { model: "sonnet" } } },
-      });
-      await client.authUpdate(1);
-      return created;
-    });
-
-    expect(sdk.queryOptions[0].model).toBe("sonnet");
-    expect({
-      reported: response.configOptions?.find((option) => option.configId === "model")?.currentValue,
-      switches: setModel.mock.calls,
-    }).toEqual({ reported: "sonnet", switches: [] });
-  });
-
   describe("sessionIndex", () => {
     describe("_session/batch_get", () => {
       it("returns the replayed messages after a rewind with a new revision", async () => {
@@ -2160,6 +2119,9 @@ describe("ACP v2 sessions", () => {
           },
         ],
       });
+      // A list for a cwd reports that cwd, not the one the transcript recorded.
+      const filtered = await agent.request(v2.methods.agent.session.list, { cwd });
+      expect(filtered.sessions.map((session) => session.cwd)).toEqual([cwd]);
 
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
       await agent.request(v2.methods.agent.session.close, { sessionId });
@@ -2860,7 +2822,7 @@ describe("ACP v2 sessions", () => {
     });
   });
 
-  it("offers a resumed Fable 5.2 session's model as `fable`, as a new session lists it", async () => {
+  it("offers a resumed Fable 5.2 session's model as `fable`, as a new session lists it, whatever `settings.model` names", async () => {
     // On resume, the CLI lists the transcript's Fable row under its id, with no `fable` row.
     const row = (value: string, resolvedModel: string, displayName: string) => ({
       value,
@@ -2883,6 +2845,8 @@ describe("ACP v2 sessions", () => {
       await initializeV2(agent);
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
       await agent.request(v2.methods.agent.session.close, { sessionId });
+      sdk.getSettings = async () =>
+        cliSettingsReport({ user: { model: "claude-opus-5-5" }, model: "claude-fable-5-2" });
       vi.mocked(getSessionMessages).mockResolvedValueOnce([
         transcriptEntry("assistant", randomUUID(), {
           id: "msg_fable",
@@ -6003,7 +5967,18 @@ describe("ACP v2 prompts", () => {
     ]);
   });
 
-  it("sends the tail of a text block whose stream was cut short from the consolidated message", async () => {
+  it.each([
+    {
+      sends: "the tail of a text block whose stream was cut short",
+      consolidated: "Here is the answer.",
+      chunks: ["Here is", " the answer."],
+    },
+    {
+      sends: "nothing of a text block that a MessageDisplay hook rewrote",
+      consolidated: "[11:05:31] Here is",
+      chunks: ["Here is"],
+    },
+  ])("sends $sends from the consolidated message", async ({ consolidated, chunks }) => {
     scriptTurns(async function* (options) {
       yield stream(options, {
         type: "message_start",
@@ -6019,8 +5994,7 @@ describe("ACP v2 prompts", () => {
         index: 0,
         delta: { type: "text_delta", text: "Here is" },
       });
-      // The stream loses the rest of the block, and the consolidated message holds it.
-      yield assistantText(options, "Here is the answer.");
+      yield assistantText(options, consolidated);
       yield result(options);
     });
     const client = v2Client();
@@ -6037,10 +6011,7 @@ describe("ACP v2 prompts", () => {
         messageId: update.messageId,
         text: (update.content as { text: string }).text,
       })),
-    ).toEqual([
-      { messageId: "msg_answer", text: "Here is" },
-      { messageId: "msg_answer", text: " the answer." },
-    ]);
+    ).toEqual(chunks.map((chunk) => ({ messageId: "msg_answer", text: chunk })));
   });
 
   it("drops the consolidated messages of the work a cancel stops, except the results of its shown tool calls", async () => {

@@ -45,7 +45,7 @@ import { RetractedToolCalls } from "../tool-calls/retracted.js";
 import { UnansweredServerToolCalls } from "../tool-calls/server-tool-calls.js";
 import { AcpToolCallRenderer, progressToolCallId, V2_CANCELLED } from "../tool-calls/renderer.js";
 import { changedTaskPlanEntries, unregisterHookCallback, type TaskState } from "../tools.js";
-import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
+import { unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
 import { forkCursorUpdate, hasForkCursor, withRewindCapability } from "../session-cursors.js";
 import { replayClear, type V2UpdateTranslator } from "./update-translator.js";
 
@@ -181,7 +181,6 @@ export class SessionOutput {
       // interrupt cut short, leaves its record behind.
       this.streamedBlocks.length = 0;
     }
-    recordStreamedDelta(this.streamedBlocks, message.event);
     this.emit(
       streamEventToAcpNotifications(
         message,
@@ -196,6 +195,7 @@ export class SessionOutput {
           toolCallFields: this.toolCallFields,
           messageId: this.streamingMessageId,
           streamedToolInputs: this.streamedToolInputs,
+          streamedBlocks: this.streamedBlocks,
         },
       ),
     );
@@ -224,7 +224,7 @@ export class SessionOutput {
     }
     const ownText = message.parent_tool_use_id === null || this.subagent;
     const content = ownText
-      ? unstreamedRemainder(message.message.content, this.streamedBlocks)
+      ? unstreamedRemainder(message.message, this.streamedBlocks, this.streamingMessageId)
       : message.message.content.filter(
           (block) => block.type !== "text" && block.type !== "thinking",
         );

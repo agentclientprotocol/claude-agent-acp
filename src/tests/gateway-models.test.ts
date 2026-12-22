@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ModelInfo, Query } from "@anthropic-ai/claude-agent-sdk";
+import type { ModelInfo, Query, Settings } from "@anthropic-ai/claude-agent-sdk";
 import {
   bedrockRegionPrefix,
   GatewayListingError,
@@ -12,7 +12,6 @@ import {
   getAvailableModels,
   narrowToGatewayModels,
 } from "../session-model.js";
-import { cliSettingsReport } from "./helpers.js";
 
 const logger = { log: vi.fn(), error: vi.fn() };
 
@@ -404,12 +403,13 @@ describe("getAvailableModels under a gateway listing", () => {
     isResumedSession: boolean,
     resumedModelHint?: string,
     narrowedByGateway = true,
+    settings: Settings = {},
   ) {
     return getAvailableModels(
       { setModel } as unknown as Query,
       LISTED,
       SDK_MODELS,
-      { getSettings: () => ({}) },
+      { getSettings: () => settings },
       { log: vi.fn(), error: vi.fn() },
       isResumedSession,
       "gateway-test",
@@ -425,6 +425,15 @@ describe("getAvailableModels under a gateway listing", () => {
 
     expect(state.currentModelId).toBe("sonnet");
     expect(setModel).toHaveBeenCalledWith("sonnet");
+  });
+
+  it("prefers the `model` setting when a resumed session has to switch", async () => {
+    const setModel = vi.fn();
+
+    const state = await available(setModel, true, "claude-opus-5", true, { model: "haiku" });
+
+    expect(state.currentModelId).toBe("haiku");
+    expect(setModel).toHaveBeenCalledWith("haiku");
   });
 
   it("switches a resumed session without a transcript off the dropped default", async () => {
@@ -444,46 +453,6 @@ describe("getAvailableModels under a gateway listing", () => {
     expect(state.currentModelId).toBe("haiku");
     expect(setModel).not.toHaveBeenCalled();
   });
-
-  it.each([
-    { name: "default", env: undefined, refused: false, expected: "default" },
-    { name: "ambient alias", env: "sonnet", refused: false, expected: "sonnet" },
-    { name: "switch refused", env: "sonnet", refused: true, expected: "claude-opus-5" },
-  ])(
-    "handles a startup model outside a gateway listing with $name",
-    async ({ env, refused, expected }) => {
-      const sdkModels = [
-        { ...SDK_MODELS[0], resolvedModel: "claude-sonnet-5" },
-        ...SDK_MODELS.slice(1),
-      ];
-      const listed = narrowToGatewayModels(sdkModels, ["claude-sonnet-5"]);
-      const setModel = vi.fn();
-      if (refused) setModel.mockRejectedValue(new Error("switch refused"));
-
-      vi.stubEnv("ANTHROPIC_MODEL", env);
-      try {
-        const state = await getAvailableModels(
-          { setModel } as unknown as Query,
-          listed,
-          sdkModels,
-          { getSettings: () => ({}) },
-          logger,
-          false,
-          "gateway-test",
-          undefined,
-          true,
-          cliSettingsReport({ model: "claude-opus-5" }),
-          "opus",
-        );
-
-        expect(setModel).toHaveBeenCalledExactlyOnceWith(env ?? "default");
-        expect(state.currentModelId).toBe(expected);
-        expect(state.availableModels.map((model) => model.modelId)).toEqual(["default", "sonnet"]);
-      } finally {
-        vi.unstubAllEnvs();
-      }
-    },
-  );
 
   it("keeps a resumed transcript model outside an allowlist when no gateway narrowed the list", async () => {
     const setModel = vi.fn();

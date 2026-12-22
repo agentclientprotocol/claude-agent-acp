@@ -113,7 +113,8 @@ import {
   initialConfigOptions,
   SESSION_OPTIONS_CAPABILITY,
 } from "../initial-config-options.js";
-import { sanitizeTitle, SessionTitles, titleChangedTo } from "../session-titles.js";
+import { mapSdkSessionList } from "../session-list.js";
+import { SessionTitles, titleChangedTo } from "../session-titles.js";
 import {
   AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY,
   AcpSessionNotification,
@@ -507,7 +508,7 @@ import {
   rejectSkippedSettings,
   startupFailureError,
 } from "../startup-failure.js";
-import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
+import { unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
 import { subagentHookOptions } from "../subagent-configuration.js";
 
 import type { AcpClient } from "../acp-client.js";
@@ -1880,7 +1881,8 @@ export class ClaudeAcpAgent {
      */
     private readonly mcp = new McpOverAcp(),
   ) {
-    this.sessions = {};
+    // No prototype: the client's session id `__proto__` must not name `Object.prototype`.
+    this.sessions = Object.create(null);
     this.sessionReads = new V1SessionReads(client);
     this.client = new ChangedMetaClient(
       client,
@@ -2570,16 +2572,7 @@ export class ClaudeAcpAgent {
       offset,
     });
     const page = this.sessionIndex.hideArchived(sdkSessions.slice(0, SESSION_LIST_PAGE_SIZE));
-    const visible = [];
-    for (const session of page) {
-      if (!session.cwd) continue;
-      visible.push({
-        sessionId: session.sessionId,
-        cwd: session.cwd,
-        title: sanitizeTitle(session.summary),
-        updatedAt: new Date(session.lastModified).toISOString(),
-      });
-    }
+    const visible = await mapSdkSessionList(page, params.cwd);
     return sdkSessions.length > SESSION_LIST_PAGE_SIZE
       ? { sessions: visible, nextCursor: `offset:${offset + SESSION_LIST_PAGE_SIZE}` }
       : { sessions: visible };
@@ -3811,13 +3804,8 @@ export class ClaudeAcpAgent {
     // The text/thinking blocks that have actually streamed live as
     // `stream_event` deltas for the message the next consolidated `assistant`
     // will repeat, in stream order, each accumulated to its full streamed text.
-    // The consolidated handler diffs each assembled block against these and
-    // forwards only the un-streamed remainder — nothing if it streamed in full
-    // (the common case), the whole block if it never streamed (a non-streaming
-    // gateway), or just the tail if the stream was cut short mid-block. Matching
-    // on content rather than the Anthropic message id makes dedupe robust to
-    // gateways that don't carry a stable/matching id across the stream and the
-    // consolidated message. Reset after each consolidated message consumes it.
+    // The consolidated handler forwards only what they lack (see
+    // unstreamedRemainder). Reset after each consolidated message consumes it.
     //
     // Keyed by the parent tool use of the stream ("" for the top level), so a
     // subagent message gets the same remainder diff as a top-level message.
@@ -7123,9 +7111,9 @@ export class ClaudeAcpAgent {
             // message, or when a consolidated message consumes the record. If
             // the next prompt's echo ends the window mid-block, the record then
             // stays empty and the consolidated message delivers the block's
-            // whole text once. A record holding only the block's tail is not a
-            // prefix of the text, so the text would be sent again (see
-            // unstreamedRemainder).
+            // whole text once. A record holding only the block's tail would
+            // make the block look like one that Claude Code rewrote, and its
+            // start would never be sent (see unstreamedRemainder).
             const streamKey = message.parent_tool_use_id ?? "";
             const stoppedWorkOutput =
               this.dropsStoppedWorkOutput(params.sessionId, session) &&
@@ -7145,12 +7133,6 @@ export class ClaudeAcpAgent {
             if (droppedStreams.has(streamKey)) {
               break;
             }
-            // Accumulate the text/thinking actually streamed live, so the
-            // `assistant` case below can diff its assembled blocks against what
-            // already reached the client as chunks and forward only the
-            // remainder. Each stream (top level or one subagent) keeps its own
-            // record, so a subagent cannot attribute content to another stream.
-            recordStreamedDelta(streamedBlocksOf(message.parent_tool_use_id), message.event);
             // The stream sees a tool_use first, so the tool's PostToolUse hook
             // is registered here, and publishes through this client: a
             // subagent's hook update must reach the child session too.
@@ -7170,6 +7152,9 @@ export class ClaudeAcpAgent {
                 toolCallFields: toolCallFieldsOf(session),
                 messageId: currentStreamMessageId,
                 streamedToolInputs,
+                // Each stream (top level or one subagent) keeps its own
+                // record, so a subagent cannot attribute content to another.
+                streamedBlocks: streamedBlocksOf(message.parent_tool_use_id),
               },
             )) {
               // Nested text stays internal for an AIR client that does not
@@ -7582,7 +7567,7 @@ export class ClaudeAcpAgent {
               // reset the record of the stream so the next message starts
               // fresh.
               const streamed = streamedBlocksOf(message.parent_tool_use_id);
-              content = unstreamedRemainder(message.message.content, streamed);
+              content = unstreamedRemainder(message.message, streamed, currentStreamMessageId);
               streamed.length = 0;
               droppedStreams.delete(message.parent_tool_use_id ?? "");
             } else if (message.type === "assistant") {
@@ -11398,7 +11383,11 @@ export class ClaudeAcpAgent {
       ...(creationOpts.forkSession !== undefined && { forkSession: creationOpts.forkSession }),
       abortController,
       ...(creationOpts.optionsOnly &&
-        cliProbeOptions(settings, userProvidedOptions?.managedSettings)),
+        cliProbeOptions(
+          settings,
+          userProvidedOptions?.managedSettings,
+          settingsManager.getUserSettings(),
+        )),
     };
 
     // Prefer the official ACP `additionalDirectories` field. Fall back to the
@@ -11525,17 +11514,16 @@ export class ClaudeAcpAgent {
       // resolver, and the stored modelInfos consistent with what the user
       // configured. Then keep only the models of the `providers/set` gateway:
       // its model list, else the models it listed (`sessionModelRows`).
-      const resumedModel = await resumedModelHint;
       // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new
       // session does (see `aliasResumedModelRow`).
-      const resumedRowModel = creationOpts.resume !== undefined ? resumedModel : undefined;
+      const resumedModel = creationOpts.resume !== undefined ? await resumedModelHint : undefined;
       const { models: allowedModels, sdkModels } = await sessionModelRows(
         initializationResult.models,
         settingsManager,
         settings,
         (models, beforeAllowlist) =>
           routedModels(resolvedProvider, models, this.logger, beforeAllowlist),
-        resumedRowModel,
+        resumedModel,
       );
 
       const models = await getAvailableModels(
@@ -11549,7 +11537,6 @@ export class ClaudeAcpAgent {
         resumedModel,
         resolvedProvider?.listedModels !== undefined,
         cliSettings,
-        options.model,
       );
       timing.phase("models");
 
@@ -11703,7 +11690,7 @@ export class ClaudeAcpAgent {
         modes,
         models,
         modelInfos,
-        resumedModel: resumedRowModel,
+        resumedModel,
         autoModeFallbackWarningShown: false,
         autoModeFallbackWarningPending,
         configOptions,
