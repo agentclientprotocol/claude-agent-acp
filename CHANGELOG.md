@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.119.2](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.119.1...v0.119.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* hide the tools-used line above a subagent's report ([#1908](https://github.com/agentclientprotocol/claude-agent-acp/issues/1908)) ([6e1b137](https://github.com/agentclientprotocol/claude-agent-acp/commit/6e1b137fd9a81bcb526420e86abb80692ee65cb0))
+* keep a pinned model's id when a session resumes on that model ([#1794](https://github.com/agentclientprotocol/claude-agent-acp/issues/1794)) ([7965d5e](https://github.com/agentclientprotocol/claude-agent-acp/commit/7965d5eb403704d62f5423a5fcf0688f2e43cdcd))
+* keep a session's model when it is loaded again ([#1904](https://github.com/agentclientprotocol/claude-agent-acp/issues/1904)) ([c7572b5](https://github.com/agentclientprotocol/claude-agent-acp/commit/c7572b593958d1832786d477975c59cdeb4ebfd9))
+* run the model that the client passes ([#1751](https://github.com/agentclientprotocol/claude-agent-acp/issues/1751)) ([8f01efa](https://github.com/agentclientprotocol/claude-agent-acp/commit/8f01efa71fa0877c1159ed2e6af7076cbb64bb81))
+* send a reply once when Claude Code rewrites its text ([#1900](https://github.com/agentclientprotocol/claude-agent-acp/issues/1900)) ([ede424e](https://github.com/agentclientprotocol/claude-agent-acp/commit/ede424ee011e68ab8cbb03eee0d0eb969d2474b7))
+* send the context usage of a restored session after session/load, resume and fork ([#1676](https://github.com/agentclientprotocol/claude-agent-acp/issues/1676)) ([03f93ac](https://github.com/agentclientprotocol/claude-agent-acp/commit/03f93ac61cba10f124005e83989a892c3856d477))
+* show the output of background commands in their terminal ([#1906](https://github.com/agentclientprotocol/claude-agent-acp/issues/1906)) ([f2e2eaa](https://github.com/agentclientprotocol/claude-agent-acp/commit/f2e2eaa33cdf0c6c6b42d0d64811ff021d083030))
+* stream thinking live again and keep narration in the reply ([#1905](https://github.com/agentclientprotocol/claude-agent-acp/issues/1905)) ([aca9b75](https://github.com/agentclientprotocol/claude-agent-acp/commit/aca9b75f848ff0545b10b9ef42de6949a1549c64))
+* **subagents:** keep a background launch's acknowledgement out of the child's reply ([#1865](https://github.com/agentclientprotocol/claude-agent-acp/issues/1865)) ([c722059](https://github.com/agentclientprotocol/claude-agent-acp/commit/c72205964be93b34a81923c4c5df53bad251709a))
+* wait for the old Claude Code process before a rewind answers ([#1907](https://github.com/agentclientprotocol/claude-agent-acp/issues/1907)) ([cda6600](https://github.com/agentclientprotocol/claude-agent-acp/commit/cda66007c748f5c97493daeddda4ba009aaa5235))
+
 ## [0.119.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.119.0...v0.119.1) (2026-12-22)
 
 
