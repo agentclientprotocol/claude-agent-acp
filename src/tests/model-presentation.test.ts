@@ -428,12 +428,13 @@ describe("the current model under Claude Code's settings report", () => {
     expect(setModel).not.toHaveBeenCalled();
   });
 
-  it("keeps a resumed session on its transcript's model over the reported one", async () => {
+  it("shows the model that the CLI reports for a resumed session over its transcript's", async () => {
+    // The query's `model` option, or a managed `deniedModels` that bars Opus.
     const { current, setModel } = await currentModel(
       cliSettingsReport({ model: "claude-fable-5-2" }),
       "claude-opus-5-5",
     );
-    expect(current).toBe("default");
+    expect(current).toBe("fable");
     expect(setModel).not.toHaveBeenCalled();
   });
 
@@ -463,9 +464,12 @@ describe("the current model under Claude Code's settings report", () => {
       current: "claude-sonnet-4-6",
       sets: [["claude-sonnet-4-6"]],
     },
-  ])("sets the pinned model only where needed for $session", async (scenario) => {
+  ])("sets an ANTHROPIC_MODEL pin only where needed for $session", async (scenario) => {
     const { current, setModel } = await currentModel(
-      cliSettingsReport({ policy: { model: scenario.pin }, model: scenario.runs }),
+      cliSettingsReport({
+        user: { env: { ANTHROPIC_MODEL: scenario.pin } },
+        model: scenario.runs,
+      }),
       scenario.resumedModel,
     );
     expect(current).toBe(scenario.current);
