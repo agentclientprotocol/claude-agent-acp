@@ -482,6 +482,7 @@ export class SubagentReplay {
         subagent: true,
         detached: this.detached,
         taskState: childTaskState(this.rootOutput!.taskState),
+        streamThinking: this.rootOutput!.streamThinking,
       },
     );
   }

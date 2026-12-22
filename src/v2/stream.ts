@@ -136,6 +136,8 @@ export class SessionOutput {
   private readonly detached: boolean;
   /** The client can rewind the session: a replayed cursor carries `rewind` where the rewind can act. */
   private readonly rewind: boolean;
+  /** The session's `_meta.claudeCode.streamThinking`: thinking streams live, and narration stays a thought. */
+  readonly streamThinking: boolean;
 
   constructor(
     readonly sessionId: string,
@@ -148,18 +150,21 @@ export class SessionOutput {
       detached = false,
       taskState = new Map(),
       rewind = false,
+      streamThinking = false,
     }: {
       subagent?: boolean;
       detached?: boolean;
       /** A child session's own list (see `childTaskState`). */
       taskState?: TaskState;
       rewind?: boolean;
+      streamThinking?: boolean;
     } = {},
   ) {
     this.subagent = subagent;
     this.detached = detached;
     this.taskState = taskState;
     this.rewind = rewind;
+    this.streamThinking = streamThinking;
   }
 
   /** Tool updates that a hook callback sends outside the stream (an Edit's diff). */
@@ -196,6 +201,7 @@ export class SessionOutput {
           messageId: this.streamingMessageId,
           streamedToolInputs: this.streamedToolInputs,
           streamedBlocks: this.streamedBlocks,
+          streamThinking: this.streamThinking,
         },
       ),
     );
@@ -571,6 +577,7 @@ export class SessionOutput {
             : {}),
           taskState: this.taskState,
           parentToolUseId,
+          streamThinking: this.streamThinking,
           // A replayed tool use runs no hook that could report its result.
           registerHooks: !options.replay,
           ...options,

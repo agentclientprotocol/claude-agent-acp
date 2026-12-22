@@ -519,7 +519,11 @@ import {
   LOCAL_ONLY_COMMANDS,
   stripLocalCommandMetadata,
 } from "../message-filters.js";
-import type { NewSessionMeta, SDKMessageFilter } from "../new-session-meta.js";
+import {
+  streamsThinking,
+  type NewSessionMeta,
+  type SDKMessageFilter,
+} from "../new-session-meta.js";
 import { computeSessionFingerprint } from "./session-fingerprint.js";
 import { promptToClaude, SUPPORTED_PROMPT_CONTENT_TYPES } from "../prompt-to-claude.js";
 import { isAbortedResult } from "../result-end.js";
@@ -905,6 +909,7 @@ type ReplayState = Pick<
   | "taskState"
   | "subagentChecklists"
   | "forwardSubagentText"
+  | "streamThinking"
   | "messageIdToUuid"
   | "sessionFailureState"
 >;
@@ -1194,6 +1199,9 @@ export type Session = {
   /** Whether nested subagent text/thinking is forwarded to the ACP client.
    *  Enabled by either the ACP capability or the pre-existing SDK option. */
   forwardSubagentText: boolean;
+  /** The session's `_meta.claudeCode.streamThinking`: thinking streams live,
+   *  and narration stays a thought. */
+  streamThinking?: boolean;
   /** The ACP permission and elicitation requests that await user input.
    *  Parallel subagents can ask concurrently. A steer waits for the running
    *  cycle (`later`) while any request is open, and the idle compaction waits
@@ -2370,6 +2378,7 @@ export class ClaudeAcpAgent {
               taskState: session.taskState,
               subagentChecklists: session.subagentChecklists,
               forwardSubagentText: session.forwardSubagentText,
+              streamThinking: session.streamThinking,
               sessionFailureState: session.sessionFailureState,
               messageIdToUuid: new Map(),
             },
@@ -7155,6 +7164,7 @@ export class ClaudeAcpAgent {
                 // Each stream (top level or one subagent) keeps its own
                 // record, so a subagent cannot attribute content to another.
                 streamedBlocks: streamedBlocksOf(message.parent_tool_use_id),
+                streamThinking: session.streamThinking,
               },
             )) {
               // Nested text stays internal for an AIR client that does not
@@ -7706,6 +7716,7 @@ export class ClaudeAcpAgent {
                   message.type === "user"
                     ? (message as { tool_result_meta?: unknown }).tool_result_meta
                     : undefined,
+                streamThinking: session.streamThinking,
               },
             )) {
               // sendUpdate records delivery. Subagent text/thinking is
@@ -8689,6 +8700,7 @@ export class ClaudeAcpAgent {
         taskState: new Map(),
         subagentChecklists: new Set(),
         forwardSubagentText: this.forwardsSubagentText(meta),
+        streamThinking: streamsThinking(meta),
         messageIdToUuid: new Map(),
         sessionFailureState: createSessionFailureState(),
       },
@@ -9207,6 +9219,7 @@ export class ClaudeAcpAgent {
           subagentChecklists: replayState()?.subagentChecklists,
           messageId: replayMessageId,
           parentToolUseId,
+          streamThinking: replayState()?.streamThinking,
         },
       )) {
         const toolName = (
@@ -11716,6 +11729,7 @@ export class ClaudeAcpAgent {
         abortController,
         emitRawSDKMessages: sessionMeta?.claudeCode?.emitRawSDKMessages ?? false,
         forwardSubagentText,
+        streamThinking: streamsThinking(sessionMeta),
         contextWindowSize: seededWindow.size,
         contextWindowAuthoritative: seededWindow.authoritative,
         providerCacheKey,

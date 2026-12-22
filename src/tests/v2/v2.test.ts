@@ -3517,6 +3517,129 @@ describe("ACP v2 core", () => {
     ]);
   });
 
+  describe("with streamThinking", () => {
+    const thinking = "I'll run the tests.\n\n";
+    const streamThinking = { _meta: { claudeCode: { streamThinking: true } } };
+
+    function chunks(updates: v2.SessionUpdate[]) {
+      return updates.flatMap((update) =>
+        update.sessionUpdate === "agent_message_chunk" ||
+        update.sessionUpdate === "agent_thought_chunk"
+          ? [[update.sessionUpdate, (update.content as { text: string }).text]]
+          : [],
+      );
+    }
+
+    it("streams a narration block delta by delta as agent_thought_chunk", async () => {
+      const signature = thinkingSignature("narration");
+      const block = (event: object) => ({
+        type: "stream_event",
+        event,
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+      });
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await agent.request(v2.methods.agent.initialize, {
+          protocolVersion: v2.PROTOCOL_VERSION,
+          info: { name: "v2-test-client", version: "1.0.0" },
+          capabilities: {},
+        });
+        const response = await agent.request(v2.methods.agent.session.new, {
+          cwd,
+          ...streamThinking,
+        });
+        const claude = sdk.processes.at(-1)!;
+        const answer = agent.request(v2.methods.agent.session.prompt, {
+          sessionId: response.sessionId,
+          prompt: PROMPT,
+        });
+        const prompt = await claude.prompt(0);
+        claude.send(sessionState("running"));
+        claude.send(lifecycle(prompt, "started"));
+        await answer;
+        claude.send(echo(prompt));
+        claude.send(
+          block({
+            type: "message_start",
+            message: {
+              id: "msg_1",
+              role: "assistant",
+              content: [],
+              usage: { input_tokens: 0, output_tokens: 0 },
+            },
+          }),
+        );
+        claude.send(
+          block({
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "thinking", thinking: "", signature: "" },
+          }),
+        );
+        for (const piece of ["I'll run ", "the tests.\n\n"]) {
+          claude.send(
+            block({
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "thinking_delta", thinking: piece },
+            }),
+          );
+        }
+        claude.send(
+          block({
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "signature_delta", signature },
+          }),
+        );
+        claude.send(assistant("msg_1", [{ type: "thinking", thinking, signature }]));
+        claude.send(block({ type: "content_block_stop", index: 0 }));
+        claude.send(result());
+        claude.send(sessionState("idle"));
+        await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+      });
+
+      expect(chunks(client.sessionUpdates)).toEqual([
+        ["agent_thought_chunk", "I'll run "],
+        ["agent_thought_chunk", "the tests.\n\n"],
+      ]);
+    });
+
+    it("replays a narration block as agent_thought_chunk", async () => {
+      vi.mocked(getSessionMessages).mockResolvedValueOnce([
+        {
+          type: "assistant",
+          uuid: "a1",
+          session_id: "s",
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+          message: {
+            id: "msg_a",
+            role: "assistant",
+            content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+          },
+        },
+      ]);
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await agent.request(v2.methods.agent.initialize, {
+          protocolVersion: v2.PROTOCOL_VERSION,
+          info: { name: "v2-test-client", version: "1.0.0" },
+          capabilities: {},
+        });
+        await agent.request(v2.methods.agent.session.resume, {
+          sessionId: randomUUID(),
+          cwd,
+          replayFrom: { type: "start" },
+          ...streamThinking,
+        });
+      });
+
+      expect(chunks(client.sessionUpdates)).toEqual([["agent_thought_chunk", thinking]]);
+    });
+  });
+
   it("gives a replayed tool call that has no result a final status, before replay_complete", async () => {
     const entry = (type: string, uuid: string, message: unknown) => ({
       type,

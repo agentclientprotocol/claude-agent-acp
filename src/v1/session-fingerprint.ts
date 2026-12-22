@@ -143,6 +143,7 @@ export function computeSessionFingerprint(params: {
       clientSystemPrompt: params.systemPrompt ?? undefined,
       disableBuiltInTools: meta?.disableBuiltInTools,
       emitRawSDKMessages: meta?.claudeCode?.emitRawSDKMessages,
+      streamThinking: meta?.claudeCode?.streamThinking,
       options,
     }),
   );

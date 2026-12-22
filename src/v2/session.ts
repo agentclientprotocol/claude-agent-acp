@@ -317,6 +317,8 @@ export class V2Session implements RequestTarget {
       env: process.env,
       remoteSession: false,
     },
+    /** The client's `_meta.claudeCode.streamThinking` (see {@link SessionOutput}). */
+    streamThinking = false,
   ) {
     this.output = new SessionOutput(
       sessionId,
@@ -324,7 +326,7 @@ export class V2Session implements RequestTarget {
       connection.translator,
       (update) => this.send(update),
       connection.logger,
-      { rewind: connection.rewind },
+      { rewind: connection.rewind, streamThinking },
     );
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const session = this;

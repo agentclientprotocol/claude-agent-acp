@@ -36,6 +36,18 @@ export type NewSessionMeta = {
      * - SDKMessageFilter[]: emit only messages matching at least one filter
      */
     emitRawSDKMessages?: boolean | SDKMessageFilter[];
+    /**
+     * When true, thinking goes out delta by delta as `agent_thought_chunk`,
+     * and narration stays a thought, live and on a replay. By default, a
+     * thinking block goes out whole when it ends, and narration goes out as
+     * `agent_message_chunk` (see `isNarration`). Repeat it on session/load.
+     */
+    streamThinking?: boolean;
   };
   additionalRoots?: string[];
 };
+
+/** Whether the session's `_meta.claudeCode.streamThinking` is set. */
+export function streamsThinking(meta: unknown): boolean {
+  return (meta as NewSessionMeta | undefined)?.claudeCode?.streamThinking === true;
+}

@@ -288,6 +288,9 @@ export function toAcpNotifications(
     cancelled?: boolean;
     // True when the content comes from the history of a loaded session.
     replay?: boolean;
+    // The session's `streamThinking`: thinking streams live, before its end
+    // tells narration from reasoning, so narration stays a thought here too.
+    streamThinking?: boolean;
   },
 ): SessionNotification[] {
   const taskState = options?.taskState ?? new Map();
@@ -365,7 +368,10 @@ export function toAcpNotifications(
         if (chunk.thinking) {
           update = {
             // Narration is part of the reply, as in Claude Code's terminal UI.
-            sessionUpdate: isNarration(chunk) ? "agent_message_chunk" : "agent_thought_chunk",
+            sessionUpdate:
+              !options?.streamThinking && isNarration(chunk)
+                ? "agent_message_chunk"
+                : "agent_thought_chunk",
             content: {
               type: "text",
               text: chunk.thinking,
@@ -731,15 +737,19 @@ export function streamEventToAcpNotifications(
     messageId?: string;
     streamedToolInputs?: StreamedToolInputCache;
     // The stream's record for unstreamedRemainder, updated in place. With it,
-    // a thinking block goes out whole when it ends (see completedThinking).
+    // a thinking block goes out whole when it ends (see completedThinking),
+    // unless streamThinking is set.
     streamedBlocks?: StreamedBlock[];
+    // See toAcpNotifications.
+    streamThinking?: boolean;
   },
 ): SessionNotification[] {
   const event = message.event;
   const streamKey = message.parent_tool_use_id ?? "";
   const streamedToolInputs = options?.streamedToolInputs;
   const streamedBlocks = options?.streamedBlocks;
-  if (streamedBlocks) recordStreamedDelta(streamedBlocks, event);
+  const holdThinking = !options?.streamThinking;
+  if (streamedBlocks) recordStreamedDelta(streamedBlocks, event, holdThinking);
   const forwardedOptions = {
     clientCapabilities: options?.clientCapabilities,
     toolCallCapabilities: options?.toolCallCapabilities,
@@ -750,6 +760,7 @@ export function streamEventToAcpNotifications(
     emittedToolCalls: options?.emittedToolCalls,
     toolCallFields: options?.toolCallFields,
     messageId: options?.messageId,
+    streamThinking: options?.streamThinking,
   };
   const thinking = streamedBlocks && completedThinking(streamedBlocks, event);
   if (thinking) {
@@ -832,7 +843,7 @@ export function streamEventToAcpNotifications(
         if (options?.toolCallFields && !options.toolCallFields.apply(update)) return [];
         return [{ sessionId, update }];
       }
-      if (streamedBlocks && event.delta.type === "thinking_delta") return [];
+      if (streamedBlocks && holdThinking && event.delta.type === "thinking_delta") return [];
       return toAcpNotifications(
         [event.delta],
         "assistant",

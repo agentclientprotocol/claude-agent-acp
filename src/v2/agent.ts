@@ -50,6 +50,7 @@ import {
   type ProviderModelsResponse,
 } from "../known-models.js";
 import { supportsMcpOAuth } from "../mcp-oauth.js";
+import { streamsThinking } from "../new-session-meta.js";
 import {
   McpOverAcp,
   mcpServerNames,
@@ -1465,6 +1466,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       perTaskStopAffordance,
       additionalDirectories,
       sessionAdapterOptions(params),
+      streamsThinking(params._meta),
     );
     const elicitationOptions = session.elicitations.queryOptions();
     const subagent = subagentHooks((input) => session.tasks.subagentHook(input));

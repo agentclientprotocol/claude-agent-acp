@@ -20,12 +20,13 @@ export type StreamedBlock = {
 /**
  * Records the text or thinking that `event` streamed in `streamedBlocks`.
  * Contiguous deltas of the same block (same index and type) extend the
- * current entry; anything else opens a new one, held if it is thinking.
- * Other events change nothing.
+ * current entry; anything else opens a new one, held if it is thinking and
+ * `holdThinking` is set. Other events change nothing.
  */
 export function recordStreamedDelta(
   streamedBlocks: StreamedBlock[],
   event: SDKPartialAssistantMessage["event"],
+  holdThinking = true,
 ): void {
   if (event.type !== "content_block_delta") return;
   const delta = event.delta;
@@ -43,7 +44,11 @@ export function recordStreamedDelta(
   if (last && last.index === event.index && last.type === chunk.type) {
     last.text += chunk.text;
   } else {
-    streamedBlocks.push({ index: event.index, ...chunk, held: chunk.type === "thinking" });
+    streamedBlocks.push({
+      index: event.index,
+      ...chunk,
+      held: holdThinking && chunk.type === "thinking",
+    });
   }
 }
 

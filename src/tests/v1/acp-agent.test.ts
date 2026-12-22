@@ -19421,11 +19421,7 @@ describe("assembled assistant text fallback", () => {
 
     // The frames of Claude Code 2.1.347 for one block: its consolidated
     // message follows its signature and precedes its content_block_stop.
-    it.each([
-      ["narration", "agent_message_chunk", [thinking], []],
-      ["thinking", "agent_thought_chunk", [], [thinking]],
-    ] as const)("of the %s kind streams as one %s", async (kind, _update, messages, thoughts) => {
-      const { agent, updates } = createMockAgentWithCapture();
+    function injectThinkingBlock(agent: ClaudeAcpAgent, kind: "narration" | "thinking") {
       const signature = thinkingSignature(kind);
       injectSession(agent, [
         messageStart("msg-thinking"),
@@ -19449,6 +19445,14 @@ describe("assembled assistant text fallback", () => {
         result(),
         idle,
       ]);
+    }
+
+    it.each([
+      ["narration", "agent_message_chunk", [thinking], []],
+      ["thinking", "agent_thought_chunk", [], [thinking]],
+    ] as const)("of the %s kind streams as one %s", async (kind, _update, messages, thoughts) => {
+      const { agent, updates } = createMockAgentWithCapture();
+      injectThinkingBlock(agent, kind);
 
       await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
 
@@ -19456,30 +19460,51 @@ describe("assembled assistant text fallback", () => {
       expect(thoughtChunkTexts(updates)).toEqual(thoughts);
     });
 
-    it("of the narration kind replays as an agent_message_chunk", async () => {
-      const { agent, updates } = createMockAgentWithCapture();
-      vi.mocked(getSessionMessages).mockResolvedValueOnce([
-        {
-          type: "assistant",
-          uuid: "a1",
-          session_id: "s1",
-          parent_tool_use_id: null,
-          parent_agent_id: null,
-          message: {
-            id: "msg_a",
-            role: "assistant",
-            content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+    it.each(["narration", "thinking"] as const)(
+      "of the %s kind streams delta by delta as agent_thought_chunk with streamThinking",
+      async (kind) => {
+        const { agent, updates } = createMockAgentWithCapture();
+        injectThinkingBlock(agent, kind);
+        agent.sessions["test-session"]!.streamThinking = true;
+
+        await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+        expect(messageChunkTexts(updates)).toEqual([]);
+        expect(thoughtChunkTexts(updates)).toEqual(["I'll run ", "the tests.\n\n"]);
+      },
+    );
+
+    it.each([
+      [false, [thinking], []],
+      [true, [], [thinking]],
+    ] as const)(
+      "of the narration kind replays with streamThinking %s",
+      async (stream, messages, thoughts) => {
+        const { agent, updates } = createMockAgentWithCapture();
+        agent.sessions["s1"] = mockSessionState({ streamThinking: stream });
+        vi.mocked(getSessionMessages).mockResolvedValueOnce([
+          {
+            type: "assistant",
+            uuid: "a1",
+            session_id: "s1",
+            parent_tool_use_id: null,
+            parent_agent_id: null,
+            message: {
+              id: "msg_a",
+              role: "assistant",
+              content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+            },
           },
-        },
-      ] as Awaited<ReturnType<typeof getSessionMessages>>);
+        ] as Awaited<ReturnType<typeof getSessionMessages>>);
 
-      await (
-        agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
-      ).replaySessionHistory("s1");
+        await (
+          agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+        ).replaySessionHistory("s1");
 
-      expect(messageChunkTexts(updates)).toEqual([thinking]);
-      expect(thoughtChunkTexts(updates)).toEqual([]);
-    });
+        expect(messageChunkTexts(updates)).toEqual(messages);
+        expect(thoughtChunkTexts(updates)).toEqual(thoughts);
+      },
+    );
   });
 
   // A cache-replayed turn reports output_tokens: 0 and, on some CLIs, carries
