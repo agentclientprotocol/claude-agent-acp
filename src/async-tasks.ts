@@ -933,7 +933,15 @@ export function backgroundBashTaskFromToolResult(
   toolUseResult: unknown,
   toolUses: Record<string, { name: string; input: unknown }>,
   startedTaskOf?: (toolUseId: string) => string | undefined,
-): (AsyncTaskStarted & { taskId: string; toolCallId: string }) | undefined {
+):
+  | (AsyncTaskStarted & {
+      taskId: string;
+      toolCallId: string;
+      outputFilePath?: string;
+      /** The text of the tool result. */
+      resultText?: string;
+    })
+  | undefined {
   if (!Array.isArray(content)) return undefined;
   const toolResults = content.flatMap(toolResultBlock);
   const bashResults = toolResults.filter((result) => toolUses[result.toolUseId]?.name === "Bash");
@@ -977,6 +985,7 @@ export function backgroundBashTaskFromToolResult(
     isBackgrounded: true,
     outputFilePath: asyncTaskOutputFilePath(match.content, taskId),
     toolCallId: match.toolUseId,
+    resultText: textContent(match.content),
   };
 }
 
@@ -1081,7 +1090,7 @@ const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
  * parse is linear in the text length. A path that is not absolute does not
  * count.
  */
-function taskOutputPaths(text: string): string[] {
+export function taskOutputPaths(text: string): string[] {
   const paths: string[] = [];
   let previousEnd = 0;
   for (const match of text.matchAll(TASK_OUTPUT_SUFFIX)) {

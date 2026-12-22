@@ -100,7 +100,6 @@ import {
 import { subagentLineage } from "../subagent-history.js";
 import {
   streamedTerminals,
-  withRunningTerminal,
   withRunningToolCall,
   withStreamedTerminal,
 } from "../tool-calls/background.js";
@@ -520,7 +519,8 @@ export class SessionTasks {
           ([, task]) => task.toolUseId === toolUseId && task.taskType === "local_bash",
         )?.[0],
     );
-    // A fast command can end before its result: then its terminal exits with it.
+    // A fast command can end before its result: then its terminal exits with
+    // it, and the result shows what the command wrote.
     const runningTerminal =
       command && this.started.has(command.taskId) ? command.toolCallId : undefined;
     // The output that a foreground command's terminal showed as it ran is
@@ -598,17 +598,15 @@ export class SessionTasks {
     }
 
     // The helpers are typed for the SDK's notification; they only rewrite a tool call update.
-    type Notification = Parameters<typeof withRunningTerminal>[0];
+    type Notification = Parameters<typeof withRunningToolCall>[0];
     output.toolResults(
       message,
       (notification) =>
         withRunningToolCall(
-          withRunningTerminal(
-            withStreamedTerminal(notification as Notification, streamed),
-            runningTerminal,
-          ),
+          withStreamedTerminal(notification as Notification, streamed),
           runningToolCalls,
         ) as AcpSessionNotification,
+      (toolCallId) => toolCallId === runningTerminal,
     );
     // A workflow can report progress before its launch call returns: it
     // goes on the call after the result's own updates.
@@ -619,10 +617,7 @@ export class SessionTasks {
     }
     // After the result's own updates: the output replaces their placeholder.
     if (command && runningTerminal) {
-      this.followOutput(
-        command.taskId,
-        typeof command.outputFilePath === "string" ? command.outputFilePath : undefined,
-      );
+      this.followOutput(command.taskId, command.outputFilePath);
     }
     this.publish();
   }
@@ -2042,22 +2037,20 @@ export class SessionTasks {
 
   /**
    * Rewrites a replayed update of `sessionId`'s background work as the live
-   * tool result was (see `toolResult`): a running command's result keeps its
-   * terminal running, and a running task's tool call stays `in_progress`.
+   * tool result was (see `toolResult`): a running task's tool call stays
+   * `in_progress`. The replayed result of a running command shows the
+   * placeholder again, so its output goes out again after the replay.
    */
   replayedBackground(
     sessionId: string,
   ): (notification: AcpSessionNotification) => AcpSessionNotification {
-    const terminals = [...this.terminals.values()]
-      .filter((terminal) => terminal.output.sessionId === sessionId)
-      .map((terminal) => terminal.toolCallId);
+    for (const terminal of this.terminals.values()) {
+      if (terminal.output.sessionId === sessionId) terminal.tail?.restart();
+    }
     const toolCalls = this.backgroundCalls(sessionId);
-    type Notification = Parameters<typeof withRunningTerminal>[0];
+    type Notification = Parameters<typeof withRunningToolCall>[0];
     return (notification) =>
-      withRunningToolCall(
-        terminals.reduce(withRunningTerminal, notification as Notification),
-        toolCalls,
-      ) as AcpSessionNotification;
+      withRunningToolCall(notification as Notification, toolCalls) as AcpSessionNotification;
   }
 
   private childState(child: Child): ChildState {

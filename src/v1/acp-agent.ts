@@ -390,7 +390,6 @@ import { previewPatchContent } from "../diff.js";
 import {
   backgroundedBashToolCall,
   type StreamedTerminals,
-  withRunningTerminal,
   withStreamedTerminal,
 } from "../tool-calls/background.js";
 import { ChangedMetaClient, ClientConnection } from "./client-connection.js";
@@ -7634,20 +7633,18 @@ export class ClaudeAcpAgent {
               });
               // The command's terminal runs until its task ends, unless the
               // task has ended already (a fast command can end before the tool
-              // result comes).
-              const terminalId = backgroundBashTask?.toolCallId;
+              // result comes). The result then shows what the command wrote.
               if (
-                terminalId &&
+                backgroundBashTask &&
                 this.toolCallCapabilities.terminalOutput &&
                 !this.toolCallCapabilities.air.client &&
                 session.liveBackgroundTasks.has(backgroundBashTask.taskId)
               ) {
-                runningTerminal = terminalId;
+                runningTerminal = backgroundBashTask.toolCallId;
                 session.background.terminalStarted(backgroundBashTask.taskId, {
-                  toolCallId: terminalId,
-                  ...(message.parent_tool_use_id
-                    ? { parentToolUseId: message.parent_tool_use_id }
-                    : {}),
+                  ...backgroundBashTask,
+                  parentToolUseId: message.parent_tool_use_id ?? undefined,
+                  replacesOutput: this.toolCallCapabilities.terminalOutputDelta,
                 });
               }
               await asyncTasks.toolResults(content);
@@ -7706,6 +7703,7 @@ export class ClaudeAcpAgent {
                   message.type === "user"
                     ? (message as { tool_result_meta?: unknown }).tool_result_meta
                     : undefined,
+                commandRuns: (toolCallId) => toolCallId === runningTerminal,
               },
             )) {
               // sendUpdate records delivery. Subagent text/thinking is
@@ -7713,16 +7711,9 @@ export class ClaudeAcpAgent {
               // (e.g. a subagent image) carry the stamped parentToolUseId
               // meta and are excluded there.
               await sendUpdate(
-                withRunningTerminal(
-                  withStreamedTerminal(
-                    backgroundedBashToolCall(
-                      notification,
-                      backgroundedToolCalls,
-                      asyncTasks.enabled,
-                    ),
-                    streamedTerminals,
-                  ),
-                  runningTerminal,
+                withStreamedTerminal(
+                  backgroundedBashToolCall(notification, backgroundedToolCalls, asyncTasks.enabled),
+                  streamedTerminals,
                 ),
               );
             }
@@ -9207,6 +9198,8 @@ export class ClaudeAcpAgent {
           subagentChecklists: replayState()?.subagentChecklists,
           messageId: replayMessageId,
           parentToolUseId,
+          // A load of the active session can find a command still running.
+          commandRuns: (toolCallId) => this.sessions[sessionId]?.background.runs(toolCallId),
         },
       )) {
         const toolName = (
