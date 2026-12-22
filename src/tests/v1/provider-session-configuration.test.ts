@@ -289,19 +289,20 @@ describe("provider updates preserve session configuration", { timeout: 10_000 },
     expect(lastQuery().state.effort).toBe("high");
   });
 
-  it("keeps legacy pins and does not restore an explicit effort cleared by Default", async () => {
+  it("keeps legacy pins and does not restore an explicit effort cleared by the legacy Default", async () => {
     agent.clientCapabilities = {};
     const { sessionId } = await newSession({ claudeCode: { options: { effort: "high" } } });
     await select(sessionId, "effort", "low");
     await refresh();
     expect(lastQuery().state.effort).toBe("low");
+    // `default` is no longer listed, but a client may still restore it.
     await select(sessionId, "effort", "default");
 
     await refresh();
 
     expect(lastQuery().state.effort).toBeNull();
     expect(lastQuery().request.options.effort).toBeUndefined();
-    expect(current(sessionId, "effort")).toBe("default");
+    expect(current(sessionId, "effort")).not.toBe("default");
   });
 
   it("drops a creation-time pin that a model switch removed", async () => {

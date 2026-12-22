@@ -797,7 +797,7 @@ describe("providers", () => {
         baseUrl: "https://api.anthropic.com",
       });
       const response = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
-      expect(modelOptionValues(response)).toEqual(["default", "opus", "sonnet", "haiku"]);
+      expect(modelOptionValues(response)).toEqual(["opus", "sonnet", "haiku"]);
       expect(mockQuery.mock.calls.at(-1)![0].options.env).not.toHaveProperty(
         "ANTHROPIC_BASE_URL",
         "https://gateway.example",
@@ -820,8 +820,8 @@ describe("providers", () => {
       const vertex = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
 
       expect(fetchMock).not.toHaveBeenCalled();
-      expect(modelOptionValues(native)).toEqual(["default", "opus", "sonnet", "haiku"]);
-      expect(modelOptionValues(vertex)).toEqual(["default", "opus", "sonnet", "haiku"]);
+      expect(modelOptionValues(native)).toEqual(["opus", "sonnet", "haiku"]);
+      expect(modelOptionValues(vertex)).toEqual(["opus", "sonnet", "haiku"]);
     });
 
     it("narrows a bedrock gateway to the region prefix of its first listed model", async () => {
@@ -963,7 +963,7 @@ describe("providers", () => {
       ).resolves.toEqual({});
 
       const response = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
-      expect(modelOptionValues(response)).toEqual(["default", "opus", "sonnet", "haiku"]);
+      expect(modelOptionValues(response)).toEqual(["opus", "sonnet", "haiku"]);
       expect(mockQuery.mock.calls.at(-1)![0].options.env).not.toHaveProperty(
         "ANTHROPIC_BEDROCK_REGION_PREFIX",
       );
@@ -1344,12 +1344,10 @@ describe("providers", () => {
         expect(sessionQueries()).toHaveLength(1);
         expect(query.applyFlagSettings).toHaveBeenLastCalledWith({ modelPicker: null });
         const option = lastModelOption(sessionUpdate, session.sessionId);
-        // The listing narrows the models, and the Default row resolves to a listed model.
-        expect(option.currentValue).toBe("default");
-        expect(option.options.map((entry: any) => entry.value)).toEqual([
-          "default",
-          "claude-opus-5",
-        ]);
+        // The listing narrows the models, and the listed model that the
+        // default runs stands in for the Default row.
+        expect(option.currentValue).toBe("claude-opus-5");
+        expect(option.options.map((entry: any) => entry.value)).toEqual(["claude-opus-5"]);
       });
 
       it("keeps the `fable` row of a resumed Fable 5.2 session", async () => {
@@ -1592,7 +1590,7 @@ describe("providers", () => {
 
       await agent.unstable_disableProvider({ providerId: "main" });
       const native = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
-      expect(modelOptionValues(native)).toEqual(["default", "opus", "sonnet", "haiku"]);
+      expect(modelOptionValues(native)).toEqual(["opus", "sonnet", "haiku"]);
 
       await agent.unstable_setProvider(provider);
       expect(fetchMock).toHaveBeenCalledTimes(2);

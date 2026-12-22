@@ -3129,7 +3129,7 @@ describe("ACP v2 sessions", () => {
       // main-thread agent.
       expect(values(created.configOptions)).toEqual({
         model: ["select", "claude-opus-4-8"],
-        effort: ["select", "default"],
+        effort: ["select", "medium"],
         fast: ["boolean", false],
         ultracode: ["boolean", false],
         mode: ["select", "auto"],

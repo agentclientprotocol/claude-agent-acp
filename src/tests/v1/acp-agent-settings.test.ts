@@ -100,14 +100,35 @@ describe("ClaudeAcpAgent settings", () => {
   }, 15_000);
 
   it.each([
-    { recommended: false, setting: undefined, explicit: undefined, expected: "default" },
+    { recommended: false, setting: undefined, explicit: undefined, expected: "medium" },
+    // Without `recommendedValue` nothing is applied: the option shows the
+    // level that Claude Code reports it runs.
+    {
+      recommended: false,
+      setting: undefined,
+      explicit: undefined,
+      inEffect: "high",
+      expected: "high",
+    },
     { recommended: false, setting: "low", explicit: "high", expected: "high" },
     { recommended: true, setting: undefined, explicit: undefined, expected: "medium" },
     { recommended: true, setting: "high", explicit: undefined, expected: "high" },
     { recommended: true, setting: "high", explicit: "max", expected: "max" },
   ])(
     "initial effort reflects SDK state: %j",
-    async ({ recommended, setting, explicit, expected }) => {
+    async ({
+      recommended,
+      setting,
+      explicit,
+      expected,
+      inEffect,
+    }: {
+      recommended: boolean;
+      setting: string | undefined;
+      explicit: string | undefined;
+      expected: string;
+      inEffect?: string;
+    }) => {
       await fs.promises.writeFile(
         path.join(tempDir, "settings.json"),
         JSON.stringify({ effortLevel: setting }),
@@ -127,6 +148,7 @@ describe("ClaudeAcpAgent settings", () => {
             ],
           }),
           applyFlagSettings,
+          ...(inEffect ? { getSettings: async () => ({ applied: { effort: inEffect } }) } : {}),
         }),
       );
       const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");

@@ -2998,8 +2998,8 @@ describe("ACP v2 core", () => {
       const efforts = (values: string[]) => ({
         jetbrains: { air: { version: 1, reasoningEfforts: { values, recommended: "medium" } } },
       });
+      // `opus` runs the default model, so it stands in for the `default` row.
       const expected = {
-        default: efforts(["low", "medium", "high"]),
         opus: efforts(["low", "medium", "high"]),
         haiku: efforts(["low", "medium"]),
         sonnet: undefined,
@@ -6793,7 +6793,7 @@ describe("ACP v2 core", () => {
       ["is AIR without recommendedValue", air(), false],
       ["is not AIR", {}, false],
     ])(
-      "names the recommended model and effort only for a client that %s, and applies the effort",
+      "shows concrete values to a client that %s, and names and applies the recommendation only with recommendedValue",
       async (_, capabilities, recommended) => {
         const levels = ["low", "medium", "high"];
         sdk.models = [
@@ -6840,14 +6840,77 @@ describe("ACP v2 core", () => {
           // The shown effort is the one Claude uses.
           expect(claude.applyFlagSettings).toHaveBeenCalledWith({ effortLevel: "medium" });
         } else {
-          expect(values("model")).toContain("default");
+          expect(values("model")).toEqual(["opus"]);
+          expect(option("model").currentValue).toBe("opus");
           expect(option("model")._meta).toBeUndefined();
-          expect(values("effort")).toEqual(["default", ...levels]);
+          expect(values("effort")).toEqual(levels);
+          expect(option("effort").currentValue).toBe("medium");
           expect(option("effort")._meta).toBeUndefined();
           expect(claude.applyFlagSettings).not.toHaveBeenCalled();
         }
       },
     );
+
+    it("takes the legacy default model and effort from a client that restores them", async () => {
+      const levels = ["low", "medium", "high"];
+      sdk.models = [
+        {
+          value: "default",
+          displayName: "Default",
+          description: "Recommended",
+          resolvedModel: "claude-opus-5",
+          supportsEffort: true,
+          supportedEffortLevels: levels,
+        },
+        {
+          value: "opus",
+          displayName: "Opus",
+          description: "Most capable",
+          resolvedModel: "claude-opus-5",
+          supportsEffort: true,
+          supportedEffortLevels: levels,
+        },
+        {
+          value: "sonnet",
+          displayName: "Sonnet",
+          description: "Balanced",
+          resolvedModel: "claude-sonnet-5",
+          supportsEffort: true,
+          supportedEffortLevels: levels,
+        },
+      ];
+      const client = v2Client();
+      const { answers, claude } = await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        const set = (configId: string, value: string) =>
+          agent.request(v2.methods.agent.session.setConfigOption, {
+            sessionId: response.sessionId,
+            configId,
+            type: "id",
+            value,
+          });
+        await set("model", "sonnet");
+        await set("effort", "high");
+        const model = await set("model", "default");
+        const effort = await set("effort", "default");
+        return { answers: [model, effort], claude };
+      });
+
+      const current = (options: v2.SessionConfigOption[] | null | undefined, configId: string) =>
+        (options ?? []).find((option) => option.configId === configId) as
+          { currentValue: unknown; options: Array<{ value: string }> } | undefined;
+      expect(claude.setModel).toHaveBeenLastCalledWith("default");
+      for (const answer of answers) {
+        // `opus` runs the default model and stands in for the `default` row.
+        expect(current(answer.configOptions, "model")?.currentValue).toBe("opus");
+        expect(current(answer.configOptions, "model")?.options.map((o) => o.value)).toEqual([
+          "opus",
+          "sonnet",
+        ]);
+      }
+      expect(claude.applyFlagSettings).toHaveBeenLastCalledWith({ effortLevel: null });
+      expect(current(answers[1].configOptions, "effort")?.currentValue).toBe("medium");
+    });
 
     it.each([
       ["an AIR client the AIR presentation", air(), true],

@@ -6,7 +6,7 @@ import {
   withAirMeta,
 } from "./air-extension.js";
 import { readQuerySettings } from "./query-settings.js";
-import { EFFORT_CONFIG_ID } from "./session-config-ids.js";
+import { DEFAULT_EFFORT_VALUE, EFFORT_CONFIG_ID } from "./session-config-ids.js";
 
 export { EFFORT_CONFIG_ID } from "./session-config-ids.js";
 
@@ -37,9 +37,9 @@ export function effortFlagSettings(
  * every level there: 2.1.337 and 2.1.341 ignore a top-level `effortLevel` of
  * the user settings and run the model's own level.
  *
- * "Default" stays: it names no level, and Claude Code is asked only for an
- * option that shows one. Nothing changes either when Claude Code reports no
- * level, or one that the option does not list.
+ * A legacy "Default" value is left as it is: it names no level. Nothing
+ * changes either when Claude Code reports no level, or one that the option
+ * does not list.
  */
 export async function withEffortInEffect(
   query: object,
@@ -54,6 +54,29 @@ export async function withEffortInEffect(
   return configOptions.map((candidate) =>
     candidate === option ? { ...option, currentValue: inEffect as string } : candidate,
   );
+}
+
+/**
+ * `configOptions` after the effort `value` was applied. The legacy `default`
+ * value is not listed, so the option shows the level that Claude Code runs
+ * once the pin is cleared, or the recommendation when Claude Code reports none.
+ */
+export async function withEffortSet(
+  query: object,
+  configOptions: SessionConfigOption[],
+  value: string,
+): Promise<SessionConfigOption[]> {
+  const shown = (option: SessionConfigOption) => {
+    if (value !== DEFAULT_EFFORT_VALUE || option.type !== "select") return value;
+    const levels = option.options.flatMap((entry) => ("value" in entry ? [entry.value] : []));
+    return recommendedEffortLevel(levels) ?? value;
+  };
+  const updated = configOptions.map((option) =>
+    option.id === EFFORT_CONFIG_ID && typeof option.currentValue === "string"
+      ? { ...option, currentValue: shown(option) }
+      : option,
+  );
+  return value === DEFAULT_EFFORT_VALUE ? withEffortInEffect(query, updated) : updated;
 }
 
 /**
@@ -179,21 +202,17 @@ export function buildEffortConfigOption(
   );
   const recommendedEffort = recommendedEffortLevel(supportedLevels);
   if (recommendedEffort === undefined) return undefined;
-  const options = [
-    ...(useRecommendedValue ? [] : [{ value: "default", name: "Default" }]),
-    ...supportedLevels.map((level) => ({
-      value: level,
-      name: effortLevelName(level),
-    })),
-  ];
-  const includes = (level: string) =>
-    (!useRecommendedValue && level === "default") || supportedLevels.includes(level);
+  const options = supportedLevels.map((level) => ({
+    value: level,
+    name: effortLevelName(level),
+  }));
+  // Without a level from a pin or the settings, the option shows the
+  // recommendation. A client with `recommendedValue` applies it; for any other
+  // client, `withEffortInEffect` then shows the level that Claude Code runs.
   const currentValue =
-    currentEffortLevel && includes(currentEffortLevel)
+    currentEffortLevel && supportedLevels.includes(currentEffortLevel)
       ? currentEffortLevel
-      : useRecommendedValue
-        ? recommendedEffort
-        : "default";
+      : recommendedEffort;
 
   return {
     id: EFFORT_CONFIG_ID,
