@@ -2376,9 +2376,13 @@ export class ClaudeAcpAgent {
             },
           );
         } finally {
-          // The closed query's reader reports the end of the work that ended
-          // with it (see `finishLifecycle`), before `session_rewound`.
-          if (standard) await reader?.catch(() => {});
+          // The closed query's reader ends when its process exits, or after 2
+          // seconds when the process hangs. As it exits, that process names the
+          // dropped branch in the transcript, and a next rewind would resume
+          // there (see `prepareRewoundResume`). The reader also reports the end
+          // of the work that ended with the query (see `finishLifecycle`),
+          // before `session_rewound`.
+          await reader?.catch(() => {});
         }
         const recreated = this.sessions[sessionId];
         if (recreated && recreated !== session) this.rewoundSessions.set(session, recreated);
