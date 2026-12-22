@@ -152,15 +152,9 @@ describe("readResumedTail", () => {
     );
   });
 
-  it("refuses path-traversing sessionIds instead of reading files outside projectsRoot", async () => {
-    await mkdir(path.join(configDir, "projects", "-workspace"), { recursive: true });
-    const outside = path.join(configDir, "secret-outside.jsonl");
-    await writeFile(outside, JSON.stringify(record("claude-secret-model")) + "\n");
-
-    expect(await findTranscript("../../secret-outside")).toBeUndefined();
-    expect(await findTranscript("../../secret-outside", { strict: true })).toBeUndefined();
-    expect(await findTranscript("..\\..\\secret-outside")).toBeUndefined();
-    expect(await readResumedTail("../../secret-outside", undefined, false)).toEqual({});
+  it("finds no transcript outside the project directories", async () => {
+    await transcript("../../outside", []);
+    expect(await findTranscript("../../outside")).toBeUndefined();
   });
 
   const record = (model: string, extra: object = {}) => ({

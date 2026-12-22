@@ -304,16 +304,8 @@ export async function findTranscript(
   sessionId: string,
   options?: { strict: boolean },
 ): Promise<string | undefined> {
-  if (
-    !sessionId ||
-    sessionId === "." ||
-    sessionId === ".." ||
-    sessionId.includes("/") ||
-    sessionId.includes("\\") ||
-    sessionId.includes("\0")
-  ) {
-    return undefined;
-  }
+  // An id such as `../../x` names a file outside the project directories.
+  if (path.basename(sessionId) !== sessionId) return undefined;
   const projects = projectsRoot();
   let directories: string[];
   try {
@@ -324,9 +316,7 @@ export async function findTranscript(
   }
   let lookupError: unknown;
   for (const directory of directories) {
-    const projectDir = path.join(projects, directory);
-    const candidate = path.join(projectDir, `${sessionId}.jsonl`);
-    if (path.dirname(candidate) !== projectDir) continue;
+    const candidate = path.join(projects, directory, `${sessionId}.jsonl`);
     try {
       const info = await stat(candidate);
       if (isStoredTranscript(info)) return candidate;
