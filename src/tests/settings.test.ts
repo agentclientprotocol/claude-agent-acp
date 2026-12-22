@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { SettingsManager } from "../settings.js";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import type { Settings } from "@anthropic-ai/claude-agent-sdk";
+import { SettingsManager, type CliPolicyReader } from "../settings.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -214,6 +215,72 @@ describe("SettingsManager", () => {
       await settingsManager.initialize();
 
       expect(settingsManager.getSettings().permissions?.defaultMode).toBe("acceptEdits");
+    });
+  });
+
+  describe("the policy the CLI reports", () => {
+    const userModel = async (model: string) => {
+      await fs.promises.writeFile(
+        path.join(process.env.CLAUDE_CONFIG_DIR!, "settings.json"),
+        JSON.stringify({ model, effortLevel: "high" }),
+      );
+      settingsManager = new SettingsManager(tempDir);
+      await settingsManager.initialize();
+    };
+    // Another cwd resolves the settings again, like a settings file change.
+    const reload = (dir: string) => settingsManager.setCwd(path.join(tempDir, dir));
+
+    it("outranks the user settings, and each reload asks for it again", async () => {
+      await userModel("fable");
+      expect(settingsManager.getSettings().model).toBe("fable");
+
+      const policy: Settings = {
+        model: "claude-sonnet-5-5[1m]",
+        effortLevel: "medium",
+        permissions: { disableBypassPermissionsMode: "disable" },
+      };
+      const read = vi.fn<CliPolicyReader>(async () => ({ model: "opus" }));
+      await settingsManager.followCliPolicy(read, policy);
+      expect(settingsManager.getSettings()).toMatchObject(policy);
+      // The caller has just read `policy`.
+      expect(read).not.toHaveBeenCalled();
+
+      await reload("changed-policy");
+      expect(settingsManager.getSettings()).toMatchObject({ model: "opus", effortLevel: "high" });
+      expect(settingsManager.getSettings().permissions?.disableBypassPermissionsMode).toBe(
+        undefined,
+      );
+
+      // The policy is gone, or Claude Code gives no answer.
+      read.mockResolvedValue(undefined);
+      await reload("no-policy");
+      expect(settingsManager.getSettings().model).toBe("fable");
+    });
+
+    it("leaves the settings alone when the CLI reports none", async () => {
+      await userModel("fable");
+      const settings = settingsManager.getSettings();
+      await settingsManager.followCliPolicy(async () => undefined, undefined);
+      // Not resolved again.
+      expect(settingsManager.getSettings()).toBe(settings);
+    });
+
+    it("keeps the settings of the load that started last", async () => {
+      await userModel("fable");
+      const older = Promise.withResolvers<Settings>();
+      const read = vi
+        .fn<CliPolicyReader>()
+        .mockReturnValueOnce(older.promise)
+        .mockResolvedValue({ model: "sonnet" });
+      await settingsManager.followCliPolicy(read, undefined);
+
+      const loads = [reload("older"), reload("newer")];
+      await new Promise((resolve) => setImmediate(resolve));
+      // The newer load waits for the older one.
+      expect(read).toHaveBeenCalledTimes(1);
+      older.resolve({ model: "opus" });
+      await Promise.all(loads);
+      expect(settingsManager.getSettings().model).toBe("sonnet");
     });
   });
 });

@@ -77,11 +77,11 @@ export function normalizeFastModeDisabledReason(
  *  a two-value `select` ("off"/"on") so older Clients still get a usable
  *  control.
  *
- *  Its category is `speed`, the unstable ACP category of an option that
- *  changes how fast the model responds, in v1 and v2. A category needs no
- *  capability: a Client that does not know `speed` handles it as any unknown
- *  category. ACP asks for a `speed` select's values from slowest to fastest,
- *  so the fallback lists off before on.
+ *  Its category is `speed`, the ACP category of an option that changes how
+ *  fast the model responds, in v1 and v2. A category needs no capability: a
+ *  Client that does not know `speed` handles it as any unknown category. ACP
+ *  asks for a `speed` select's values from slowest to fastest, so the
+ *  fallback lists off before on.
  *
  *  `disabledReason` (the SDK's `fast_mode_disabled_reason`) is folded into the
  *  description while the toggle reads off, so a user whose account or provider

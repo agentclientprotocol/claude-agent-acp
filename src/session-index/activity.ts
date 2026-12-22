@@ -1,7 +1,8 @@
 /**
  * The `activity` and `cost` of a session list row.
  *
- * A session that this connection runs reports the SDK's own state, and
+ * A session this connection runs reports the SDK state on v1, or the adapter's
+ * foreground state (the state_update state) on v2, and
  * `error` when it is idle and its last turn failed with an error (not a
  * cancel). Another session reports what the CLI registry and the transcript
  * tell:
@@ -50,6 +51,51 @@ export type OwnSessionState = {
    *  its transcript shows a prompt or a turn end after it. */
   queryFailedAt?: number;
 };
+
+/** State retained by either protocol's session for the index. */
+export type SessionIndexFields = {
+  /** Epoch ms when the last turn ended. */
+  lastTurnEndedAt?: number;
+  /** The last turn failed with an error, not a cancellation; a new turn clears it. */
+  lastTurnFailed?: boolean;
+  /** `total_cost_usd` of the last result. */
+  lastTotalCostUsd?: number;
+  /** Resumed stored history, so a transcript is required even before the first turn. */
+  resumedFromHistory?: boolean;
+};
+
+/** Records turn transitions independently of protocol notification shapes. */
+export function noteSessionState(
+  session: Pick<SessionIndexFields, "lastTurnEndedAt" | "lastTurnFailed">,
+  previous: string | undefined,
+  state: string | undefined,
+): void {
+  if (state === "idle" && previous !== "idle") turnEnded(session);
+  if (state === "running" && previous !== "running") turnStarted(session);
+}
+
+/** A new foreground turn clears the previous turn's failure. */
+export function turnStarted(session: Pick<SessionIndexFields, "lastTurnFailed">): void {
+  session.lastTurnFailed = false;
+}
+
+/** Records when the foreground turn ended, including a failed or cancelled turn. */
+export function turnEnded(session: Pick<SessionIndexFields, "lastTurnEndedAt">): void {
+  session.lastTurnEndedAt = Date.now();
+}
+
+/** A live new query may lack its transcript until its first turn ends. */
+export function isUnwrittenSession(
+  session: Pick<SessionIndexFields, "lastTurnEndedAt" | "resumedFromHistory"> | undefined,
+  closed: boolean,
+): boolean {
+  return (
+    session !== undefined &&
+    !closed &&
+    !session.resumedFromHistory &&
+    session.lastTurnEndedAt === undefined
+  );
+}
 
 const RECENT_UNFINISHED_TURN_MS = 10 * 60 * 1000;
 

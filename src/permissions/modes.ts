@@ -59,6 +59,18 @@ export function resolvePermissionMode(
   return mapped;
 }
 
+/**
+ * Where auto mode's safety check does not run, as behind a gateway that drops
+ * it, Claude Code sends an action that needs the check to `canUseTool`
+ * instead of refusing it (SDK 0.3.339), and the client shows the request to
+ * the user. The request allows that one call only: Claude Code sets
+ * `suppressAlwaysAllowRule` and `defaultToNo` on it, and gives the reason.
+ *
+ * The SDK asks for the option only where a person answers. A client that
+ * answers permission requests by itself passes `false`.
+ */
+export const AUTO_MODE_ASKS = { askWhenAutoModeCannotCheck: true } as const;
+
 /** Claude Code reads `disableAutoMode` both at the top level and under `permissions`. */
 export function autoModeDisabled(settings: Settings): boolean {
   return (

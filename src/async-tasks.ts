@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
 import type { AcpSessionNotification, AsyncTaskState } from "./acp-subagents.js";
 import { AIR_ASYNC_TASKS_CAPABILITY, clientSupportsAirCapability } from "./air-extension.js";
+import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "./result-end.js";
 import { noticeOrTranscriptUpdate } from "./session-notices.js";
 
 type Publish = (notification: AcpSessionNotification) => Promise<void>;
@@ -154,6 +156,12 @@ export class AsyncTaskRuntime {
   private readonly outputPathsByToolCall = new Map<string, string[]>();
   /** The task of the autonomous turn that runs now. */
   private autonomousTurn?: AsyncTask;
+  /**
+   * Whether a stop interrupted the autonomous turn and its aborted result has
+   * not come yet. Stopping ends the task, so this is the only trace that the
+   * result belongs to that turn, see {@link startedByClaudeCode}.
+   */
+  private interruptedTurnResultOwed = false;
   /** The summary of the last task notification, which usually starts the next autonomous turn. */
   private lastNotificationSummary?: string;
 
@@ -410,6 +418,7 @@ export class AsyncTaskRuntime {
 
   async finishAll(state: Extract<AsyncTaskState, "failed" | "stopped">): Promise<void> {
     this.autonomousTurn = undefined;
+    this.interruptedTurnResultOwed = false;
     const errors: unknown[] = [];
     for (const task of this.tasks.values()) {
       if ((task.announced || task.held) && !task.ignored && !isTerminal(task.state)) {
@@ -520,6 +529,41 @@ export class AsyncTaskRuntime {
     await this.finish(task, state, undefined, "event");
   }
 
+  /** A stop is about to interrupt the autonomous turn: its aborted result is owed. */
+  autonomousTurnInterrupting(): void {
+    this.interruptedTurnResultOwed = true;
+  }
+
+  /** The interrupt failed, so the turn goes on and no aborted result is owed. */
+  autonomousTurnInterruptFailed(): void {
+    this.interruptedTurnResultOwed = false;
+  }
+
+  /**
+   * Whether Claude Code started the work that a result reports: the result has
+   * an autonomous origin, or it is the aborted result that a stop owes. Call it
+   * for every result: the first one after the stop ends the debt, even when
+   * the result has an autonomous origin. A turn that a scheduler fire started
+   * has results with no `origin`, so the origin cannot tell it from a waiting
+   * prompt's result. The first result is the turn's when it is aborted and
+   * names no waiting prompt (`answersPrompt`). A non-aborted result means the
+   * interrupted turn finished without an aborted result, and one that names a
+   * waiting prompt means the turn took the prompt in; neither is the turn's.
+   * This relies on the CLI emitting the interrupted turn's result before the
+   * next turn's, which nothing enforces here.
+   */
+  startedByClaudeCode(
+    result: Extract<SDKMessage, { type: "result" }>,
+    answersPrompt: boolean,
+  ): boolean {
+    const owed = this.interruptedTurnResultOwed;
+    this.interruptedTurnResultOwed = false;
+    return (
+      (result.origin != null && AUTONOMOUS_RESULT_ORIGINS.has(result.origin.kind)) ||
+      (owed && isAbortedResult(result) && !answersPrompt)
+    );
+  }
+
   /** Whether the task stands for an autonomous turn, which a stop interrupts. */
   isAutonomousTurn(taskId: string): boolean {
     return this.tasks.get(taskId)?.autonomousTurn === true;
@@ -576,6 +620,7 @@ export class AsyncTaskRuntime {
     this.tasks.clear();
     this.outputPathsByToolCall.clear();
     this.autonomousTurn = undefined;
+    this.interruptedTurnResultOwed = false;
     this.lastNotificationSummary = undefined;
   }
 
@@ -888,7 +933,15 @@ export function backgroundBashTaskFromToolResult(
   toolUseResult: unknown,
   toolUses: Record<string, { name: string; input: unknown }>,
   startedTaskOf?: (toolUseId: string) => string | undefined,
-): (AsyncTaskStarted & { taskId: string; toolCallId: string }) | undefined {
+):
+  | (AsyncTaskStarted & {
+      taskId: string;
+      toolCallId: string;
+      outputFilePath?: string;
+      /** The text of the tool result. */
+      resultText?: string;
+    })
+  | undefined {
   if (!Array.isArray(content)) return undefined;
   const toolResults = content.flatMap(toolResultBlock);
   const bashResults = toolResults.filter((result) => toolUses[result.toolUseId]?.name === "Bash");
@@ -932,6 +985,7 @@ export function backgroundBashTaskFromToolResult(
     isBackgrounded: true,
     outputFilePath: asyncTaskOutputFilePath(match.content, taskId),
     toolCallId: match.toolUseId,
+    resultText: textContent(match.content),
   };
 }
 
@@ -1036,7 +1090,7 @@ const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
  * parse is linear in the text length. A path that is not absolute does not
  * count.
  */
-function taskOutputPaths(text: string): string[] {
+export function taskOutputPaths(text: string): string[] {
   const paths: string[] = [];
   let previousEnd = 0;
   for (const match of text.matchAll(TASK_OUTPUT_SUFFIX)) {

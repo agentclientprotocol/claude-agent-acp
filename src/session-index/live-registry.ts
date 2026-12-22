@@ -15,8 +15,10 @@
  *   so a reused pid does not count;
  * - a record older than 24 hours counts only when its `procStart` matches.
  *
- * A snapshot is cached for {@link SNAPSHOT_TTL_MS}. The records tell only the
- * `state` of a session list row; no operation is refused for them.
+ * A snapshot is cached for {@link SNAPSHOT_TTL_MS}. The records tell the
+ * `state` of a session list row, and {@link LiveSessionRegistry.recordsOf}
+ * tells the writers of one session to the writer guard (see
+ * `src/v1/session-writers.ts`).
  */
 
 import { execFile } from "node:child_process";
@@ -42,6 +44,8 @@ export type LiveRecord = {
   entrypoint?: string;
   status?: string;
   statusUpdatedAt?: number;
+  /** The recorded start time of the process, in the format of {@link processStartOf}. */
+  procStart?: string;
 };
 
 export type LiveSnapshot = ReadonlyMap<string, LiveRecord>;
@@ -52,7 +56,7 @@ export type LiveRegistryDeps = {
   now?: () => number;
   /** Whether the process is alive. Defaults to `kill(pid, 0)`. */
   isAlive?: (pid: number) => boolean;
-  /** The `ps -o lstart=` start time of each live pid. */
+  /** The start time of each live pid, in the format the CLI records. */
   processStarts?: (pids: number[]) => Promise<Map<number, string>>;
   /** This machine's pid domain, as the CLI computes it. */
   pidDomain?: () => Promise<string>;
@@ -63,7 +67,8 @@ export function liveRegistryDir(): string {
   return path.join(claudeConfigDir(), "sessions");
 }
 
-function defaultIsAlive(pid: number): boolean {
+/** Whether `pid` is a live process: `kill(pid, 0)` succeeds or fails with `EPERM`. */
+export function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -72,9 +77,11 @@ function defaultIsAlive(pid: number): boolean {
   }
 }
 
-/** The start times of `pids`, from one `ps` call, in the format the CLI
- *  records (`LC_ALL=C TZ=UTC ps -o lstart=`). */
+/** The start times of `pids`, in the format the CLI records: field 22 of
+ *  `/proc/<pid>/stat` on Linux, and one `LC_ALL=C TZ=UTC ps -o lstart=`
+ *  call elsewhere. */
 function defaultProcessStarts(pids: number[]): Promise<Map<number, string>> {
+  if (process.platform === "linux") return linuxProcessStarts(pids);
   const result = new Map<number, string>();
   if (pids.length === 0 || process.platform === "win32") return Promise.resolve(result);
   return new Promise((resolve) => {
@@ -93,6 +100,37 @@ function defaultProcessStarts(pids: number[]): Promise<Map<number, string>> {
       },
     );
   });
+}
+
+/**
+ * The start time of each live pid of `pids` as the CLI records it on Linux:
+ * field 22 of `/proc/<pid>/stat`, the start in clock ticks after the boot.
+ * `readStat` reads that file. A pid whose file cannot be read is not in the
+ * result.
+ */
+export async function linuxProcessStarts(
+  pids: number[],
+  readStat: (pid: number) => Promise<string> = (pid) => fs.readFile(`/proc/${pid}/stat`, "utf8"),
+): Promise<Map<number, string>> {
+  const result = new Map<number, string>();
+  await Promise.all(
+    pids.map(async (pid) => {
+      try {
+        // The command name in parentheses can hold spaces and parentheses.
+        const stat = await readStat(pid);
+        const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+        if (start) result.set(pid, start);
+      } catch {
+        // The process ended.
+      }
+    }),
+  );
+  return result;
+}
+
+/** The start time of the live process `pid` in the format the CLI records, or undefined when it cannot be read. */
+export async function processStartOf(pid: number): Promise<string | undefined> {
+  return (await defaultProcessStarts([pid])).get(pid);
 }
 
 function normalizeStart(value: string): string {
@@ -120,6 +158,8 @@ function defaultPidDomain(): Promise<string> {
 }
 
 type RawRecord = Record<string, unknown>;
+
+type ReadFilesOptions = { recentStarts?: boolean; sessionId?: string };
 
 async function readRecord(file: string): Promise<RawRecord | undefined> {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -162,7 +202,7 @@ export class LiveSessionRegistry {
   constructor(deps: LiveRegistryDeps = {}) {
     this.dir = deps.dir ?? liveRegistryDir;
     this.now = deps.now ?? Date.now;
-    this.isAlive = deps.isAlive ?? defaultIsAlive;
+    this.isAlive = deps.isAlive ?? processAlive;
     this.processStarts = deps.processStarts ?? defaultProcessStarts;
     this.pidDomain = deps.pidDomain ?? defaultPidDomain;
   }
@@ -180,15 +220,23 @@ export class LiveSessionRegistry {
     return snapshot;
   }
 
+  /**
+   * The live records of `sessionId` now, one for each process that holds it.
+   * It reads the registry again and does not use the snapshot cache.
+   */
+  recordsOf(sessionId: string): Promise<LiveRecord[]> {
+    return this.read({ sessionId, recentStarts: true });
+  }
+
   /** Every live record, several per session when several processes hold it. */
-  private async read(): Promise<LiveRecord[]> {
+  private async read(options: ReadFilesOptions = {}): Promise<LiveRecord[]> {
     let names: string[];
     try {
       names = await fs.readdir(this.dir());
     } catch {
       return [];
     }
-    return [...(await this.readFiles(names)).values()].filter(
+    return [...(await this.readFiles(names, options)).values()].filter(
       (record): record is LiveRecord => record !== undefined,
     );
   }
@@ -199,11 +247,12 @@ export class LiveSessionRegistry {
    * is not `<pid>.json` (a `.key` file, a temporary file) is never opened and
    * not in the result. The rules of {@link read} apply. `recentStarts` takes
    * a start time that `ps` gave in the last 10 s when it matches the record,
-   * so a record that changes often does not run `ps` each time.
+   * so a record that changes often does not run `ps` each time. `sessionId`
+   * keeps only the records of that session, and runs no `ps` for the others.
    */
   async readFiles(
     names: readonly string[],
-    options: { recentStarts?: boolean } = {},
+    options: ReadFilesOptions = {},
   ): Promise<Map<string, LiveRecord | undefined>> {
     const dir = this.dir();
     const result = new Map<string, LiveRecord | undefined>();
@@ -217,6 +266,7 @@ export class LiveSessionRegistry {
         const pid = Number(match[1]);
         const raw = await readRecord(path.join(dir, name));
         if (!raw || raw.pid !== pid || typeof raw.sessionId !== "string") return;
+        if (options.sessionId !== undefined && raw.sessionId !== options.sessionId) return;
         if (typeof raw.pidDomain === "string" && raw.pidDomain !== domain) return;
         if (!this.isAlive(pid)) return;
         candidates.push({ name, pid, raw });
@@ -269,6 +319,7 @@ export class LiveSessionRegistry {
         entrypoint: optionalString(raw.entrypoint),
         status: optionalString(raw.status),
         statusUpdatedAt: finiteNumber(raw.statusUpdatedAt),
+        procStart: recorded,
       });
     }
     return result;

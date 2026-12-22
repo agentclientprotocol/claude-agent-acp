@@ -159,7 +159,9 @@ function setup(
     reconnectMcpServer: vi.fn(async (name: string) => {
       events.push(`reconnect ${name}`);
       const status = find(name);
-      if (status.status !== "needs-auth") status.status = "connected";
+      // As Claude Code: a server that needs OAuth does not reconnect.
+      if (status.status === "needs-auth") throw new Error("Server status: needs-auth");
+      status.status = "connected";
     }),
     toggleMcpServer: vi.fn(async (name: string, enabled: boolean) => {
       events.push(`${enabled ? "enable" : "disable"} ${name}`);
@@ -517,7 +519,7 @@ describe("/mcp", () => {
       expect(sdkQuery.reconnectMcpServer.mock.calls).toEqual([["linear"], ["db"], ["docs"]]);
       expect(text()).toBe(
         [
-          "- Reconnected `linear`\n- Reconnected `db`\n- Reconnected `docs`",
+          "- Couldn't reconnect `linear`: Server status: needs-auth\n- Reconnected `db`\n- Reconnected `docs`",
           listAfter({ db: "connected", docs: "connected" }),
         ].join("\n\n"),
       );
@@ -731,20 +733,51 @@ describe("/mcp and MCP OAuth", () => {
     return { ...harness, mcpAuthenticate };
   }
 
-  it("starts the MCP OAuth flow after an explicit reconnect of an ACP server", async () => {
-    const { mcpAuthenticate, text, prompt } = await oauthSetup({ acpServers: ["linear"] });
+  it("starts the MCP OAuth flow after an explicit reconnect of a server that needs it", async () => {
+    // From Claude Code's settings or the project's `.mcp.json`: no ACP server.
+    const { mcpAuthenticate, text, prompt } = await oauthSetup();
 
     await prompt("/mcp reconnect linear");
 
     await vi.waitFor(() => expect(mcpAuthenticate).toHaveBeenCalledOnce());
     expect(mcpAuthenticate).toHaveBeenCalledWith("linear");
-    expect(text()).toBe(`- Reconnected \`linear\`\n\n${formatMcpStatus(SERVERS)}`);
+    expect(text()).toBe(
+      `- Couldn't reconnect \`linear\`: Server status: needs-auth\n\n${formatMcpStatus(SERVERS)}`,
+    );
   });
 
-  it("starts the MCP OAuth flow only for the ACP servers of a reconnect of all", async () => {
+  it("checks the servers of a reconnect that arrives while another sign-in is open", async () => {
+    const statuses: McpServerStatus[] = [
+      { name: "first", status: "needs-auth" },
+      { name: "second", status: "needs-auth" },
+    ];
+    let finishFirst!: () => void;
+    const mcpAuthenticate = vi.fn(async (server: string) => {
+      if (server === "first") await new Promise<void>((resolve) => (finishFirst = resolve));
+      return { requiresUserAction: false, callbackExpected: false };
+    });
+    const { prompt } = await oauthSetup({
+      query: {
+        mcpServerStatus: vi.fn(async () => statuses),
+        reconnectMcpServer: vi.fn(),
+        mcpAuthenticate,
+      },
+    });
+
+    await prompt("/mcp reconnect first");
+    await vi.waitFor(() => expect(mcpAuthenticate).toHaveBeenCalledOnce());
+    await prompt("/mcp reconnect second");
+    finishFirst();
+
+    await vi.waitFor(() => expect(mcpAuthenticate).toHaveBeenCalledTimes(2));
+    expect(mcpAuthenticate.mock.calls).toEqual([["first"], ["second"]]);
+  });
+
+  it("starts the MCP OAuth flow for each server of a reconnect of all that needs it", async () => {
     const statuses: McpServerStatus[] = [
       { name: "acp", status: "needs-auth" },
       { name: "user", status: "needs-auth" },
+      { name: "failing", status: "failed" },
     ];
     const { mcpAuthenticate, prompt } = await oauthSetup({
       acpServers: ["acp"],
@@ -753,8 +786,8 @@ describe("/mcp and MCP OAuth", () => {
 
     await prompt("/mcp reconnect all");
 
-    await vi.waitFor(() => expect(mcpAuthenticate).toHaveBeenCalledOnce());
-    expect(mcpAuthenticate).toHaveBeenCalledWith("acp");
+    await vi.waitFor(() => expect(mcpAuthenticate).toHaveBeenCalledTimes(2));
+    expect(mcpAuthenticate.mock.calls).toEqual([["acp"], ["user"]]);
   });
 
   it("does not start the MCP OAuth flow for a plain /mcp", async () => {
@@ -764,15 +797,6 @@ describe("/mcp and MCP OAuth", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(sdkQuery.mcpServerStatus).toHaveBeenCalledOnce();
-    expect(mcpAuthenticate).not.toHaveBeenCalled();
-  });
-
-  it("does not start the MCP OAuth flow for a server that is not from the ACP request", async () => {
-    const { mcpAuthenticate, prompt } = await oauthSetup();
-
-    await prompt("/mcp reconnect linear");
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
     expect(mcpAuthenticate).not.toHaveBeenCalled();
   });
 
@@ -786,7 +810,7 @@ describe("/mcp and MCP OAuth", () => {
     });
 
     const response = prompt("/mcp reconnect linear");
-    await vi.waitFor(() => expect(text()).toContain("Reconnected `linear`"));
+    await vi.waitFor(() => expect(text()).toContain("Couldn't reconnect `linear`"));
     await agent.cancel({ sessionId: "test-session" });
     releaseResult();
 

@@ -122,6 +122,9 @@ export function toAcpContentUpdate(
   content: any,
   isError: boolean = false,
 ): { content?: ToolCallContent[] } {
+  if (typeof content === "string" && content.length > 0) {
+    content = { type: "text", text: content };
+  }
   if (Array.isArray(content) && content.length > 0) {
     return {
       content: content.map((c: any) => ({
@@ -138,18 +141,6 @@ export function toAcpContentUpdate(
         },
       ],
     };
-  } else if (typeof content === "string" && content.length > 0) {
-    return {
-      content: [
-        {
-          type: "content",
-          content: {
-            type: "text",
-            text: isError ? `\`\`\`\n${content}\n\`\`\`` : content,
-          },
-        },
-      ],
-    };
   }
   return {};
 }
@@ -157,15 +148,12 @@ export function toAcpContentUpdate(
 export function toAcpContentBlock(content: ToolResultContent, isError: boolean): ContentBlock {
   const wrapText = (text: string): ContentBlock => ({
     type: "text" as const,
-    text: isError ? `\`\`\`\n${text}\n\`\`\`` : text,
+    text: isError ? markdownEscape(text) : text,
   });
 
   switch (content.type) {
     case "text":
-      return {
-        type: "text" as const,
-        text: isError ? `\`\`\`\n${content.text}\n\`\`\`` : content.text,
-      };
+      return wrapText(content.text);
     case "image":
       if (content.source.type === "base64") {
         return {
@@ -249,14 +237,19 @@ export function toAcpContentBlock(content: ToolResultContent, isError: boolean):
   }
 }
 
-export function markdownEscape(text: string): string {
+/**
+ * Wraps `text` in a code fence longer than any backtick fence in it, with `info`
+ * (e.g. `console`) after the opening fence. CommonMark lets a closing fence be
+ * indented by up to three spaces, so those lines count too.
+ */
+export function markdownEscape(text: string, info = ""): string {
   let escape = "```";
-  for (const [m] of text.matchAll(/^```+/gm)) {
-    while (m.length >= escape.length) {
+  for (const [, fence] of text.matchAll(/^ {0,3}(`{3,})/gm)) {
+    while (fence.length >= escape.length) {
       escape += "`";
     }
   }
-  return escape + "\n" + text + (text.endsWith("\n") ? "" : "\n") + escape;
+  return escape + info + "\n" + text + (text.endsWith("\n") ? "" : "\n") + escape;
 }
 
 /** Every SDK block that reports the result of a tool use. */

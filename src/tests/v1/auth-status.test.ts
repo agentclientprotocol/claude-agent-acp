@@ -6,9 +6,10 @@ import type { Logger } from "../../logger.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import type { AuthStatus } from "../../auth-status.js";
 import {
+  cliAuthIdentity,
   fromAccountInfo,
-  fromCliStatus,
   mergeAuthStatus,
+  parseCliAuthStatus,
   sameIdentity,
   toAcpAuthStatus,
 } from "../../auth-status.js";
@@ -148,6 +149,7 @@ function scriptedTurnQuery(args: any, account: Record<string, unknown>) {
   query.accountInfo = async () => account;
   query.setModel = async () => {};
   query.setPermissionMode = async () => {};
+  query.applyFlagSettings = async () => {};
   query.supportedCommands = async () => [];
   query.mcpServerStatus = async () => [];
   query.getContextUsage = async () => DEFAULT_CONTEXT_USAGE;
@@ -155,6 +157,11 @@ function scriptedTurnQuery(args: any, account: Record<string, unknown>) {
   query.interrupt = vi.fn(async () => {});
   query.stopTask = vi.fn(async () => {});
   return query;
+}
+
+function fromCliStatus(stdout: string, apiKeyHelper?: string) {
+  const parsed = parseCliAuthStatus(stdout);
+  return parsed && cliAuthIdentity(parsed, apiKeyHelper);
 }
 
 describe("auth status mappers", () => {
@@ -470,17 +477,19 @@ describe("auth status mappers", () => {
     ).toBe(false);
   });
 
-  it.each<["cli" | "session", string, string, string | undefined, string]>([
-    ["session", "max", "user@example.com", undefined, "Claude Ultra"],
-    ["session", "Claude Max", "user@example.com", undefined, "Claude Ultra"],
-    ["session", "pro", "user@example.com", undefined, "Claude Pro"],
-    ["session", "max", "other@example.com", undefined, "Claude Max"],
-    ["cli", "max", "user@example.com", "max_5x", "Claude Max"],
-    ["cli", "max", "user@example.com", undefined, "Claude Max"],
-    ["cli", "max", "user@example.com", "future_tier", "Claude Max"],
+  it.each<["cli" | "session", string, string, string | undefined, string, string]>([
+    ["session", "max", "user@example.com", undefined, "Claude Ultra", "max"],
+    ["session", "Claude Max", "user@example.com", undefined, "Claude Ultra", "max"],
+    // What a session of Claude Code 2.1.337 reports for this login.
+    ["session", "Claude Ultra", "user@example.com", undefined, "Claude Ultra", "max"],
+    ["session", "pro", "user@example.com", undefined, "Claude Pro", "pro"],
+    ["session", "max", "other@example.com", undefined, "Claude Max", "max"],
+    ["cli", "max", "user@example.com", "max_5x", "Claude Max", "max"],
+    ["cli", "max", "user@example.com", undefined, "Claude Max", "max"],
+    ["cli", "max", "user@example.com", "future_tier", "Claude Max", "max"],
   ])(
-    "merges a %s read of %s for %s with tier %s as %s",
-    (source, subscriptionType, email, planTier, label) => {
+    "merges a %s read of %s for %s with tier %s as %s, plan %s",
+    (source, subscriptionType, email, planTier, label, plan) => {
       const previous = fromCliStatus(
         JSON.stringify({ ...JSON.parse(CLI_SUBSCRIPTION), planTier: "max_20x" }),
       );
@@ -489,7 +498,7 @@ describe("auth status mappers", () => {
         source === "session"
           ? fromAccountInfo(fields)
           : fromCliStatus(JSON.stringify({ ...fields, loggedIn: true, planTier }));
-      expect(mergeAuthStatus(previous, next!, source).label).toBe(label);
+      expect(mergeAuthStatus(previous, next!, source)).toMatchObject({ label, account: { plan } });
     },
   );
 });
@@ -786,6 +795,30 @@ describe("auth status over ACP", () => {
     expect(updates()).toHaveLength(2);
     expect(authStatusUpdate).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    [CLI_SUBSCRIPTION, "unauthenticated", "account"],
+    [CLI_SUBSCRIPTION.replace('"max"', '"Claude Enterprise"'), "authenticated", "account"],
+    [CLI_KEY_HELPER_AND_SUBSCRIPTION, "authenticated", "api_key"],
+    [CLI_SUBSCRIPTION.replace('"claude.ai"', '"oauth_token"'), "authenticated", "account"],
+  ])(
+    "reports whether the CLI credential is usable under --hide-claude-auth: %s",
+    async (stdout, state, kind) => {
+      const argv = process.argv;
+      process.argv = [...argv, "--hide-claude-auth"];
+      try {
+        statusStdout = stdout;
+        await initialize();
+        const status = await agent.authStatusResponse();
+        expect(status.state).toBe(state);
+        if (state === "unauthenticated") expect(status.accounts).toBeUndefined();
+        expect(authStatusUpdate.mock.calls).toEqual([[status]]);
+        expect(lastPush()?.kind).toBe(kind);
+      } finally {
+        process.argv = argv;
+      }
+    },
+  );
 
   it("answers auth/status from the probe in flight while no identity is known", async () => {
     deferStatus = true;
@@ -1344,7 +1377,6 @@ describe("auth status over ACP", () => {
         } as unknown as AcpClient,
         logger as Logger,
       );
-      agent.setAuthStatus({ ...KNOWN });
     });
 
     afterEach(() => {
@@ -1353,6 +1385,7 @@ describe("auth status over ACP", () => {
 
     it("bounds the probe at 5 s and keeps the last known state", async () => {
       agent.setAuthStatus({ ...KNOWN });
+      await Promise.resolve();
       const pushesBefore = updates().length;
 
       await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
@@ -1373,8 +1406,17 @@ describe("auth status over ACP", () => {
       );
     });
 
+    it("drops the identity when the post-logout probe times out", async () => {
+      agent.setAuthStatus({ kind: "account", label: "Claude Max", account: { plan: "max" } });
+
+      const logout = agent.logout({});
+      await vi.advanceTimersByTimeAsync(5000);
+      await logout;
+
+      expect(lastPush()).toEqual({ kind: "none", label: "Not logged in" });
+    });
+
     it("answers auth/status with unknown when the first probe times out", async () => {
-      (agent as any).authStatus.current = undefined;
       const status = agent.authStatusResponse();
       await vi.advanceTimersByTimeAsync(0);
       await vi.advanceTimersByTimeAsync(5000);

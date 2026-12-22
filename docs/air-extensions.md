@@ -22,6 +22,9 @@ It describes only this adapter.
 - [Goal](#goal)
 - [Predicted follow-up prompt](#predicted-follow-up-prompt)
 - [Recommended config values](#recommended-config-values)
+- [Model reasoning efforts](#model-reasoning-efforts)
+- [Model list](#model-list)
+- [Known models](#known-models)
 - [Async tasks](#async-tasks)
 - [Agent file-change report](#agent-file-change-report)
 - [Session failure](#session-failure)
@@ -31,7 +34,9 @@ It describes only this adapter.
 - [Context compaction](#context-compaction)
 - [Question custom answers](#question-custom-answers)
 - [Load replay end](#load-replay-end)
+- [Session writers](#session-writers)
 - [Session fork point](#session-fork-point)
+- [Session rewind](#session-rewind)
 - [Presentation hints](#presentation-hints)
 - [Removed keys](#removed-keys)
 
@@ -127,7 +132,10 @@ The `initialize` response of an AIR client carries the agent side of the extensi
           "recommendedValue",
           "diffPatch",
           "planFile",
-          "backgroundSubagents"
+          "backgroundSubagents",
+          "sessionWriterGuard",
+          "modelList",
+          "knownModels"
         ],
         "goal": {
           "version": 1,
@@ -141,14 +149,23 @@ The `initialize` response of an AIR client carries the agent side of the extensi
 }
 ```
 
-The agent list does not depend on the capabilities that AIR declares, except `sessionIndex`: the agent lists it, together with `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees`, only for a client that declared `sessionIndex`.
+The agent list does not depend on the capabilities that AIR declares, except `sessionIndex` and `sessionTranscriptText`: the agent lists `sessionIndex`, together with `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees`, only for a client that declared `sessionIndex`. It also lists `sessionTranscriptText` when that client declared it.
 An extension is active only when the client declared its capability. The client does not declare `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees`.
 The response to a client that is not AIR has no `_meta.jetbrains` key.
 
 ### ACP v2
 
+A busy `session/prompt` steers the current turn on ACP v2.
+Claude Code takes it in at its next tool boundary, without interrupting the running generation or tool call.
+It waits for the running cycle to end while a root or child permission request or elicitation is open.
+The adapter does not advertise `claudeCode.promptQueueing` on v2.
+On ACP v1, an ordinary `session/prompt` queues behind the current turn.
+The separate `_session/steering` request steers that turn.
+
 The v2 core (`src/v2/`) serves an AIR client only the extensions that ACP v2 does not cover.
-Its `initialize` response lists `agentFileChangeReport` and `recommendedValue`.
+Its `initialize` response lists `agentFileChangeReport`, `recommendedValue`, `modelList` and `knownModels`
+and, for a client that declared `sessionIndex`, the session index capabilities.
+It also serves the [session index](#session-index).
 It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
 ACP v2 covers subagents, background work, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
@@ -166,12 +183,17 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `nativeSubagentSessions` | yes                 | Reports an Agent or Task subagent as a native ACP child session.                                                | [Native subagent sessions](#native-subagent-sessions)   |
 | `planFile`               | yes                 | Sends the path of the plan file in place of the plan text of an ExitPlanMode.                                   | [Plan file](#plan-file)                                 |
 | `backgroundSubagents`    | yes                 | Ends a prompt turn at its result while background subagents still run.                                          | [Background subagents](#background-subagents)           |
+| `modelList`              | yes                 | Nothing on its own: the agent lists it to tell that it reads the model list of a listing.                       | [Model list](#model-list)                               |
+| `knownModels`            | yes                 | Nothing on its own: the agent lists it to tell that it serves `_providers/models` without a session.            | [Known models](#known-models)                           |
 | `sessionIndex`           | on request          | Pages, orders and annotates `session/list`; adds rename, archive and a list subscription.                       | [Session index](#session-index)                         |
 | `sessionBatchGet`        | with `sessionIndex` | Supports `_session/batch_get` for metadata of known session IDs.                                                | [Batch get](#batch-get)                                 |
+| `sessionTranscriptText`  | on request          | Adds saved transcript revisions and text to `_session/batch_get`; requires `sessionIndex`.                      | [Transcript text](#transcript-text)                     |
 | `sessionArchive`         | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/archive` and `_session/unarchive`.    | [Archive](#archive)                                     |
 | `sessionRename`          | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/rename`.                              | [Rename](#rename)                                       |
 | `sessionListSubscribe`   | with `sessionIndex` | Nothing on its own: the agent lists it to tell that it supports `_session/list/subscribe`.                      | [List subscription](#list-subscription)                 |
 | `sessionWorktrees`       | with `sessionIndex` | Nothing on its own: the agent lists it to tell that rows carry `agentWorktree` for a worktree Claude Code made. | [List response](#list-response)                         |
+| `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                      | [Session rewind](#session-rewind)                       |
+| `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.     | [Session writers](#session-writers)                     |
 | `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                             | [Load replay end](#load-replay-end)                     |
 | `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                            | [Tool call contract](#tool-call-contract)               |
 
@@ -195,6 +217,7 @@ The adapter sends these keys only to an AIR client. "AIR" in the Gate column mea
 | `diffPatch`                    | tool call and permission request `content[]` of type `diff`, `_meta.jetbrains.air`    | `{version: 1, format: "git_patch", text}`                              | `diffPatch`                                                                            |
 | `permission`                   | `session/request_permission` request `_meta.jetbrains.air`                            | `{version: 1, title, description?, defaultToNo?}`                      | AIR                                                                                    |
 | `recommendedValue`             | `model` and effort config options, `_meta.jetbrains.air`                              | option value string                                                    | `recommendedValue`                                                                     |
+| `reasoningEfforts`             | entry of the `model` config option, `_meta.jetbrains.air`                             | `{values: string[], recommended: string}`                              | AIR                                                                                    |
 | `asyncTasks`                   | Bash `tool_call_update._meta.jetbrains.air`                                           | `{backgrounded: true}`                                                 | `asyncTasks`                                                                           |
 | `agentFileChangeReportRequest` | `session/prompt` request `_meta.jetbrains.air` (client to agent)                      | `{version: 1, requestId}`                                              | `agentFileChangeReport`                                                                |
 | `agentFileChangeReport`        | `session_info_update._meta.jetbrains.air`                                             | report object                                                          | `agentFileChangeReport`                                                                |
@@ -205,11 +228,13 @@ The adapter sends these keys only to an AIR client. "AIR" in the Gate column mea
 | `mcp`                          | MCP tool call `_meta.jetbrains.air`                                                   | `{server, tool}`                                                       | AIR                                                                                    |
 | `contextCompaction`            | compaction tool call or `compaction_update`, `_meta.jetbrains.air`                    | `{version: 1, trigger?, preTokens?, postTokens?, durationMs?, error?}` | AIR                                                                                    |
 | `customAnswer`                 | elicitation schema property `_meta.jetbrains.air`                                     | `{questionId, isCustomAnswer: true}`                                   | AIR, when the client supports form elicitation                                         |
+| `customAnswerFields`           | elicitation request `_meta.jetbrains.air`                                             | companion field keys                                                   | AIR, when the client supports form elicitation                                         |
 | `kind`                         | session mode `_meta.jetbrains.air` and mode config option value `_meta.jetbrains.air` | `standard`, `plan`, `auto_review`, or `full_access`                    | AIR                                                                                    |
 | `kind`                         | available command `_meta.jetbrains.air` of a skill                                    | `skill`                                                                | AIR, when the skill's `SKILL.md` is found; not for a built-in command or an MCP prompt |
 | `skillPath`                    | available command `_meta.jetbrains.air` of a skill                                    | absolute path of the skill's `SKILL.md`                                | AIR, together with `kind: "skill"`                                                     |
 | `loadReplayEnd`                | `session_info_update._meta.jetbrains.air`                                             | `true`                                                                 | `loadReplayEnd`                                                                        |
 | `fork`                         | `session/fork` request `_meta.jetbrains.air` (client to agent)                        | `{version: 1, messageId, messageFingerprint?, messageOccurrence?}`     | none                                                                                   |
+| `modelList`                    | `providers/set` request `_meta.jetbrains.air` (client to agent)                       | `{revision}`                                                           | none: the client sends it only to an agent that lists `modelList`                      |
 
 ## JetBrains shared keys
 
@@ -228,7 +253,9 @@ The adapter keeps them where they are.
 
 ## Auth source display
 
-The connection-scoped `_auth/status_update` continues to report agent-owned authentication, not client-owned `providers/set` routing. The adapter also reports the same identity through the ACP `auth/status` method and `auth/status_update` notification (advertised as `auth.status`), with `kind`, `detail` and `plan` under the account's `_meta.claudeCode`. The account's `description` carries the `detail` too, e.g. `label: "Anthropic API key"` with `description: "ANTHROPIC_API_KEY"`. Each notification is sent when its own payload changed. `auth/status` answers with the identity last reported and starts a new read, whose change arrives as a notification. When the active key source is `apiKeyHelper`, the adapter reads the effective helper command through SDK `resolveSettings` / the session's `SettingsManager`, including programmatic settings overrides.
+The connection-scoped `_auth/status_update` reports agent-owned authentication, not client-owned `providers/set` routing. The adapter also reports that login through the ACP `auth/status` method and `auth/status_update` notification (advertised as `auth.status`). Under `--hide-claude-auth`, a subscription the integration cannot use is `unauthenticated`, with no active account; the legacy notification still describes the stored login. Enterprise subscriptions, API keys, and setup tokens remain usable.
+
+For a reported account, `_meta.claudeCode` carries `kind`, `detail` and `plan`. The account's `description` carries the `detail` too, e.g. `label: "Anthropic API key"` with `description: "ANTHROPIC_API_KEY"`. Each notification is sent when its own payload changed. `auth/status` answers with the identity last reported and starts a new read, whose change arrives as a notification. When the active key source is `apiKeyHelper`, the adapter reads the effective helper command through SDK `resolveSettings` / the session's `SettingsManager`, including programmatic settings overrides.
 
 A command containing the whole word `central` and the word sequence `proxy start` is displayed as:
 
@@ -240,7 +267,7 @@ Matching is case-insensitive and accepts multiple whitespace characters between 
 
 Other active helpers use `label: "Anthropic API key"` and `detail: "API key helper"`; unknown key-source identifiers are not exposed as display text. CLI and SDK reads share this presentation, retain stale-probe protection, and suppress unchanged notifications.
 
-For Max subscriptions, the existing `claude auth status --json` probe's optional `planTier` distinguishes `max_20x` (displayed as `Claude Ultra`) from `max_5x` (`Claude Max`). Missing, unrecognized, or malformed tiers fall back to the subscription's usual label. Other subscriptions and auth sources keep their existing classification. The raw `account.plan` and ACP `_meta.claudeCode.plan` remain unchanged. SDK account reads lack the tier, so they preserve the known label for the same account and plan; a fresh CLI read replaces it, including when the tier is absent. This is display metadata, not an entitlement check, and requires no additional probe or direct credential-file reads.
+For Max subscriptions, the existing `claude auth status --json` probe's optional `planTier` distinguishes `max_20x` (displayed as `Claude Ultra`) from `max_5x` (`Claude Max`). Missing, unrecognized, or malformed tiers fall back to the subscription's usual label. Other subscriptions and auth sources keep their existing classification. The raw `account.plan` and ACP `_meta.claudeCode.plan` remain unchanged. SDK account reads lack the tier, and can name the plan by its label (`Claude Ultra` where the CLI reads `max`), so for the same account and plan they keep the known label and `account.plan`; a fresh CLI read replaces both, including when the tier is absent. This is display metadata, not an entitlement check, and requires no additional probe or direct credential-file reads.
 
 ## Zed conventions
 
@@ -502,7 +529,6 @@ The CLI adds them only when the plan file exists.
 | Structured tool result, PostToolUse hook | `plan` and `filePath` in the `tool_response`.            |
 
 The adapter keeps the plan text for its own use.
-The clear-context choice continues the turn with the plan text.
 
 ### ExitPlanMode reports
 
@@ -533,7 +559,7 @@ Claude uses the SDK tool-call ID of ExitPlanMode.
 Each review keeps its own plan. Repeated updates of that review keep the same plan ID.
 AIR joins the plan to its review by ID, even when the text includes user edits.
 This link needs no extra metadata.
-The live result, history replay, and clear-context approval use the same identity.
+The live result and history replay use the same identity.
 The identity does not depend on `planFile`: it also applies when the request carries inline plan text.
 Other clients keep the `plan-mode` ID.
 
@@ -655,20 +681,17 @@ An example is `Yes, and don't ask again for npm test commands`.
 The selected option applies the exact snapshot of the Claude SDK `PermissionUpdate`.
 A selected reject is not the same as `{ "outcome": "cancelled" }`. Cancellation stops the tool use.
 
-| Option id                      | Meaning                                                         |
-| ------------------------------ | --------------------------------------------------------------- |
-| `allow-once`                   | Allow this call without a change to the permission state.       |
-| `allow-with-updates`           | Allow and apply the durable effect that the name shows.         |
-| `allow-skill-exact`            | Allow the exact Skill invocation in local settings.             |
-| `allow-skill-prefix`           | Allow the parameterized Skill prefix in local settings.         |
-| `exit-plan-auto`               | Exit plan mode and set the session mode to `auto`.              |
-| `exit-plan-bypass`             | Exit plan mode and set the session mode to `bypassPermissions`. |
-| `exit-plan-accept-edits`       | Exit plan mode and set the session mode to `acceptEdits`.       |
-| `exit-plan-default`            | Exit plan mode and set the session mode to `default`.           |
-| `exit-plan-clear-auto`         | Clear the context, continue the plan, and use `auto`.           |
-| `exit-plan-clear-bypass`       | Clear the context, continue the plan, and bypass permissions.   |
-| `exit-plan-clear-accept-edits` | Clear the context, continue the plan, and accept edits.         |
-| `reject`                       | Deny the call. Feedback to Claude is optional.                  |
+| Option id                | Meaning                                                         |
+| ------------------------ | --------------------------------------------------------------- |
+| `allow-once`             | Allow this call without a change to the permission state.       |
+| `allow-with-updates`     | Allow and apply the durable effect that the name shows.         |
+| `allow-skill-exact`      | Allow the exact Skill invocation in local settings.             |
+| `allow-skill-prefix`     | Allow the parameterized Skill prefix in local settings.         |
+| `exit-plan-auto`         | Exit plan mode and set the session mode to `auto`.              |
+| `exit-plan-bypass`       | Exit plan mode and set the session mode to `bypassPermissions`. |
+| `exit-plan-accept-edits` | Exit plan mode and set the session mode to `acceptEdits`.       |
+| `exit-plan-default`      | Exit plan mode and set the session mode to `default`.           |
+| `reject`                 | Deny the call. Feedback to Claude is optional.                  |
 
 The adapter groups the options as `allow_once`, then `allow_always`, then the reject kinds.
 Options of the same kind keep their builder order.
@@ -693,21 +716,21 @@ When `matchedAskRule` is present, the adapter offers no persistent choice. A con
 
 ### Choices per tool
 
-| Tool family               | Choices and effects                                                                                                          |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Bash, PowerShell          | One-time allow; an exact representable SDK bundle with its complete effect in the label; reject.                             |
-| Read, Glob, Grep          | One-time allow; a matching session-scoped read grant; reject.                                                                |
-| Edit, Write, NotebookEdit | One-time allow; a matching session edit grant, including `.claude` handling; reject.                                         |
-| WebFetch                  | One-time allow; a generated `domain:<hostname>` local rule; reject.                                                          |
-| Skill                     | One-time allow; exact skill and optional `prefix:*` local rules; reject.                                                     |
-| EnterPlanMode             | Enter plan mode once, or reject and continue.                                                                                |
-| ExitPlanMode              | One keep-context elevated mode, one clear-context mode (with `showClearContextOnPlanAccept` on), manual approval, or reject. |
-| SandboxNetworkAccess      | One-time allow; the exact SDK host rule when representable; reject.                                                          |
-| Computer Use MCP          | One-time allow; an exact representable SDK allow suggestion; reject.                                                         |
-| MCP                       | One-time allow; an exact representable SDK allow suggestion for that tool; reject.                                           |
-| WebSearch, Agent, Task    | One-time allow; a generated whole-tool local rule; reject.                                                                   |
-| ReviewArtifact, Workflow  | The generic fallback until the SDK exposes the renderer state.                                                               |
-| Monitor, unknown tools    | The generic fallback.                                                                                                        |
+| Tool family               | Choices and effects                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------ |
+| Bash, PowerShell          | One-time allow; an exact representable SDK bundle with its complete effect in the label; reject. |
+| Read, Glob, Grep          | One-time allow; a matching session-scoped read grant; reject.                                    |
+| Edit, Write, NotebookEdit | One-time allow; a matching session edit grant, including `.claude` handling; reject.             |
+| WebFetch                  | One-time allow; a generated `domain:<hostname>` local rule; reject.                              |
+| Skill                     | One-time allow; exact skill and optional `prefix:*` local rules; reject.                         |
+| EnterPlanMode             | Enter plan mode once, or reject and continue.                                                    |
+| ExitPlanMode              | One elevated mode, manual approval, or reject.                                                   |
+| SandboxNetworkAccess      | One-time allow; the exact SDK host rule when representable; reject.                              |
+| Computer Use MCP          | One-time allow; an exact representable SDK allow suggestion; reject.                             |
+| MCP                       | One-time allow; an exact representable SDK allow suggestion for that tool; reject.               |
+| WebSearch, Agent, Task    | One-time allow; a generated whole-tool local rule; reject.                                       |
+| ReviewArtifact, Workflow  | The generic fallback until the SDK exposes the renderer state.                                   |
+| Monitor, unknown tools    | The generic fallback.                                                                            |
 
 Generated WebFetch, Skill, and non-MCP fallback effects use `localSettings`.
 The adapter offers a filesystem grant only when the SDK bundle is session-scoped and covers the current path.
@@ -725,15 +748,8 @@ The adapter accepts the internal `dontAsk` mode from settings but does not offer
 A host removes `Bypass permissions` with `_meta.claudeCode.options.allowDangerouslySkipPermissions: false` on `session/new` and on `session/load`.
 A `bypassPermissions` settings default then falls back to `default`.
 
-`ExitPlanMode` offers one elevated keep-context choice by priority: `auto`, then `bypassPermissions`, then `acceptEdits`.
-When Claude Code's `showClearContextOnPlanAccept` setting is on, a non-empty plan also gets one clear-context choice with the same priority.
-The setting is off by default, as in Claude Code.
-The adapter reads it as Claude Code does: managed settings first, then the `settings` option of the session, then the user, project, and local settings files.
-After that choice, the adapter stops the old private Claude query and hides that internal rejection.
-It starts a new private query under the same ACP session.
-It continues the turn with `Implement the following plan:` and the complete plan.
-The mode, model, agent, effort, Fast mode, ultracode, and turn usage stay the same.
-The SDK cannot apply `allowedPrompts` again, so those hints do not survive the handoff.
+`ExitPlanMode` offers one elevated choice by priority: `auto`, then `bypassPermissions`, then `acceptEdits`.
+It offers no choice that clears the context, even with Claude Code's `showClearContextOnPlanAccept` setting on: a `session/load` could not find the conversation that a clear starts.
 
 The adapter does not allow a callback only because the session mode is `bypassPermissions`.
 Claude Code applies bypass before it calls `canUseTool`.
@@ -982,6 +998,302 @@ RUN_INTEGRATION_TESTS=true npx vitest run src/tests/model-presentation.test.ts
 Review the changes to the Opus entries and labels before you update the version guard.
 The live test only initializes the SDK. It sends no model prompt.
 
+## Model reasoning efforts
+
+The `reasoningEfforts` key lets a client show the effort levels of a model before the client selects that model.
+The effort option shows only the levels of the current model.
+
+### Activation
+
+The adapter sends the key to every AIR client.
+The key has no capability, because it only adds data.
+A client that is not AIR gets no `reasoningEfforts`.
+The key does not depend on `recommendedValue`.
+
+### Entry metadata
+
+Each entry of the `model` option gets the levels of its model at `_meta.jetbrains.air.reasoningEfforts`:
+
+```json
+{
+  "value": "claude-opus-5-5",
+  "name": "Opus 5.5",
+  "_meta": {
+    "jetbrains": {
+      "air": {
+        "version": 1,
+        "reasoningEfforts": {
+          "values": ["low", "medium", "high", "xhigh", "max"],
+          "recommended": "medium"
+        }
+      }
+    }
+  }
+}
+```
+
+`values` are the `supportedEffortLevels` of the SDK `ModelInfo` of the entry, in the SDK order.
+The effort option lists the same levels in the same order.
+`values` never contain the `default` row of the effort option.
+
+`recommended` is `medium` when the model offers it, else the first level.
+The SDK names no recommended effort, so the adapter uses the rule of the effort option.
+For the current model, `recommended` is the `recommendedValue` of the effort option.
+
+The adapter finds the `ModelInfo` of an entry by its value.
+The `default` entry gets the levels of the listed model that its `resolvedModel` names.
+When no listed model has that `resolvedModel`, the `default` entry gets no `reasoningEfforts`.
+A running model that the picker does not list gets its own entry, with the same lookup.
+A model without effort support, or with no levels, gets no `reasoningEfforts`.
+
+The entries carry the metadata in each answer that carries config options, on ACP v1 and v2.
+These are `session/new`, `session/load` on v1, `session/resume`, `session/fork`, `session/set_config_option`, and `config_option_update`.
+The `model` option of a subagent's session has no `reasoningEfforts`.
+
+## Model list
+
+AIR keeps a model list for each API key source, and lets the agent offer every model of it, also the models that Claude Code does not know.
+The `providers/set` request carries no models. The models come from the listing that the adapter already reads for a gateway (see `docs/model-configuration.md`):
+
+1. AIR sends `providers/set` with the proxy URL and headers, plus the [revision](#revision) of the model list.
+2. The adapter sends `GET {baseUrl}/v1/models` to AIR's LLM proxy.
+   The proxy renders the model list into this listing: it adds `x_air` fields and the `X-Air-Model-List-Revision` header (see [Listing entries](#listing-entries)).
+   "The listing" below means this response.
+3. The adapter matches each entry to a Claude Code model (see [Targets](#targets)).
+4. The [body flags](#body-flags) select the entries and give their order, and each entry becomes a model row (see [Rows](#rows)).
+5. The sessions offer these rows in their `model` config option (`models` on ACP v1).
+   That option is "the picker" below.
+   It is in the responses of `session/new`, `session/load`, `session/resume` and `session/fork`, and in `config_option_update`.
+
+The agent lists `modelList` in its `initialize` response to an AIR client, on ACP v1 and v2.
+The client does not declare it.
+The capability only tells AIR to send the revision.
+The adapter applies a listing with `x_air` for every client, also one that is not AIR and sends no revision.
+
+### Revision
+
+AIR sends the revision of the model list in `providers/set`:
+
+```json
+{ "_meta": { "jetbrains": { "air": { "modelList": { "revision": 4 } } } } }
+```
+
+The revision only starts a new listing.
+A malformed `modelList` does not reject the request.
+A `providers/set` of the same route with another revision lists the gateway again.
+With the same revision, the adapter uses the listing that it has.
+Without a revision, a list edit in AIR with the same route does not make the adapter list again.
+
+The listing has the header `X-Air-Model-List-Revision`.
+When the header is lower than the revision, the adapter lists once more after 500 ms and uses that result.
+
+### Sessions after a new model list
+
+Claude Code reads the env of the route once, when its process starts, but it takes the picker through `applyFlagSettings`.
+So a running session can take a new model list in its query when the env of the route stays the same: the protocol, the base URL, the headers, and what the listing adds to the env, such as the Bedrock region prefix.
+The adapter refreshes the sessions in place when a `providers/set` keeps that env and gives another revision, or another model list.
+After a failed probe of Claude Code, the same `providers/set` probes again.
+When that probe succeeds, the sessions take the probed list in place.
+When it fails again, they restart.
+A refresh in place goes as follows:
+
+- Each running session gets the picker of the new model list through `applyFlagSettings`.
+- The session then sends a `config_option_update` with the new model rows.
+- A session keeps its model when the new list has it.
+  Otherwise, the session switches to the first row that the [body flags](#body-flags) give.
+- The change does not land in a turn.
+  On ACP v1, it waits for the active turns, as a restart for another route does.
+  A session in a cycle that Claude Code started on its own takes the model list when the cycle ends: `providers/set` does not wait for it, and only the prompts of that session wait.
+  On ACP v2, a prompt that comes during the refresh waits for it.
+
+These sessions restart under the new route instead:
+
+- On ACP v2, a session in a turn: it restarts with the new model list at its turn boundary, and `providers/set` does not wait for it.
+- On ACP v2, a session whose restart or model list refresh still runs: it restarts after that one.
+- On ACP v2, a session whose setup (`session/new`, `session/resume`, `session/fork`) has not answered yet: it restarts once its setup response went out.
+- A session whose refresh fails, and the adapter logs a warning.
+  Claude Code can refuse the new settings or the model switch.
+  The new route can also have no compatible model: that session then fails to start again, as below.
+
+Any other `providers/set`, a `providers/disable`, and a logout restart the sessions.
+The same `providers/set` again, with the same revision and a model list that did not change, also restarts them.
+A restart resumes each session under the same id.
+The session keeps the model that the client chose when the new route offers it, and falls back as a new session starts otherwise.
+A session without a prompt yet has no stored conversation, so it starts afresh under the same id.
+A session that cannot start again under the new route fails as described in `docs/model-configuration.md`.
+
+### Listing entries
+
+The body of the listing adds `x_air`, and each entry keeps the fields of the upstream record and adds `x_air`:
+
+```json
+{
+  "data": [
+    {
+      "id": "anthropic/claude-opus-5.5",
+      "type": "model",
+      "display_name": "Opus 5.5",
+      "x_air": { "v": 1, "key": "opus", "behavesAs": "claude-opus-5-5" }
+    },
+    {
+      "id": "openai/gpt-6",
+      "type": "model",
+      "display_name": "GPT-6",
+      "x_air": { "v": 1, "key": "gpt-6" }
+    }
+  ],
+  "has_more": false,
+  "first_id": "anthropic/claude-opus-5.5",
+  "last_id": "openai/gpt-6",
+  "x_air": { "v": 1, "onlyCompatible": true, "keepOrder": false }
+}
+```
+
+The `x_air` of the body is valid when `v` is `1`.
+The `x_air` of an entry is valid when `v` is `1` and `key` is a non-empty string.
+`behavesAs` is optional. It is the "Behaves as" value of the user, and Claude Code may not know it.
+A value that is not a non-empty string counts as absent.
+The adapter ignores `rank`, and keeps the array order.
+The body has two flags, `onlyCompatible` and `keepOrder` (see [Body flags](#body-flags)).
+
+The adapter ignores the other fields of `x_air`.
+The adapter leaves out an entry without a valid `x_air`.
+The model list applies when the body has a valid `x_air`, also when no entry has one.
+Else the listing gives the models of a gateway without a model list (see `docs/model-configuration.md`).
+So a listing without `x_air`, or with another version such as `2`, has no model list, whatever the revision.
+A model list without a valid entry offers no model (see [Rows](#rows)).
+Of the upstream fields of an entry, the adapter reads only `id` and `display_name`.
+The adapter reads a model list only from an `anthropic` listing.
+
+Each `key` and each `id` occurs once.
+When a `key` or an `id` occurs again, the adapter keeps the first entry and logs a warning.
+
+### Targets
+
+After the listing, the adapter probes Claude Code with the listed `id` and the `behavesAs` of each entry.
+The probe is the probe of `_providers/models` (see [Known models](#known-models)).
+The own match of an entry is the `knownId` of its listed `id`.
+An entry whose listed `id` Claude Code does not know has no own match.
+A `behavesAs` that Claude Code knows becomes the `knownId` of its candidate.
+So `opus` and `anthropic/claude-opus-5.5` both become `claude-opus-5-5`, in the picker row and in the target.
+When Claude Code does not know a `behavesAs`, the adapter logs a warning and drops the value.
+When the probe fails, the adapter logs an error, no entry has an own match, and each `behavesAs` stays as listed.
+The next `providers/set` probes again, also with the same revision.
+
+The target of an entry is the first Claude Code row of these ids:
+
+1. The `behavesAs` of the entry.
+2. The own match of the entry.
+
+The row of an id is the first row other than `default` whose `resolvedModel` is the id, else whose value is the id, else the probe row of the id.
+When no row has the `behavesAs`, the adapter logs a warning and uses the own match.
+An entry without a row for either id has no target.
+
+### Body flags
+
+The adapter reads a flag as `true` only when its value is `true`.
+A missing flag, `null`, or another value is `false`.
+
+The flags select the entries of the session and give their order:
+
+|                    | `onlyCompatible: true`                                             | `onlyCompatible: false`         |
+| ------------------ | ------------------------------------------------------------------ | ------------------------------- |
+| `keepOrder: false` | Only the entries with a target, in the picker order of Claude Code | Every entry, in the array order |
+| `keepOrder: true`  | Only the entries with a target, in the array order                 | Every entry, in the array order |
+
+The picker order of Claude Code is the order of the targets in the rows of Claude Code.
+It is also the order of `knownModels`.
+A target with only a probe row comes after the rows of Claude Code.
+The sort is stable, so the entries of one target keep the array order.
+
+### Rows
+
+`src/model-list.ts` makes the model rows of a session from the model list:
+
+1. The [body flags](#body-flags) select the entries and give the order of the rows.
+2. A new session starts on the first row.
+   When no row is left, the session has no compatible model, as for a gateway without a model list.
+   A model list without entries is different: whatever its flags, the session offers no model option and stays on the model that Claude Code runs, so the gateway refuses its requests.
+3. The value of a row is the listed `id`.
+   The session gives the value to Claude Code, so each row sends the listed `id` upstream.
+4. The name of a row is `display_name`, else the `id`.
+5. A row takes the settings of its target, such as its effort levels, and its description when the target is the listed `id`.
+6. An entry without a target gets the settings of an unknown model: no capabilities and an empty description.
+
+The session offers no other row.
+The `default` row, the alias rows such as `opus`, and the `[1m]` rows of Claude Code do not stay, because their value would send the model id of Claude Code.
+
+The session settings get a `modelPicker` with one row for each entry, in the listed order.
+A picker row has `display_name` as `label`.
+Its `behavesAs` is the `behavesAs` of the entry, else the own match, so Claude Code handles the listed `id` as that model.
+An own match that is the listed `id` gives no `behavesAs`.
+The settings have no `availableModels` and no `replaceBuiltInOptions`.
+So Claude Code keeps its own rows, and the adapter finds the target of an entry in them.
+Claude Code refuses a model outside an `availableModels` allowlist.
+So when the user or the project has an allowlist, the listed ids join it.
+The adapter merges these keys with the configured settings: the rows of the model list come first.
+
+## Known models
+
+`_providers/models` tells AIR which models Claude Code knows, and which of AIR's own model IDs are the same model.
+The adapter has no list of its own: each answer comes from Claude Code.
+The agent lists `knownModels` in its `initialize` response to an AIR client, on ACP v1 and v2.
+The client does not declare it.
+
+### Request
+
+`params` is an object with an optional `candidateModels`, an array of strings, for example
+`{ "candidateModels": ["anthropic/claude-opus-5.5", "anthropic/claude-opus-4.8", "gpt-6"] }`.
+Any other shape gives `invalid_params`. Other fields are ignored.
+The request needs no session and no sign-in, and changes no provider or session.
+
+### Answer
+
+```json
+{
+  "knownModels": [
+    { "id": "claude-opus-5-5", "name": "Opus 5.5" },
+    { "id": "claude-sonnet-5-5", "name": "Sonnet 5.5" },
+    { "id": "anthropic/claude-opus-4.8", "name": "Opus 4.8" }
+  ],
+  "knownCandidates": [
+    { "id": "anthropic/claude-opus-5.5", "knownId": "claude-opus-5-5" },
+    { "id": "anthropic/claude-opus-4.8", "knownId": "anthropic/claude-opus-4.8" }
+  ]
+}
+```
+
+- `knownModels` lists each model once: first the models Claude Code offers by default, under its own IDs,
+  then each other model that a candidate names, under the first candidate that names it.
+  It is not Claude Code's whole catalog: a model that no candidate names is missing.
+- `name` is Claude Code's name of the model. A model that Claude Code offers by default takes the versioned name
+  that the session `model` option gives its rows, such as "Opus 5.5" for `opus`.
+- `knownCandidates` lists each known candidate once, in the request order. `knownId` is always an `id` of `knownModels`.
+- Two IDs are the same model when Claude Code gives them the same name. `anthropic/claude-opus-5.5`,
+  `us.anthropic.claude-opus-5-5-v1:0` and `claude-opus-5-5` are all "Opus 5.5", so all three have the `knownId` `claude-opus-5-5`.
+  An alias that Claude Code offers to the account, such as `opus`, has the `knownId` of the model it runs.
+- A candidate is missing from `knownCandidates` when Claude Code does not know it (`gpt-6`, `claude-opus-99`),
+  has retired it (`claude-3-5-haiku`), or does not take it as a model name (`default`, `sonnet[1m]`).
+- Claude Code never rewrites an ID. So the `id` of a model that Claude Code does not offer by default depends
+  on the order of the candidates: send them in a stable order to get stable IDs.
+
+### What the answer depends on
+
+The answer is that of Claude Code started with no settings files, under the agent's environment and signed-in account.
+The provider set through `providers/set` and the user's settings, including `availableModels`, do not change it:
+under OpenRouter, `knownModels` still lists `claude-opus-5-5`.
+
+The first request starts Claude Code at most twice. A later one starts it only for candidates that no earlier request sent,
+and a candidate that names a model Claude Code offers by default, such as `opus`, needs no start.
+Each start waits up to 30 s. A login, a logout, or a change of identity in `auth/status` clears what the adapter
+has learned, so the answer can change after it. A failed start of Claude Code keeps nothing, so the next request starts it again.
+
+### Errors
+
+A Claude Code that does not start gives the same error as a session start: its own message with `startupFailureReason`
+in the error data, or, for a `CLAUDE_CODE_EXECUTABLE` older than 2.1.327, `internal_error` with the version to
+update to and the failure text in `data.details`. Any other failure gives `internal_error`.
+
 ## Async tasks
 
 Claude can run work in the background, for example a backgrounded Bash command or a workflow.
@@ -1051,7 +1363,8 @@ It ends `completed` at the result of the turn or at the SDK `idle` state, and `f
 A coalesced placeholder result (`num_turns: 0`) does not end it.
 A prompt that the turn takes in ends the task, because that prompt owns the turn now.
 A stop request interrupts the turn instead of stopping an SDK task.
-It returns `{ "stopped": false }` while a prompt waits for its turn, because the interrupt would drop that prompt.
+A prompt that waits for its turn survives the stop and runs next.
+It returns `{ "stopped": false }` only while a prompt waits and either Claude Code already took it into the turn or the CLI sends no message lifecycle frames.
 
 ### Stop request
 
@@ -1188,7 +1501,14 @@ Without it, the existing JSON-RPC errors and transcript text stay unchanged.
 | `title`    |      yes | string               | The complete user-facing text.                     |
 | `details`  |       no | string               | Long text that does not fit in `title`.            |
 | `reason`   |       no | string               | A machine-readable refinement of the failure kind. |
+| `resetsAt` |       no | RFC 3339 string      | When the quota that refused the turn resets.       |
 | `actions`  |      yes | ordered string array | Recovery actions that the adapter recommends.      |
+
+`resetsAt` comes only on a live turn failure whose prompt would get the ACP `-32003` (Quota exceeded) without the extension: Claude Code reported `rate_limit` and the turn's `rate_limit_event` rejected the request.
+It is the `resetsAt` of that `-32003`: the exceeded window of the rejected window's pool that resets last, such as a full weekly window after the 5-hour one.
+A prompt sent before that time fails again, so a client can offer to continue the session then.
+It is not a promise that the next prompt runs: another full pool, such as a model's weekly window, can still refuse it.
+A replayed usage-limit failure has no `resetsAt`: the transcript keeps no `rate_limit_event`.
 
 The record has no `phase`, `source`, `safeMessage`, `retryable`, `retryAfterMs`, `turnId`, retry counter, or provider code.
 Retry progress goes in `title` when Claude supplies it.
@@ -1227,6 +1547,7 @@ It does not publish a clear record, and it does not delete or rewrite the entry.
 | Claude condition                                                    | Category     | Severity | Actions                |
 | ------------------------------------------------------------------- | ------------ | -------- | ---------------------- |
 | `verification_required`, `cloud_credential_error`                   | `service`    | error    | `retry`                |
+| `authentication_failed` with HTTP 403, unless the token was revoked | `service`    | error    | `retry`                |
 | `billing_error`, `account_on_hold`, a usage or spend limit          | `limit`      | error    | none                   |
 | `rate_limit`                                                        | `limit`      | error    | `retry`                |
 | `max_output_tokens`, a turn limit                                   | `limit`      | error    | `new_session`          |
@@ -1239,7 +1560,8 @@ It does not publish a clear record, and it does not delete or rewrite the entry.
 | an API retry (`api_retry`), `connection` when no HTTP response came | as above     | warning  | none                   |
 | a model fallback notice                                             | `unknown`    | warning  | none                   |
 
-`authentication_failed`, `oauth_org_not_allowed`, and the synthetic login message get no session failure. The prompt ends with the ACP `authRequired` error.
+Any other `authentication_failed`, `oauth_org_not_allowed`, and the synthetic login message get no session failure. The prompt ends with the ACP `authRequired` error.
+A 403 gets one, with the `reason` `forbidden`, because a new sign-in does not fix it: a firewall in front of the API refused the request, or an access rule of a gateway or a cloud provider.
 
 An unknown SDK error kind becomes `service`. It never becomes a success.
 The category drives only the icon and a generic accessibility label.
@@ -1247,7 +1569,8 @@ It does not decide the text or the client behavior.
 
 `warning` means that the operation can still succeed. It does not end the turn.
 An SDK `api_retry` reuses the id of the active turn failure. Its title is `Retrying Claude, attempt <n> of <max>.` or `Reconnecting to Claude, attempt <n> of <max>.`
-The adapter skips an `api_retry` for a sign-in failure, because the sign-in error follows.
+The adapter skips the first `api_retry` of a sign-in failure, because the sign-in error follows when Claude Code is signed in with an account.
+It sends the later ones, with category `access`: Claude Code retries a refused API key or auth token for minutes before the sign-in error.
 A later terminal failure updates that record with a higher revision.
 `error` means that the operation cannot continue without a user action or another request.
 
@@ -1298,7 +1621,7 @@ A client without the capability gets the original transcript and no typed record
 
 ## Native subagent sessions
 
-The adapter implements the draft [ACP subagent RFD](https://github.com/agentclientprotocol/agent-client-protocol/pull/1992).
+The adapter implements ACP's [subagents](https://agentclientprotocol.com/protocol/v1/subagents).
 This section covers only the AIR bridge.
 
 - The canonical client field is `clientCapabilities.subagents: {}`.
@@ -1309,10 +1632,17 @@ This section covers only the AIR bridge.
 - A client that is not AIR and declares `clientCapabilities.subagents` gets the revised RFD instead (`subagent_update`, `session_message`), see the README.
 - With native sessions, the adapter sends `subagent_spawned` and `subagent_state_update`.
   The child output goes to the child session. The Agent or Task tool call is not the subagent card.
+- A child that ends its turn while a background task that it launched still runs, such as its background Bash, gets no `subagent_state_update` for that end.
+  Claude Code runs the child again when that task ends, and the run goes to the same child session, not to a new generation.
+  The child gets its `subagent_state_update` when it completes with no live background task of its own, fails or is stopped, or when the parent turn is cancelled or the stream ends.
 - `subagent_spawned` can carry an optional `prompt`: the exact prompt of the child session.
   The source is the `task_started` prompt, else the Agent or Task input `prompt`.
   A resumed generation gets the SendMessage `message` text.
   The field is absent when the adapter has no prompt. The adapter does not truncate it.
+- A forked skill (`context: fork`, such as `/code-review`) is a child session too, without an Agent or Task call.
+  The parent of one that Claude runs with the Skill tool is the session that made the Skill call, which stays a tool call.
+  The parent of one that the user types is the root session.
+  Claude Code sends the output of a typed one only when the command ends: its `subagent_state_update` follows that output.
 - Without either signal, Agent and Task stay ordinary tool calls. AIR gets `_meta.jetbrains.air.subagent: true` on them.
   Child interactions stay on the root session.
 - A client that uses the older `_meta["subagent-transcript"]` capability or the `forwardSubagentText` session option keeps the flat child transcript.
@@ -1324,9 +1654,9 @@ The session index makes `session/list` a bounded, ordered page with row metadata
 ### Activation
 
 AIR declares `sessionIndex` in `_meta.jetbrains.air.capabilities`.
-Unlike the other capabilities, the agent advertises `sessionIndex` only to a client that declared it, and never under ACP v2.
+The agent advertises `sessionIndex` only to a client that declared it, on ACP v1 and v2.
 Exactly when it advertises `sessionIndex`, the agent also advertises `sessionBatchGet` (it supports `_session/batch_get`), `sessionArchive` (it supports `_session/archive` and `_session/unarchive`), `sessionRename` (it supports `_session/rename`), `sessionListSubscribe` (it supports `_session/list/subscribe` and `_session/list/unsubscribe`) and `sessionWorktrees` (rows carry `agentWorktree`, see [List response](#list-response)).
-The client does not declare these five; declaring them without `sessionIndex` enables nothing.
+The client does not declare these capabilities; declaring them without `sessionIndex` enables nothing.
 Everything in this section applies only to such a client, except where [Delete and close](#delete-and-close) says otherwise.
 A client without the capability gets the `session/list` of before: the SDK `listSessions` call, pages of 1000 by file mtime, `offset:N` cursors, and no row `_meta`.
 It gets no new notification, and the adapter starts no watcher for it.
@@ -1413,7 +1743,7 @@ Each row carries `_meta.jetbrains.air` with flat row fields of the RFDs. `archiv
   - a session that made a worktree mid-session (EnterWorktree) is marked too: the CLI moves its transcript to the worktree (a `relocated` record), so the row's `cwd` is the worktree path, not the directory the session started in. The row's `cwd` is always the session's own directory, so the worktree path;
   - a subscription does not send a row again when only git metadata changes, such as a manual `git worktree remove` or `git worktree move`: the field is checked again only when the transcript changes, or when the rescan finds that the worktrees of the scope changed and resolves the rows again. `session/list` checks it on every read.
 - `state` is `running`, `idle`, `requires_action`, or `error`, never `unknown`. `error` means the session is not running and its last turn ended with an error; a user cancel or interrupt is no error, and a new turn clears it:
-  - a session this connection runs: the SDK `session_state_changed` state; `error` instead of `idle` when its last turn failed (an error result, `is_error` or an `error_*` subtype, that was not a cancel). A session whose query failed here (not a cancel) is reported as any other session, but `error` until its transcript shows a prompt or a turn end after the failure, unless a busy or waiting interactive CLI holds it;
+  - a session this connection runs: the SDK `session_state_changed` state on v1, or the adapter foreground state that `state_update` reports on v2; `error` instead of `idle` when its last turn failed (an error result, `is_error` or an `error_*` subtype, that was not a cancel). A session whose query failed here (not a cancel) is reported as any other session, but `error` until its transcript shows a prompt or a turn end after the failure, unless a busy or waiting interactive CLI holds it;
   - a session no live Claude Code process holds: `idle`, or `error` when its last turn ended with an API error (an assistant record with `isApiErrorMessage: true`, also when the CLI's turn-end records follow it, with no prompt after it);
   - a session that an interactive CLI holds (not an `sdk-*` entrypoint) whose registry status is newer than the transcript: `busy` and `shell` are `running`, `waiting` is `requires_action`, `idle` is `idle`, or `error` after such an API error;
   - any other held session whose last turn ended with an open background task: `running`, also after 10 minutes, until the registry status is `idle`. Claude Code wakes the session again when the task ends, so the session gets one `idle` at the last turn end, not one for each task. A background shell command (`toolUseResult.backgroundTaskId`) or an async sub-agent (`isAsync` with an `agentId`) opens a task. Its `<task-notification>` with a `<status>`, as a user record or a `queue-operation` `remove`, or the result of a `TaskStop` call closes it. A notification without a `<status>`, such as the check-in of a quiet shell or a `Monitor` event, keeps it open. Sidechain records open no task. The tail gives the tasks on top of those of an earlier scan when the file only grew within the tail; else the whole transcript is read, and only for such a held session. A background task that a sub-agent starts is not seen: it is only in the transcript of the sub-agent;
@@ -1427,8 +1757,9 @@ Each row carries `_meta.jetbrains.air` with flat row fields of the RFDs. `archiv
 
 `_session/rename { "sessionId": "…", "title": "…" }` returns `{}`.
 
-ACP's `session/set_title` renames the same way for every client, on v1 and v2, without `sessionIndex`, and returns `{ "title": "…" }`: the title as `session/list` shows it to the client. On v1 an AIR client gets it without the archive prefix, and every other client, and every v2 client, with it.
+ACP's `session/set_title` renames the same way for every client, on v1 and v2, without requiring `sessionIndex`, and returns `{ "title": "…" }`: the title as `session/list` shows it to the client. An AIR v1 client and a v2 `sessionIndex` client get it without the archive prefix; other clients get the stored title with its prefix.
 
+- Rename is allowed during a running turn or a pending permission request on both protocols.
 - A blank title is `-32602`. The adapter collapses whitespace and keeps the first 200 characters, trimmed, as the CLI does. An `[archived] ` prefix of the requested title is dropped: a rename never changes the archive state.
 - The title is stored as the title records of [Archive](#archive): a `custom-title` and an `agent-name` record. An archived session keeps its `[archived] ` prefix (and the title is cut to 200 characters with it), so a rename does not unarchive it.
 - A session that runs here on a CLI without the `rename_session` control request is refused with `-32600`: its CLI holds the title and would write it back.
@@ -1443,7 +1774,7 @@ ACP's `session/set_title` renames the same way for every client, on v1 and v2, w
 
 `_session/archive { "sessionId": "…" }` and `_session/unarchive { "sessionId": "…" }` return `{}`.
 Both are idempotent and work for a session that is not loaded.
-Archiving a session stops it; unarchiving does not start it.
+Archiving a running session cancels its turn and closes the session. The response does not wait for Claude Code to acknowledge the interrupt.
 
 The archive state lives in the session title, in the format of AIR's own Claude integration, so AIR's native Claude path and this adapter read and write the same state:
 
@@ -1473,7 +1804,7 @@ The archive state lives in the session title, in the format of AIR's own Claude 
   If the retitle fails, the archive fails and the session stays loaded, with its turn cancelled.
   A new session archived before the CLI wrote its transcript may have none once it is closed: it is then unknown (`-32002`) and not listed.
 
-- Unarchive neither loads nor resumes the session. A session loaded on this connection keeps running and is retitled through its CLI, as for archive.
+- Unarchive neither loads nor resumes the session and is allowed during a turn or pending permission request on both protocols. A loaded session keeps running and is retitled through its CLI, as for archive.
 - Archive and unarchive of a session that is not loaded here write the title records, also when another Claude Code process has the session open, as for [Rename](#rename). That process keeps running. AIR's native Claude path stops the session's processes before it archives.
 - Closing, loading or resuming a session does not change its archive state.
 - After either, a session that was loaded on this connection gets `session_info_update` with `_meta.jetbrains.air.archived` set to the new state; no standard field changes. An archive sends it once the session is closed, as the last update of the session.
@@ -1481,7 +1812,7 @@ The archive state lives in the session title, in the format of AIR's own Claude 
 - A session without a transcript (unknown, deleted, or removed by the CLI cleanup) is `-32002`. Unarchive never brings back a deleted session.
   Only a new session that runs on this connection and has not finished a turn yet may have no transcript: it can be archived before the CLI writes one, and the CLI writes the title with it.
   A loaded session whose query ended, that finished a turn, or that was loaded, resumed or forked from history needs its transcript.
-- Rename, archive, unarchive and delete of one session run one at a time.
+- Rename, archive, unarchive and delete of one session run one at a time. They do not hold up prompt delivery, resume, fork or configuration requests.
 
 In all of the session index methods and in `session/delete`, a session id matches exactly: a transcript is the file named by the id as given.
 Loading an archived session does not unarchive it.
@@ -1489,14 +1820,14 @@ The CLI cleanup still deletes old transcripts (`cleanupPeriodDays`), archived or
 
 ### Batch get
 
-`_session/batch_get` refreshes metadata for retained session IDs, such as pinned
+`_session/batch_get` refreshes metadata for known session IDs, such as pinned
 sessions and folder members outside the recent list page. Check for
 `sessionBatchGet` in `initialize.result._meta.jetbrains.air.capabilities` before
 calling it.
 
-The params object must contain only `sessionIds`: an array of distinct,
+The params object must contain `sessionIds`: an array of distinct,
 non-blank strings. IDs match exactly, without trimming or case normalization.
-Malformed params, duplicates or extra fields return `Invalid params` (`-32602`).
+An optional `_meta` object carries extensions. Malformed params, duplicates or extra fields return `Invalid params` (`-32602`).
 The agent sets no limit on the number of IDs; the client chooses the batch size
 for the latency it accepts. Archived sessions and sessions in other projects
 or worktrees are eligible.
@@ -1552,6 +1883,75 @@ Merge returned rows with the recent page by `sessionId`. A batch read does not
 expand an existing list subscription's scope; refresh retained IDs outside that
 scope explicitly.
 
+#### Transcript text
+
+Declare `sessionTranscriptText` together with `sessionIndex` (see [Session index](#session-index)).
+The agent then advertises `sessionTranscriptText` too; on its own the capability
+enables nothing. The request and response are the same on ACP v1 and v2.
+
+Set `_meta.jetbrains.air.include` to `transcriptRevision` or
+`transcriptTextSnapshot`, with exactly one session ID and the absolute `cwd`
+from its listed row:
+
+```json
+{
+  "sessionIds": ["oldA"],
+  "_meta": { "jetbrains": { "air": { "include": "transcriptTextSnapshot", "cwd": "/project" } } }
+}
+```
+
+Each returned row adds `_meta.jetbrains.air.transcriptTextSnapshot`.
+`transcriptRevision` returns only an opaque `revision`; `transcriptTextSnapshot`
+also returns `messages` and `truncated`:
+
+```json
+{
+  "revision": "…",
+  "messages": [{ "role": "user", "text": "Find this prior prompt" }],
+  "truncated": false
+}
+```
+
+The snapshot reads saved text without opening the session. Messages follow
+conversation order, with roles `user`, `assistant` and `compact_summary`;
+parts of one assistant message are joined into one entry. User messages follow
+replay's visibility rules: messages from other agents, sessions or channels
+(`is_meta` with origin `peer`, `channel`, `observer`, `observer-activity`,
+`slack-ping` or `voice-call`) are hidden. The snapshot also leaves out subagent messages
+(`parent_tool_use_id` set), synthetic assistant messages (model `<synthetic>`),
+local command tags and output (a slash command shows as `/name args`) and injected `system-reminder` / `task-notification` tags
+in user text, and non-text blocks (tool calls, tool results, thinking).
+
+Search excludes messages discarded by the session's rewind point, using the
+same selection rule as replay, resume and fork. The point belongs to the first
+non-empty transcript file found across projects. The text still comes from the
+copy selected for `cwd`. Copies with different contents can therefore return
+different histories; this does not isolate rewind points per copy.
+The same revision means the same `messages`. The revision changes when the
+selected transcript, the applied rewind point's message UUIDs or the adapter's
+text projection version change,
+including before another prompt or resume.
+
+- A missing session or a session without a transcript copy for `cwd` is omitted
+  (`sessions: []`). Ordinary batch and list requests return metadata only.
+- A change to the transcript copy or the applied rewind point's message UUIDs
+  during a snapshot read returns
+  `-32603` with `data.reason: "transcriptChanged"`: the client can retry immediately.
+  Both paths stay fixed for that request; a later
+  request selects them again. A damaged or unreadable `rewind.json` also returns
+  `-32603`, with a message asking to repair the file or its permissions.
+- A transcript over 64 MiB returns `messages: []` with `truncated: true`.
+  Messages are capped at about 4 MiB of JSON, ending before the first message
+  that exceeds the cap. Skipped malformed JSON records also set `truncated: true`.
+  If history before a compaction cannot be linked to the active branch, only the
+  messages after the last compaction are returned, with `truncated: true`.
+  An empty snapshot with `truncated: false` is a complete read with no searchable text.
+- Zero or multiple IDs, a missing, non-string or relative `cwd`, or another
+  `include` value returns `-32602`. Using either selector without declaring
+  `sessionTranscriptText` returns `-32602` with
+  "Declare sessionTranscriptText in initialize first"; without `sessionIndex`,
+  the method itself is unavailable (`-32601`).
+
 ### List subscription
 
 `_session/list/subscribe { "cwd": "…" }` returns `{ "subscriptionId": "…" }`.
@@ -1601,10 +2001,10 @@ It is idempotent, and an unknown id also returns `{}`.
 
 `session/delete`:
 
-- a `sessionIndex` client: deletes every transcript of the session (empty ones too) and every `<sessionId>/` directory, also one left without a transcript by an earlier failed delete. Anything left behind fails the request. A session that runs here is closed first. As with the CLI, the session is deleted also when another Claude Code process has it open. An unknown session is `-32002`.
-- an AIR client without `sessionIndex`: archives the session instead of deleting it (the title records of [Archive](#archive)), because AIR uses delete for "Done" and can reopen the session. A session that runs here is closed first. The list hides archived sessions from such a client too: those whose custom title, as the SDK list reports it, is archived. A session without a transcript has nothing to archive, so the delete succeeds, as ACP asks of a session that does not exist.
+- a `sessionIndex` client: deletes every transcript of the session (empty ones too) and every `<sessionId>/` directory, also one left without a transcript by an earlier failed delete. Anything left behind fails the request. A session that runs here is closed first. As with the CLI, the session is deleted also when another Claude Code process has it open. An unknown session is `-32002` on v1. On v2 the delete succeeds, as ACP v2 requires.
+- an AIR client without `sessionIndex` on v1: archives the session instead of deleting it (the title records of [Archive](#archive)), because AIR uses delete for "Done" and can reopen the session. A session that runs here is closed first. The list hides archived sessions from such a client too: those whose custom title, as the SDK list reports it, is archived. A session without a transcript has nothing to archive, so the delete succeeds, as ACP asks of a session that does not exist.
   A `sessionIndex` client sees such a session as archived (`archived: true`), as AIR's native Claude path does.
-- any other client: the SDK delete. A session without a transcript (unknown, deleted before, or
+- any other client, including v2 clients without `sessionIndex`: the SDK delete. A session without a transcript (unknown, deleted before, or
   never prompted) succeeds, as ACP asks.
 
 `session/close` of a session that is not loaded returns `{}` for every client.
@@ -1627,7 +2027,7 @@ Names and semantics follow them; the transport differs, and so do the `archived`
 | ------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | capability `sessionIndex` (`_meta.jetbrains.air`)                                                 | `sessionCapabilities.list.limit`                                                                                                                                                                                |
 | capability `sessionArchive` (`_meta.jetbrains.air`)                                               | `sessionCapabilities.archive` (#2161)                                                                                                                                                                           |
-| capability `sessionRename` (`_meta.jetbrains.air`)                                                | `sessionCapabilities.setTitle` (#1987)                                                                                                                                                                          |
+| capability `sessionRename` (`_meta.jetbrains.air`)                                                | `sessionCapabilities.title` (#1987)                                                                                                                                                                             |
 | capability `sessionBatchGet`, `_session/batch_get`                                                | none                                                                                                                                                                                                            |
 | `_meta.jetbrains.air.list.limit`                                                                  | `session/list` `limit`                                                                                                                                                                                          |
 | `_meta.jetbrains.air.list.includeWorktrees`                                                       | `session/list` `includeWorktrees`                                                                                                                                                                               |
@@ -1652,7 +2052,7 @@ It differs in transport, until the RFD lands in the SDK, in the list filter, and
 - the methods are `_session/archive` and `_session/unarchive`, not `session/archive` and `session/unarchive`;
 - the capability is `sessionArchive` in `_meta.jetbrains.air.capabilities`, advertised together with `sessionIndex`, not `sessionCapabilities.archive`;
 - the list parameter is `_meta.jetbrains.air.list.archived`, and the state is `_meta.jetbrains.air.archived` on rows and in `session_info_update`, not the `archived` fields;
-- an AIR client without `sessionIndex` still archives with `session/delete` (see [Delete and close](#delete-and-close)), which the RFD asks clients not to do.
+- an AIR v1 client without `sessionIndex` still archives with `session/delete` (see [Delete and close](#delete-and-close)), which the RFD asks clients not to do.
 
 ## Background subagents
 
@@ -1687,12 +2087,7 @@ ACP v2 has no hold: the v2 agent answers `session/prompt` when Claude Code takes
 ### Plan approval out of a turn
 
 The followup cycle can call ExitPlanMode. AIR then gets the permission request out of a turn.
-The request has no clear-context option, because the fresh query must continue an ACP turn.
 "No, keep planning" stops only the followup cycle. There is no turn to end.
-
-A prompt turn owns the request when the turn is active, or when Claude Code asks before the echo of its prompt.
-Then the request has the clear-context option, when `showClearContextOnPlanAccept` is on.
-A turn that took over a followup cycle also owns the request of that cycle, and the accepted plan continues in that turn.
 
 ## Context compaction
 
@@ -1749,6 +2144,18 @@ For AIR, the companion field also carries the same value under the root key `_me
 Released AIR versions read only that key.
 A client that is not AIR gets neither key.
 
+For AIR on both protocol versions, the request also lists the companion field keys in `_meta.jetbrains.air.customAnswerFields`:
+
+```json
+{ "jetbrains": { "air": { "version": 1, "customAnswerFields": ["question_0_custom"] } } }
+```
+
+The Kotlin ACP SDK property models do not retain `_meta`.
+The TypeScript v2 schema supports property metadata.
+AIR reads the request list to show the companion with its question.
+The field keys and the response content stay the same in both versions.
+A client that is not AIR gets no `customAnswerFields` key.
+
 ## Load replay end
 
 ACP v1 has no signal that the history replay of `session/load` is over, other than the response.
@@ -1775,6 +2182,50 @@ After the history replay of the loaded session, the agent then sends one more up
 - It does not come when the replay stops or fails. The replay stops when the CLI start fails during the replay.
 - It does not come for a live update, and it does not come to a client without the capability.
 - The `session/load` can still fail after it, for example when the CLI start fails after the replay. The event means that the recorded history arrived whole. The client decides what to do with the failed load.
+
+## Session writers
+
+Each Claude Code process writes a record in its live registry, `<config>/sessions/<pid>.json`, with the id of its session.
+Two processes that write one transcript damage it. So the agent tells and guards the writers of a session by this registry.
+
+A record is live when all of these are true:
+
+- The file name is `<pid>.json`, and the record has this `pid` and a `sessionId`.
+- The record has no `pidDomain`, or the pid domain of this machine.
+- The process is alive: `kill(pid, 0)` succeeds or fails with `EPERM`.
+- The recorded `procStart` equals the start time of the process: field 22 of `/proc/<pid>/stat` on Linux, and `ps -o lstart=` on macOS. A reused pid then does not count.
+- A record older than 24 hours counts only when its `procStart` matches.
+
+The registry has no parent pid. So the agent records the pid of each Claude Code process that it spawns, with the start time of the process. The SDK gives the pid to the `onProcessSpawned` option of the query when it spawns the process, before the process writes its record. This covers each query of a session and each `session/options` probe. A wrapper executable (`CLAUDE_CODE_EXECUTABLE`) or a launcher can start Claude Code under another pid, so the agent also records the pid of the `initialize` response. The agent forgets these pids when the spawned process exits (`onProcessExit`). A writer check skips each record of a process of this agent: the query that runs, a query that a replacement starts, and a closed query whose process did not exit yet. Every other record counts. A record with the pid of a process of this agent but another `procStart` is of a new process with a reused pid, and it counts. A writer check does not wait for a close. It waits while the agent starts the query of the session: a load, a resume, or a replacement of the query. The agent also runs the loads and resumes of one session one after another, so a second load finds the session of the first and starts no second process. The `held` of a refusal names the newest record that is not of a process of this agent.
+
+- **Held**: a live record has the session, and the record is not of a process of this agent.
+- The agent advertises `sessionWriterGuard`. A client that declares it gets a refusal of `session/load`, `session/resume`, `session/prompt` and an idle steer of a held session. A refused prompt also closes the Claude Code process of the agent: the other process is the newer act of the user.
+- A client that does not declare `sessionWriterGuard` loads and prompts a held session as before.
+
+The refusal has the form that the Codex adapter uses for the same case:
+
+```json
+{
+  "code": -32600,
+  "message": "This Claude session is in use by another Claude Code process. Close it there, or continue the session there.",
+  "data": {
+    "reason": "thread_active_writer",
+    "sessionId": "…",
+    "held": { "entrypoint": "cli", "status": "busy" },
+    "details": "session … already has an active writer"
+  }
+}
+```
+
+`held` comes from the record of the other process. `entrypoint` is the `CLAUDE_CODE_ENTRYPOINT` of that process, such as `cli` for a terminal, `sdk-ts` or `sdk-py` for a process that an SDK starts, or `sdk-cli` for a run without a terminal, such as `claude -p` or an SDK process that got `cli` from its environment. The agent passes the value on as it is.
+
+Known gaps:
+
+- A Claude Code version that writes no registry record is never held.
+- A turn that runs when the other process starts goes on to its end. The next prompt gets the refusal.
+- After an IDE crash, the Claude Code process of that IDE can live on. Its session is held until the process ends.
+- With a wrapper executable or a launcher, the agent knows the pid of Claude Code only when Claude Code answers `initialize`. Claude Code can write its record a moment before that. A writer check of the session in that moment counts the record as another writer. A check of a load, a resume or a replacement waits for the start, so only a probe has this gap.
+- A process that a client's `spawnClaudeCodeProcess` starts is a process of this agent only when the returned process has a `pid`. Without it, the record of that process counts as another writer.
 
 ## Session fork point
 
@@ -1810,6 +2261,50 @@ It adds this object to the `session/fork` request:
 - The fork keeps the history up to that message.
 - With or without this object, the forked session runs once the response arrives, so the client can prompt it without `session/load` or `session/resume`.
   A later load replays its history into it, and a later resume returns it. A load or resume with other settings (`cwd`, MCP servers, additional directories, or the session options in `_meta`) restarts it, as for any loaded session.
+
+## Session rewind
+
+AIR edits a user message by removing that message and everything after it from the provider's context, in the same session: same session id, no fork.
+`_session/rewind` asks the agent for that, at a session cursor.
+The standard method for it is [`session/rewind`](session-rewind.md). The extension differs in three ways: it refuses with `rewound: false` where the standard method stops the work, it sends no `session_rewound` update, and it makes Claude Code check the removed range of the last turn.
+
+The request:
+
+```json
+{ "sessionId": "0f7c…", "cursorId": "before:<uuid of the user message>" }
+```
+
+The response is `{ "rewound": true }`, which means that the cut is live and persisted, or `{ "rewound": false, "reason": "<reason>" }` when the conversation was left as it was.
+The client keeps its own history then.
+
+- ACP v1 only. The agent advertises `sessionRewind` to a client that declares it, and then announces each `cursor_update` with the capabilities `{ "fork": {}, "rewind": {} }`, except a cursor whose resume point is before the newest compaction (`beforeCompaction`), which gets `{ "fork": {} }`. A client that declared [`session.rewind`](session-rewind.md#capability) gets the same capabilities. Every other client gets `{ "fork": {} }` on all cursors. The method is not found (`-32601`) for a client that did not declare `sessionRewind`. ACP v2 does not list `sessionRewind` and has no `_session/rewind`; it honours a cut that v1 made, and serves `session/rewind`.
+- `cursorId` is one that the session announced with `rewind`: the cursor before a user message of its history. The first user message has no cursor, since Claude Code has no entry before it to resume at, so a client offers no edit for it.
+- The adapter resumes the stored conversation of the session at the entry before the cursor's message (`resumeSessionAt`). The agent replaces its query with that resume and restores the model, mode, effort, agent and Fast mode as the user left them. Claude Code deletes nothing: the dropped entries stay in the transcript as an orphan branch, and the agent records the cut in `rewind.json` beside the session's `subagents/` directory before it replaces the query, and puts the file back as it was when the cut does not happen (`busy`, `backgroundWork` or `providerRefused` after the file was written). When putting it back fails, the request fails with an internal error instead of `rewound: false`: the rewind did not happen and its point could not be removed, so the next load of the session applies the cut. A failed cut then still resumes the conversation first, so the session can be prompted. A crash between the two leaves the point on disk: the next resume of the session applies the cut, and the client's next load replays the cut history.
+- A live prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity the client holds. After a rewind it is the entity the client held before the removed message; if the agent holds no such record, the next prompt gets no cursor. When a turn reports no entity (it was cancelled or failed before any output, or it was a slash command), the next prompt's cursor has the same `after <entity>` anchor as the previous prompt's cursor, with a different `cursorId`: the client uses the latest.
+- The cut also removes the cursors at and after it: the session no longer announces them, and a request that names one fails as an unknown cursor.
+- The cut holds until the next prompt stores a branch from it. Until then, the agent applies `rewind.json` wherever it reads or resumes the session: a `session/load` (v1) or `session/resume` with a replay (v2) replays the history before the cut, with its cursors only; a restart of the query, a later load or resume, and a v2 resume continue at the cut; `session/fork` copies the history before it, also without a `cursorId`, and rejects a `cursorId` or `jetbrains.air.fork` message from the removed part with `-32602`. The first resume after that prompt removes the file. `session/options` neither reads nor writes it. When the cut cannot be prepared (the stored history or `rewind.json` cannot be read, or `rewind.json` is not a valid record), the load, resume, replay or fork fails with an internal error instead of using the whole conversation; the point stays on disk. Repair a damaged `rewind.json` or its permissions before retrying.
+- A rewind keeps the task list and the published session failures of the session. Its token totals start again, as they do after any restart of the query.
+- No file change is reverted. The files stay as the removed turns left them.
+- A prompt sent while the rewind runs waits for it, and runs on the rewound conversation.
+
+| `reason`           | When                                                                                                                                                                                        |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `busy`             | Claude is working, a prompt is queued, Claude Code runs a cycle on its own, or a `/remote-control` command is in flight. AIR stops the turn before it sends the request.                    |
+| `backgroundWork`   | A background task or subagent runs. Closing the query would end it.                                                                                                                         |
+| `beforeCompaction` | The message is before the newest compaction of the conversation: Claude Code resumes from that compaction on and finds no entry before it.                                                  |
+| `providerRefused`  | Claude Code refused the cut, or the query could not restart with it. The agent resumed the conversation as it was, once, and the session can be prompted.                                   |
+| `persistFailed`    | `rewind.json` could not be written. The conversation and the rewind point are unchanged: the query was not replaced. The transcript can gain the `last-prompt` line that any resume writes. |
+
+When the removed message is the last user message, Claude Code also checks the removed range and refuses a cut that would remove what the client never saw, such as a message the session absorbed mid-turn.
+The refusal is deterministic, so the agent never retries it.
+If the recovery resume fails too, the request fails with an internal error, the session ends, and the client loads it again. When it fails because the account needs a sign-in, the request fails with `authRequired` and the session stays: the next prompt after the sign-in resumes it.
+
+The request fails with `-32602` for:
+
+- a `cursorId` that the session's history does not hold: an unknown id, an id that is no cursor, the first message, a message before the newest compaction when the history before it cannot be read (the fallback in `src/resumed-session.ts`), or one that an earlier rewind removed;
+- a session id that names a subagent's child session.
+
+A `sessionId` that is not held by the agent fails with `-32002`.
 
 ## Presentation hints
 

@@ -25,11 +25,12 @@
  * replayed child by its agent id carries the RFD's `session` reference to it
  * (`ReplayTranscript.withTarget`).
  *
- * Right after its announcement, each child gets its `model` option: the model
- * of its first response, in its transcript. A later response with another
- * model sends it again. A child without responses gets none. After the load
- * response, a model goes again only when the session's model list, which the
- * replay can lack, maps it to another entry.
+ * The replay sends no `config_option_update` of a child: one that arrives
+ * before the load response is a past value to the client. Each child's
+ * configuration goes out after the response, with its current state
+ * (`currentStates`): the configuration of a child that still runs in this
+ * process, else the `model` option with the model of the latest response in
+ * its transcript. A child that neither runs nor has a response gets none.
  *
  * A launch without metadata has no known id, so it is not announced: the RFD
  * forbids inventing one. Its Agent call stays an ordinary tool call of the
@@ -46,7 +47,6 @@ import {
   isNativeSubagentControlTool,
   launchReply,
   linkedSessionMessages,
-  type ModelEntry,
   nativeSubagentState,
   responseModelEntry,
   rfdEndState,
@@ -58,7 +58,12 @@ import {
   type WorkState,
 } from "./native-subagents.js";
 import { noticeUpdate } from "./session-notices.js";
-import type { SubagentHistory, SubagentRecord } from "./subagent-history.js";
+import {
+  subagentLaunchIds,
+  type SubagentHistory,
+  type SubagentRecord,
+} from "./subagent-history.js";
+import type { NestedLaunches, SubagentStatus, SubagentStatusEntry } from "./subagent-status.js";
 
 type Publish = (notification: AcpSessionNotification) => Promise<void>;
 
@@ -83,8 +88,6 @@ export type ReplayChild = {
   promptSent: boolean;
   /** Whether it handed a report to its parent with a SubagentHandback call. */
   handedBack?: boolean;
-  /** The `model` option entry that the replay sent. */
-  model?: ModelEntry;
   /** The model id of the latest response in its transcript. */
   responseModel?: string;
 };
@@ -102,15 +105,19 @@ export type SendMessageCall = {
   outgoingSent: boolean;
 };
 
-/** A SubagentHandback call: its report, whether its result failed, and whether the replay sent it. */
-type ReplayHandback = { message: string; failed: boolean; sent: boolean };
+/** A SubagentHandback call, its result, and whether the replay sent its report. */
+type ReplayHandback = {
+  message: string;
+  status: "pending" | "completed" | "failed";
+  sent: boolean;
+};
 
 /**
- * What both replays read from the transcripts before they send anything: the
+ * What the v1 and v2 replays read from the transcripts before they send anything: the
  * children that launches with metadata started, the launches without metadata
  * (left out), the SendMessage calls, and the SubagentHandback calls. It sends
- * nothing; `RfdSubagentReplay` (v1) and `src/v2/subagent-replay.ts` send the
- * replay from it.
+ * nothing. The v1 AIR replay, `RfdSubagentReplay`, and the v2 replay send
+ * their updates from it.
  */
 export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
   /** The children by the id of the tool use that launched each. */
@@ -120,7 +127,7 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
   /** Launches without metadata, which the replay leaves out. */
   readonly omitted = new Set<string>();
   /** The SubagentHandback calls, by tool use id. */
-  readonly handbacks = new Map<string, ReplayHandback>();
+  private readonly handbacks = new Map<string, ReplayHandback>();
   /** The agent that each TaskStop or SendMessage call names (see `targetAgentId`), by tool use id. */
   private readonly targets = new Map<string, string>();
 
@@ -158,7 +165,7 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
             this.registerLaunch(block.id, inputOf(block), ownerSessionId);
           } else if (block.name === HANDBACK_TOOL) {
             const message = handbackMessage(block.input);
-            if (message) this.handbacks.set(block.id, { message, failed: false, sent: false });
+            if (message) this.handbacks.set(block.id, { message, status: "pending", sent: false });
           } else if (block.name === "SendMessage") {
             const input = inputOf(block);
             if (typeof input.to === "string" && typeof input.message === "string") {
@@ -174,7 +181,7 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
           }
         } else if (block.type === "tool_result" && typeof block.tool_use_id === "string") {
           const handback = this.handbacks.get(block.tool_use_id);
-          if (handback && block.is_error === true) handback.failed = true;
+          if (handback) handback.status = block.is_error === true ? "failed" : "completed";
           const child = this.children.get(block.tool_use_id);
           // A background launch answers at once; its result is not the end.
           if (child && !child.record.background) {
@@ -183,6 +190,43 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
         }
       }
     }
+  }
+
+  /**
+   * A status read: registers the launches that the child session `owner`
+   * made (see `SubagentStatus.launches`), with the states of their task
+   * notifications. Returns the children that they launched, in launch order.
+   */
+  scanLaunches(launches: NestedLaunches, owner: string): Child[] {
+    this.scan(launches.messages, owner);
+    for (const notification of launches.notifications) {
+      const child = this.byAgentId.get(notification.task_id);
+      if (child) child.notified = nativeSubagentState(notification.status) ?? child.notified;
+    }
+    return launches.messages
+      .flatMap((message) =>
+        subagentLaunchIds((message.message as { content?: unknown } | undefined)?.content),
+      )
+      .flatMap((launchId) => this.children.get(launchId) ?? []);
+  }
+
+  /**
+   * The report of a completed hand-back, once. `null` hides its other updates
+   * and unfinished calls. `undefined` leaves failed calls and other updates visible.
+   */
+  handbackUpdate(
+    update: AcpSessionNotification["update"],
+  ): { messageId: string; text: string } | null | undefined {
+    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
+      return undefined;
+    }
+    const handback = this.handbacks.get(update.toolCallId);
+    if (!handback || handback.status === "failed") return undefined;
+    if (handback.status !== "completed" || update.status !== "completed" || handback.sent) {
+      return null;
+    }
+    handback.sent = true;
+    return { messageId: update.toolCallId, text: handback.message };
   }
 
   private registerLaunch(
@@ -219,13 +263,12 @@ export class RfdSubagentReplay {
   constructor(
     private readonly history: SubagentHistory,
     private readonly publish: Publish,
-    private readonly models?: SubagentModels,
     /**
-     * Whether the replay maps a model to the session's model list as it goes.
-     * A load lacks the list until the CLI started, so it maps only in
-     * {@link currentStates}, after the load response.
+     * The session's model list, which {@link currentStates} maps each child's
+     * model to. A load can lack the list until the CLI started, so it is read
+     * after the load response.
      */
-    private readonly mapsDuringReplay = true,
+    private readonly models?: SubagentModels,
     /** The working directory of the root session, which a child inherits unless it reports its own. */
     private readonly rootCwd?: string,
   ) {
@@ -253,10 +296,8 @@ export class RfdSubagentReplay {
   /**
    * Announces `child` on its parent, as live: running, with the parent's
    * labels, and with its recorded `cwd` when that differs from its parent's.
-   * Then it sends `firstModel`, the model of the child's first response, when
-   * the transcript has one.
    */
-  async announce(child: ReplayChild, firstModel?: string): Promise<void> {
+  async announce(child: ReplayChild): Promise<void> {
     if (child.announced) return;
     const labels = rfdLabels(
       child.record.name ?? child.input.name,
@@ -282,7 +323,6 @@ export class RfdSubagentReplay {
     });
     child.cwd = cwd;
     child.announced = true;
-    await this.responseModel(child, firstModel);
   }
 
   /**
@@ -301,26 +341,28 @@ export class RfdSubagentReplay {
   }
 
   /**
-   * Takes the model of a replayed response of the child `owner`. A child
-   * whose model changes gets its `model` option again.
+   * A status read: announces `child` with the prompt of its launch, then the
+   * children that it launched, from `status` without its transcript.
    */
-  async responseModel(owner: ReplayChild, model: string | undefined): Promise<void> {
-    const entry = responseModelEntry(model, this.mapsDuringReplay ? this.models : undefined);
-    if (!entry || !owner.announced) return;
-    owner.responseModel = model;
-    await this.sendModel(owner, entry);
+  async announceStatus(child: ReplayChild, status: SubagentStatus): Promise<void> {
+    await this.announce(child);
+    if (!child.promptSent && typeof child.input.prompt === "string") {
+      await this.sendPrompt(child, child.input.prompt);
+    }
+    const launches = status.launches(child.record.agentId, child.launchId);
+    for (const nested of this.transcript.scanLaunches(launches, child.sessionId)) {
+      if (!nested.announced) await this.announceStatus(nested, status);
+    }
   }
 
-  private async sendModel(child: ReplayChild, model: ModelEntry): Promise<void> {
-    if (child.model?.value === model.value && child.model.name === model.name) return;
-    child.model = model;
-    await this.publish({
-      sessionId: child.sessionId,
-      update: {
-        sessionUpdate: "config_option_update",
-        configOptions: [childModelOption(model)],
-      },
-    });
+  /** The status of each announced child (see `SubagentStatus.transcriptEntries`). */
+  statusEntries(status: SubagentStatus, rootSessionId: string): SubagentStatusEntry[] {
+    return status.transcriptEntries(this.transcript.children.values(), rootSessionId);
+  }
+
+  /** Takes the model of a replayed response of the child `owner` (see {@link trackResponseModel}). */
+  responseModel(owner: ReplayChild, model: string | undefined): void {
+    trackResponseModel(owner, model);
   }
 
   /**
@@ -352,6 +394,22 @@ export class RfdSubagentReplay {
   }
 
   /**
+   * Starts the replay of `child`'s history. When its transcript does not
+   * start with the prompt (see {@link startsWithPrompt}), the prompt of the
+   * launch goes first, so that new records come after it on the child's
+   * stream and a cursor of that stream can continue.
+   */
+  async childReplaying(child: ReplayChild, messages: readonly SessionMessage[]): Promise<void> {
+    if (
+      !child.promptSent &&
+      typeof child.input.prompt === "string" &&
+      !startsWithPrompt(messages)
+    ) {
+      await this.sendPrompt(child, child.input.prompt);
+    }
+  }
+
+  /**
    * Ends the replay of `child`'s history. `messages` is its transcript: when
    * it is empty, the replay has only the child's association, and the prompt
    * comes from the launch call.
@@ -367,8 +425,8 @@ export class RfdSubagentReplay {
    * Takes a replayed update of a tool call, from the transcript of `owner`
    * when it is a child's. Returns whether the client is not shown it: an
    * update of the launch of a child that the replay shows, of a SendMessage
-   * call whose message the replay already delivered, or of a successful
-   * SubagentHandback call of `owner`. A foreground launch's completed result
+   * call whose message the replay already delivered, or of a pending or
+   * successful SubagentHandback call of `owner`. A foreground launch's completed result
    * goes out as the child's reply, a delivered SendMessage as the sender's
    * outgoing message, and a hand-back as the child's message to its parent.
    */
@@ -399,16 +457,15 @@ export class RfdSubagentReplay {
       }
       return true;
     }
-    const handback = owner ? this.transcript.handbacks.get(update.toolCallId) : undefined;
-    if (owner && handback && !handback.failed) {
-      if (!handback.sent) {
-        handback.sent = true;
+    const handback = owner ? this.transcript.handbackUpdate(update) : undefined;
+    if (owner && handback !== undefined) {
+      if (handback !== null) {
         owner.handedBack = true;
         for (const view of linkedSessionMessages(
           update.toolCallId,
           owner.sessionId,
           owner.parentSessionId,
-          handback.message,
+          handback.text,
         )) {
           await this.publish(view);
         }
@@ -441,11 +498,11 @@ export class RfdSubagentReplay {
   }
 
   /**
-   * Sends the end of every announced child (see `replayEndState`), and a notice when
-   * subagent history is missing.
+   * Sends the end of every announced child (see `replayEndState`) unless
+   * `endStates` is false, and a notice when subagent history is missing.
    */
-  async finish(supportsNotices: boolean, rootSessionId: string): Promise<void> {
-    for (const child of [...this.transcript.children.values()].reverse()) {
+  async finish(supportsNotices: boolean, rootSessionId: string, endStates = true): Promise<void> {
+    for (const child of endStates ? [...this.transcript.children.values()].reverse() : []) {
       if (!child.announced) continue;
       await this.publish({
         sessionId: child.parentSessionId,
@@ -462,11 +519,16 @@ export class RfdSubagentReplay {
     }
   }
 
+  /** Whether the replay announced the child session `sessionId`. */
+  announced(sessionId: string): boolean {
+    return this.transcript.byAgentId.get(sessionId)?.announced === true;
+  }
+
   /**
-   * The current state of each announced child, to send after the load
-   * response. The RFD makes that response the freshness boundary: a client
-   * treats the replayed states before it as history, so they show no current
-   * activity and allow no cancel.
+   * The current state and configuration of each announced child, to send
+   * after the load response. The RFD makes that response the freshness
+   * boundary: a client treats the replayed states before it as history, so
+   * they show no current activity and allow no cancel.
    *
    * `live` gives the work state of a child that still runs in this process, as
    * when a live session is loaded again. Such a child reports that state and
@@ -476,6 +538,10 @@ export class RfdSubagentReplay {
    * A replayed `cwd` whose directory is gone, such as a worktree that Claude
    * Code removed when the child finished, is cleared with `cwd: null`, as the
    * RFD requires after a reconnection.
+   *
+   * Each child's configuration follows its state (see
+   * {@link currentChildConfiguration}). `liveConfiguration` gives the one
+   * that the client last got for a child that still runs in this process.
    */
   currentStates(
     live: (sessionId: string) => WorkState["state"] | undefined,
@@ -489,13 +555,11 @@ export class RfdSubagentReplay {
           liveState === undefined || liveState === "idle"
             ? replayEndState(child)
             : { state: liveState };
-        // The session's model list may be known only now, after the load response.
-        const entry = responseModelEntry(child.responseModel, this.models);
-        const replayed = child.model ? JSON.stringify([childModelOption(child.model)]) : undefined;
-        const current =
-          liveConfiguration?.(child.sessionId) ?? (entry ? [childModelOption(entry)] : undefined);
-        // A configuration that the replay already sent does not go again.
-        const configOptions = current && JSON.stringify(current) !== replayed ? current : undefined;
+        const configOptions = currentChildConfiguration(
+          child,
+          liveConfiguration?.(child.sessionId),
+          this.models,
+        );
         return [
           {
             sessionId: child.parentSessionId,
@@ -584,14 +648,38 @@ export class RfdSubagentReplay {
   }
 }
 
-/** The model of the first response in `messages`, a subagent's transcript. */
-export function firstResponseModel(messages: readonly SessionMessage[]): string | undefined {
-  for (const message of messages) {
-    if (message.type !== "assistant") continue;
-    const model = (message.message as { model?: unknown } | undefined)?.model;
-    if (typeof model === "string" && model && model !== "<synthetic>") return model;
+/**
+ * Takes `model`, the model id of a replayed response of `child`. The latest
+ * one is the child's model after the replay (see
+ * {@link currentChildConfiguration}). A response without a model id, or with
+ * `<synthetic>`, which marks a message that no model wrote, changes nothing.
+ */
+export function trackResponseModel(child: ReplayChild, model: unknown): void {
+  if (typeof model === "string" && responseModelEntry(model, undefined)) {
+    child.responseModel = model;
   }
-  return undefined;
+}
+
+/**
+ * The configuration of the replayed `child` to send once the replay is over:
+ * after the load response on v1, after the root's `replay_complete` on v2. A
+ * child's `config_option_update` inside a replay is a past value to the
+ * client, so the replay sends none, and this one goes also when the client
+ * held the same configuration before.
+ *
+ * `live` is the configuration that the client last got for a child that still
+ * runs in this process. Any other child gets its `model` option, with the
+ * model of the latest response in its transcript, as the session's model list
+ * `models` names it. Undefined for such a child without responses.
+ */
+export function currentChildConfiguration(
+  child: ReplayChild,
+  live: SessionConfigOption[] | undefined,
+  models: SubagentModels | undefined,
+): SessionConfigOption[] | undefined {
+  if (live) return live;
+  const entry = responseModelEntry(child.responseModel, models);
+  return entry ? [childModelOption(entry)] : undefined;
 }
 
 /**
@@ -606,6 +694,18 @@ export function replaySubagentTerminalState(
   return /\b(?:cancelled|canceled|interrupted|stopped|killed)\b/.test(text)
     ? "cancelled"
     : "failed";
+}
+
+/**
+ * Whether the tool result `block` only tells that a background launch
+ * started. Claude Code answers such a launch at once with "Async agent
+ * launched", so the result is not the end of the child. Its task
+ * notification tells the end.
+ */
+export function isBackgroundLaunchResult(block: Record<string, unknown>): boolean {
+  return (
+    block.is_error !== true && /^\s*Async agent launched\b/.test(replayContentText(block.content))
+  );
 }
 
 /**
@@ -664,6 +764,21 @@ export function isDirectory(dir: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a child's transcript `messages` starts with a user message with
+ * text, which the replay sends as the prompt. A transcript can start without
+ * it: the SDK can start a child's history after the prompt, such as after a
+ * `system` record that the next record names as its parent.
+ */
+export function startsWithPrompt(messages: readonly SessionMessage[]): boolean {
+  const [first] = messages;
+  return (
+    first?.type === "user" &&
+    !isDelivery(first) &&
+    textOf((first.message as { content?: unknown } | null)?.content).trim() !== ""
+  );
 }
 
 /** A message that a SendMessage call delivered to the child. */

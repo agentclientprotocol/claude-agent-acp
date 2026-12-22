@@ -32,7 +32,8 @@ const hookHeartbeat = (event: "PreToolUse" | "PostToolUse", toolUseId: string, u
   session_id: activeSdkSessionId(),
 });
 
-/** Project settings that make ExitPlanMode offer clearing the context. */
+/** Project settings with which Claude Code offers clearing the context on plan
+ *  approval. The adapter offers no such option. */
 const CLEAR_CONTEXT_SETTINGS = JSON.stringify({ showClearContextOnPlanAccept: true });
 
 export const SCENARIOS: Scenario[] = [
@@ -944,6 +945,105 @@ export const SCENARIOS: Scenario[] = [
     ],
   },
   {
+    // Claude Code keeps one task list for the session, and fires TaskCreated
+    // and TaskCompleted for a subagent's tasks too, with its agent_id. With
+    // native subagent sessions, the subagent's tasks are in its child
+    // session's plan only; the parent's plan holds the parent's own task.
+    name: "subagent-tasks",
+    turns: [
+      async function* (ctx) {
+        yield* assistantTurn("msg_st_main", [
+          {
+            type: "tool_use",
+            id: "toolu_st_main_create",
+            name: "TaskCreate",
+            input: { subject: "Delegate", description: "Start a subagent" },
+          },
+        ]);
+        await ctx.hook("TaskCreated", { task_id: "1", task_subject: "Delegate" });
+        yield toolResult("toolu_st_main_create", "Task #1 created successfully: Delegate", {
+          structured: { task: { id: "1", subject: "Delegate" } },
+        });
+        const parent = "toolu_st_agent";
+        const input = {
+          description: "List the files",
+          prompt: "List the files",
+          subagent_type: "general-purpose",
+        };
+        yield* assistantTurn("msg_st_agent", [
+          { type: "tool_use", id: parent, name: "Agent", input },
+        ]);
+        yield system("task_started", {
+          task_id: "agent_st",
+          task_type: "local_agent",
+          description: "List the files",
+          subagent_type: "general-purpose",
+          prompt: "List the files",
+          tool_use_id: parent,
+        });
+        const create = { subject: "List files", description: "List the repository's files" };
+        yield* assistantTurn(
+          "msg_st_sub_create",
+          [{ type: "tool_use", id: "toolu_st_sub_create", name: "TaskCreate", input: create }],
+          parent,
+        );
+        await ctx.hook("TaskCreated", {
+          task_id: "2",
+          task_subject: "List files",
+          task_description: "List the repository's files",
+          agent_id: "agent_st",
+          agent_type: "general-purpose",
+        });
+        yield toolResult("toolu_st_sub_create", "Task #2 created successfully: List files", {
+          parent,
+          structured: { task: { id: "2", subject: "List files" } },
+        });
+        yield* assistantTurn(
+          "msg_st_sub_update",
+          [
+            {
+              type: "tool_use",
+              id: "toolu_st_sub_update",
+              name: "TaskUpdate",
+              input: { taskId: "2", status: "completed" },
+            },
+          ],
+          parent,
+        );
+        await ctx.hook("TaskCompleted", {
+          task_id: "2",
+          task_subject: "List files",
+          agent_id: "agent_st",
+          agent_type: "general-purpose",
+        });
+        yield toolResult("toolu_st_sub_update", "Updated task #2 status", {
+          parent,
+          structured: { success: true, taskId: "2", updatedFields: ["status"] },
+        });
+        yield toolResult(parent, [{ type: "text", text: "Three files." }]);
+        yield system("task_notification", {
+          task_id: "agent_st",
+          status: "completed",
+          summary: "Three files.",
+          output_file: "",
+          tool_use_id: parent,
+        });
+        yield* assistantTurn("msg_st_list", [
+          { type: "tool_use", id: "toolu_st_list", name: "TaskList", input: {} },
+        ]);
+        // Claude Code keeps one list for all the agents of the session.
+        const tasks = [
+          { id: "1", subject: "Delegate", status: "pending", blockedBy: [] },
+          { id: "2", subject: "List files", status: "completed", blockedBy: [] },
+        ];
+        yield toolResult("toolu_st_list", "#1 [pending] Delegate\n#2 [completed] List files", {
+          structured: { tasks },
+        });
+        yield result();
+      },
+    ],
+  },
+  {
     name: "goal",
     prompts: ["/goal Ship the feature"],
     turns: [
@@ -966,7 +1066,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "exit-plan-approve",
-    // Claude Code offers clearing the context only with this setting on.
+    // The adapter offers no clearing of the context, even with this setting on.
     files: { ".claude/settings.json": CLEAR_CONTEXT_SETTINGS },
     turns: [
       async function* (ctx) {
@@ -986,7 +1086,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "exit-plan-reject",
-    // Claude Code offers clearing the context only with this setting on.
+    // The adapter offers no clearing of the context, even with this setting on.
     files: { ".claude/settings.json": CLEAR_CONTEXT_SETTINGS },
     permission: "reject_once",
     turns: [

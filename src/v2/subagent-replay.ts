@@ -1,18 +1,17 @@
 /**
  * The replay of a session's subagents, for `session/resume` with
- * `replayFrom`, as the v1 core replays them (`RfdSubagentReplay`).
+ * `replayFrom` and `_session/read`, as the v1 core replays them (`RfdSubagentReplay`).
  *
  * Claude Code keeps each subagent's history in its own transcript, and its
  * metadata file names the Agent or Task call that launched it (see
  * `subagentHistory`). The replay announces each child right after that call,
  * under its live session id (the agent id), with no capabilities: it cannot
- * run again in this process. Then it sends the child's `model` (of its first
- * response) and its history to the child session; a later response with
- * another model sends it again. As live, the parent is not shown the launch
- * call: its prompt is the parent's outgoing message, and a foreground child's
- * answer its reply. A child's successful SubagentHandback call is its message
- * to the parent instead. Unlike live, the replay does not tell runs apart, so
- * a child that handed back any report gets no reply from its launch's result.
+ * run again in this process. Then it sends the child's history to the child
+ * session. As live, the parent is not shown the launch call: its prompt is
+ * the parent's outgoing message, and a foreground child's answer its reply. A
+ * child's successful SubagentHandback call is its message to the parent
+ * instead. Unlike live, the replay does not tell runs apart, so a child that
+ * handed back any report gets no reply from its launch's result.
  *
  * A SendMessage call whose message the replay delivered to a child before it
  * reached the call is that message too: the sender's outgoing view, at the
@@ -32,9 +31,12 @@
  * ({@link currentStates}): on its parent and on its own stream. A child that
  * works in the live session, on a resume of the active session, gets its
  * current state from the resume snapshot instead
- * (`SessionTasks.currentState`). A child whose configuration is not the
- * `model` that the replay sent, such as a live child whose hooks reported its
- * mode, gets it again then too.
+ * (`SessionTasks.currentState`).
+ *
+ * The replay sends no `config_option_update` of a child: v2 asks an agent not
+ * to replay a past one. Each child's configuration goes out after the root's
+ * `replay_complete` too, following the child's current state (see
+ * `currentChildConfiguration`).
  *
  * A launch without metadata has no known id, so it is not announced: the RFD
  * forbids inventing one. Its Agent call stays an ordinary tool call of the
@@ -47,32 +49,35 @@ import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Logger } from "../logger.js";
 import type { AcpSessionNotification } from "../acp-subagents.js";
 import {
-  childModelOption,
   launchReply,
   linkedSessionMessages,
   nativeSubagentState,
-  responseModelEntry,
   rfdLabels,
   type SubagentModels,
 } from "../native-subagents.js";
 import {
   readSubagentMessages,
+  readSubagentMessagesOrFail,
   subagentHistory,
   subagentLaunchIds,
   type SubagentHistory,
 } from "../subagent-history.js";
 import {
+  currentChildConfiguration,
   deliveredCall,
-  firstResponseModel,
   isDelivery,
   isDirectory,
   missingHistoryNotice,
   ReplayTranscript,
   replayEndState,
+  startsWithPrompt,
   textOf,
+  trackResponseModel,
   type ReplayChild as SharedReplayChild,
 } from "../subagent-replay.js";
+import type { SubagentStatus, SubagentStatusEntry } from "../subagent-status.js";
 import { taskNotificationsOf } from "../task-notifications.js";
+import { childTaskState } from "../tools.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
 import { REPLAY_COMPLETE } from "./setup.js";
 import { SessionOutput, type ReplayHooks } from "./stream.js";
@@ -86,7 +91,8 @@ export interface ReplayHost {
   readonly translator: V2UpdateTranslator;
   /** Sends an update of the root session or one of its children. */
   send(notification: v2.UpdateSessionNotification): void;
-  models(): SubagentModels;
+  /** The live model list for child configuration after a resume. */
+  models?(): SubagentModels;
 }
 
 /** What the live session knows of the replayed children. */
@@ -98,6 +104,24 @@ export interface LiveChildren {
 }
 
 const NO_LIVE_CHILDREN: LiveChildren = { working: () => false, configuration: () => undefined };
+
+/** Sends the root and child history, then the children's and root's replay delimiters. */
+export function replaySessionHistory(
+  send: ReplayHost["send"],
+  output: SessionOutput,
+  messages: SessionMessage[],
+  subagents: SubagentReplay | undefined,
+  options: {
+    background?: ReadonlySet<string>;
+    running?: (notification: AcpSessionNotification) => AcpSessionNotification;
+    beforeFinish?: () => void;
+  } = {},
+): void {
+  output.replay(messages, subagents?.hooks(output, messages), options.background, options.running);
+  options.beforeFinish?.();
+  subagents?.finish();
+  send({ sessionId: output.sessionId, update: REPLAY_COMPLETE });
+}
 
 /** A replayed child, with the output of its session once announced. */
 type ReplayChild = SharedReplayChild & { output?: SessionOutput };
@@ -114,6 +138,9 @@ export class SubagentReplay {
     /** The transcript of each child, by agent id. */
     private readonly transcripts: Map<string, SessionMessage[]>,
     private readonly live: LiveChildren,
+    private readonly detached: boolean,
+    /** A status read: the replay reads no child transcript (see `SubagentStatus`). */
+    private readonly status?: SubagentStatus,
   ) {
     this.transcript = new ReplayTranscript(history);
   }
@@ -121,26 +148,70 @@ export class SubagentReplay {
   /**
    * Reads the subagent history that `messages`, the session's transcript,
    * launched, with every child's transcript. Undefined when it launched none.
+   * A child read (`child`) reads only the transcripts that it expands, and a
+   * status read (`status`) none.
    */
   static async load(
     host: ReplayHost,
     messages: SessionMessage[],
-    live: LiveChildren = NO_LIVE_CHILDREN,
+    {
+      live = NO_LIVE_CHILDREN,
+      transcript: transcriptPath,
+      child,
+      status,
+    }: {
+      live?: LiveChildren;
+      transcript?: string;
+      child?: {
+        history: SubagentHistory;
+        expand(agentId: string): boolean;
+        read(agentId: string, messages: SessionMessage[]): void;
+      };
+      status?: SubagentStatus;
+    } = {},
   ): Promise<SubagentReplay | undefined> {
     if (!messages.some((message) => launchIdsOf(message).length > 0)) return undefined;
-    const history = await subagentHistory(host.sessionId);
+    const history =
+      child?.history ??
+      status?.history ??
+      (await subagentHistory(
+        host.sessionId,
+        transcriptPath === undefined ? undefined : { strict: true, transcript: transcriptPath },
+      ));
     const transcripts = new Map<string, SessionMessage[]>();
-    const queue = messages.flatMap(launchIdsOf);
+    const queue = status ? [] : messages.flatMap(launchIdsOf);
     while (queue.length > 0) {
-      const record = history.agents.get(queue.shift()!);
+      const launchId = queue.shift()!;
+      const record = history.agents.get(launchId);
       if (!record || transcripts.has(record.agentId)) continue;
+      if (child && !child.expand(record.agentId)) {
+        transcripts.set(record.agentId, []);
+        continue;
+      }
       const transcript = (
-        await readSubagentMessages(host.sessionId, record.agentId, history, host.logger)
+        await (transcriptPath === undefined
+          ? readSubagentMessages(host.sessionId, record.agentId, history, host.logger)
+          : readSubagentMessagesOrFail(host.sessionId, record.agentId, history, launchId))
       ).map((message) => ({ ...message, parent_tool_use_id: null }));
       transcripts.set(record.agentId, transcript);
+      child?.read(record.agentId, transcript);
       queue.push(...transcript.flatMap(launchIdsOf));
     }
-    return new SubagentReplay(host, history, transcripts, live);
+    return new SubagentReplay(
+      host,
+      history,
+      transcripts,
+      live,
+      transcriptPath !== undefined,
+      status,
+    );
+  }
+
+  /** A status read: the status of each announced child (see `SubagentStatus.transcriptEntries`). */
+  statusEntries(): SubagentStatusEntry[] {
+    return (
+      this.status?.transcriptEntries(this.transcript.children.values(), this.host.sessionId) ?? []
+    );
   }
 
   /** The hooks of the replay of the root session's history (`messages`). */
@@ -150,15 +221,21 @@ export class SubagentReplay {
     return this.ownerHooks(output, undefined);
   }
 
+  /** Whether the replay announced the child session `sessionId`. */
+  announced(sessionId: string): boolean {
+    return this.transcript.byAgentId.get(sessionId)?.announced === true;
+  }
+
   /**
    * Ends the replay of the children. Every child's end goes out on its
    * parent, whose history it is. Then each announced child gets its
    * `replay_complete`, also one without history. The caller sends the root's
-   * `replay_complete` next, then the current states ({@link currentStates}).
+   * `replay_complete` next. A resume then publishes the {@link currentStates}.
    */
   finish(): void {
     const announced = [...this.transcript.children.values()].filter((child) => child.announced);
-    for (const child of [...announced].reverse()) {
+    // A status read reports the ends in its status update, outside the cursor.
+    for (const child of this.status ? [] : [...announced].reverse()) {
       this.host.send({
         sessionId: child.parentSessionId,
         update: {
@@ -195,9 +272,8 @@ export class SubagentReplay {
    * session: its work ended, or its process is gone, so its replayed end, on
    * its parent and on its own stream. A `cwd` that is gone, such as a
    * worktree that Claude Code removed, is cleared. Then each replayed child's
-   * configuration, when it is not the `model` that the replay sent: the live
-   * child's, else the model of its latest response, by the session's model
-   * list.
+   * configuration (see `currentChildConfiguration`): the live child's, else
+   * the model of its latest response, by the session's model list.
    *
    * The v1 core sends the same after the response (`currentStates`): on v1
    * the response is what separates a replayed child state from a current one.
@@ -211,15 +287,16 @@ export class SubagentReplay {
   }
 
   private sendConfiguration(child: ReplayChild): void {
-    const entry = responseModelEntry(child.responseModel, this.host.models());
-    const current =
-      this.live.configuration(child.sessionId) ?? (entry ? [childModelOption(entry)] : undefined);
-    const replayed = child.model ? JSON.stringify([childModelOption(child.model)]) : undefined;
-    if (!current || JSON.stringify(current) === replayed) return;
+    const configOptions = currentChildConfiguration(
+      child,
+      this.live.configuration(child.sessionId),
+      this.host.models?.(),
+    );
+    if (!configOptions) return;
     child.output!.emitV1([
       {
         sessionId: child.sessionId,
-        update: { sessionUpdate: "config_option_update", configOptions: current },
+        update: { sessionUpdate: "config_option_update", configOptions },
       },
     ]);
   }
@@ -253,14 +330,10 @@ export class SubagentReplay {
   }
 
   /**
-   * Registers the launches, the launch results, the SendMessage calls and the
-   * SubagentHandback calls in `messages`, of the session `ownerSessionId`.
-   */
-  /**
    * A replayed update of a tool call of `output`, the session of `owner`
    * when it is a child's. The client is not shown the launch of a replayed
    * child, a SendMessage call whose message the replay delivered, or a
-   * successful SubagentHandback call: a foreground launch's completed result
+   * pending or successful SubagentHandback call: a foreground launch's completed result
    * goes out as the child's reply, a delivered SendMessage as the sender's
    * outgoing message, and a hand-back as the child's message to its parent.
    */
@@ -291,16 +364,15 @@ export class SubagentReplay {
       );
       return [outgoing!];
     }
-    const handback = owner ? this.transcript.handbacks.get(update.toolCallId) : undefined;
-    if (owner && handback && !handback.failed) {
-      if (handback.sent) return [];
-      handback.sent = true;
+    const handback = owner ? this.transcript.handbackUpdate(update) : undefined;
+    if (owner && handback !== undefined) {
+      if (handback === null) return [];
       owner.handedBack = true;
       const [outgoing, incoming] = linkedSessionMessages(
         update.toolCallId,
         owner.sessionId,
         owner.parentSessionId,
-        handback.message,
+        handback.text,
       );
       // Sent here, in order: an output routes each update once the ones before it went out.
       output.emitV1([outgoing!]);
@@ -322,14 +394,15 @@ export class SubagentReplay {
   }
 
   /**
-   * Before a message of `owner`'s history (the root's when undefined): a
-   * child's response with another model sends its `model` again, and a
-   * persisted task notification of a child is the state its work ended in.
+   * Before a message of `owner`'s history (the root's when undefined): the
+   * model of a child's response is its latest one (see `trackResponseModel`),
+   * and a persisted task notification of a child is the state its work ended
+   * in.
    */
   private replaying(message: SessionMessage, owner: ReplayChild | undefined): void {
     const inner = message.message as { model?: unknown; content?: unknown } | undefined;
     if (message.type === "assistant") {
-      if (owner) this.sendModel(owner, typeof inner?.model === "string" ? inner.model : undefined);
+      if (owner) trackResponseModel(owner, inner?.model);
       return;
     }
     for (const notification of taskNotificationsOf(inner?.content)) {
@@ -346,15 +419,32 @@ export class SubagentReplay {
     for (const launchId of launchIdsOf(message)) {
       const child = this.transcript.children.get(launchId);
       if (!child || child.announced) continue;
+      if (this.status) {
+        this.announceStatus(child, parent, this.status);
+        continue;
+      }
       const messages = this.transcripts.get(child.sessionId) ?? [];
       if (messages.length === 0) this.withoutHistory++;
       this.announce(child);
-      this.sendModel(child, firstResponseModel(messages));
       this.transcript.scan(messages, child.sessionId);
+      // A transcript without its prompt at the start gets the launch's prompt first,
+      // so that new records come after it and a cursor of the child's stream continues.
+      if (!startsWithPrompt(messages)) this.sendLaunchPrompt(child, parent);
       child.output!.replay(messages, this.ownerHooks(child.output!, child));
-      if (!child.promptSent && typeof child.input.prompt === "string") {
-        this.sendPrompt(child, parent, child.input.prompt);
-      }
+      this.sendLaunchPrompt(child, parent);
+    }
+  }
+
+  /**
+   * A status read: announces `child` with the prompt of its launch, then the
+   * children that it launched, from `status` without its transcript.
+   */
+  private announceStatus(child: ReplayChild, parent: SessionOutput, status: SubagentStatus): void {
+    this.announce(child);
+    this.sendLaunchPrompt(child, parent);
+    const launches = status.launches(child.record.agentId, child.launchId);
+    for (const nested of this.transcript.scanLaunches(launches, child.sessionId)) {
+      if (!nested.announced) this.announceStatus(nested, child.output!, status);
     }
   }
 
@@ -387,23 +477,13 @@ export class SubagentReplay {
       this.host.translator,
       (update) => this.host.send({ sessionId: child.sessionId, update }),
       this.host.logger,
-      true,
-    );
-  }
-
-  /** The `model` of a response of `child`, when it is not the one the client holds. */
-  private sendModel(child: ReplayChild, model: string | undefined): void {
-    const entry = responseModelEntry(model, this.host.models());
-    if (!entry || !child.output) return;
-    child.responseModel = model;
-    if (child.model?.value === entry.value && child.model.name === entry.name) return;
-    child.model = entry;
-    child.output.emitV1([
+      // A child is announced while the root's history replays, which `hooks` started.
       {
-        sessionId: child.sessionId,
-        update: { sessionUpdate: "config_option_update", configOptions: [childModelOption(entry)] },
+        subagent: true,
+        detached: this.detached,
+        taskState: childTaskState(this.rootOutput!.taskState),
       },
-    ]);
+    );
   }
 
   /**
@@ -460,6 +540,13 @@ export class SubagentReplay {
         },
       },
     ]);
+  }
+
+  /** The prompt of `child`'s launch, unless its prompt went out. */
+  private sendLaunchPrompt(child: ReplayChild, parent: SessionOutput): void {
+    if (!child.promptSent && typeof child.input.prompt === "string") {
+      this.sendPrompt(child, parent, child.input.prompt);
+    }
   }
 
   private sendPrompt(child: ReplayChild, parent: SessionOutput, text: string): void {

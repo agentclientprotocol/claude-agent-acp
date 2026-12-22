@@ -4,7 +4,9 @@ import {
   applyAvailableModelsAllowlist,
   buildModelConfigOption,
   getAvailableModels,
+  modelRows,
 } from "../session-model.js";
+import { cliSettingsReport } from "./helpers.js";
 
 const OPUS: ModelInfo = {
   value: "opus[1m]",
@@ -154,6 +156,36 @@ describe("versioned model display names", () => {
       "model-presentation-test",
     );
     expect(state.availableModels.map((model) => model.name)).toEqual(["Opus (1M context)", "Opus"]);
+  });
+
+  it("describes the default row by the versioned name of the model it runs", () => {
+    // The rows of Claude Code 2.1.355 for an API key.
+    const models: ModelInfo[] = [
+      {
+        value: "default",
+        resolvedModel: "claude-opus-5-6",
+        displayName: "Default (recommended)",
+        description: "Use the default model (currently Opus 5.6) · $4/$20 per Mtok",
+      },
+      {
+        value: "opus",
+        resolvedModel: "claude-opus-5-6",
+        displayName: "Opus",
+        description: "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok",
+      },
+    ];
+    expect(
+      buildModelConfigOption(
+        { availableModels: modelRows(models), currentModelId: "default" },
+        models,
+        false,
+      ),
+    ).toMatchObject({
+      options: [
+        { value: "default", name: "Default (recommended)", description: "Opus 5.6" },
+        { value: "opus", name: "Opus 5.6" },
+      ],
+    });
   });
 
   it("distinguishes allowlisted aliases and pins that inherit the same SDK label", async () => {
@@ -329,3 +361,216 @@ it.skipIf(!process.env.RUN_INTEGRATION_TESTS)(
   },
   30000,
 );
+
+describe("the current model under Claude Code's settings report", () => {
+  beforeEach(() => vi.stubEnv("ANTHROPIC_MODEL", undefined));
+  afterEach(() => vi.unstubAllEnvs());
+
+  const SONNET_4_6: ModelInfo = {
+    value: "claude-sonnet-4-6",
+    resolvedModel: "claude-sonnet-4-6",
+    displayName: "Sonnet 4.6",
+    description: "",
+  };
+  const models: ModelInfo[] = [
+    { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default", description: "" },
+    { value: "sonnet", resolvedModel: "claude-sonnet-5-5", displayName: "Sonnet", description: "" },
+    { value: "fable", resolvedModel: "claude-fable-5-2", displayName: "Fable", description: "" },
+    SONNET_4_6,
+  ];
+  const currentModel = async (
+    cliSettings: Parameters<typeof getAvailableModels>[9],
+    resumedModel?: string,
+    clientModel?: string,
+  ) => {
+    const setModel = vi.fn();
+    const state = await getAvailableModels(
+      { setModel } as unknown as Query,
+      models,
+      models,
+      // This process resolved the user's pin and no policy.
+      { getSettings: () => ({ model: "fable" }) },
+      { log: vi.fn(), error: vi.fn() },
+      resumedModel !== undefined,
+      "model-settings-test",
+      resumedModel,
+      false,
+      cliSettings,
+      clientModel,
+    );
+    return { current: state.currentModelId, setModel };
+  };
+
+  it.each([
+    { report: "no report", cliSettings: undefined, expected: "fable" },
+    {
+      report: "a report without effective settings",
+      cliSettings: { applied: {} },
+      expected: "fable",
+    },
+    {
+      report: "a report without a model pin",
+      cliSettings: cliSettingsReport(),
+      expected: "default",
+    },
+    {
+      report: "a report of the resolved model of another row",
+      cliSettings: cliSettingsReport({ model: "claude-fable-5-2" }),
+      expected: "fable",
+    },
+    {
+      report: "a report of a model that no row runs",
+      cliSettings: cliSettingsReport({ model: "claude-haiku-5-5" }),
+      expected: "default",
+    },
+  ])("takes the model pin from $report", async ({ cliSettings, expected }) => {
+    const { current, setModel } = await currentModel(cliSettings);
+    expect(current).toBe(expected);
+    // Neither the pin of this process nor the default is set again.
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("keeps the client's model for a resumed session over ANTHROPIC_MODEL", async () => {
+    const { current, setModel } = await currentModel(
+      cliSettingsReport({
+        user: { env: { ANTHROPIC_MODEL: "fable" } },
+        model: "claude-sonnet-5-5",
+      }),
+      "claude-opus-5-5",
+      "sonnet",
+    );
+    expect(current).toBe("sonnet");
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("shows the model that the CLI reports for a resumed session over its transcript's", async () => {
+    // A managed `deniedModels` bars Opus.
+    const { current, setModel } = await currentModel(
+      cliSettingsReport({ model: "claude-fable-5-2" }),
+      "claude-opus-5-5",
+    );
+    expect(current).toBe("fable");
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      session: "a new session on the pin's model",
+      pin: "claude-sonnet-5-5[1m]",
+      runs: "claude-sonnet-5-5",
+      resumedModel: undefined,
+      current: "sonnet",
+      sets: [],
+    },
+    {
+      session: "a resumed session on the pin's model",
+      pin: "claude-sonnet-4-6",
+      runs: "claude-sonnet-4-6",
+      resumedModel: "claude-sonnet-4-6",
+      current: "claude-sonnet-4-6",
+      sets: [],
+    },
+    {
+      // The pin and the transcript name the same model on two context lanes.
+      session: "a resumed session on the 1M lane of the pin's model",
+      pin: "claude-sonnet-4-6",
+      runs: "claude-sonnet-4-6[1m]",
+      resumedModel: "claude-sonnet-4-6[1m]",
+      current: "claude-sonnet-4-6",
+      sets: [["claude-sonnet-4-6"]],
+    },
+  ])("sets an ANTHROPIC_MODEL pin only where needed for $session", async (scenario) => {
+    const { current, setModel } = await currentModel(
+      cliSettingsReport({
+        user: { env: { ANTHROPIC_MODEL: scenario.pin } },
+        model: scenario.runs,
+      }),
+      scenario.resumedModel,
+    );
+    expect(current).toBe(scenario.current);
+    expect(setModel.mock.calls).toEqual(scenario.sets);
+  });
+
+  it("uses ANTHROPIC_MODEL from settings.env over settings.model when process.env is unset", async () => {
+    const setModel = vi.fn();
+    const gatewayModels: ModelInfo[] = [
+      { value: "opusplan", displayName: "Opus Plan", description: "" },
+      { value: "us.anthropic.claude-opus-5-5", displayName: "Opus 5.5", description: "" },
+      { value: "us.anthropic.claude-sonnet-5-5", displayName: "Sonnet 5.5", description: "" },
+    ];
+    const state = await getAvailableModels(
+      { setModel } as unknown as Query,
+      gatewayModels,
+      gatewayModels,
+      {
+        getSettings: () => ({
+          model: "opusplan",
+          env: { ANTHROPIC_MODEL: "claude-opus-5-5" },
+        }),
+      },
+      { log: vi.fn(), error: vi.fn() },
+      false,
+      "settings-env-model-test",
+    );
+
+    expect(state.currentModelId).toBe("us.anthropic.claude-opus-5-5");
+    expect(setModel.mock.calls).toEqual([["us.anthropic.claude-opus-5-5"]]);
+  });
+
+  it("prefers settings.env.ANTHROPIC_MODEL over launch process.env.ANTHROPIC_MODEL", async () => {
+    vi.stubEnv("ANTHROPIC_MODEL", "claude-sonnet-4-6");
+    const setModel = vi.fn();
+    const state = await getAvailableModels(
+      { setModel } as unknown as Query,
+      models,
+      models,
+      {
+        getSettings: () => ({
+          model: "sonnet",
+          env: { ANTHROPIC_MODEL: "fable" },
+        }),
+      },
+      { log: vi.fn(), error: vi.fn() },
+      false,
+      "settings-env-precedence-test",
+    );
+
+    expect(state.currentModelId).toBe("fable");
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("skips setModel when cliSettings.effective.env.ANTHROPIC_MODEL matches applied.model", async () => {
+    const { current, setModel } = await currentModel({
+      effective: {
+        model: "sonnet",
+        env: { ANTHROPIC_MODEL: "claude-fable-5-2" },
+      },
+      applied: { model: "claude-fable-5-2" },
+    });
+
+    expect(current).toBe("fable");
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("falls through to settings.model when settings.env.ANTHROPIC_MODEL is empty", async () => {
+    vi.stubEnv("ANTHROPIC_MODEL", "claude-sonnet-4-6");
+    const setModel = vi.fn();
+    const state = await getAvailableModels(
+      { setModel } as unknown as Query,
+      models,
+      models,
+      {
+        getSettings: () => ({
+          model: "sonnet",
+          env: { ANTHROPIC_MODEL: "" },
+        }),
+      },
+      { log: vi.fn(), error: vi.fn() },
+      false,
+      "settings-env-empty-test",
+    );
+
+    expect(state.currentModelId).toBe("sonnet");
+    expect(setModel).not.toHaveBeenCalled();
+  });
+});

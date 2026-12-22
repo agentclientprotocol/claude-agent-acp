@@ -4,7 +4,7 @@
  * through its async tasks):
  *
  * - A command that went to the background: its terminal runs from its Bash
- *   tool result until its task ends.
+ *   tool result until its task ends, and gets the command's output then.
  * - A command that runs in the foreground: its terminal gets the command's
  *   output as it runs, for a client that appends chunks
  *   (`terminal_output_delta`).
@@ -14,6 +14,7 @@ import {
   type BackgroundOutput,
   foregroundCommandToolCall,
   isCommandTool,
+  readEndedBackgroundOutput,
   supportsTaskOutput,
   TaskOutputPoll,
 } from "../background-output.js";
@@ -29,6 +30,16 @@ export interface BackgroundTerminal {
   parentToolUseId?: string;
 }
 
+/** The terminal of a command that went to the background. */
+interface RunningTerminal extends BackgroundTerminal {
+  /** The file that Claude Code writes the command's output to. */
+  outputFilePath?: string;
+  /** The text of the Bash result, which the terminal shows until the command ends. */
+  resultText?: string;
+  /** Whether the client replaces the terminal's output on `terminal_output`. */
+  replacesOutput?: boolean;
+}
+
 /** The session's part of what {@link SessionBackgroundWork.followForeground} reads. */
 export interface ForegroundCommandOwner {
   /** The session's query, which reads a task's output when it has `getTaskOutput`. */
@@ -41,7 +52,7 @@ export interface ForegroundCommandOwner {
 /** The terminals of the commands that one root session, and its subagents, run. */
 export class SessionBackgroundWork {
   /** The terminals of the commands that went to the background, by task id. */
-  private readonly terminals = new Map<string, BackgroundTerminal>();
+  private readonly terminals = new Map<string, RunningTerminal>();
   /**
    * The output polls of the commands that run in the foreground, by tool call
    * id, each with its task. A poll stays here after its task ended, stopped,
@@ -53,10 +64,15 @@ export class SessionBackgroundWork {
 
   /**
    * Keeps the display terminal of the command `taskId` running after its Bash
-   * result, until its task ends (see `withRunningTerminal`).
+   * result, until its task ends.
    */
-  terminalStarted(taskId: string, terminal: BackgroundTerminal): void {
+  terminalStarted(taskId: string, terminal: RunningTerminal): void {
     this.terminals.set(taskId, terminal);
+  }
+
+  /** Whether the command of the Bash call `toolCallId` runs in the background. */
+  runs(toolCallId: string): boolean {
+    return [...this.terminals.values()].some((terminal) => terminal.toolCallId === toolCallId);
   }
 
   /**
@@ -140,8 +156,9 @@ export class SessionBackgroundWork {
    * The task `taskId` ended. Its command's output is read no more: a tool call
    * that gets no result, such as one of a reply that Claude Code took back,
    * would otherwise be read until the query closes. The terminal of a command
-   * that went to the background exits, with no exit code: Claude Code reports
-   * none for a command.
+   * that went to the background gets what the command wrote, unless the output
+   * file is gone. Then it exits, with no exit code: Claude Code reports none
+   * for a command.
    */
   async taskEnded(taskId: string, send: Send): Promise<void> {
     for (const followed of this.foreground.values()) {
@@ -150,7 +167,25 @@ export class SessionBackgroundWork {
     const terminal = this.terminals.get(taskId);
     if (!terminal) return;
     this.terminals.delete(taskId);
+    const output =
+      terminal.outputFilePath && (await readEndedBackgroundOutput(terminal.outputFilePath));
+    if (output !== undefined) {
+      // A client without `terminal_output_delta` can append a `terminal_output`
+      // to the Bash result's text, as Zed does, or replace that text with it.
+      const text = terminal.replacesOutput
+        ? output
+        : `\n${withoutShownLines(output, terminal.resultText ?? "")}`;
+      await send(terminalOutputUpdate(this.sessionId, terminal, { text, replaces: true }));
+    }
     await send(terminalExit(this.sessionId, terminal));
+  }
+
+  /**
+   * The session's query ended, and its commands with it: the terminal of each
+   * command that went to the background exits (see {@link taskEnded}).
+   */
+  async queryEnded(send: Send): Promise<void> {
+    await Promise.all([...this.terminals.keys()].map((taskId) => this.taskEnded(taskId, send)));
   }
 }
 
@@ -183,6 +218,16 @@ export function foregroundBashTerminal(
   // A subagent's command: its updates go under the subagent's Agent call.
   const parentToolUseId = owner.liveBackgroundTasks.get(started.parent_task_id)?.parentToolUseId;
   return parentToolUseId ? { toolCallId, parentToolUseId } : undefined;
+}
+
+/**
+ * `output` without the lines that `shown` starts with: the Bash result of a
+ * command that went to the background at its timeout holds its output so far.
+ */
+function withoutShownLines(output: string, shown: string): string {
+  let same = 0;
+  while (same < shown.length && output[same] === shown[same]) same++;
+  return output.slice(output.slice(0, same).lastIndexOf("\n") + 1);
 }
 
 /** The update that gives the terminal of `terminal` the text `output`. */
