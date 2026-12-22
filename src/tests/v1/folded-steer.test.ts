@@ -155,13 +155,6 @@ describe("a steer folded into an autonomous cycle", () => {
       };
       expect(response).toEqual({
         stopReason: "max_tokens",
-        usage: {
-          inputTokens: 30,
-          outputTokens: 12,
-          cachedReadTokens: 0,
-          cachedWriteTokens: 0,
-          totalTokens: 42,
-        },
         _meta: {
           quota: {
             token_count: tokenCount,
@@ -267,13 +260,6 @@ describe("a steer folded into an autonomous cycle", () => {
         await untilDone(prompt);
         expect(response).toEqual({
           stopReason: "end_turn",
-          usage: {
-            inputTokens: 10,
-            outputTokens: 5,
-            cachedReadTokens: 0,
-            cachedWriteTokens: 0,
-            totalTokens: 15,
-          },
           _meta: {
             quota: {
               token_count: {

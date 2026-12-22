@@ -14,7 +14,7 @@
  * - The foreground work is Claude Code's turn: it starts with a prompt's
  *   `started` frame or echo, or with the main conversation's output (a
  *   cycle that Claude Code starts on its own, such as after a background
- *   task ends), and ends with the turn's `result`, whose stop reason, usage
+ *   task ends), and ends with the turn's `result`, whose stop reason
  *   and quota the idle carries (see `outcome.ts`). Claude Code's own
  *   `session_state_changed` stays `running` while background subagents work,
  *   which v2 lists as background work instead (`background`), so its `idle`

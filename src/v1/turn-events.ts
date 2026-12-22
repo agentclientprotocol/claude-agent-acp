@@ -40,20 +40,9 @@ export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refu
 /** How a turn ended. */
 export type TurnOutcome = {
   stopReason: StopReason;
-  /** The tokens that the main agent loop of the turn used. */
-  usage?: TurnUsage;
   /**
    * Extension data for the client, such as the quota breakdown of the turn
    * and a terminal session failure.
    */
   _meta?: Record<string, unknown>;
-};
-
-export type TurnUsage = {
-  totalTokens: number;
-  inputTokens: number;
-  outputTokens: number;
-  thoughtTokens?: number;
-  cachedReadTokens?: number;
-  cachedWriteTokens?: number;
 };

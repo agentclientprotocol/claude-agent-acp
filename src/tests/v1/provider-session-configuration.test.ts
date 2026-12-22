@@ -715,7 +715,7 @@ describe("provider updates preserve session configuration", { timeout: 10_000 },
 
     const response = await prompt(sessionId);
 
-    expect(response.usage).toMatchObject({ inputTokens: 0 });
+    expect(response._meta?.quota).toMatchObject({ token_count: { inputTokens: 0 } });
   });
 
   it("reports a failed client MCP server once across a provider refresh", async () => {
