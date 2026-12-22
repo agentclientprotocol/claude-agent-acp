@@ -18482,7 +18482,7 @@ describe("usage_update computation", () => {
         setModel: vi.fn(async () => {}),
         setPermissionMode: vi.fn(async () => {}),
         applyFlagSettings: vi.fn(async () => {}),
-        getContextUsage: vi.fn(async () => ({ rawMaxTokens: 200000 })),
+        getContextUsage: () => new Promise<never>(() => {}),
         supportedCommands: vi.fn(async () => []),
       },
     });

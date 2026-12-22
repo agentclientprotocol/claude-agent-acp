@@ -500,7 +500,7 @@ import {
   clearContextWindowCache,
   immediateContextWindow,
   providerCacheKeyFor,
-  readContextWindow,
+  readContextUsage,
 } from "../context-window.js";
 import { isFailedResult, isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
 import {
@@ -1206,8 +1206,8 @@ export type Session = {
    *  session creation and on model switches from the per-model cache
    *  (DEFAULT_CONTEXT_WINDOW on a miss), refined by a background
    *  `getContextUsage` when that seed was the default (see
-   *  `refreshContextWindowInBackground`), then confirmed — and the cache
-   *  populated — by each result's modelUsage. No awaited IPC is on these
+   *  `refreshContextUsage`), then confirmed — and the cache populated — by
+   *  each result's modelUsage. No awaited IPC is on these
    *  paths (see the seeding call sites and `contextWindowCache`). */
   contextWindowSize: number;
   contextUsedTokens?: number;
@@ -10309,8 +10309,9 @@ export class ClaudeAcpAgent {
   /**
    * The work that follows a session setup response: reading the session's
    * query, the session's commands, the current states of the subagents a load
-   * replayed, MCP server authentication, and Remote Control for a session that
-   * Claude Code asked to start with it.
+   * replayed, the context usage of a session that has a conversation (as ACP's
+   * session usage RFD asks), MCP server authentication, and Remote Control for
+   * a session that Claude Code asked to start with it.
    *
    * Call it in the same synchronous step as the handler's `return`: an
    * `await` between them would let the timer run before the response. The ACP
@@ -10324,6 +10325,8 @@ export class ClaudeAcpAgent {
    * `v1AgentApp`) has no such order.
    */
   private afterSetupResponse(sessionId: string, mcpServers: McpServer[]): void {
+    // Not in the timer: a prompt can give a new session its first turn by then.
+    const hasConversation = !this.sessionIndex.isUnwrittenSession(sessionId);
     setTimeout(() => {
       // Claude Code can run cycles of its own before the first prompt, for
       // example a cron prompt or a finished background task of a session that a
@@ -10335,6 +10338,7 @@ export class ClaudeAcpAgent {
       if (session && !session.queryClosed) this.ensureConsumer(session, sessionId);
       this.sendAvailableCommandsUpdate(sessionId);
       void this.publishCurrentSubagentStates(sessionId);
+      if (session && hasConversation) void this.refreshContextUsage(sessionId, session, true);
       startMcpAuthentication(this, sessionId, mcpServers);
       void this.connectRemoteControlAtStartup(sessionId);
     }, 0);
@@ -10422,34 +10426,46 @@ export class ClaudeAcpAgent {
   }
 
   /**
-   * Replace the default context window with `getContextUsage().rawMaxTokens`
-   * (`readContextWindow`), without blocking the caller. Without it, a model
-   * with a 200K window (`claude-sonnet-4-5`, or any model under
-   * `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`) would show the 1M default until the
-   * first result's modelUsage arrives. A later result still overwrites this.
+   * Replaces a default context window with the one that Claude Code reports
+   * (`readContextUsage`). Without it, a model with a 200K window
+   * (`claude-sonnet-4-5`, or any model under `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`)
+   * would show the 1M default until the first result's modelUsage arrives. A
+   * later result still overwrites this.
+   *
+   * With `publish`, it also sends the reported usage, unless Claude works by
+   * then: that work sends its own.
    */
-  private refreshContextWindowInBackground(sessionId: string, session: Session): void {
-    if (session.contextWindowAuthoritative) return;
+  private async refreshContextUsage(
+    sessionId: string,
+    session: Session,
+    publish = false,
+  ): Promise<void> {
+    if (session.contextWindowAuthoritative && !publish) return;
     const { query } = session;
     const modelId = session.models.currentModelId;
     const stillCurrent = () =>
       this.sessions[sessionId] === session &&
       session.query === query &&
       session.models.currentModelId === modelId;
-    // A synchronous throw must not fail the caller either.
-    Promise.resolve()
-      .then(() => readContextWindow(query))
-      .then(
-        (window) => {
-          if (!stillCurrent() || session.contextWindowAuthoritative) return;
-          if (window === undefined) return;
-          session.contextWindowSize = window;
-          session.contextWindowAuthoritative = true;
+    try {
+      const { totalTokens, rawMaxTokens } = await readContextUsage(query);
+      if (!stillCurrent()) return;
+      if (!session.contextWindowAuthoritative && rawMaxTokens > 0) {
+        session.contextWindowSize = rawMaxTokens;
+        session.contextWindowAuthoritative = true;
+      }
+      if (!publish || this.claudeIsWorking(sessionId, session)) return;
+      await this.client.sessionUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: "usage_update",
+          used: totalTokens,
+          size: session.contextWindowSize,
         },
-        (error) => {
-          if (stillCurrent()) this.logger.error("Failed to read the context window:", error);
-        },
-      );
+      });
+    } catch (error) {
+      if (stillCurrent()) this.logger.error("Failed to refresh the context usage:", error);
+    }
   }
 
   private async applyConfigOptionValue(
@@ -10475,7 +10491,7 @@ export class ClaudeAcpAgent {
         // control requests are serialized over one channel, so an awaited
         // `getContextUsage` here would delay the rest of the switch (issues
         // #886/#880); the default is instead replaced in the background once
-        // the switch is done (`refreshContextWindowInBackground`).
+        // the switch is done (`refreshContextUsage`).
         const seeded = immediateContextWindow(session.providerCacheKey, value, newModelInfo);
         session.contextWindowSize = seeded.size;
         session.contextWindowAuthoritative = seeded.authoritative;
@@ -10573,7 +10589,7 @@ export class ClaudeAcpAgent {
         else await this.sessionModes.publishFallbackState(sessionId, session);
       }
       // Last, so the switch's own control requests don't queue behind it.
-      if (modelChanged) this.refreshContextWindowInBackground(sessionId, session);
+      if (modelChanged) void this.refreshContextUsage(sessionId, session);
     } else if (configId === AGENT_CONFIG_ID) {
       // Live agent switch — no subprocess restart needed. Apply the SDK flag
       // first so a rejected control request leaves both `currentAgent` and the
@@ -11649,9 +11665,8 @@ export class ClaudeAcpAgent {
       // window from a prior turn wins (`result.modelUsage`, cross-session),
       // then the default. The default is replaced by a background
       // getContextUsage once the session is registered
-      // (`refreshContextWindowInBackground`, issue #596); the authoritative
-      // window then arrives on the first `result.modelUsage` and is cached
-      // from there.
+      // (`refreshContextUsage`, issue #596); the authoritative window then
+      // arrives on the first `result.modelUsage` and is cached from there.
       //
       // The cache lookup is deliberately keyed to the allowlisted entry: a
       // fallback-resolved sibling's resolvedModel can name a different context
@@ -11774,7 +11789,7 @@ export class ClaudeAcpAgent {
         { env },
       );
       timing.phase("register");
-      this.refreshContextWindowInBackground(sessionId, this.sessions[sessionId]);
+      void this.refreshContextUsage(sessionId, registered);
 
       return {
         sessionId,

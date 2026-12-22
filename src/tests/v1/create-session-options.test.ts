@@ -27,7 +27,8 @@ const FORK_ID = "3d0f7a52-9b1e-4c7d-8e2a-6f4b5c1d0e9a";
 let capturedOptions: Options | undefined;
 /** The queries that the SDK started, each one a Claude Code process. */
 let queryStarts: number;
-let contextUsageResult: (() => Promise<{ rawMaxTokens: number; model?: string }>) | undefined;
+let contextUsageResult:
+  (() => Promise<{ totalTokens?: number; rawMaxTokens: number; model?: string }>) | undefined;
 let contextUsageCalls: Array<{ detail?: "summary" | "full" } | undefined> = [];
 let sessionMessages: Record<string, unknown>[];
 let sessionMessagesResult: () => Promise<Record<string, unknown>[]>;
@@ -2586,6 +2587,31 @@ describe("createSession options merging", () => {
       await vi.waitFor(() => expect(contextUsageCalls).toEqual([{ detail: "summary" }]));
     });
 
+    it("sends the usage after a load and after a resume, not for a new session or in an open turn", async () => {
+      contextUsageResult = async () => ({ totalTokens: 75_000, rawMaxTokens: 967_000 });
+      const sessionUpdate = vi.spyOn(agent.client, "sessionUpdate");
+      const usageUpdates = () =>
+        sessionUpdate.mock.calls
+          .map(([{ update }]) => update)
+          .filter((update) => update.sessionUpdate === "usage_update");
+      const usage = { sessionUpdate: "usage_update", used: 75_000, size: 967_000 };
+      const params = { sessionId: "usage-probe", cwd: process.cwd(), mcpServers: [] };
+
+      await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+      await agent.loadSession(params);
+      expect(usageUpdates()).toEqual([]);
+      await vi.waitFor(() => expect(usageUpdates()).toEqual([usage]));
+
+      // The session is live now, and its window is known.
+      await agent.resumeSession(params);
+      await vi.waitFor(() => expect(usageUpdates()).toEqual([usage, usage]));
+
+      await agent.resumeSession(params);
+      sessionFor(params.sessionId).turnQueue = [{ settled: false }];
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(usageUpdates()).toEqual([usage, usage]);
+    });
+
     it("keeps the default window when getContextUsage reports a non-positive size", async () => {
       const ctxSpy = vi.fn(async () => ({ rawMaxTokens: 0 }));
       contextUsageResult = ctxSpy;
@@ -3438,9 +3464,13 @@ describe("createSession options merging", () => {
           await (
             await endAgent(updates, undefined, clientCapabilities)
           ).loadSession({ sessionId: "replay-probe", cwd: process.cwd(), mcpServers: [] });
-          await vi.waitFor(() => expect(kinds(updates)).toContain("available_commands_update"));
+          await vi.waitFor(() => expect(kinds(updates)).toContain("usage_update"));
 
-          expect(kinds(updates)).toEqual(["user_message_chunk", "available_commands_update"]);
+          expect(kinds(updates)).toEqual([
+            "user_message_chunk",
+            "available_commands_update",
+            "usage_update",
+          ]);
         }
       });
     });
