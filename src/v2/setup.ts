@@ -143,10 +143,18 @@ export function replayEndUpdate(
  * orders the two. A restart calls it on the new query too: closing the old
  * one withdrew the old one's OAuth runs. The restart starts Remote Control
  * itself, before the prompts that wait for it (see `restarts.ts`), so the
- * timer's connect finds the request used up then.
+ * timer's connect finds the request used up then. A session that has a
+ * conversation also gets its context usage, as ACP's session usage RFD asks.
  */
 export function afterSetupResponse(session: V2Session, params: SetupParams): void {
-  setTimeout(() => session.connectRemoteControlAtStartup(), 0);
+  // Not in the timer: a prompt can give a new session its first turn by then.
+  const hasConversation = !session.isUnwritten();
+  setTimeout(() => {
+    session.connectRemoteControlAtStartup();
+    if (hasConversation) {
+      void session.reports.refreshContextUsage(() => session.atTurnBoundary(false));
+    }
+  }, 0);
   // The setup already rejected servers of an unknown transport.
   const names = (params.mcpServers ?? []).flatMap((server) =>
     typeof server.name === "string" ? [server.name] : [],

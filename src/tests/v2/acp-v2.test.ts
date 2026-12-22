@@ -5726,7 +5726,48 @@ describe("ACP v2 prompts", () => {
     });
   });
 
+  it("sends the context usage after the response of a resume, not after that of a new session", async () => {
+    sdk.contextUsage = async () => ({ totalTokens: 75_000, rawMaxTokens: 967_000 });
+    const usage = { sessionUpdate: "usage_update", used: 75_000, size: 967_000 };
+    const params = { sessionId: randomUUID(), cwd };
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await agent.request(v2.methods.agent.session.new, { cwd });
+      await agent.request(v2.methods.agent.session.resume, params);
+      expect(client.updates("usage_update")).toEqual([]);
+      await vi.waitFor(() => expect(client.updates("usage_update")).toEqual([usage]));
+
+      // The session is active now, and its window is known.
+      await agent.request(v2.methods.agent.session.resume, params);
+      await vi.waitFor(() => expect(client.updates("usage_update")).toEqual([usage, usage]));
+      await client.authUpdate(1);
+    });
+  });
+
+  it("does not send a resumed session's context usage once a turn is open", async () => {
+    const usage = Promise.withResolvers<{ totalTokens: number; rawMaxTokens: number }>();
+    sdk.contextUsage = () => usage.promise;
+    scriptTurns(async function* (options) {
+      usage.resolve({ totalTokens: 75_000, rawMaxTokens: 967_000 });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      yield result(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const sessionId = randomUUID();
+      await agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+      await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
+      expect(client.updates("usage_update")).toEqual([]);
+      await client.authUpdate(1);
+    });
+  });
+
   it("sends the current session info after the replay and before the resume response", async () => {
+    // No context usage, which would follow each resume response.
+    sdk.contextUsage = () => new Promise(() => {});
     scriptTurns(async function* (options) {
       yield result(options);
     });
