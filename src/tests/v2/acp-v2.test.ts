@@ -2105,6 +2105,33 @@ describe("ACP v2 sessions", () => {
     });
   });
 
+  it("keeps the active session when its restart with other additional directories fails", async () => {
+    const extra = await mkdtemp(path.join(tempDir, "extra-"));
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      sdk.initializationResult = async () => {
+        throw new Error("restart failed");
+      };
+      await expect(
+        agent.request(v2.methods.agent.session.resume, {
+          sessionId,
+          cwd,
+          additionalDirectories: [extra],
+        }),
+      ).rejects.toMatchObject({ code: -32603 });
+      // Still active: a request that needs an active session gets its answer.
+      await agent.request(v2.methods.agent.session.setConfigOption, {
+        sessionId,
+        configId: "mode",
+        type: "id",
+        value: "plan",
+      });
+      await client.authUpdate(1);
+    });
+  });
+
   it("lists, resumes, closes, and deletes sessions", async () => {
     const { app, authUpdate } = v2Client();
     await app.connectWith(connectRouter(), async (agent) => {
@@ -14556,6 +14583,32 @@ describe("ACP v2 providers", () => {
         ]);
         await vi.waitFor(() => expect(sessionQueries()).toHaveLength(2));
         expect(sessionQueries()[1]).toMatchObject({ resume: sessionId });
+        await client.authUpdate(1);
+      });
+    });
+
+    it("reaches an active session whose last resume failed", async () => {
+      stubModelLists([SONNET.value], [OPUS.value]);
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        await setModelList(agent, 1);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        vi.mocked(getSessionMessages).mockRejectedValueOnce(new Error("unreadable"));
+        await expect(
+          agent.request(v2.methods.agent.session.resume, {
+            sessionId,
+            cwd,
+            replayFrom: { type: "start" },
+          }),
+        ).rejects.toMatchObject({ code: -32603 });
+
+        await setModelList(agent, 2);
+
+        await vi.waitFor(() => {
+          const update = client.updates("config_option_update").at(-1);
+          expect(modelOption(update?.configOptions)?.currentValue).toBe(OPUS.value);
+        });
         await client.authUpdate(1);
       });
     });
