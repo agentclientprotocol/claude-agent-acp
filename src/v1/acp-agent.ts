@@ -113,7 +113,7 @@ import {
   initialConfigOptions,
   SESSION_OPTIONS_CAPABILITY,
 } from "../initial-config-options.js";
-import { buildSessionRows } from "../session-list.js";
+import { mapSdkSessionList } from "../session-list.js";
 import { SessionTitles, titleChangedTo } from "../session-titles.js";
 import {
   AIR_NATIVE_SUBAGENT_SESSIONS_CAPABILITY,
@@ -390,7 +390,6 @@ import { previewPatchContent } from "../diff.js";
 import {
   backgroundedBashToolCall,
   type StreamedTerminals,
-  withRunningTerminal,
   withStreamedTerminal,
 } from "../tool-calls/background.js";
 import { ChangedMetaClient, ClientConnection } from "./client-connection.js";
@@ -424,6 +423,7 @@ import {
   MODEL_CONFIG_ID,
   modelDisplayName,
   modelEntryFor,
+  modelToAlias,
   resolveModelPreference,
   sessionModelRows,
   type SessionModelState,
@@ -500,7 +500,7 @@ import {
   clearContextWindowCache,
   immediateContextWindow,
   providerCacheKeyFor,
-  readContextWindow,
+  readContextUsage,
 } from "../context-window.js";
 import { isFailedResult, isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
 import {
@@ -508,7 +508,7 @@ import {
   rejectSkippedSettings,
   startupFailureError,
 } from "../startup-failure.js";
-import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
+import { unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
 import { subagentHookOptions } from "../subagent-configuration.js";
 
 import type { AcpClient } from "../acp-client.js";
@@ -1122,8 +1122,9 @@ export type Session = {
   prePlanMode?: string;
   models: SessionModelState;
   modelInfos: ModelInfo[];
-  /** The model of the transcript that the session resumed: a model list refresh
-   *  lists its row as the setup did (`sessionModelRows`). */
+  /** The model of the transcript that the session resumed, unless it is pinned
+   *  (`modelToAlias`): a model list refresh lists its row as the setup did
+   *  (`sessionModelRows`). */
   resumedModel?: string;
   /** Prevents the model-specific Auto fallback from spamming the transcript. */
   autoModeFallbackWarningShown?: boolean;
@@ -1205,8 +1206,8 @@ export type Session = {
    *  session creation and on model switches from the per-model cache
    *  (DEFAULT_CONTEXT_WINDOW on a miss), refined by a background
    *  `getContextUsage` when that seed was the default (see
-   *  `refreshContextWindowInBackground`), then confirmed — and the cache
-   *  populated — by each result's modelUsage. No awaited IPC is on these
+   *  `refreshContextUsage`), then confirmed — and the cache populated — by
+   *  each result's modelUsage. No awaited IPC is on these
    *  paths (see the seeding call sites and `contextWindowCache`). */
   contextWindowSize: number;
   contextUsedTokens?: number;
@@ -1881,7 +1882,8 @@ export class ClaudeAcpAgent {
      */
     private readonly mcp = new McpOverAcp(),
   ) {
-    this.sessions = {};
+    // No prototype: the client's session id `__proto__` must not name `Object.prototype`.
+    this.sessions = Object.create(null);
     this.sessionReads = new V1SessionReads(client);
     this.client = new ChangedMetaClient(
       client,
@@ -2374,9 +2376,13 @@ export class ClaudeAcpAgent {
             },
           );
         } finally {
-          // The closed query's reader reports the end of the work that ended
-          // with it (see `finishLifecycle`), before `session_rewound`.
-          if (standard) await reader?.catch(() => {});
+          // The closed query's reader ends when its process exits, or after 2
+          // seconds when the process hangs. As it exits, that process names the
+          // dropped branch in the transcript, and a next rewind would resume
+          // there (see `prepareRewoundResume`). The reader also reports the end
+          // of the work that ended with the query (see `finishLifecycle`),
+          // before `session_rewound`.
+          await reader?.catch(() => {});
         }
         const recreated = this.sessions[sessionId];
         if (recreated && recreated !== session) this.rewoundSessions.set(session, recreated);
@@ -2571,7 +2577,7 @@ export class ClaudeAcpAgent {
       offset,
     });
     const page = this.sessionIndex.hideArchived(sdkSessions.slice(0, SESSION_LIST_PAGE_SIZE));
-    const visible = await buildSessionRows(page, params.cwd);
+    const visible = await mapSdkSessionList(page, params.cwd);
     return sdkSessions.length > SESSION_LIST_PAGE_SIZE
       ? { sessions: visible, nextCursor: `offset:${offset + SESSION_LIST_PAGE_SIZE}` }
       : { sessions: visible };
@@ -3803,13 +3809,8 @@ export class ClaudeAcpAgent {
     // The text/thinking blocks that have actually streamed live as
     // `stream_event` deltas for the message the next consolidated `assistant`
     // will repeat, in stream order, each accumulated to its full streamed text.
-    // The consolidated handler diffs each assembled block against these and
-    // forwards only the un-streamed remainder — nothing if it streamed in full
-    // (the common case), the whole block if it never streamed (a non-streaming
-    // gateway), or just the tail if the stream was cut short mid-block. Matching
-    // on content rather than the Anthropic message id makes dedupe robust to
-    // gateways that don't carry a stable/matching id across the stream and the
-    // consolidated message. Reset after each consolidated message consumes it.
+    // The consolidated handler forwards only what they lack (see
+    // unstreamedRemainder). Reset after each consolidated message consumes it.
     //
     // Keyed by the parent tool use of the stream ("" for the top level), so a
     // subagent message gets the same remainder diff as a top-level message.
@@ -7115,9 +7116,9 @@ export class ClaudeAcpAgent {
             // message, or when a consolidated message consumes the record. If
             // the next prompt's echo ends the window mid-block, the record then
             // stays empty and the consolidated message delivers the block's
-            // whole text once. A record holding only the block's tail is not a
-            // prefix of the text, so the text would be sent again (see
-            // unstreamedRemainder).
+            // whole text once. A record holding only the block's tail would
+            // make the block look like one that Claude Code rewrote, and its
+            // start would never be sent (see unstreamedRemainder).
             const streamKey = message.parent_tool_use_id ?? "";
             const stoppedWorkOutput =
               this.dropsStoppedWorkOutput(params.sessionId, session) &&
@@ -7137,12 +7138,6 @@ export class ClaudeAcpAgent {
             if (droppedStreams.has(streamKey)) {
               break;
             }
-            // Accumulate the text/thinking actually streamed live, so the
-            // `assistant` case below can diff its assembled blocks against what
-            // already reached the client as chunks and forward only the
-            // remainder. Each stream (top level or one subagent) keeps its own
-            // record, so a subagent cannot attribute content to another stream.
-            recordStreamedDelta(streamedBlocksOf(message.parent_tool_use_id), message.event);
             // The stream sees a tool_use first, so the tool's PostToolUse hook
             // is registered here, and publishes through this client: a
             // subagent's hook update must reach the child session too.
@@ -7162,6 +7157,9 @@ export class ClaudeAcpAgent {
                 toolCallFields: toolCallFieldsOf(session),
                 messageId: currentStreamMessageId,
                 streamedToolInputs,
+                // Each stream (top level or one subagent) keeps its own
+                // record, so a subagent cannot attribute content to another.
+                streamedBlocks: streamedBlocksOf(message.parent_tool_use_id),
               },
             )) {
               // Nested text stays internal for an AIR client that does not
@@ -7574,7 +7572,7 @@ export class ClaudeAcpAgent {
               // reset the record of the stream so the next message starts
               // fresh.
               const streamed = streamedBlocksOf(message.parent_tool_use_id);
-              content = unstreamedRemainder(message.message.content, streamed);
+              content = unstreamedRemainder(message.message, streamed, currentStreamMessageId);
               streamed.length = 0;
               droppedStreams.delete(message.parent_tool_use_id ?? "");
             } else if (message.type === "assistant") {
@@ -7641,20 +7639,18 @@ export class ClaudeAcpAgent {
               });
               // The command's terminal runs until its task ends, unless the
               // task has ended already (a fast command can end before the tool
-              // result comes).
-              const terminalId = backgroundBashTask?.toolCallId;
+              // result comes). The result then shows what the command wrote.
               if (
-                terminalId &&
+                backgroundBashTask &&
                 this.toolCallCapabilities.terminalOutput &&
                 !this.toolCallCapabilities.air.client &&
                 session.liveBackgroundTasks.has(backgroundBashTask.taskId)
               ) {
-                runningTerminal = terminalId;
+                runningTerminal = backgroundBashTask.toolCallId;
                 session.background.terminalStarted(backgroundBashTask.taskId, {
-                  toolCallId: terminalId,
-                  ...(message.parent_tool_use_id
-                    ? { parentToolUseId: message.parent_tool_use_id }
-                    : {}),
+                  ...backgroundBashTask,
+                  parentToolUseId: message.parent_tool_use_id ?? undefined,
+                  replacesOutput: this.toolCallCapabilities.terminalOutputDelta,
                 });
               }
               await asyncTasks.toolResults(content);
@@ -7713,6 +7709,7 @@ export class ClaudeAcpAgent {
                   message.type === "user"
                     ? (message as { tool_result_meta?: unknown }).tool_result_meta
                     : undefined,
+                commandRuns: (toolCallId) => toolCallId === runningTerminal,
               },
             )) {
               // sendUpdate records delivery. Subagent text/thinking is
@@ -7720,16 +7717,9 @@ export class ClaudeAcpAgent {
               // (e.g. a subagent image) carry the stamped parentToolUseId
               // meta and are excluded there.
               await sendUpdate(
-                withRunningTerminal(
-                  withStreamedTerminal(
-                    backgroundedBashToolCall(
-                      notification,
-                      backgroundedToolCalls,
-                      asyncTasks.enabled,
-                    ),
-                    streamedTerminals,
-                  ),
-                  runningTerminal,
+                withStreamedTerminal(
+                  backgroundedBashToolCall(notification, backgroundedToolCalls, asyncTasks.enabled),
+                  streamedTerminals,
                 ),
               );
             }
@@ -9214,6 +9204,8 @@ export class ClaudeAcpAgent {
           subagentChecklists: replayState()?.subagentChecklists,
           messageId: replayMessageId,
           parentToolUseId,
+          // A load of the active session can find a command still running.
+          commandRuns: (toolCallId) => this.sessions[sessionId]?.background.runs(toolCallId),
         },
       )) {
         const toolName = (
@@ -10321,8 +10313,9 @@ export class ClaudeAcpAgent {
   /**
    * The work that follows a session setup response: reading the session's
    * query, the session's commands, the current states of the subagents a load
-   * replayed, MCP server authentication, and Remote Control for a session that
-   * Claude Code asked to start with it.
+   * replayed, the context usage of a session that has a conversation (as ACP's
+   * session usage RFD asks), MCP server authentication, and Remote Control for
+   * a session that Claude Code asked to start with it.
    *
    * Call it in the same synchronous step as the handler's `return`: an
    * `await` between them would let the timer run before the response. The ACP
@@ -10336,6 +10329,8 @@ export class ClaudeAcpAgent {
    * `v1AgentApp`) has no such order.
    */
   private afterSetupResponse(sessionId: string, mcpServers: McpServer[]): void {
+    // Not in the timer: a prompt can give a new session its first turn by then.
+    const hasConversation = !this.sessionIndex.isUnwrittenSession(sessionId);
     setTimeout(() => {
       // Claude Code can run cycles of its own before the first prompt, for
       // example a cron prompt or a finished background task of a session that a
@@ -10347,6 +10342,7 @@ export class ClaudeAcpAgent {
       if (session && !session.queryClosed) this.ensureConsumer(session, sessionId);
       this.sendAvailableCommandsUpdate(sessionId);
       void this.publishCurrentSubagentStates(sessionId);
+      if (session && hasConversation) void this.refreshContextUsage(sessionId, session, true);
       startMcpAuthentication(this, sessionId, mcpServers);
       void this.connectRemoteControlAtStartup(sessionId);
     }, 0);
@@ -10434,34 +10430,46 @@ export class ClaudeAcpAgent {
   }
 
   /**
-   * Replace the default context window with `getContextUsage().rawMaxTokens`
-   * (`readContextWindow`), without blocking the caller. Without it, a model
-   * with a 200K window (`claude-sonnet-4-5`, or any model under
-   * `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`) would show the 1M default until the
-   * first result's modelUsage arrives. A later result still overwrites this.
+   * Replaces a default context window with the one that Claude Code reports
+   * (`readContextUsage`). Without it, a model with a 200K window
+   * (`claude-sonnet-4-5`, or any model under `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`)
+   * would show the 1M default until the first result's modelUsage arrives. A
+   * later result still overwrites this.
+   *
+   * With `publish`, it also sends the reported usage, unless Claude works by
+   * then: that work sends its own.
    */
-  private refreshContextWindowInBackground(sessionId: string, session: Session): void {
-    if (session.contextWindowAuthoritative) return;
+  private async refreshContextUsage(
+    sessionId: string,
+    session: Session,
+    publish = false,
+  ): Promise<void> {
+    if (session.contextWindowAuthoritative && !publish) return;
     const { query } = session;
     const modelId = session.models.currentModelId;
     const stillCurrent = () =>
       this.sessions[sessionId] === session &&
       session.query === query &&
       session.models.currentModelId === modelId;
-    // A synchronous throw must not fail the caller either.
-    Promise.resolve()
-      .then(() => readContextWindow(query))
-      .then(
-        (window) => {
-          if (!stillCurrent() || session.contextWindowAuthoritative) return;
-          if (window === undefined) return;
-          session.contextWindowSize = window;
-          session.contextWindowAuthoritative = true;
+    try {
+      const { totalTokens, rawMaxTokens } = await readContextUsage(query);
+      if (!stillCurrent()) return;
+      if (!session.contextWindowAuthoritative && rawMaxTokens > 0) {
+        session.contextWindowSize = rawMaxTokens;
+        session.contextWindowAuthoritative = true;
+      }
+      if (!publish || this.claudeIsWorking(sessionId, session)) return;
+      await this.client.sessionUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: "usage_update",
+          used: totalTokens,
+          size: session.contextWindowSize,
         },
-        (error) => {
-          if (stillCurrent()) this.logger.error("Failed to read the context window:", error);
-        },
-      );
+      });
+    } catch (error) {
+      if (stillCurrent()) this.logger.error("Failed to refresh the context usage:", error);
+    }
   }
 
   private async applyConfigOptionValue(
@@ -10487,7 +10495,7 @@ export class ClaudeAcpAgent {
         // control requests are serialized over one channel, so an awaited
         // `getContextUsage` here would delay the rest of the switch (issues
         // #886/#880); the default is instead replaced in the background once
-        // the switch is done (`refreshContextWindowInBackground`).
+        // the switch is done (`refreshContextUsage`).
         const seeded = immediateContextWindow(session.providerCacheKey, value, newModelInfo);
         session.contextWindowSize = seeded.size;
         session.contextWindowAuthoritative = seeded.authoritative;
@@ -10585,7 +10593,7 @@ export class ClaudeAcpAgent {
         else await this.sessionModes.publishFallbackState(sessionId, session);
       }
       // Last, so the switch's own control requests don't queue behind it.
-      if (modelChanged) this.refreshContextWindowInBackground(sessionId, session);
+      if (modelChanged) void this.refreshContextUsage(sessionId, session);
     } else if (configId === AGENT_CONFIG_ID) {
       // Live agent switch — no subprocess restart needed. Apply the SDK flag
       // first so a rejected control request leaves both `currentAgent` and the
@@ -11390,7 +11398,11 @@ export class ClaudeAcpAgent {
       ...(creationOpts.forkSession !== undefined && { forkSession: creationOpts.forkSession }),
       abortController,
       ...(creationOpts.optionsOnly &&
-        cliProbeOptions(settings, userProvidedOptions?.managedSettings)),
+        cliProbeOptions(
+          settings,
+          userProvidedOptions?.managedSettings,
+          settingsManager.getUserSettings(),
+        )),
     };
 
     // Prefer the official ACP `additionalDirectories` field. Fall back to the
@@ -11517,17 +11529,21 @@ export class ClaudeAcpAgent {
       // resolver, and the stored modelInfos consistent with what the user
       // configured. Then keep only the models of the `providers/set` gateway:
       // its model list, else the models it listed (`sessionModelRows`).
-      const resumedModel = await resumedModelHint;
-      // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new
-      // session does (see `aliasResumedModelRow`).
-      const resumedRowModel = creationOpts.resume !== undefined ? resumedModel : undefined;
+      // A resumed Fable 5.2 session lists Fable 5.2 as a new session does: as
+      // `fable`, or under the id that a pin names (see `modelToAlias`).
+      const resumedModel = creationOpts.resume !== undefined ? await resumedModelHint : undefined;
+      const aliasedModel = modelToAlias(
+        resumedModel,
+        cliSettings?.effective ?? settingsManager.getSettings(),
+        options.model,
+      );
       const { models: allowedModels, sdkModels } = await sessionModelRows(
         initializationResult.models,
         settingsManager,
         settings,
         (models, beforeAllowlist) =>
           routedModels(resolvedProvider, models, this.logger, beforeAllowlist),
-        resumedRowModel,
+        aliasedModel,
       );
 
       const models = await getAvailableModels(
@@ -11541,6 +11557,7 @@ export class ClaudeAcpAgent {
         resumedModel,
         resolvedProvider?.listedModels !== undefined,
         cliSettings,
+        options.model,
       );
       timing.phase("models");
 
@@ -11652,9 +11669,8 @@ export class ClaudeAcpAgent {
       // window from a prior turn wins (`result.modelUsage`, cross-session),
       // then the default. The default is replaced by a background
       // getContextUsage once the session is registered
-      // (`refreshContextWindowInBackground`, issue #596); the authoritative
-      // window then arrives on the first `result.modelUsage` and is cached
-      // from there.
+      // (`refreshContextUsage`, issue #596); the authoritative window then
+      // arrives on the first `result.modelUsage` and is cached from there.
       //
       // The cache lookup is deliberately keyed to the allowlisted entry: a
       // fallback-resolved sibling's resolvedModel can name a different context
@@ -11694,7 +11710,7 @@ export class ClaudeAcpAgent {
         modes,
         models,
         modelInfos,
-        resumedModel: resumedRowModel,
+        resumedModel: aliasedModel,
         autoModeFallbackWarningShown: false,
         autoModeFallbackWarningPending,
         configOptions,
@@ -11777,7 +11793,7 @@ export class ClaudeAcpAgent {
         { env },
       );
       timing.phase("register");
-      this.refreshContextWindowInBackground(sessionId, this.sessions[sessionId]);
+      void this.refreshContextUsage(sessionId, registered);
 
       return {
         sessionId,

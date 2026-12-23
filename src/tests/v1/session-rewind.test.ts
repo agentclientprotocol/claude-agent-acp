@@ -107,6 +107,8 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
   let failInitialization: Error[];
   let initializationGate: Promise<void> | undefined;
   let turnGate: Promise<void> | undefined;
+  /** Holds the exit of every closed query while it is set. */
+  let exitGate: Promise<void> | undefined;
   /** Holds every `session/update` to the client while it is set. */
   let updateGate: Promise<void> | undefined;
   /** Resolved when a `session/update` starts to wait for `updateGate`. */
@@ -138,6 +140,7 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
           yield successfulResultMessage();
           yield { type: "system", subtype: "status", status: "idle" };
         }
+        await exitGate;
       },
     };
     const iterator = query[Symbol.asyncIterator]();
@@ -150,7 +153,7 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
     updates = [];
     queries = [];
     failInitialization = [];
-    initializationGate = turnGate = updateGate = undefined;
+    initializationGate = turnGate = exitGate = updateGate = undefined;
     updateReached = deferred();
     sdk.query.mockImplementation((request) => {
       const query = createQuery(request);
@@ -411,6 +414,29 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
           position: "after",
         });
       });
+    });
+
+    // The closed process writes to the transcript as it exits, and a next
+    // rewind must not start before that.
+    it.each([
+      ["_session/rewind", REWIND_CLIENT],
+      ["session/rewind", STANDARD_CLIENT],
+    ])("%s answers once the closed query has ended", async (method, capabilities) => {
+      const sessionId = await start(capabilities);
+      await prompt(sessionId);
+      const exit = deferred();
+      exitGate = exit.promise;
+      let answered = false;
+      const request = { sessionId, cursorId: "before:u3" };
+      const rewound = (
+        method === "session/rewind" ? agent.rewindSession(request) : agent.airRewindSession(request)
+      ).then(() => (answered = true));
+
+      await vi.waitFor(() => expect(agent.sessions[sessionId]!.query).toBe(queries[1]));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(answered).toBe(false);
+      exit.resolve();
+      await rewound;
     });
 
     it("does not guard an earlier turn with resumeDropsTurn", async () => {

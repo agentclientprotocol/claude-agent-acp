@@ -98,6 +98,7 @@ describe("AsyncTaskRuntime", () => {
       isBackgrounded: true,
       outputFilePath: "/private/tmp/claude/tasks/bpux8xmfg.output",
       toolCallId: "bash-tool",
+      resultText: expect.stringMatching(/^Command running in background/),
     });
     // The SDK can report local_bash before the Bash result proves that it was
     // backgrounded. The structured result must promote that existing task.

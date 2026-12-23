@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.119.2](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.119.1...v0.119.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* hide the tools-used line above a subagent's report ([#1908](https://github.com/agentclientprotocol/claude-agent-acp/issues/1908)) ([6e1b137](https://github.com/agentclientprotocol/claude-agent-acp/commit/6e1b137fd9a81bcb526420e86abb80692ee65cb0))
+* keep a pinned model's id when a session resumes on that model ([#1794](https://github.com/agentclientprotocol/claude-agent-acp/issues/1794)) ([7965d5e](https://github.com/agentclientprotocol/claude-agent-acp/commit/7965d5eb403704d62f5423a5fcf0688f2e43cdcd))
+* keep a session's model when it is loaded again ([#1904](https://github.com/agentclientprotocol/claude-agent-acp/issues/1904)) ([c7572b5](https://github.com/agentclientprotocol/claude-agent-acp/commit/c7572b593958d1832786d477975c59cdeb4ebfd9))
+* run the model that the client passes ([#1751](https://github.com/agentclientprotocol/claude-agent-acp/issues/1751)) ([8f01efa](https://github.com/agentclientprotocol/claude-agent-acp/commit/8f01efa71fa0877c1159ed2e6af7076cbb64bb81))
+* send a reply once when Claude Code rewrites its text ([#1900](https://github.com/agentclientprotocol/claude-agent-acp/issues/1900)) ([ede424e](https://github.com/agentclientprotocol/claude-agent-acp/commit/ede424ee011e68ab8cbb03eee0d0eb969d2474b7))
+* send the context usage of a restored session after session/load, resume and fork ([#1676](https://github.com/agentclientprotocol/claude-agent-acp/issues/1676)) ([03f93ac](https://github.com/agentclientprotocol/claude-agent-acp/commit/03f93ac61cba10f124005e83989a892c3856d477))
+* show the output of background commands in their terminal ([#1906](https://github.com/agentclientprotocol/claude-agent-acp/issues/1906)) ([f2e2eaa](https://github.com/agentclientprotocol/claude-agent-acp/commit/f2e2eaa33cdf0c6c6b42d0d64811ff021d083030))
+* stream thinking live again and keep narration in the reply ([#1905](https://github.com/agentclientprotocol/claude-agent-acp/issues/1905)) ([aca9b75](https://github.com/agentclientprotocol/claude-agent-acp/commit/aca9b75f848ff0545b10b9ef42de6949a1549c64))
+* **subagents:** keep a background launch's acknowledgement out of the child's reply ([#1865](https://github.com/agentclientprotocol/claude-agent-acp/issues/1865)) ([c722059](https://github.com/agentclientprotocol/claude-agent-acp/commit/c72205964be93b34a81923c4c5df53bad251709a))
+* wait for the old Claude Code process before a rewind answers ([#1907](https://github.com/agentclientprotocol/claude-agent-acp/issues/1907)) ([cda6600](https://github.com/agentclientprotocol/claude-agent-acp/commit/cda66007c748f5c97493daeddda4ba009aaa5235))
+
+## [0.119.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.119.0...v0.119.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* name the model's version in the default row's description ([#1897](https://github.com/agentclientprotocol/claude-agent-acp/issues/1897)) ([87d1d6c](https://github.com/agentclientprotocol/claude-agent-acp/commit/87d1d6c45b41cadb8b03d7dd204477038f56a940))
+* **session:** reject path-traversing sessionIds in findTranscript ([#1876](https://github.com/agentclientprotocol/claude-agent-acp/issues/1876)) ([9dfe2aa](https://github.com/agentclientprotocol/claude-agent-acp/commit/9dfe2aa450a79efedccd5097a1f48ff4fe003c9e))
+* update to @anthropic-ai/claude-agent-sdk 0.3.355 ([#1898](https://github.com/agentclientprotocol/claude-agent-acp/issues/1898)) ([6398ba4](https://github.com/agentclientprotocol/claude-agent-acp/commit/6398ba47cbe0f648c7448b9d5ff8e1c5b38b6e23))
+* **v1:** use null-prototype object for sessions map to prevent Object.prototype pollution ([#1874](https://github.com/agentclientprotocol/claude-agent-acp/issues/1874)) ([625759d](https://github.com/agentclientprotocol/claude-agent-acp/commit/625759d3978919a37b9613620e7aeaf2f7c896bb))
+* **v2:** serialize concurrent session/resume waiters after a failed start ([#1878](https://github.com/agentclientprotocol/claude-agent-acp/issues/1878)) ([5739754](https://github.com/agentclientprotocol/claude-agent-acp/commit/573975400c1f15dcac01cedcbfe623f8e62816ee))
+
+## [0.119.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.118.1...v0.119.0) (2026-12-21)
+
+
+### Features
+
+* declare the minimum supported Claude Code version ([#1884](https://github.com/agentclientprotocol/claude-agent-acp/issues/1884)) ([37db7fe](https://github.com/agentclientprotocol/claude-agent-acp/commit/37db7fecb1d9ca4a8844f25d9b7a91803bca251a))
+
+
+### Bug Fixes
+
+* list sessions whose cwd lies past the transcript head ([#1879](https://github.com/agentclientprotocol/claude-agent-acp/issues/1879)) ([f184435](https://github.com/agentclientprotocol/claude-agent-acp/commit/f1844357d0cf6741308dc9832ad3d66c89f9a161))
+* report the requested cwd in filtered session lists ([#1822](https://github.com/agentclientprotocol/claude-agent-acp/issues/1822)) ([624c3ca](https://github.com/agentclientprotocol/claude-agent-acp/commit/624c3ca05119065846ff8abe057e9f7ba0d3a191))
+* send narration between tool calls as part of the reply ([#1885](https://github.com/agentclientprotocol/claude-agent-acp/issues/1885)) ([3a99fd4](https://github.com/agentclientprotocol/claude-agent-acp/commit/3a99fd4b84421079716d319c37e605f53375cac4))
+* skip the helper commands of a folder's settings in session/options ([#1883](https://github.com/agentclientprotocol/claude-agent-acp/issues/1883)) ([597869a](https://github.com/agentclientprotocol/claude-agent-acp/commit/597869a0841d4ed4e4c3729f327381450b472bf8))
+* update to @anthropic-ai/claude-agent-sdk 0.3.353 ([#1887](https://github.com/agentclientprotocol/claude-agent-acp/issues/1887)) ([742e94e](https://github.com/agentclientprotocol/claude-agent-acp/commit/742e94ee966dd09506f68ae952f232c912250556))
+
 ## [0.118.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.118.0...v0.118.1) (2026-12-16)
 
 

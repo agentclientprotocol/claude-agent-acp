@@ -8,6 +8,7 @@ import {
   encodeProjectPath,
   longProjectPrefix,
 } from "./session-index/project-dirs.js";
+import { SessionIndex } from "./session-index/session-index.js";
 import { isBackgroundTranscript } from "./session-index/transcript-scan.js";
 import { sanitizeTitle } from "./session-titles.js";
 
@@ -40,16 +41,27 @@ async function findUniqueTranscripts(root: string, dirs: string[], rows: StoredS
 }
 
 /** The visible rows of one SDK page, in SDK order. */
-export async function buildSessionRows(
-  page: readonly SDKSessionInfo[],
-  requestedCwd?: string | null,
+export async function mapSdkSessionList(
+  sessions: readonly SDKSessionInfo[],
+  requestedCwd: string | null | undefined,
 ): Promise<SessionInfo[]> {
-  const rows = page.filter((session): session is StoredSession => !!session.cwd);
+  // The SDK reads a session's cwd from the first 64 KB of its transcript
+  // only. A first prompt with a larger image leaves no cwd there, so the SDK
+  // lists the session without one. The session index also reads the end.
+  const withoutCwd = sessions.filter((session) => !session.cwd).map(({ sessionId }) => sessionId);
+  const indexed = await new SessionIndex().getSessions(withoutCwd);
+  const cwds = new Map(indexed.map((row) => [row.sessionId, row.cwd]));
+  const rows: StoredSession[] = [];
+  for (const session of sessions) {
+    const cwd = session.cwd || cwds.get(session.sessionId);
+    if (cwd) rows.push({ ...session, cwd });
+  }
   if (rows.length === 0) return [];
   const background = await findBackgroundSessions(rows, requestedCwd);
   return rows.map((session) => ({
     sessionId: session.sessionId,
-    cwd: session.cwd,
+    // A synced transcript can record a cwd from another machine.
+    cwd: requestedCwd ?? session.cwd,
     title: sanitizeTitle(session.summary),
     updatedAt: new Date(session.lastModified).toISOString(),
     ...(background.has(session) && { _meta: { claudeCode: { background: true } } }),

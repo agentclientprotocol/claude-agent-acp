@@ -1849,7 +1849,9 @@ describe("old session/list path", () => {
     expect(all.sessions.map((s) => [s.title, s.cwd, s._meta])).toEqual([
       ["new human", source, undefined],
     ]);
-    expect((await agent.listSessions({ cwd: workspace })).sessions).toEqual(all.sessions);
+    expect((await agent.listSessions({ cwd: workspace })).sessions).toEqual([
+      { ...all.sessions[0], cwd: workspace },
+    ]);
     expect((await agent.listSessions({ cwd: source })).sessions[0]?._meta).toEqual({
       claudeCode: { background: true },
     });
@@ -1884,7 +1886,7 @@ describe("old session/list path", () => {
       expect(page.sessions).toEqual([
         {
           sessionId,
-          cwd: recordedCwd,
+          cwd: workspace,
           title: "Review this",
           updatedAt: (await fs.stat(path.join(project, `${sessionId}.jsonl`))).mtime.toISOString(),
           _meta: { claudeCode: { background: true } },

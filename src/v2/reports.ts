@@ -33,7 +33,7 @@ import {
   cacheResultContextWindow,
   immediateContextWindow,
   providerCacheKeyFor,
-  readContextWindow,
+  readContextUsage,
 } from "../context-window.js";
 import { IdleCompaction } from "../idle-compaction.js";
 import type { UnservedMcpServer } from "../mcp-servers.js";
@@ -565,34 +565,46 @@ export class SessionReports {
    * The window of model `id` without IPC: one learned from a result of this
    * or another session on the same backend, else the default. The default is
    * then replaced by what Claude Code reports in the background
-   * (`readContextWindow`), until a result reports the window.
+   * (`readContextUsage`), until a result reports the window.
    */
   private seedContextWindow(id: string, info: ModelInfo | undefined): void {
     this.modelId = id;
     const seeded = immediateContextWindow(this.providerCacheKey, id, info);
     this.contextWindow = seeded.size;
     this.contextWindowAuthoritative = seeded.authoritative;
-    const query = this.query;
-    if (seeded.authoritative || !query) return;
-    const current = () => !this.disposed && this.modelId === id;
-    // A synchronous throw must not fail the caller either.
-    Promise.resolve()
-      .then(() => readContextWindow(query))
-      .then(
-        (window) => {
-          if (!current() || this.contextWindowAuthoritative || window === undefined) return;
-          this.contextWindow = window;
-          this.contextWindowAuthoritative = true;
-        },
-        (error: unknown) => {
-          if (current()) {
-            this.host.logger.error(
-              `Session ${this.host.sessionId}: failed to read the context window`,
-              error,
-            );
-          }
-        },
-      );
+    if (!seeded.authoritative) void this.refreshContextUsage();
+  }
+
+  /**
+   * Replaces a default context window with the one that Claude Code reports
+   * (`readContextUsage`). With `atTurnBoundary`, it also sends the reported
+   * usage, unless a turn is open by then: that turn sends its own.
+   */
+  async refreshContextUsage(atTurnBoundary?: () => boolean): Promise<void> {
+    const { query, modelId } = this;
+    if (!query) return;
+    const current = () => !this.disposed && this.modelId === modelId;
+    try {
+      const { totalTokens, rawMaxTokens } = await readContextUsage(query);
+      if (!current()) return;
+      if (!this.contextWindowAuthoritative && rawMaxTokens > 0) {
+        this.contextWindow = rawMaxTokens;
+        this.contextWindowAuthoritative = true;
+      }
+      if (!atTurnBoundary?.()) return;
+      this.sendUsage({
+        sessionUpdate: "usage_update",
+        used: totalTokens,
+        size: this.contextWindow,
+      });
+    } catch (error) {
+      if (current()) {
+        this.host.logger.error(
+          `Session ${this.host.sessionId}: failed to refresh the context usage`,
+          error,
+        );
+      }
+    }
   }
 
   /**
