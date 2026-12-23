@@ -6104,6 +6104,69 @@ describe("ACP v2 prompts", () => {
     ).toEqual(chunks.map((chunk) => ({ messageId: "msg_answer", text: chunk })));
   });
 
+  it("sends streamed text once when a reply arrives as one assistant message per block", async () => {
+    scriptTurns(async function* (options) {
+      yield stream(options, {
+        type: "message_start",
+        message: { id: "msg_multi", role: "assistant", content: [], usage: {} },
+      });
+      yield stream(options, {
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "thinking", thinking: "" },
+      });
+      yield stream(options, {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "thinking_delta", thinking: "Let me think." },
+      });
+      yield stream(options, {
+        type: "content_block_start",
+        index: 1,
+        content_block: { type: "text", text: "" },
+      });
+      yield stream(options, {
+        type: "content_block_delta",
+        index: 1,
+        delta: { type: "text_delta", text: "The answer." },
+      });
+      const assistant = (content: unknown[]) => ({
+        type: "assistant",
+        message: {
+          id: "msg_multi",
+          type: "message",
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          content,
+          stop_reason: "end_turn",
+          stop_sequence: null,
+          usage: { input_tokens: 3, output_tokens: 2 },
+        },
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: options.sessionId,
+      });
+      yield assistant([{ type: "thinking", thinking: "Let me think." }]);
+      yield assistant([{ type: "text", text: "The answer." }]);
+      yield result(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+      await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
+      await client.authUpdate(1);
+    });
+
+    expect(
+      client.updates("agent_message_chunk").map((update) => ({
+        messageId: update.messageId,
+        text: (update.content as { text: string }).text,
+      })),
+    ).toEqual([{ messageId: "msg_multi", text: "The answer." }]);
+  });
+
   it("drops the consolidated messages of the work a cancel stops, except the results of its shown tool calls", async () => {
     const interrupted = Promise.withResolvers<void>();
     sdk.interrupt = async () => interrupted.resolve();

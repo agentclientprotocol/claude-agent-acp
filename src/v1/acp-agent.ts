@@ -7506,12 +7506,10 @@ export class ClaudeAcpAgent {
             ) {
               // Each text/thinking block may have streamed live as deltas
               // already, for the top level and for a subagent. Forward only
-              // the un-streamed remainder (see `unstreamedRemainder`), and
-              // reset the record of the stream so the next message starts
-              // fresh.
+              // the un-streamed remainder (see `unstreamedRemainder`), which
+              // also consumes the streamed blocks this message matched.
               const streamed = streamedBlocksOf(message.parent_tool_use_id);
               content = unstreamedRemainder(message.message, streamed, currentStreamMessageId);
-              streamed.length = 0;
               droppedStreams.delete(message.parent_tool_use_id ?? "");
             } else if (message.type === "assistant") {
               // Nested text/thinking stays internal for a client that does

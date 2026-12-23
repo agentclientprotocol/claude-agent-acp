@@ -228,7 +228,6 @@ export class SessionOutput {
       : message.message.content.filter(
           (block) => block.type !== "text" && block.type !== "thinking",
         );
-    if (ownText) this.streamedBlocks.length = 0;
     if (this.stoppedWork(message)) return;
     for (const block of message.message.content) {
       this.closeUnanswered(message.parent_tool_use_id, block, message.message.id || undefined);
