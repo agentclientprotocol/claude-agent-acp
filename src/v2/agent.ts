@@ -714,8 +714,9 @@ class V2Agent implements AgentHandle, SessionConnection {
    * From the request to `replay_complete`, the session and its subagent
    * sessions send only the replay. What they send besides, such as the
    * output of work that goes on in an active session, goes out after
-   * `replay_complete` (see `replay-hold.ts`). A resume that fails sends no
-   * `replay_complete`, and then what the session held.
+   * `replay_complete` (see `replay-hold.ts`). When the resume fails before
+   * its `replay_complete`, it goes out after the error response instead. An
+   * active session stays active when a resume of it fails.
    */
   resumeSession(params: v2.ResumeSessionRequest): Promise<v2.ResumeSessionResponse> {
     const { sessionId } = params;
@@ -746,9 +747,14 @@ class V2Agent implements AgentHandle, SessionConnection {
     const release = replayFrom != null ? this.replays.begin(sessionId) : undefined;
     try {
       return await this.resumeHeld(params, initial, release);
-    } finally {
-      // A resume that failed before its `replay_complete`.
-      release?.();
+    } catch (error) {
+      // The SDK writes the error response once this handler rejects, before a
+      // timer runs. Sent any earlier, the held updates would look like part of
+      // the unfinished replay.
+      if (release) setTimeout(release, 0);
+      // The error answers the setup too: a restart that waits for it can run.
+      this.restarts.setupAnswered(sessionId);
+      throw error;
     }
   }
 
@@ -809,7 +815,7 @@ class V2Agent implements AgentHandle, SessionConnection {
             "Workspace roots cannot change while work or input requests remain. Resume with the current roots, or try again after work ends.",
           );
         }
-        await this.restarts.rootsChanged(sessionId, params);
+        await this.restarts.rootsChanged(sessionId, session, params);
         session = this.sessions.get(sessionId);
         if (
           !session ||

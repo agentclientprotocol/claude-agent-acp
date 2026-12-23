@@ -4212,19 +4212,25 @@ describe("ACP v2 core", () => {
       expect(receivedAtRequest).toContain("replay_complete");
     });
 
-    it("goes out without a replay_complete when the replay fails", async () => {
+    it("goes out after the error response, without a replay_complete, when the replay fails", async () => {
       const read = Promise.withResolvers<Awaited<ReturnType<typeof getSessionMessages>>>();
-      const client = v2Client();
-      const error = await client.connect(async (agent) => {
-        const { resume } = await resumeWhileWorking(agent, read.promise);
+      let receivedAtRequest: string[] = [];
+      const client = v2Client({
+        answerPermission: () => {
+          receivedAtRequest = kinds(client.sessionUpdates);
+          return { outcome: { outcome: "cancelled" } };
+        },
+      });
+      await client.connect(async (agent) => {
+        const { resume, asked } = await resumeWhileWorking(agent, read.promise);
         read.reject(new Error("The transcript cannot be read"));
-        const error = await resume.catch((error: unknown) => error);
-        await vi.waitFor(() => expect(client.permissionRequests).toHaveLength(1));
-        return error;
+        await expect(resume).rejects.toMatchObject({ code: -32603 });
+        expect(client.sessionUpdates).toEqual([]);
+        await asked;
       });
 
-      expect(error).toMatchObject({ code: -32603 });
-      expect(kinds(client.sessionUpdates)).toContain("agent_message_chunk");
+      // In the order it was sent: the message first, then the permission request.
+      expect(receivedAtRequest).toContain("agent_message_chunk");
       expect(kinds(client.sessionUpdates)).not.toContain("replay_complete");
     });
   });

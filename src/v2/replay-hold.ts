@@ -4,7 +4,8 @@
  * history. Every other update of the session and of its subagent sessions,
  * such as a chunk of a message that streams, a notice or a state, waits and
  * goes out after `replay_complete`, in the order it was sent. So does a
- * permission request or an elicitation.
+ * permission request or an elicitation. When the resume fails before its
+ * `replay_complete`, they go out after the error response instead.
  *
  * The replay itself runs in one synchronous step ({@link ReplayHolds.replay}),
  * so what a session sends during that step is not held: its replayed history
@@ -37,9 +38,9 @@ export class ReplayHolds {
   /**
    * A resume of `sessionId` that replays came: the session holds its sends
    * from now on. Returns the release, to call once the session's
-   * `replay_complete` went out, or the resume failed. It sends what the
-   * session held, unless another replay of the session is still in flight.
-   * Calling it again does nothing.
+   * `replay_complete` or the error response of the resume went out. It sends
+   * what the session held, unless another replay of the session is still in
+   * flight. Calling it again does nothing.
    */
   begin(sessionId: string): () => void {
     const hold = this.sessions.get(sessionId) ?? { resumes: 0, sends: [], senders: new Set() };
