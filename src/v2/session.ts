@@ -982,6 +982,10 @@ export class V2Session implements RequestTarget {
     return this.connection.air.client;
   }
 
+  currentMode(): string {
+    return this.config.currentMode();
+  }
+
   availableModes(): string[] {
     return this.config.availableModeIds();
   }

@@ -288,6 +288,7 @@ import {
   type ResumedSessionSnapshot,
 } from "../resumed-session.js";
 import { SessionTiming } from "../session-timing.js";
+import { bypassSafetyDenial } from "../permissions/bypass-safety-denial.js";
 import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
 import { normalizeDurablePermissionChangeSet } from "../permissions/normalization.js";
 import { buildClaudePermissionOptions } from "../permissions/options.js";
@@ -9916,10 +9917,8 @@ export class ClaudeAcpAgent {
   }
 
   canUseTool(sessionId: string): CanUseTool {
-    return async (
-      toolName,
-      toolInput,
-      {
+    return async (toolName, toolInput, options) => {
+      const {
         signal,
         suggestions,
         toolUseID,
@@ -9933,8 +9932,7 @@ export class ClaudeAcpAgent {
         defaultToNo,
         suppressAlwaysAllowRule,
         mcpServer,
-      },
-    ) => {
+      } = options;
       const session = this.sessions[sessionId];
       if (!session) {
         return {
@@ -9952,6 +9950,8 @@ export class ClaudeAcpAgent {
         );
         return { behavior: "deny", message: "The user cancelled this prompt." };
       }
+      const safetyDenial = bypassSafetyDenial(session.modes.currentModeId, options);
+      if (safetyDenial) return safetyDenial;
 
       const { parentToolUseId, toolCallSessionId: permissionSessionId } = this.toolUseOwner(
         session,
@@ -10023,10 +10023,10 @@ export class ClaudeAcpAgent {
 
       // Do not auto-allow here based on the session's advertised mode. Claude
       // Code applies bypassPermissions before invoking canUseTool; a request
-      // that still reaches this callback is deliberately bypass-immune (for
-      // example a safety check, a tool requiring user interaction, or an
+      // that still reaches this point is deliberately bypass-immune (for
+      // example a tool requiring user interaction, a hook that asks, or an
       // explicit ask rule). Re-applying bypass in the host would erase that
-      // provider safety decision.
+      // decision. `bypassSafetyDenial` above denied the safety checks.
 
       // No persistent "always allow" option when the user's own ask rule forced
       // the prompt, or when the CLI says the rule it would write grants more

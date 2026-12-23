@@ -1897,6 +1897,35 @@ describe("ACP v2 core", () => {
     expect(decision).toMatchObject({ behavior: "deny", decisionClassification: "user_reject" });
   });
 
+  it("denies a built-in safety check in bypassPermissions without asking the client", async () => {
+    const client = v2Client();
+    const decision = await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent);
+      await agent.request(v2.methods.agent.session.setConfigOption, {
+        sessionId: response.sessionId,
+        configId: "mode",
+        type: "id",
+        value: "bypassPermissions",
+      } as v2.SetSessionConfigOptionRequest);
+      return askPermission(
+        claude,
+        "Bash",
+        { command: "rm -rf $P/build" },
+        {
+          decisionReason: "Dangerous rm operation on possibly-empty variable path: $P/build",
+          decisionReasonType: "safetyCheck",
+          suppressAlwaysAllowRule: true,
+        },
+      );
+    });
+
+    expect(decision).toMatchObject({
+      behavior: "deny",
+      message: expect.stringContaining("possibly-empty variable path: $P/build"),
+    });
+    expect(client.permissionRequests).toEqual([]);
+  });
+
   it("sets a config option on the query and sends it as an update too", async () => {
     const client = v2Client();
     const { claude, configOptions } = await client.connect(async (agent) => {
