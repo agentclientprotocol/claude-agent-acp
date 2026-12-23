@@ -5596,9 +5596,9 @@ export class ClaudeAcpAgent {
                   // ends at its result. An idle that no earlier result owes
                   // means that result will not come (the stream dropped
                   // mid-cycle, as for a turn in issue #825), so the cycle ends
-                  // here. An owed idle belongs to an earlier result: it can lag
-                  // past the cycle's first output.
-                  if (session.owedTrailingIdles === 0) {
+                  // here. An idle that an earlier cycle's result owes can lag
+                  // past the cycle's first output, so it does not end the cycle.
+                  if (asyncTasks.idleEndsAutonomousTurn(session.owedTrailingIdles)) {
                     if (asyncTasks.autonomousTurnOpen) {
                       await asyncTasks.autonomousTurnEnded("completed");
                     }
@@ -6299,15 +6299,16 @@ export class ClaudeAcpAgent {
             // before.
             const endsOwnCycle = isAutonomousResult || noTurnOwnsCycle();
             // A placeholder result (`num_turns: 0`, see below) comes before
-            // the followup that answers it, so the autonomous turn goes on.
-            if (
-              endsOwnCycle &&
-              asyncTasks.autonomousTurnOpen &&
-              (message.num_turns > 0 || message.is_error)
-            ) {
-              await asyncTasks.autonomousTurnEnded(
-                isFailedResult(message) ? "failed" : "completed",
-              );
+            // the followup that answers it, so the autonomous turn goes on. If
+            // no followup comes, the idle ends it.
+            if (endsOwnCycle && asyncTasks.autonomousTurnOpen) {
+              if (message.num_turns > 0 || message.is_error) {
+                await asyncTasks.autonomousTurnEnded(
+                  isFailedResult(message) ? "failed" : "completed",
+                );
+              } else {
+                asyncTasks.autonomousTurnPlaceholder();
+              }
             }
             const pendingExitPlanModeInterruption = session.pendingExitPlanModeInterruption;
             try {

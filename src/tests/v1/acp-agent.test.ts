@@ -27412,6 +27412,74 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       ]);
     });
 
+    // A fork of a session with live background tasks gets a "This conversation
+    // is a copy" notification per task, which Claude Code answers with no model call.
+    it.each([
+      ["one placeholder", 1],
+      ["two placeholders that share the idle", 2],
+    ])("ends at the idle when only %s came", async (_name, placeholders) => {
+      const { agent, asyncTaskUpdates } = await airAgent();
+      let finish = () => {};
+      const finished = new Promise<void>((resolve) => (finish = resolve));
+      injectGeneratorSession(agent, () => {
+        async function* messageGenerator() {
+          yield running();
+          for (let i = 0; i < placeholders; i++) {
+            yield resultMessage({ origin: { kind: "task-notification" }, num_turns: 0 });
+          }
+          yield idle();
+          // The stream stays open: its end would end the task too.
+          await finished;
+        }
+        return messageGenerator();
+      });
+
+      (agent as any).ensureConsumer(agent.sessions["test-session"], "test-session");
+      try {
+        await waitFor(() => asyncTaskUpdates().length === 2);
+        expect(asyncTaskUpdates().map((update) => update.state ?? update.sessionUpdate)).toEqual([
+          "async_task_spawned",
+          "completed",
+        ]);
+      } finally {
+        finish();
+        await agent.sessions["test-session"]?.consumer;
+      }
+    });
+
+    it("keeps the turn open at the idle of the turn before, also after a placeholder", async () => {
+      const { agent, asyncTaskUpdates } = await airAgent();
+      let wake = () => {};
+      const woken = new Promise<void>((resolve) => (wake = resolve));
+      let statesAtIdle: unknown[] = [];
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          yield userEcho((await iter.next()).value);
+          yield running();
+          yield resultMessage();
+          await woken;
+          yield assistantText("the first build passed");
+          yield resultMessage({ origin: { kind: "task-notification" }, num_turns: 0 });
+          yield idle(); // The prompt's late trailer.
+          statesAtIdle = asyncTaskUpdates().map((update) => update.state ?? update.sessionUpdate);
+          yield resultMessage({ origin: { kind: "task-notification" } });
+          yield idle();
+        }
+        return messageGenerator();
+      });
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+      wake();
+      await agent.sessions["test-session"]?.consumer;
+
+      expect(statesAtIdle).toEqual(["async_task_spawned"]);
+      expect(asyncTaskUpdates().map((update) => update.state ?? update.sessionUpdate)).toEqual([
+        "async_task_spawned",
+        "completed",
+      ]);
+    });
+
     it("starts at the first output when the state never left running", async () => {
       const { agent, asyncTaskUpdates } = await airAgent();
       let wake = () => {};
