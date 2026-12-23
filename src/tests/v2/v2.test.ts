@@ -1897,7 +1897,7 @@ describe("ACP v2 core", () => {
     expect(decision).toMatchObject({ behavior: "deny", decisionClassification: "user_reject" });
   });
 
-  it("denies a built-in safety check in bypassPermissions without asking the client", async () => {
+  it("denies a dangerous rm in bypassPermissions without asking the client", async () => {
     const client = v2Client();
     const decision = await client.connect(async (agent) => {
       const { response, claude } = await openSession(agent);

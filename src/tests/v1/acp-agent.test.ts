@@ -7030,7 +7030,7 @@ describe("canUseTool in bypassPermissions mode", () => {
     expect(result).toMatchObject({ behavior: "allow", toolUseID: "tool-1" });
   });
 
-  it("denies a built-in safety check without asking the client", async () => {
+  it("denies a dangerous rm without asking the client", async () => {
     const { agent, events } = setup();
 
     const result = await agent.canUseTool("session-1")("Bash", { command: "rm -rf $P/build" }, {

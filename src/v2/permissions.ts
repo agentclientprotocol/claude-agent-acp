@@ -10,7 +10,7 @@ import type { RequestPermissionResponse, ToolCallUpdate } from "@agentclientprot
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { CanUseTool, PermissionMode, PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { previewPatchContent } from "../diff.js";
-import { bypassSafetyDenial } from "../permissions/bypass-safety-denial.js";
+import { bypassRemovalDenial } from "../permissions/bypass-removal-denial.js";
 import { normalizeDurablePermissionChangeSet } from "../permissions/normalization.js";
 import { buildClaudePermissionOptions } from "../permissions/options.js";
 import {
@@ -91,8 +91,8 @@ export function denyingStoppedWork(
 
 export function canUseTool(host: PermissionHost): CanUseTool {
   return async (toolName, toolInput, askOptions) => {
-    const safetyDenial = bypassSafetyDenial(host.currentMode(), askOptions);
-    if (safetyDenial) return safetyDenial;
+    const removalDenial = bypassRemovalDenial(host.currentMode(), askOptions);
+    if (removalDenial) return removalDenial;
     const {
       signal,
       suggestions,

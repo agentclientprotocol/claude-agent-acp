@@ -755,9 +755,9 @@ The adapter does not allow a callback only because the session mode is `bypassPe
 Claude Code applies bypass before it calls `canUseTool`.
 A request that still arrives is bypass-immune, safety-sensitive, interactive, or forced by an explicit ask rule or a hook.
 
-In `bypassPermissions`, the adapter denies a request of a built-in Claude Code safety check (`decision_reason_type: "safetyCheck"`), such as `rm -rf $DIR/build`, without asking the client.
+In `bypassPermissions`, the adapter denies an `rm` or `rmdir` that Claude Code calls dangerous, such as `rm -rf $DIR/build`, without asking the client, as Claude Code does in its Desktop app.
 The denial gives Claude the reason, so it can rewrite the command, and the tool call fails with it.
-The client still gets the requests that an ask rule or a hook of the user forces, questions, and every request of the other modes.
+The client still gets such a request when an ask rule of the user matches it or the session is in another mode, and every other request.
 
 ### Cancellation and failures
 
