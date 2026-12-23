@@ -40,7 +40,13 @@ export const ZERO_USAGE = Object.freeze({
 export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
 
 /** `_meta.quota` for work that spent `usage` in its main agent loop and
- *  `modelUsage` by model (see `turnQuotaMeta` in `v1/acp-agent.ts`). */
+ *  `modelUsage` by model, shaped like codex-acp's (snake_case container keys,
+ *  camelCase counters) so a client reads one shape from either agent.
+ *
+ *  The two halves have different scopes, and by design don't have to add up:
+ *  `result.modelUsage` also counts Task subagents, sidechains and internal
+ *  calls such as compaction, so the `model_usage` rows can total more than
+ *  `token_count`. */
 export function quotaMeta(usage: AccumulatedUsage, modelUsage: ModelTokenTally | undefined) {
   return {
     quota: {

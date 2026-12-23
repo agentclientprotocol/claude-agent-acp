@@ -49,11 +49,11 @@ export type IdleOutcome = Extract<
 >;
 
 /** What a prompt's turn that ended without a result spent. */
-const NOTHING_SPENT: AccumulatedUsage = {
-  inputTokens: 0,
-  outputTokens: 0,
-  cachedReadTokens: 0,
-  cachedWriteTokens: 0,
+const NOTHING_SPENT = {
+  _meta: quotaMeta(
+    { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 },
+    {},
+  ),
 };
 
 /**
@@ -70,11 +70,7 @@ export function idleOutcome(
   report?: TurnReport,
   prompted = false,
 ): IdleOutcome {
-  const spent = end
-    ? { _meta: end._meta }
-    : prompted
-      ? { _meta: quotaMeta(NOTHING_SPENT, {}) }
-      : {};
+  const spent = end ? { _meta: end._meta } : prompted ? NOTHING_SPENT : {};
   if (cancelled) return { stopReason: "cancelled", ...spent };
   // Claude Code's sign-in message fails the turn.
   if (report?.loginRequired) return failed(RequestError.authRequired());

@@ -316,12 +316,6 @@ function withoutSessionReadCapability(record: Recorded): Recorded {
   return { ...record, payload: { ...payload, _meta: without(meta, "sessionRead") } };
 }
 
-/** `record` without `usage`, when it is a `session/prompt` response. */
-function withoutPromptUsage(record: Recorded): Recorded {
-  if (record.kind !== "promptResponse") return record;
-  return { ...record, payload: without(record.payload as Json, "usage") };
-}
-
 /**
  * Returns the differences between the baseline and the current traffic that
  * the compatibility rule does not allow. An empty list means compatible.
@@ -332,7 +326,8 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
       withoutSessionCapabilities(withoutAirOnlyKeys(record) as Recorded, ["subagents"]),
     )
     .map(withMcpToolTitle)
-    .map(withoutPromptUsage)
+    // Only a prompt response has a top-level `usage`.
+    .map((record) => ({ ...record, payload: without(record.payload as Json, "usage") }))
     .filter((record) => {
       const update = updateOf(record);
       return !(update?.sessionUpdate === "session_info_update" && Object.keys(update).length === 1);

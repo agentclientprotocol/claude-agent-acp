@@ -227,11 +227,10 @@ export class LastReportedEntity {
     const before = records?.get(cursorId);
     if (before) this.bySession.set(sessionId, before);
     else this.bySession.delete(sessionId);
-    if (!records?.has(cursorId)) return;
     let cut = false;
-    for (const id of [...records.keys()]) {
+    for (const id of records?.keys() ?? []) {
       cut ||= id === cursorId;
-      if (cut) records.delete(id);
+      if (cut) records?.delete(id);
     }
   }
 

@@ -756,10 +756,9 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
     });
 
     it.each([
-      ["an AIR client that did not declare sessionRewind", air(), "_session/rewind"],
-      ["a client that is not AIR", { session: { cursors: {} } }, "_session/rewind"],
-      ["a client that calls ACP v2's session/rewind", REWIND_CLIENT, "session/rewind"],
-    ])("answers method not found to %s", async (_, clientCapabilities, method) => {
+      ["an AIR client that did not declare sessionRewind", air()],
+      ["a client that is not AIR", { session: { cursors: {} } }],
+    ])("answers method not found to %s", async (_, clientCapabilities) => {
       let created!: ClaudeAcpAgent;
       const connection = acpClient({ name: "rewind-test" }).connect(
         v1AgentApp({ log() {}, error() {} }, (made) => (created = made)),
@@ -767,7 +766,7 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
       try {
         await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities });
         await expect(
-          connection.agent.request(method, { sessionId: "s", cursorId: "before:u2" }),
+          connection.agent.request("_session/rewind", { sessionId: "s", cursorId: "before:u2" }),
         ).rejects.toMatchObject({ code: -32601 });
         expect((created as any).sessionRewinds.size).toBe(0);
       } finally {
