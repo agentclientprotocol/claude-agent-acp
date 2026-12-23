@@ -1676,6 +1676,22 @@ describe("authorization", () => {
       });
     });
 
+    describe("on side question", () => {
+      it("refuses the question without asking Claude Code", async () => {
+        const [agent] = await createAgentMock();
+        hideClaudeAuth();
+        mockAccount(SIGNED_IN_WITH_KEY, { accountInfo: async () => ({ subscriptionType: "pro" }) });
+        const { sessionId } = await agent.newSession(newSessionParams());
+        const ask = vi.fn();
+        (agent.sessions[sessionId].query as any).askSideQuestion = ask;
+
+        await expect(agent.sideQuestion({ sessionId, question: "q" })).rejects.toMatchObject(
+          refusal,
+        );
+        expect(ask).not.toHaveBeenCalled();
+      });
+    });
+
     describe("on providers/disable", () => {
       it("keeps going when a session cannot be recreated", async () => {
         const unhandled: unknown[] = [];
