@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModelUsage, SDKAssistantMessage, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { cumulativeUsage, TokenUsageReports } from "../token-usage.js";
+import { sleep } from "../utils.js";
 import { transcriptCall, transcriptCallUsage, writeSubagentTranscript } from "./helpers.js";
 
 const event = (event: object) =>
@@ -77,6 +78,31 @@ describe("TokenUsageReports", () => {
     await expect(reports.subagentCalls("agent1")).resolves.toEqual([transcriptCallUsage(20)]);
     await expect(reports.subagentCalls("no-transcript")).resolves.toEqual([]);
     expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("waits for the calls that the transcript gets after the end of the run", async () => {
+    const reports = new TokenUsageReports(sessionId, logger);
+    const [first, last] = [transcriptCall("msg_1", 10), transcriptCall("msg_2", 20)];
+    // Claude Code streams a subagent's message with the output count from the call's start.
+    for (const id of ["msg_1", "msg_2"]) {
+      const message = { ...assistant(id, 3), parent_tool_use_id: "toolu_1", agent_id: "agent1" };
+      expect(reports.modelCall(message)).toBeUndefined();
+    }
+    await writeSubagentTranscript(sessionId, "agent1", [first]);
+
+    const calls = reports.subagentCalls("agent1");
+    await sleep(100);
+    await writeSubagentTranscript(sessionId, "agent1", [first, last]);
+
+    await expect(calls).resolves.toEqual([transcriptCallUsage(10), transcriptCallUsage(20)]);
+  });
+
+  it("reports the other calls when the transcript never gets one", async () => {
+    const reports = new TokenUsageReports(sessionId, logger);
+    reports.modelCall({ ...assistant("msg_lost", 3), agent_id: "agent1" });
+    await writeSubagentTranscript(sessionId, "agent1", [transcriptCall("msg_1", 10)]);
+
+    await expect(reports.subagentCalls("agent1")).resolves.toEqual([transcriptCallUsage(10)]);
   });
 
   it("leaves out the parent's call that a fork's transcript starts with", async () => {

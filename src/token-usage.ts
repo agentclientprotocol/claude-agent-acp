@@ -17,6 +17,14 @@ import {
   type AccumulatedUsage,
 } from "./session-usage.js";
 import { isMissing, readSubagentRecords } from "./subagent-history.js";
+import { sleep } from "./utils.js";
+
+/**
+ * How long to wait for the transcript to hold a subagent's last calls. Claude
+ * Code 2.1.355 writes them up to 100 ms after it reports the end of the run.
+ */
+const TRANSCRIPT_WAIT_MS = 1000;
+const TRANSCRIPT_POLL_MS = 25;
 
 type TokenUsageUpdate = Extract<SessionUpdate, { sessionUpdate: "token_usage" }>;
 type ApiMessage = Pick<SDKAssistantMessage["message"], "id" | "model" | "usage">;
@@ -66,6 +74,8 @@ export class TokenUsageReports {
   private call: ApiMessage | undefined;
   /** The ids of the reported subagent calls. */
   private readonly reported = new Set<string>();
+  /** By subagent, the ids of the calls that came since its last report. */
+  private readonly unreported = new Map<string, Set<string>>();
 
   constructor(
     private readonly sessionId: string,
@@ -77,12 +87,19 @@ export class TokenUsageReports {
    * counts of each `message_delta` replace the ones before. For an interrupted
    * call, Claude Code repeats the counts from the start of the call. A call that
    * did not stream (Claude Code's fallback when streaming fails) only has
-   * `assistant` messages, each with the final counts.
+   * `assistant` messages, each with the final counts. A subagent's call gives no
+   * update, but {@link subagentCalls} then waits for it.
    */
   modelCall(message: SDKMessage): TokenUsageUpdate | undefined {
-    if (message.type === "assistant" && message.parent_tool_use_id === null) {
+    if (message.type === "assistant") {
       const call = message.message;
-      if (call.model === "<synthetic>" || call.id === this.call?.id) return undefined;
+      if (call.model === "<synthetic>") return undefined;
+      if (message.agent_id !== undefined) {
+        const calls = this.unreported.get(message.agent_id) ?? new Set();
+        this.unreported.set(message.agent_id, calls.add(call.id));
+        return undefined;
+      }
+      if (message.parent_tool_use_id !== null || call.id === this.call?.id) return undefined;
       this.call = call;
       return tokenUsageUpdate(call);
     }
@@ -105,19 +122,32 @@ export class TokenUsageReports {
    * reported, from its transcript, once Claude Code reports the end of its run.
    * Claude Code streams no events for a subagent, and the output count of its
    * `assistant` messages is the one from the start of the call. The transcript
-   * has the final counts by then, except for a call that a stop interrupted.
+   * has the final counts, except for a call that a stop interrupted, but can get
+   * the last calls only after the end. So this reads it again until it has each
+   * call that {@link modelCall} saw, for at most {@link TRANSCRIPT_WAIT_MS}.
    * Empty for a subagent without a transcript.
    */
   async subagentCalls(agentId: string): Promise<TokenUsageUpdate[]> {
     const updates: TokenUsageUpdate[] = [];
+    const awaited = this.unreported.get(agentId) ?? new Set();
+    this.unreported.delete(agentId);
+    const deadline = Date.now() + TRANSCRIPT_WAIT_MS;
     try {
-      for (const record of await readSubagentRecords(this.sessionId, agentId)) {
-        if (record.type !== "assistant" || Date.parse(record.timestamp!) < this.createdAt) continue;
-        // One record per content block, each with the counts of the whole call.
-        const message = record.message as ApiMessage;
-        if (message.model === "<synthetic>" || this.reported.has(message.id)) continue;
-        this.reported.add(message.id);
-        updates.push(tokenUsageUpdate(message));
+      for (;;) {
+        const records = await readSubagentRecords(this.sessionId, agentId);
+        for (const record of records) {
+          if (record.type !== "assistant") continue;
+          // One record per content block, each with the counts of the whole call.
+          const message = record.message as ApiMessage;
+          awaited.delete(message.id);
+          if (Date.parse(record.timestamp!) < this.createdAt) continue;
+          if (message.model === "<synthetic>" || this.reported.has(message.id)) continue;
+          this.reported.add(message.id);
+          updates.push(tokenUsageUpdate(message));
+        }
+        // No records: the session stores no transcript.
+        if (records.length === 0 || awaited.size === 0 || Date.now() >= deadline) break;
+        await sleep(TRANSCRIPT_POLL_MS);
       }
     } catch (error) {
       if (!isMissing(error)) {

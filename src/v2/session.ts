@@ -1209,10 +1209,11 @@ export class V2Session implements RequestTarget {
     }
     // Before the tasks take a subagent's messages: its file edits are the turn's.
     this.fileChanges?.message(message);
+    // Before the tasks take a subagent's messages: its calls are awaited at its end.
+    const modelCall = this.tokenUsage.modelCall(message);
     // Task events, and a subagent's messages, which go to its session.
     // What a task reads from a subagent's history is read before the next message.
     if (this.tasks.handle(message)) return this.tasks.handled();
-    const modelCall = this.tokenUsage.modelCall(message);
     if (modelCall) this.send(modelCall);
     this.lastEntry = endEntryAfter(message, this.lastEntry);
     switch (message.type) {
