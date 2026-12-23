@@ -166,7 +166,7 @@ The v2 core (`src/v2/`) serves an AIR client only the extensions that ACP v2 doe
 Its `initialize` response lists `agentFileChangeReport`, `recommendedValue`, `modelList` and `knownModels`
 and, for a client that declared `sessionIndex`, the session index capabilities.
 It also serves the [session index](#session-index).
-It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
+It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), [load replay end](#load-replay-end), and [request usage](#request-usage).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
 ACP v2 covers subagents, background work, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
 It does not serve the [tool call contract](#tool-call-contract) yet.
@@ -195,6 +195,7 @@ It does not serve the [tool call contract](#tool-call-contract) yet.
 | `sessionRewind`          | on request          | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability.                      | [Session rewind](#session-rewind)                       |
 | `sessionWriterGuard`     | yes                 | Refuses `session/load`, `session/resume` and `session/prompt` of a session that another live process holds.     | [Session writers](#session-writers)                     |
 | `loadReplayEnd`          | no                  | Sends one `session_info_update` after the whole history replay of a loaded session.                             | [Load replay end](#load-replay-end)                     |
+| `requestUsage`           | no                  | Sends the token usage of each model request of the main conversation.                                           | [Request usage](#request-usage)                         |
 | `rawInputRendering`      | no                  | Sends no display copy of readable input in `content`. The client renders `rawInput`.                            | [Tool call contract](#tool-call-contract)               |
 
 The adapter ignores `planContentDelta`.
@@ -248,6 +249,7 @@ The adapter keeps them where they are.
 | `is_mcp_tool_call`      | `tool_call._meta.is_mcp_tool_call: true`, AIR only                                                                                        | The tool call is an MCP tool call (`mcp__*`).                                      |
 | `steering`              | `initialize` response `_meta.steering = {supported: true}`                                                                                | The agent accepts `_session/steering` for a running turn.                          |
 | `quota`                 | `PromptResponse._meta.quota`                                                                                                              | Token usage of the turn, also split by model.                                      |
+| `quota`                 | `usage_update._meta.quota`, for a client that declares `requestUsage`                                                                     | Token usage of one model request, in the same shape. See [below](#request-usage).  |
 | `authStatus`            | `initialize` response `agentCapabilities._meta.authStatus`                                                                                | The agent pushes `_auth/status_update`. The object carries no payload.             |
 | `promptSuggestions`     | `session_info_update._meta.promptSuggestions = {suggestions: [{text}]}`, AIR only                                                         | The prompt the agent predicts for the next turn. An empty list clears it.          |
 
@@ -2189,6 +2191,42 @@ After the history replay of the loaded session, the agent then sends one more up
 - It does not come when the replay stops or fails. The replay stops when the CLI start fails during the replay.
 - It does not come for a live update, and it does not come to a client without the capability.
 - The `session/load` can still fail after it, for example when the CLI start fails after the replay. The event means that the recorded history arrived whole. The client decides what to do with the failed load.
+
+## Request usage
+
+A turn makes many model requests.
+`PromptResponse._meta.quota` is their sum, which does not say how large any one of them was: a client cannot price it for a model whose price depends on the size of a request.
+On ACP v1, a turn that Claude Code starts on its own has no prompt response.
+
+A client that declares `requestUsage` gets one `usage_update` when each response of the main conversation ends:
+
+```json
+{
+  "sessionUpdate": "usage_update",
+  "used": 21695,
+  "size": 1000000,
+  "_meta": {
+    "_claude/model": "claude-haiku-5-5",
+    "quota": {
+      "token_count": {
+        "totalTokens": 21695,
+        "inputTokens": 2,
+        "cachedInputTokens": 19694,
+        "cachedWriteTokens": 1927,
+        "outputTokens": 72,
+        "reasoningOutputTokens": 0
+      },
+      "model_usage": [{ "model": "claude-haiku-5-5", "token_count": { "…": "the same" } }]
+    }
+  }
+}
+```
+
+- `quota` has the shape of `PromptResponse._meta.quota`.
+- A response that Claude Code stopped reading is reported with the usage so far, such as one whose connection broke or that an interrupt cut short.
+- A response that was not streamed is not reported: the one that Claude Code falls back to when a stream fails.
+- The requests of a subagent are not reported.
+- On ACP v2, a client keeps a `_meta` key until `null` removes it, so the next `usage_update` that reports no request carries `"quota": null`.
 
 ## Session writers
 
