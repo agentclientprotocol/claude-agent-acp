@@ -3379,6 +3379,45 @@ describe("ACP v2 core", () => {
       expect(values(fork.configOptions).mode).toBe("default");
     });
 
+    it("restores the latest persisted mode on a new session/resume", async () => {
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+        transcriptUser("u1", "hello", { permissionMode: "bypassPermissions" }),
+      ]);
+
+      const firstClient = v2Client();
+      await firstClient.connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: STORED,
+          configId: "mode",
+          type: "id",
+          value: "plan",
+        });
+      });
+      await Promise.all(agents.splice(0).map((agent) => agent.dispose()));
+
+      const resumed = await v2Client().connect(async (agent) => {
+        await initialize(agent);
+        return agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+      });
+
+      expect(sdk.processes.at(-1)?.options.permissionMode).toBe("plan");
+      expect(values(resumed.configOptions).mode).toBe("plan");
+      await Promise.all(agents.splice(0).map((agent) => agent.dispose()));
+
+      const explicit = await v2Client().connect(async (agent) => {
+        await initialize(agent);
+        return agent.request(v2.methods.agent.session.resume, {
+          sessionId: STORED,
+          cwd,
+          configOptions: [{ configId: "mode", type: "id", value: "default" }],
+        });
+      });
+      expect(values(explicit.configOptions).mode).toBe("default");
+    });
+
     it("sets the configOptions of a session/resume on the session, an active one too", async () => {
       const client = v2Client();
       const { started, active } = await client.connect(async (agent) => {

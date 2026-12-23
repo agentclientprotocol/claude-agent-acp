@@ -58,6 +58,8 @@ export type SessionModeManagerOptions<S extends SessionMode> = {
    *  is a transcript line otherwise. Read per call: capabilities are only
    *  known after `initialize`. */
   supportsNotices?(): boolean;
+  /** Persists the effective mode for a stored session when available. */
+  persistMode?(sessionId: string, mode: PermissionMode): Promise<void>;
   logError(...args: unknown[]): void;
   /** Whether the client is AIR. Only AIR gets the mode kind, under `_meta.jetbrains.air`. */
   airClient?(): boolean;
@@ -95,10 +97,11 @@ export type StartMode = ModeAvailability & { mode: PermissionMode; builtInDefaul
 /**
  * The permission mode a new Claude query starts in.
  *
- * An explicit mode wins. A resume or a load continues in the mode of the last
- * user record of the transcript. If that mode is unknown or absent from the
- * session's mode catalog, use an available `defaultMode` from settings, or
- * `default` when that setting is unavailable too.
+ * An explicit mode wins. A resume or a load continues in the persisted mode
+ * when present, then the mode of the last user record of the transcript. If
+ * that mode is unknown or absent from the session's mode catalog, use an
+ * available `defaultMode` from settings, or `default` when that setting is
+ * unavailable too.
  *
  * With no `defaultMode` set, the session starts in `auto` when the catalog
  * offers it and in `default` otherwise (`builtInDefault: true`), like an
@@ -131,7 +134,7 @@ export function resolveInitialPermissionMode(
       return { mode, builtInDefault: false };
     }
     logger.error(
-      `Ignoring permission mode "${sources.resumed}" of the resumed transcript: ` +
+      `Ignoring permission mode "${sources.resumed}" of the resumed session: ` +
         `not available in this session.`,
     );
   }
@@ -425,7 +428,16 @@ export class SessionModeManager<S extends SessionMode> {
       await this.publishCurrent(params.sessionId, effectiveMode);
     }
     await this.options.updateConfigOption(params.sessionId, MODE_CONFIG_ID, effectiveMode);
+    await this.persistEffectiveMode(params.sessionId, effectiveMode);
     return {};
+  }
+
+  async persistEffectiveMode(sessionId: string, mode: PermissionMode): Promise<void> {
+    try {
+      await this.options.persistMode?.(sessionId, mode);
+    } catch (error) {
+      this.options.logError(`Failed to persist permission mode for session ${sessionId}:`, error);
+    }
   }
 
   async publishCurrent(sessionId: string, mode: string): Promise<void> {
@@ -464,6 +476,7 @@ export class SessionModeManager<S extends SessionMode> {
     }
     await this.publishCurrent(sessionId, mode);
     await this.options.updateConfigOption(sessionId, MODE_CONFIG_ID, mode);
+    await this.persistEffectiveMode(sessionId, mode);
   }
 
   async publishFallbackWarning(sessionId: string, session: SessionMode): Promise<void> {

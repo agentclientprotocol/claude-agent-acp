@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { PermissionMode } from "@anthropic-ai/claude-agent-sdk";
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import {
   AUTO_MODE_FALLBACK,
@@ -39,7 +40,10 @@ function createNotifications(updates: SessionNotification[]) {
 function createManager(
   session: SessionMode | undefined,
   updates: SessionNotification[] = [],
-  options: { supportsNotices?: boolean } = {},
+  options: {
+    supportsNotices?: boolean;
+    persistMode?: (sessionId: string, mode: PermissionMode) => Promise<void>;
+  } = {},
 ) {
   const notifications = createNotifications(updates);
   const updateConfigOption = vi.fn();
@@ -48,6 +52,7 @@ function createManager(
     getSession: () => session,
     sessionEndedMessage: "start a new session",
     updateConfigOption,
+    ...(options.persistMode ? { persistMode: options.persistMode } : {}),
     ...(options.supportsNotices !== undefined
       ? { supportsNotices: () => options.supportsNotices! }
       : {}),
@@ -136,6 +141,44 @@ describe("session mode", () => {
         description: "The selected model does not support Auto mode; using Accept edits instead.",
       },
     ]);
+  });
+
+  it("persists the effective mode after a successful mode selection", async () => {
+    const session = createSession();
+    const persistMode = vi.fn(async () => {});
+    const { manager } = createManager(session, [], { persistMode });
+
+    await manager.setSessionMode({ sessionId: SESSION_ID, modeId: "plan" });
+
+    expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "plan");
+  });
+
+  it("persists a mode reported by Claude Code", async () => {
+    const session = createSession();
+    const persistMode = vi.fn(async () => {});
+    const { manager } = createManager(session, [], { persistMode });
+
+    await manager.modeReported(SESSION_ID, session, "plan");
+
+    expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "plan");
+  });
+
+  it("logs persistence failures without failing a successful mode selection", async () => {
+    const session = createSession();
+    const persistMode = vi.fn(async () => {
+      throw new Error("disk unavailable");
+    });
+    const { manager, notifications } = createManager(session, [], { persistMode });
+
+    await expect(
+      manager.setSessionMode({ sessionId: SESSION_ID, modeId: "plan" }),
+    ).resolves.toEqual({});
+
+    expect(session.query.setPermissionMode).toHaveBeenCalledExactlyOnceWith("plan");
+    expect(notifications.logError).toHaveBeenCalledWith(
+      expect.stringContaining("Failed to persist permission mode"),
+      expect.any(Error),
+    );
   });
 
   it("handles setSessionMode and publishes the updated config option", async () => {

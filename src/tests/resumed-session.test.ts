@@ -11,6 +11,10 @@ import {
 import os from "node:os";
 import path from "node:path";
 import {
+  readPersistedSessionMode,
+  writePersistedSessionMode,
+} from "../session-mode-persistence.js";
+import {
   findTranscript,
   readHistoryAcrossCompactions,
   readResumedTail,
@@ -212,7 +216,26 @@ describe("readResumedTail", () => {
 
   const prompt = (text: string, extra: object = {}) => ({ ...userLine(text), ...extra });
 
-  it("reads the permission mode of the last main-thread user record", async () => {
+  it("prefers a persisted permission mode over the transcript tail", async () => {
+    const sessionId = "e580e2ee-81dc-4874-bc5b-c470b5c9daf0";
+    await transcript(sessionId, [prompt("old", { permissionMode: "bypassPermissions" })]);
+    await writePersistedSessionMode(sessionId, "plan");
+
+    expect((await readResumedTail(sessionId)).permissionMode).toBe("plan");
+    expect(await readPersistedSessionMode(sessionId)).toBe("plan");
+  });
+
+  it("falls back to transcript mode when persisted metadata is malformed", async () => {
+    const sessionId = "e580e2ee-81dc-4874-bc5b-c470b5c9daf1";
+    await transcript(sessionId, [prompt("old", { permissionMode: "plan" })]);
+    const directory = path.join(configDir, "projects", "-workspace", sessionId);
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, "session-mode.json"), "{");
+
+    expect((await readResumedTail(sessionId)).permissionMode).toBe("plan");
+  });
+
+  it("reads the last permission mode of the main-thread user record", async () => {
     await transcript("mode", [
       prompt("first", { permissionMode: "plan" }),
       record("claude-opus-5"),
