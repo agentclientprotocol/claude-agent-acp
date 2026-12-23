@@ -25,7 +25,6 @@ export function v2SessionUpdate(
       return { ...update, configOptions: v2ConfigOptions(update.configOptions) };
     case "session_info_update":
     case "usage_update":
-    case "token_usage":
     case "notice":
     case "compaction_update":
     case "compaction_summary_chunk":

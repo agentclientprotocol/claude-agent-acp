@@ -5386,6 +5386,9 @@ export class ClaudeAcpAgent {
         const reported = subagents.messageCame(message, sendUpdate);
         if (reported) await reported;
 
+        const modelCall = tokenUsage?.modelCall(message);
+        if (modelCall) await sendUpdate({ sessionId: params.sessionId, update: modelCall });
+
         switch (message.type) {
           case "system":
             switch (message.subtype) {
@@ -6993,11 +6996,6 @@ export class ClaudeAcpAgent {
               streamedBlocksOf(message.parent_tool_use_id).length = 0;
               droppedStreams.delete(message.parent_tool_use_id ?? "");
             }
-            const streamedCall =
-              message.parent_tool_use_id === null ? tokenUsage?.streamEvent(message) : undefined;
-            if (streamedCall) {
-              await sendUpdate({ sessionId: params.sessionId, update: streamedCall });
-            }
             if (
               message.parent_tool_use_id === null &&
               (message.event.type === "message_start" || message.event.type === "message_delta")
@@ -7361,10 +7359,6 @@ export class ClaudeAcpAgent {
             // measurement. A turn with no real frame leaves the snapshot null
             // and the result emits no usage_update, keeping the client's value.
             if (message.type === "assistant" && message.parent_tool_use_id === null) {
-              const unstreamedCall = tokenUsage?.assistant(message);
-              if (unstreamedCall) {
-                await sendUpdate({ sessionId: params.sessionId, update: unstreamedCall });
-              }
               if (message.message.model !== "<synthetic>") {
                 lastAssistantUsage = snapshotFromUsage(message.message.usage);
                 lastAssistantTotalUsage = totalTokens(lastAssistantUsage);

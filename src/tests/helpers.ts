@@ -511,7 +511,7 @@ export function transcriptCall(id: string, output: number, extra: Record<string,
 /** The `token_usage` update of a {@link transcriptCall}. */
 export function transcriptCallUsage(output: number) {
   return {
-    sessionUpdate: "token_usage",
+    sessionUpdate: "token_usage" as const,
     model: "claude-haiku-5-5",
     usage: {
       totalTokens: 112 + output,

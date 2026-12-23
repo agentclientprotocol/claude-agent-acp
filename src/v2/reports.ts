@@ -57,7 +57,7 @@ import {
 import { SessionTitles, titleChangedTo, type TitledSession } from "../session-titles.js";
 import type { RetitledSession } from "../session-index/rename.js";
 import type { SettingsManager } from "../settings.js";
-import { cumulativeUsage, type TokenUsageReports } from "../token-usage.js";
+import { cumulativeUsage } from "../token-usage.js";
 import { createTaskHook } from "../tools.js";
 import type { SessionOutput } from "./stream.js";
 import type { SessionTasks } from "./tasks.js";
@@ -70,7 +70,6 @@ export interface ReportsHost {
   readonly logger: Logger;
   /** The forms of the predicted follow-up prompt that the client takes (see `prompt-suggestions.ts`). */
   readonly promptSuggestions: PromptSuggestionForms;
-  readonly tokenUsage: TokenUsageReports;
   /** Sends v1-shaped updates of the session, in the order of the calls. */
   emit(notifications: AcpSessionNotification[]): void;
   /**
@@ -390,7 +389,6 @@ export class SessionReports {
     if (compactionBlock) {
       void this.compaction.heartbeat(message.uuid, compactionBlock.content ?? undefined);
     }
-    this.sendTokenUsage(this.host.tokenUsage.streamEvent(message));
     if (event.type === "message_start") {
       this.lastUsage = snapshotFromUsage(event.message.usage);
       const model = event.message.model;
@@ -415,7 +413,6 @@ export class SessionReports {
    * message (a CLI banner with an all-zero usage) is not a model response.
    */
   assistant(message: SDKAssistantMessage): void {
-    this.sendTokenUsage(this.host.tokenUsage.assistant(message));
     if (message.message.model === "<synthetic>") return;
     this.lastUsage = snapshotFromUsage(message.message.usage);
     this.lastTotal = totalTokens(this.lastUsage);
@@ -618,10 +615,6 @@ export class SessionReports {
       for (const name of servers) this.reportedMcpServers.add(name);
       this.host.emit([{ sessionId: this.host.sessionId, update: noticeUpdate(notice) }]);
     }
-  }
-
-  private sendTokenUsage(update: ReturnType<TokenUsageReports["streamEvent"]>): void {
-    if (update) this.host.emit([{ sessionId: this.host.sessionId, update }]);
   }
 
   /** Sends the updates of {@link PromptSuggestions}, when it has any. */

@@ -2,19 +2,19 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  ModelUsage,
-  SDKAssistantMessage,
-  SDKPartialAssistantMessage,
-} from "@anthropic-ai/claude-agent-sdk";
+import type { ModelUsage, SDKAssistantMessage, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { cumulativeUsage, TokenUsageReports } from "../token-usage.js";
 import { transcriptCall, transcriptCallUsage, writeSubagentTranscript } from "./helpers.js";
 
 const event = (event: object) =>
-  ({ type: "stream_event", event, parent_tool_use_id: null }) as SDKPartialAssistantMessage;
+  ({ type: "stream_event", event, parent_tool_use_id: null }) as SDKMessage;
 const assistant = (id: string, output: number, model = "claude-haiku-5-5") => {
   const { message } = transcriptCall(id, output);
-  return { type: "assistant", message: { ...message, model } } as unknown as SDKAssistantMessage;
+  return {
+    type: "assistant",
+    message: { ...message, model },
+    parent_tool_use_id: null,
+  } as unknown as SDKAssistantMessage;
 };
 
 describe("TokenUsageReports", () => {
@@ -45,20 +45,20 @@ describe("TokenUsageReports", () => {
         },
       });
 
-    expect(reports.streamEvent(event({ type: "message_start", message }))).toBeUndefined();
+    expect(reports.modelCall(event({ type: "message_start", message }))).toBeUndefined();
     // Claude Code sends the consolidated message before the end of the stream.
-    expect(reports.assistant(assistant("msg_1", 8))).toBeUndefined();
-    expect(reports.streamEvent(delta(20, 0))).toBeUndefined();
-    expect(reports.streamEvent(delta(95, 1))).toBeUndefined();
-    expect(reports.streamEvent(event({ type: "message_stop" }))).toEqual(transcriptCallUsage(95));
+    expect(reports.modelCall(assistant("msg_1", 8))).toBeUndefined();
+    expect(reports.modelCall(delta(20, 0))).toBeUndefined();
+    expect(reports.modelCall(delta(95, 1))).toBeUndefined();
+    expect(reports.modelCall(event({ type: "message_stop" }))).toEqual(transcriptCallUsage(95));
   });
 
   it("reports a call that did not stream once, and no synthetic message", () => {
     const reports = new TokenUsageReports(sessionId, logger);
 
-    expect(reports.assistant(assistant("msg_1", 95))).toEqual(transcriptCallUsage(95));
-    expect(reports.assistant(assistant("msg_1", 95))).toBeUndefined();
-    expect(reports.assistant(assistant("msg_2", 0, "<synthetic>"))).toBeUndefined();
+    expect(reports.modelCall(assistant("msg_1", 95))).toEqual(transcriptCallUsage(95));
+    expect(reports.modelCall(assistant("msg_1", 95))).toBeUndefined();
+    expect(reports.modelCall(assistant("msg_2", 0, "<synthetic>"))).toBeUndefined();
   });
 
   it("reports each call of a subagent once, without the history", async () => {

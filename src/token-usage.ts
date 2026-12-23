@@ -5,11 +5,7 @@
  * the v1 core and the v2 core.
  */
 import type { CumulativeUsage, SessionUpdate, Usage } from "@agentclientprotocol/sdk/unstable";
-import type {
-  ModelUsage,
-  SDKAssistantMessage,
-  SDKPartialAssistantMessage,
-} from "@anthropic-ai/claude-agent-sdk";
+import type { ModelUsage, SDKAssistantMessage, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Logger } from "./logger.js";
 import {
   addTallies,
@@ -20,7 +16,7 @@ import {
   usageTally,
   type AccumulatedUsage,
 } from "./session-usage.js";
-import { readSubagentRecords } from "./subagent-history.js";
+import { isMissing, readSubagentRecords } from "./subagent-history.js";
 
 type TokenUsageUpdate = Extract<SessionUpdate, { sessionUpdate: "token_usage" }>;
 type ApiMessage = Pick<SDKAssistantMessage["message"], "id" | "model" | "usage">;
@@ -77,11 +73,21 @@ export class TokenUsageReports {
   ) {}
 
   /**
-   * The update for a call of the main conversation, at its end: the counts of
-   * each `message_delta` replace the ones before. For an interrupted call,
-   * Claude Code repeats the counts from the start of the call.
+   * The update for a call of the main conversation, when `message` ends it. The
+   * counts of each `message_delta` replace the ones before. For an interrupted
+   * call, Claude Code repeats the counts from the start of the call. A call that
+   * did not stream (Claude Code's fallback when streaming fails) only has
+   * `assistant` messages, each with the final counts.
    */
-  streamEvent({ event }: SDKPartialAssistantMessage): TokenUsageUpdate | undefined {
+  modelCall(message: SDKMessage): TokenUsageUpdate | undefined {
+    if (message.type === "assistant" && message.parent_tool_use_id === null) {
+      const call = message.message;
+      if (call.model === "<synthetic>" || call.id === this.call?.id) return undefined;
+      this.call = call;
+      return tokenUsageUpdate(call);
+    }
+    if (message.type !== "stream_event" || message.parent_tool_use_id !== null) return undefined;
+    const { event } = message;
     if (event.type === "message_start") {
       this.call = event.message;
     } else if (event.type === "message_delta" && this.call) {
@@ -92,16 +98,6 @@ export class TokenUsageReports {
       return tokenUsageUpdate(this.call);
     }
     return undefined;
-  }
-
-  /**
-   * The update for a call of the main conversation that did not stream (Claude
-   * Code's fallback when streaming fails). Its first message has the final counts.
-   */
-  assistant({ message }: SDKAssistantMessage): TokenUsageUpdate | undefined {
-    if (message.model === "<synthetic>" || message.id === this.call?.id) return undefined;
-    this.call = message;
-    return tokenUsageUpdate(message);
   }
 
   /**
@@ -124,7 +120,9 @@ export class TokenUsageReports {
         updates.push(tokenUsageUpdate(message));
       }
     } catch (error) {
-      this.logger.error(`Failed to read the token usage of subagent ${agentId}:`, error);
+      if (!isMissing(error)) {
+        this.logger.error(`Failed to read the token usage of subagent ${agentId}:`, error);
+      }
     }
     return updates;
   }

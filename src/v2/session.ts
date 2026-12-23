@@ -265,6 +265,7 @@ export class V2Session implements RequestTarget {
   readonly output: SessionOutput;
   /** Usage, quota, notices, compactions and the title (see {@link SessionReports}). */
   readonly reports: SessionReports;
+  private readonly tokenUsage: TokenUsageReports;
   /** Resolves the adapter's own `/compact` once a turn ends (see {@link compact}). */
   private ownCommandDone: (() => void) | undefined;
   /** The `background` lists of the session and its children, stamped on each state. */
@@ -341,10 +342,9 @@ export class V2Session implements RequestTarget {
       },
       cwd,
     };
-    const tokenUsage = new TokenUsageReports(sessionId, connection.logger);
+    this.tokenUsage = new TokenUsageReports(sessionId, connection.logger);
     this.reports = new SessionReports({
       sessionId,
-      tokenUsage,
       logger: connection.logger,
       promptSuggestions: connection.promptSuggestions,
       emit: (notifications) => this.output.emitV1(notifications),
@@ -373,7 +373,7 @@ export class V2Session implements RequestTarget {
         translator: connection.translator,
         background: this.background,
         reportsBackground,
-        tokenUsage,
+        tokenUsage: this.tokenUsage,
         send: (notification) => this.sendNotification(notification),
         rootState: () => this.foregroundState(),
         // A cancel withdraws the requests of the subagents that the work waits on.
@@ -1212,6 +1212,8 @@ export class V2Session implements RequestTarget {
     // Task events, and a subagent's messages, which go to its session.
     // What a task reads from a subagent's history is read before the next message.
     if (this.tasks.handle(message)) return this.tasks.handled();
+    const modelCall = this.tokenUsage.modelCall(message);
+    if (modelCall) this.send(modelCall);
     this.lastEntry = endEntryAfter(message, this.lastEntry);
     switch (message.type) {
       case "conversation_reset":

@@ -374,7 +374,7 @@ async function withSubagentBranches(
 
 /**
  * Every record of the transcript of the subagent `agentId` in file order,
- * without the context that a fork inherited. Empty without a transcript.
+ * without the context that a fork inherited. Empty without a session transcript.
  */
 export async function readSubagentRecords(
   sessionId: string,
@@ -382,13 +382,8 @@ export async function readSubagentRecords(
 ): Promise<SessionStoreEntry[]> {
   const transcript = await findTranscript(sessionId);
   if (!transcript) return [];
-  const file = subagentTranscript(subagentsDirectory(transcript, sessionId), agentId);
-  try {
-    return stripForkPrefix(await readTranscriptEntries(file));
-  } catch (error) {
-    if (isMissing(error)) return [];
-    throw error;
-  }
+  const directory = subagentsDirectory(transcript, sessionId);
+  return stripForkPrefix(await readTranscriptEntries(subagentTranscript(directory, agentId)));
 }
 
 /** Whether a filesystem error means a file does not exist. */

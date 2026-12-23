@@ -1,14 +1,4 @@
-import {
-  describe,
-  it,
-  expect,
-  beforeAll,
-  beforeEach,
-  afterAll,
-  afterEach,
-  onTestFinished,
-  vi,
-} from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from "vitest";
 import { spawn, spawnSync } from "child_process";
 import {
   type AnyMessage,
@@ -66,6 +56,7 @@ import {
   isUsageCommandText,
   parseUsageResponse,
 } from "../../usage-markdown.js";
+import { TokenUsageReports } from "../../token-usage.js";
 import { Pushable } from "../../utils.js";
 import {
   cliSettingsReport,
@@ -75,11 +66,11 @@ import {
   thinkingSignature,
   transcriptAssistant,
   transcriptCall,
+  transcriptCallUsage,
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
   usageRead,
-  writeSubagentTranscript,
   writeTranscript,
 } from "../helpers.js";
 import { acpProtocolRouter } from "../../serve.js";
@@ -17476,7 +17467,7 @@ describe("usage_update computation", () => {
   }
 
   function createStreamEvent(
-    eventType: "message_start" | "message_delta" | "message_stop",
+    eventType: "message_start" | "message_delta",
     payload: Record<string, unknown>,
     parentToolUseId: string | null = null,
   ) {
@@ -17488,7 +17479,7 @@ describe("usage_update computation", () => {
       event:
         eventType === "message_start"
           ? { type: "message_start" as const, message: payload }
-          : { type: eventType, ...payload },
+          : { type: "message_delta" as const, ...payload },
     };
   }
 
@@ -17503,7 +17494,7 @@ describe("usage_update computation", () => {
     return { agent, updates };
   }
 
-  function injectSession(agent: ClaudeAcpAgent, messages: any[] | AsyncIterable<any>) {
+  function injectSession(agent: ClaudeAcpAgent, messages: any[]) {
     const input = new Pushable<any>();
     async function* messageGenerator() {
       // Wait for the prompt to push its user message so we can replay it
@@ -17533,43 +17524,23 @@ describe("usage_update computation", () => {
   ])(
     "sends token_usage instead of the response's usage, a subagent's on %s",
     async (_name, capabilities, subagentTraffic) => {
-      const configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-token-usage-"));
-      vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
-      onTestFinished(async () => {
-        vi.unstubAllEnvs();
-        await rm(configDir, { recursive: true, force: true });
-      });
+      vi.spyOn(TokenUsageReports.prototype, "subagentCalls").mockResolvedValueOnce([
+        transcriptCallUsage(10),
+      ]);
       const { agent, updates } = createMockAgentWithCapture();
       await initializeClient(agent, { session: { tokenUsage: {} }, ...capabilities });
-      const task = (subtype: string, fields: object) => ({
-        type: "system",
-        subtype,
-        task_id: "agent-42",
-        uuid: randomUUID(),
-        session_id: "test-session",
-        ...fields,
-      });
-      const end = { status: "completed", tool_use_id: "toolu_agent" };
-      injectSession(
-        agent,
-        (async function* () {
-          const { message } = transcriptCall("msg_root", 20);
-          const launch = { type: "tool_use", id: "toolu_agent", name: "Agent", input: {} };
-          yield createStreamEvent("message_start", message);
-          yield {
-            ...createAssistantMessage({ model: message.model }),
-            message: { ...message, content: [launch] },
-          };
-          yield createStreamEvent("message_delta", { usage: message.usage });
-          yield createStreamEvent("message_stop", {});
-          yield task("task_started", { tool_use_id: "toolu_agent", subagent_type: "Explore" });
-          await writeSubagentTranscript("test-session", "agent-42", [transcriptCall("msg_1", 10)]);
-          yield task("task_updated", { patch: { status: "completed" } });
-          yield task("task_notification", end);
-          yield createResultMessageWithModel({ modelUsage: {} });
-          yield { type: "system", subtype: "session_state_changed", state: "idle" };
-        })(),
-      );
+      const launch = { type: "tool_use", id: "toolu_agent", name: "Agent", input: {} };
+      const task = { type: "system", task_id: "agent-42", session_id: "test-session" };
+      injectSession(agent, [
+        {
+          ...createAssistantMessage({ model: "claude-haiku-5-5" }),
+          message: { ...transcriptCall("msg_root", 20).message, content: [launch] },
+        },
+        { ...task, subtype: "task_started", tool_use_id: launch.id, subagent_type: "Explore" },
+        { ...task, subtype: "task_updated", patch: { status: "completed" } },
+        createResultMessageWithModel({ modelUsage: {} }),
+        { type: "system", subtype: "session_state_changed", state: "idle" },
+      ]);
 
       const response = await agent.prompt({
         sessionId: "test-session",
