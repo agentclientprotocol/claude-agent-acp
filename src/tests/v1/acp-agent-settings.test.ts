@@ -454,10 +454,10 @@ describe("ClaudeAcpAgent settings", () => {
       return { agent, projectDir, getCapturedOptions, setModelSpy };
     }
 
-    async function resume(records: unknown[], meta: object = {}) {
+    async function resume(records: unknown[]) {
       const { agent, projectDir, getCapturedOptions } = await setup(records);
       const response = await (agent as any).createSession(
-        { cwd: projectDir, mcpServers: [], _meta: { disableBuiltInTools: true, ...meta } },
+        { cwd: projectDir, mcpServers: [], _meta: { disableBuiltInTools: true } },
         { resume: sessionId },
       );
       return { permissionMode: getCapturedOptions().permissionMode, response };
@@ -523,15 +523,6 @@ describe("ClaudeAcpAgent settings", () => {
       expect(response.configOptions.find((option: any) => option.id === "mode").currentValue).toBe(
         "plan",
       );
-    });
-
-    it("uses permissions.defaultMode when bypass is not available now", async () => {
-      const { permissionMode, response } = await resume([user("bypassPermissions")], {
-        claudeCode: { options: { allowDangerouslySkipPermissions: false } },
-      });
-
-      expect(permissionMode).toBe("plan");
-      expect(response.modes.currentModeId).toBe("plan");
     });
 
     it.each([

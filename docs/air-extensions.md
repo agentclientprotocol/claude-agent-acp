@@ -748,6 +748,9 @@ The adapter accepts the internal `dontAsk` mode from settings but does not offer
 A host removes `Bypass permissions` with `_meta.claudeCode.options.allowDangerouslySkipPermissions: false` on `session/new` and on `session/load`.
 A `bypassPermissions` settings default then falls back to `default`.
 
+A session that is not live continues in the mode of its last prompt on `session/load`, `session/resume` and `session/fork`, but not in `bypassPermissions`.
+The transcript does not record that the user left bypass after that prompt, so the session then starts in the mode of a new session, or in `default` when it does not offer that mode.
+
 `ExitPlanMode` offers one elevated choice by priority: `auto`, then `bypassPermissions`, then `acceptEdits`.
 It offers no choice that clears the context, even with Claude Code's `showClearContextOnPlanAccept` setting on: a `session/load` could not find the conversation that a clear starts.
 
