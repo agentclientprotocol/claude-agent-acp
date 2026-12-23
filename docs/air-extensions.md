@@ -753,7 +753,11 @@ It offers no choice that clears the context, even with Claude Code's `showClearC
 
 The adapter does not allow a callback only because the session mode is `bypassPermissions`.
 Claude Code applies bypass before it calls `canUseTool`.
-A request that still arrives is bypass-immune, safety-sensitive, interactive, or forced by an explicit ask rule.
+A request that still arrives is bypass-immune, safety-sensitive, interactive, or forced by an explicit ask rule or a hook.
+
+In `bypassPermissions`, the adapter denies an `rm` or `rmdir` that Claude Code calls dangerous, such as `rm -rf $DIR/build`, without asking the client, as Claude Code does in its Desktop app.
+The denial gives Claude the reason, so it can rewrite the command, and the tool call fails with it.
+The client still gets such a request when an ask rule of the user matches it or the session is in another mode, and every other request.
 
 ### Cancellation and failures
 

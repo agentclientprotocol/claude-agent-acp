@@ -7031,6 +7031,26 @@ describe("canUseTool in bypassPermissions mode", () => {
     expect(result).toMatchObject({ behavior: "allow", toolUseID: "tool-1" });
   });
 
+  it("denies a dangerous rm without asking the client", async () => {
+    const { agent, events } = setup();
+
+    const result = await agent.canUseTool("session-1")("Bash", { command: "rm -rf $P/build" }, {
+      signal: new AbortController().signal,
+      suggestions: [],
+      toolUseID: "tool-1",
+      decisionReason: "Dangerous rm operation on possibly-empty variable path: $P/build",
+      decisionReasonType: "safetyCheck",
+      suppressAlwaysAllowRule: true,
+    } as any);
+
+    expect(events).toEqual([]);
+    expect(result).toMatchObject({
+      behavior: "deny",
+      toolUseID: "tool-1",
+      message: expect.stringContaining("possibly-empty variable path: $P/build"),
+    });
+  });
+
   // The asks that still reach canUseTool in bypass mode are the ones the CLI
   // insists on prompting for even under --dangerously-skip-permissions. When
   // one was forced by the user's own permissions.ask rule (matchedAskRule),
