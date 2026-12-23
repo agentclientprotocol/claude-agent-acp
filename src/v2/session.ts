@@ -881,11 +881,9 @@ export class V2Session implements RequestTarget {
   }
 
   /**
-   * Sets the initial values of a setup request's `configOptions` (see
-   * `SessionConfig.setInitial`), and has the reports follow the model they
-   * leave. It sends nothing, on a session that a `session/resume` found
-   * active too: the setup response carries the options to the connection
-   * that asked, and a session is active on one connection only.
+   * Applies `configOptions` and updates the model used for reports.
+   * The setup response carries the new values. If an active session's
+   * resume fails, the agent reports changes in a `config_option_update`.
    */
   async setInitialConfigOptions(
     entries: readonly v2.SetSessionConfigOptionRequest[],

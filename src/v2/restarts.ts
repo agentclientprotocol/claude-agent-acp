@@ -135,7 +135,7 @@ export class SessionRestarts {
    * change came.
    */
   track(sessionId: string, params: SetupParams, { staleRoute = false } = {}): void {
-    if (this.closingSessions.has(sessionId)) return;
+    if (this.isClosing(sessionId)) return;
     this.setups.set(sessionId, params);
     // A restart's start has no setup response. Only a restart starts a query,
     // so a model list refresh that runs does not count here.
@@ -369,6 +369,10 @@ export class SessionRestarts {
     await this.running(sessionId)?.catch(() => {});
   }
 
+  isClosing(sessionId: string): boolean {
+    return this.closingSessions.has(sessionId);
+  }
+
   /** `session/close` closed the session. */
   closed(sessionId: string): void {
     this.closingSessions.delete(sessionId);
@@ -491,7 +495,7 @@ export class SessionRestarts {
       this.retiring.delete(sessionId);
       session.indexRestartedFrom(previous);
       // A close during the restart closes the new session next.
-      if (this.closingSessions.has(sessionId)) return;
+      if (this.isClosing(sessionId)) return;
       await session.config.restoreFrom(previous.config);
       this.host.send({
         sessionId,
