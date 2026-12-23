@@ -70,6 +70,7 @@ export class SettingsManager {
   private managedModelSettings: ModelSelectionSettings = {};
   private managedApiKeyHelper?: string;
   private managedCompactionSettings: CompactionSettings = {};
+  private userSettings: Settings = {};
   /** Asked at every load once the session's CLI runs (see {@link followCliPolicy}). */
   private readCliPolicy?: CliPolicyReader;
   /** Whether the last load resolved with a policy tier that the CLI reported. */
@@ -194,6 +195,7 @@ export class SettingsManager {
           ?.autoCompactEnabled,
         env: Object.assign({}, ...managed.map((tier) => tier.env)),
       };
+      this.userSettings = resolved.sources.find((entry) => entry.source === "user")?.settings ?? {};
     } catch (error) {
       this.logger.error("Failed to resolve settings:", error);
       this.effective = {};
@@ -201,6 +203,7 @@ export class SettingsManager {
       this.managedModelSettings = {};
       this.managedApiKeyHelper = undefined;
       this.managedCompactionSettings = {};
+      this.userSettings = {};
     }
   }
 
@@ -284,6 +287,15 @@ export class SettingsManager {
    */
   getSettings(): Settings {
     return this.effective;
+  }
+
+  /**
+   * The settings of the user's own file (`settings.json` in the Claude config
+   * directory), without those of the session's folder (`.claude/settings.json`
+   * and `.claude/settings.local.json`).
+   */
+  getUserSettings(): Settings {
+    return this.userSettings;
   }
 
   /**

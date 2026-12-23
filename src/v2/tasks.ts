@@ -100,7 +100,6 @@ import {
 import { subagentLineage } from "../subagent-history.js";
 import {
   streamedTerminals,
-  withRunningTerminal,
   withRunningToolCall,
   withStreamedTerminal,
 } from "../tool-calls/background.js";
@@ -187,8 +186,6 @@ type Launch = {
   /** The output of the session that made the call. */
   output: SessionOutput;
   identity: SubagentIdentity | undefined;
-  /** Whether the call ran its child in the background (`run_in_background`). */
-  background: boolean;
   /** The call's first report, for the call of a child that is never exposed. */
   initial: AcpSessionNotification | undefined;
   /** Whether the call reached its final status. */
@@ -520,7 +517,8 @@ export class SessionTasks {
           ([, task]) => task.toolUseId === toolUseId && task.taskType === "local_bash",
         )?.[0],
     );
-    // A fast command can end before its result: then its terminal exits with it.
+    // A fast command can end before its result: then its terminal exits with
+    // it, and the result shows what the command wrote.
     const runningTerminal =
       command && this.started.has(command.taskId) ? command.toolCallId : undefined;
     // The output that a foreground command's terminal showed as it ran is
@@ -598,17 +596,15 @@ export class SessionTasks {
     }
 
     // The helpers are typed for the SDK's notification; they only rewrite a tool call update.
-    type Notification = Parameters<typeof withRunningTerminal>[0];
+    type Notification = Parameters<typeof withRunningToolCall>[0];
     output.toolResults(
       message,
       (notification) =>
         withRunningToolCall(
-          withRunningTerminal(
-            withStreamedTerminal(notification as Notification, streamed),
-            runningTerminal,
-          ),
+          withStreamedTerminal(notification as Notification, streamed),
           runningToolCalls,
         ) as AcpSessionNotification,
+      (toolCallId) => toolCallId === runningTerminal,
     );
     // A workflow can report progress before its launch call returns: it
     // goes on the call after the result's own updates.
@@ -619,10 +615,7 @@ export class SessionTasks {
     }
     // After the result's own updates: the output replaces their placeholder.
     if (command && runningTerminal) {
-      this.followOutput(
-        command.taskId,
-        typeof command.outputFilePath === "string" ? command.outputFilePath : undefined,
-      );
+      this.followOutput(command.taskId, command.outputFilePath);
     }
     this.publish();
   }
@@ -1771,7 +1764,6 @@ export class SessionTasks {
         toolUseId: update.toolCallId,
         output,
         identity: undefined,
-        background: false,
         initial: undefined,
         ended: false,
       };
@@ -1783,9 +1775,9 @@ export class SessionTasks {
   /**
    * An update of an Agent or Task call. Its child, if it started, is
    * announced at the call's first update. The call goes out only once it
-   * ends without an announced child, except a background launch that
-   * completed: its child starts after it. A foreground child's answer, the
-   * completed result, is its reply to the parent.
+   * ends without an announced child. A foreground child's answer, the
+   * completed result, is its reply to the parent. The result of a background
+   * launch is no answer (see `NativeSubagentRuntime.routeRfdLaunch`).
    */
   private launchUpdate(
     launch: Launch,
@@ -1798,9 +1790,6 @@ export class SessionTasks {
     if (update.sessionUpdate === "tool_call") launch.initial ??= notification;
     const identity = subagentIdentity(update.rawInput);
     if (identity) launch.identity = mergeSubagentIdentity(launch.identity, identity);
-    if ((update.rawInput as { run_in_background?: unknown } | null)?.run_in_background === true) {
-      launch.background = true;
-    }
     const child = this.childByToolUse.get(launch.toolUseId);
     if (child && !child.announced) this.announce(child, launch.output.sessionId);
     if (!FINAL_STATUSES.has(update.status) || launch.ended) return [];
@@ -1809,7 +1798,7 @@ export class SessionTasks {
       // A run that handed back its report has none in its result.
       if (
         update.status !== "completed" ||
-        launch.background ||
+        this.agents.get(child.sessionId)?.background ||
         child.handedBack.has(launch.toolUseId)
       ) {
         return [];
@@ -1819,7 +1808,6 @@ export class SessionTasks {
     }
     // No child came, or it ended unexposed: its messages are dropped with it.
     this.pendingByLaunch.delete(launch.toolUseId);
-    if (launch.background && update.status === "completed") return [];
     return [unexposedControlFallback(launch.initial, notification, launch.output.sessionId)];
   }
 
@@ -2042,22 +2030,20 @@ export class SessionTasks {
 
   /**
    * Rewrites a replayed update of `sessionId`'s background work as the live
-   * tool result was (see `toolResult`): a running command's result keeps its
-   * terminal running, and a running task's tool call stays `in_progress`.
+   * tool result was (see `toolResult`): a running task's tool call stays
+   * `in_progress`. The replayed result of a running command shows the
+   * placeholder again, so its output goes out again after the replay.
    */
   replayedBackground(
     sessionId: string,
   ): (notification: AcpSessionNotification) => AcpSessionNotification {
-    const terminals = [...this.terminals.values()]
-      .filter((terminal) => terminal.output.sessionId === sessionId)
-      .map((terminal) => terminal.toolCallId);
+    for (const terminal of this.terminals.values()) {
+      if (terminal.output.sessionId === sessionId) terminal.tail?.restart();
+    }
     const toolCalls = this.backgroundCalls(sessionId);
-    type Notification = Parameters<typeof withRunningTerminal>[0];
+    type Notification = Parameters<typeof withRunningToolCall>[0];
     return (notification) =>
-      withRunningToolCall(
-        terminals.reduce(withRunningTerminal, notification as Notification),
-        toolCalls,
-      ) as AcpSessionNotification;
+      withRunningToolCall(notification as Notification, toolCalls) as AcpSessionNotification;
   }
 
   private childState(child: Child): ChildState {

@@ -9,8 +9,10 @@
  * The file is polled: watching a file is not reliable on every platform, and
  * a missing file only means that nothing was written yet.
  */
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
+import { setTimeout as delay } from "node:timers/promises";
 
 /** How often a running command's output file is read. */
 export const BACKGROUND_OUTPUT_POLL_MS = 500;
@@ -32,6 +34,51 @@ export const BACKGROUND_OUTPUT_MAX_BACKLOG_BYTES = 1024 * 1024;
  * follows a skip or a file that shrank. Other text appends to it.
  */
 export type BackgroundOutput = { text: string; replaces: boolean };
+
+/**
+ * What the output file `path` of a command holds: at most its last
+ * {@link BACKGROUND_OUTPUT_READ_BYTES}. Undefined when it cannot be read: the
+ * file outlives Claude Code's process, but in a temporary folder. Synchronous,
+ * because the v2 replay is one synchronous step (see `ReplayHolds.replay`).
+ */
+export function readBackgroundOutput(path: string): string | undefined {
+  try {
+    const file = openSync(path, "r");
+    try {
+      const { size } = fstatSync(file);
+      const buffer = Buffer.alloc(Math.min(size, BACKGROUND_OUTPUT_READ_BYTES));
+      const bytesRead = readSync(file, buffer, 0, buffer.length, size - buffer.length);
+      return buffer.toString("utf8", 0, bytesRead);
+    } finally {
+      closeSync(file);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/** The line that Claude Code ends a command's output file with. */
+const CLOSING_LINE = /(?:^|\n)\[(?:exited with code .*|killed)\]\n$/;
+/** The longest wait for the {@link CLOSING_LINE} of an ended command. */
+const CLOSING_LINE_WAIT_MS = 500;
+
+/**
+ * {@link readBackgroundOutput} for a command whose task just ended. Claude
+ * Code adds the closing line, such as "[exited with code 3]", after it reports
+ * the end: 1 to 14 ms after it with CLI 2.1.355, and later on a busy machine.
+ * Only that line gives the exit code, so this waits for it, but not forever: a
+ * Claude Code process that was killed never writes it.
+ */
+export async function readEndedBackgroundOutput(path: string): Promise<string | undefined> {
+  const giveUpAt = performance.now() + CLOSING_LINE_WAIT_MS;
+  for (;;) {
+    const output = readBackgroundOutput(path);
+    if (output === undefined || CLOSING_LINE.test(output) || performance.now() >= giveUpAt) {
+      return output;
+    }
+    await delay(5);
+  }
+}
 
 /**
  * Follows the output file `path` of one background command and hands each
@@ -59,10 +106,12 @@ export class BackgroundOutputTail {
 
   /**
    * Reads the rest of the file and stops. The command ended, so what the file
-   * holds is its whole output, and it goes out before the terminal's exit.
+   * holds with its closing line (see {@link readEndedBackgroundOutput}) is its
+   * whole output, and it goes out before the terminal's exit.
    */
   async finish(): Promise<void> {
     clearInterval(this.timer);
+    await readEndedBackgroundOutput(this.path);
     await this.read(true);
     this.stopped = true;
   }
@@ -71,6 +120,15 @@ export class BackgroundOutputTail {
   stop(): void {
     clearInterval(this.timer);
     this.stopped = true;
+  }
+
+  /**
+   * Sends the output from its start at the next read, as a snapshot: a replay
+   * showed the placeholder of the Bash result again.
+   */
+  restart(): void {
+    // Past the end of the file, so the next read starts over as for a file that shrank.
+    this.reading = this.reading.then(() => void (this.offset = Infinity));
   }
 
   /**
