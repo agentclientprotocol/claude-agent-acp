@@ -21081,93 +21081,20 @@ describe("emitRawSDKMessages", () => {
     expect(sdkMessages[0].params.message.subtype).toBe("compact_boundary");
   });
 
-  it("filter without subtype matches all messages of that type", async () => {
-    const { agent, extNotifications } = createMockAgentWithExtNotification();
-    injectSession(
-      agent,
-      [
-        { type: "system", subtype: "compact_boundary", session_id: "test-session" },
-        { type: "system", subtype: "status", status: "compacting", session_id: "test-session" },
-        createResultMessage(),
-        { type: "system", subtype: "session_state_changed", state: "idle" },
-      ],
-      [{ type: "system" }],
-    );
+  // raw-sdk-messages.test.ts tests the filter's rules and a failed send.
 
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
-    // prompt() resolves at the turn's result; the trailing idle is forwarded by
-    // the consumer afterward, so wait for it to drain before asserting.
-    await agent.sessions["test-session"]?.consumer;
-
-    const sdkMessages = extNotifications.filter((n) => n.method === "_claude/sdkMessage");
-    // All system messages should match (compact_boundary + status + session_state_changed)
-    const systemMessages = sdkMessages.filter((n) => n.params.message.type === "system");
-    expect(systemMessages).toHaveLength(3);
-  });
-
-  it("supports multiple filters", async () => {
-    const { agent, extNotifications } = createMockAgentWithExtNotification();
-    injectSession(
-      agent,
-      [
-        { type: "system", subtype: "compact_boundary", session_id: "test-session" },
-        { type: "system", subtype: "status", status: "compacting", session_id: "test-session" },
-        createResultMessage(),
-        { type: "system", subtype: "session_state_changed", state: "idle" },
-      ],
-      [{ type: "system", subtype: "compact_boundary" }, { type: "result" }],
-    );
-
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
-
-    const sdkMessages = extNotifications.filter((n) => n.method === "_claude/sdkMessage");
-    expect(sdkMessages).toHaveLength(2);
-    expect(sdkMessages[0].params.message.type).toBe("system");
-    expect(sdkMessages[0].params.message.subtype).toBe("compact_boundary");
-    expect(sdkMessages[1].params.message.type).toBe("result");
-  });
-
-  it("filter by origin kind only emits matching results", async () => {
-    const { agent, extNotifications } = createMockAgentWithExtNotification();
-    injectSession(
-      agent,
-      [
-        { ...createResultMessage(), origin: { kind: "channel", server: "acp" } },
-        { ...createResultMessage(), origin: { kind: "task-notification" } },
-        { type: "system", subtype: "session_state_changed", state: "idle" },
-      ],
-      [{ type: "result", origin: "task-notification" }],
-    );
-
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
-    // The task-notification result arrives after the user-turn result that
-    // resolves prompt(); wait for the consumer to drain it before asserting.
-    await agent.sessions["test-session"]?.consumer;
-
-    const sdkMessages = extNotifications.filter((n) => n.method === "_claude/sdkMessage");
-    expect(sdkMessages).toHaveLength(1);
-    expect(sdkMessages[0].params.message.origin.kind).toBe("task-notification");
-  });
-
-  it("filter without origin matches results regardless of origin", async () => {
-    const { agent, extNotifications } = createMockAgentWithExtNotification();
-    injectSession(
-      agent,
-      [
-        { ...createResultMessage(), origin: { kind: "channel", server: "acp" } },
-        { ...createResultMessage(), origin: { kind: "task-notification" } },
-        { type: "system", subtype: "session_state_changed", state: "idle" },
-      ],
-      [{ type: "result" }],
-    );
-
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
-    // The second (task-notification) result arrives after the one that resolves
-    // prompt(); wait for the consumer to drain it before asserting.
-    await agent.sessions["test-session"]?.consumer;
-
-    const sdkMessages = extNotifications.filter((n) => n.method === "_claude/sdkMessage");
-    expect(sdkMessages).toHaveLength(2);
+  it.each([
+    ["false", false, true],
+    ["a value that is neither a boolean nor an array", "all", true],
+    ["true", true, false],
+  ])("fingerprints emitRawSDKMessages %s as an unset value: %s", (_, emitRawSDKMessages, same) => {
+    const request = (meta?: unknown) =>
+      computeSessionFingerprint({
+        cwd: "/tmp",
+        mcpServers: [],
+        _meta: { claudeCode: meta === undefined ? {} : { emitRawSDKMessages: meta } },
+      } as any);
+    expect(request(emitRawSDKMessages) === request()).toBe(same);
   });
 });
 

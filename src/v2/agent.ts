@@ -27,6 +27,7 @@ import {
   type Options,
   type PermissionMode,
   type Query,
+  type SDKMessage,
   type SDKRateLimitInfo,
   type SDKUserMessage,
   type SessionMessage,
@@ -67,6 +68,11 @@ import {
 } from "../prompt-suggestions.js";
 import { applyProviderRoute, sessionSettings } from "../providers.js";
 import { QuotaStatusReporter } from "../quota-status.js";
+import {
+  assertRawSDKMessagesOption,
+  rawSDKMessagesOption,
+  sendRawSDKMessage,
+} from "../raw-sdk-messages.js";
 import {
   readHistoryAcrossCompactions,
   readResumedTail,
@@ -481,6 +487,24 @@ class V2Agent implements AgentHandle, SessionConnection {
     );
   }
 
+  /**
+   * Sends `_claude/sdkMessage`, as {@link send} sends an update: after the
+   * `replay_complete` of a replay that holds it, and without waiting. A failed
+   * send is logged, so it cannot stop the session from handling the message.
+   */
+  sendRawSDKMessage(sessionId: string, message: SDKMessage): void {
+    const send = () =>
+      sendRawSDKMessage(
+        (method, body) => this.ctx.notify(method, body),
+        this.logger,
+        sessionId,
+        message,
+      );
+    const held = this.heldBy(sessionId);
+    if (held === undefined) send();
+    else this.replays.defer(held, send, sessionId);
+  }
+
   completeElicitation(params: CompleteElicitationNotification): Promise<void> {
     return this.ctx.notify(v2.methods.client.elicitation.complete, params);
   }
@@ -839,6 +863,7 @@ class V2Agent implements AgentHandle, SessionConnection {
               "the hooks that report their tool uses.",
           );
         }
+        session.rawSDKMessages = rawSDKMessagesOption(params._meta);
         this.restarts.track(sessionId, params);
       }
     } else {
@@ -1466,6 +1491,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       additionalDirectories,
       sessionAdapterOptions(params),
     );
+    session.rawSDKMessages = rawSDKMessagesOption(params._meta);
     const elicitationOptions = session.elicitations.queryOptions();
     const subagent = subagentHooks((input) => session.tasks.subagentHook(input));
     // None for a query without `acp` servers. A resume cannot give a running
@@ -1735,6 +1761,7 @@ async function validatedSetup(
 ) {
   const request = v1NewSessionRequest({ ...params, mcpServers: params.mcpServers ?? [] });
   clientSystemPrompt(request.systemPrompt);
+  assertRawSDKMessagesOption(params._meta);
   const { cwd } = request;
   if (!path.isAbsolute(cwd)) {
     throw RequestError.invalidParams({ cwd }, `cwd must be an absolute path, not ${cwd}`);
