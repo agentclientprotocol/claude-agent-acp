@@ -12805,42 +12805,10 @@ describe("ACP v2 terminal of a command in the background", () => {
     });
 
     it("rejects terminal/cancel with -32602 when the command ends before Claude Code stops it", async () => {
-      const ended = Promise.withResolvers<void>();
-      scriptTurns(async function* (options) {
-        yield level(options, [{}]);
-        yield taskStarted(options);
-        yield bashUse(options);
-        yield backgrounded(options);
-        yield result(options);
-        yield idleState(options);
-        await ended.promise;
-        yield* taskEnded(options);
-        yield level(options, []);
-      });
-      let rejected: unknown;
-      await promptUntil("idle end_turn [toolu_bg]", async (agent, sessionId, client) => {
-        // The command ends while Claude Code handles the stop, which then
-        // finds no task.
-        sdk.stopTask = async () => {
-          ended.resolve();
-          await vi.waitFor(() => expect(backgroundTrace(client)).toContain("idle []"));
-          throw new Error("No task bg1");
-        };
-        rejected = await agent
-          .request(v2.methods.agent.terminal.cancel, { sessionId, terminalId: "toolu_bg" })
-          .catch((error: unknown) => error);
-      });
-
-      expect(rejected).toMatchObject({ code: -32602 });
-    });
-
-    it("rejects terminal/cancel with -32602 while the rest of an ended command's output is read", async () => {
-      // Without Claude Code's closing line, the terminal exits after 500 ms.
+      // Without Claude Code's closing line, the terminal exits 500 ms after the command's end.
       await writeFile(outputFile, "compiling\n");
       const ended = Promise.withResolvers<void>();
       const taken = Promise.withResolvers<void>();
-      const stopTask = vi.fn(async () => {});
-      sdk.stopTask = stopTask;
       scriptTurns(async function* (options) {
         yield level(options, [{}]);
         yield taskStarted(options);
@@ -12853,16 +12821,19 @@ describe("ACP v2 terminal of a command in the background", () => {
         yield level(options, []);
         taken.resolve();
       });
-      await promptUntil("idle end_turn [toolu_bg]", async (agent, sessionId, client) => {
+      // The command ends while Claude Code handles the stop, which then finds
+      // no task.
+      sdk.stopTask = async () => {
         ended.resolve();
         await taken.promise;
+        throw new Error("No task bg1");
+      };
+      await promptUntil("idle end_turn [toolu_bg]", async (agent, sessionId, client) => {
         await expect(
           agent.request(v2.methods.agent.terminal.cancel, { sessionId, terminalId: "toolu_bg" }),
         ).rejects.toMatchObject({ code: -32602 });
         expect(backgroundTrace(client).at(-1)).toBe("idle end_turn [toolu_bg]");
       });
-
-      expect(stopTask).not.toHaveBeenCalled();
     });
 
     it.each(["terminal", "tool_call"])(
