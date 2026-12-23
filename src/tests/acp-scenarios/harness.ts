@@ -286,7 +286,8 @@ export function mockedQuery(args: { prompt: AsyncIterable<any>; options: QueryOp
     supportedAgents: async () => [],
     mcpServerStatus: async () => [],
     getContextUsage: async () => ({ totalTokens: 0, rawMaxTokens: 200000 }),
-    close: () => {},
+    // As the SDK: it reports the exit of the process that it spawned.
+    close: () => (options as { onProcessExit?: (code: number) => void }).onProcessExit?.(0),
     interrupt: async () => undefined,
     stopTask: async () => undefined,
   });
