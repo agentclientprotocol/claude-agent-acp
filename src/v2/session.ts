@@ -1150,6 +1150,11 @@ export class V2Session implements RequestTarget {
       for await (const message of query) {
         if (this.closed) break;
         try {
+          const draining = this.tasks.beforeTask(message);
+          if (draining) {
+            await draining;
+            if (this.closed) break;
+          }
           await this.handle(message);
           this.reportState(this.cancelledWork);
         } catch (error) {

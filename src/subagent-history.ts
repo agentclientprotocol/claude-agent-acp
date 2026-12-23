@@ -306,7 +306,7 @@ async function readLaunchIdsFromTranscript(
 export async function readSubagentMessages(
   sessionId: string,
   agentId: string,
-  history: SubagentHistory,
+  history: Partial<SubagentHistory>,
   logger: { error(...args: unknown[]): void },
 ): Promise<SessionMessage[]> {
   try {
@@ -348,7 +348,7 @@ async function readSubagentChain(
 async function withSubagentBranches(
   sessionId: string,
   agentId: string,
-  history: SubagentHistory,
+  history: Partial<SubagentHistory>,
   messages: SessionMessage[],
 ): Promise<SessionMessage[]> {
   if (messages.length === 0 || !history.directory) return messages;
