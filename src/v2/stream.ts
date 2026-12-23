@@ -46,7 +46,7 @@ import { RetractedToolCalls } from "../tool-calls/retracted.js";
 import { UnansweredServerToolCalls } from "../tool-calls/server-tool-calls.js";
 import { AcpToolCallRenderer, progressToolCallId, V2_CANCELLED } from "../tool-calls/renderer.js";
 import { changedTaskPlanEntries, unregisterHookCallback, type TaskState } from "../tools.js";
-import { recordStreamedDelta, unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
+import { unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
 import { forkCursorUpdate, hasForkCursor, withRewindCapability } from "../session-cursors.js";
 import { replayClear, type V2UpdateTranslator } from "./update-translator.js";
 
@@ -182,7 +182,6 @@ export class SessionOutput {
       // interrupt cut short, leaves its record behind.
       this.streamedBlocks.length = 0;
     }
-    recordStreamedDelta(this.streamedBlocks, message.event);
     this.emit(
       streamEventToAcpNotifications(
         message,
@@ -197,6 +196,7 @@ export class SessionOutput {
           toolCallFields: this.toolCallFields,
           messageId: this.streamingMessageId,
           streamedToolInputs: this.streamedToolInputs,
+          streamedBlocks: this.streamedBlocks,
         },
       ),
     );
@@ -225,7 +225,7 @@ export class SessionOutput {
     }
     const ownText = message.parent_tool_use_id === null || this.subagent;
     const content = ownText
-      ? unstreamedRemainder(message.message.content, this.streamedBlocks)
+      ? unstreamedRemainder(message.message, this.streamedBlocks, this.streamingMessageId)
       : message.message.content.filter(
           (block) => block.type !== "text" && block.type !== "thinking",
         );
@@ -241,11 +241,13 @@ export class SessionOutput {
    * A user message that Claude Code adds: the results of tool uses. Its other
    * blocks (command output, reminders, a prompt's echo) are not output.
    * `transform` rewrites each update before it goes out, such as a background
-   * command's result, whose terminal keeps running.
+   * command's streamed output. `commandRuns` tells which commands still run
+   * in the background (see `toAcpNotifications`).
    */
   toolResults(
     message: SDKUserMessage,
     transform: (notification: AcpSessionNotification) => AcpSessionNotification = (n) => n,
+    commandRuns?: (toolCallId: string) => boolean,
   ): void {
     if (!Array.isArray(message.message.content)) return;
     const all = message.message.content.filter((block) => block.type === "tool_result");
@@ -265,6 +267,7 @@ export class SessionOutput {
         toolUseResult: results.length === all.length ? message.tool_use_result : undefined,
         toolResultMeta: (message as { tool_result_meta?: unknown }).tool_result_meta,
         cancelled: this.cancelled,
+        commandRuns,
       },
       transform,
     );
@@ -493,7 +496,7 @@ export class SessionOutput {
             content as UserContent,
             "user",
             null,
-            { messageId: message.uuid, replay: true },
+            { messageId: message.uuid, replay: true, commandRuns: (id) => live.has(id) },
             running,
           );
           // The client cannot fork a subagent's session, so a child gets no cursors.
@@ -558,6 +561,7 @@ export class SessionOutput {
       toolResultMeta?: unknown;
       cancelled?: boolean;
       replay?: boolean;
+      commandRuns?: (toolCallId: string) => boolean;
     },
     transform: (notification: AcpSessionNotification) => AcpSessionNotification = (n) => n,
   ): void {

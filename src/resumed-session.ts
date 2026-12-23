@@ -304,6 +304,8 @@ export async function findTranscript(
   sessionId: string,
   options?: { strict: boolean },
 ): Promise<string | undefined> {
+  // An id such as `../../x` names a file outside the project directories.
+  if (path.basename(sessionId) !== sessionId) return undefined;
   const projects = projectsRoot();
   let directories: string[];
   try {
