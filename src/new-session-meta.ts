@@ -29,11 +29,16 @@ export type NewSessionMeta = {
      */
     options?: Options;
     /**
-     * When set, raw SDK messages are emitted as extNotification("_claude/sdkMessage", message)
-     * in addition to normal processing.
+     * When set, raw SDK messages are emitted as the extension notification
+     * `_claude/sdkMessage` with the params `{ sessionId, message }`, in addition
+     * to normal processing. Each `session/new`, `session/load`,
+     * `session/resume` and `session/fork` sets it, also for a session that is
+     * already running.
      * - true: emit all messages
      * - false/undefined: emit nothing (default)
      * - SDKMessageFilter[]: emit only messages matching at least one filter
+     * Any other value emits nothing, and a filter without a string `type` (or
+     * with a `subtype` or `origin` that is not a string) is skipped.
      */
     emitRawSDKMessages?: boolean | SDKMessageFilter[];
   };

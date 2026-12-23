@@ -82,7 +82,6 @@ import {
   SDKRateLimitInfo,
   SDKActiveGoalMessage,
   SDKMessage,
-  SDKMessageOrigin,
   SDKSystemMessage,
   SessionMessage,
   SDKUserMessage,
@@ -521,6 +520,11 @@ import {
   stripLocalCommandMetadata,
 } from "../message-filters.js";
 import type { NewSessionMeta, SDKMessageFilter } from "../new-session-meta.js";
+import {
+  rawSDKMessagesOption,
+  sendRawSDKMessage,
+  shouldEmitRawMessage,
+} from "../raw-sdk-messages.js";
 import { computeSessionFingerprint } from "./session-fingerprint.js";
 import { promptToClaude, SUPPORTED_PROMPT_CONTENT_TYPES } from "../prompt-to-claude.js";
 import { isAbortedResult } from "../result-end.js";
@@ -5285,14 +5289,15 @@ export class ClaudeAcpAgent {
           return;
         }
 
-        if (
-          session.emitRawSDKMessages &&
-          shouldEmitRawMessage(session.emitRawSDKMessages, message)
-        ) {
-          await this.client.extNotification("_claude/sdkMessage", {
-            sessionId: params.sessionId,
-            message: message as Record<string, unknown>,
-          });
+        // Not awaited: `ctx.notify` queues the write at the call, so the message still
+        // goes out before the updates of the message's handling below.
+        if (shouldEmitRawMessage(session.emitRawSDKMessages, message)) {
+          sendRawSDKMessage(
+            (method, body) => this.client.extNotification(method, body),
+            this.logger,
+            params.sessionId,
+            message,
+          );
         }
 
         // CLIs 2.1.206+ (capability msg_lifecycle_v1) report the fate of every
@@ -11734,7 +11739,7 @@ export class ClaudeAcpAgent {
         ultracodeEnabled,
         ultracodeWorkflowsEnabled: workflowsEnabled,
         abortController,
-        emitRawSDKMessages: sessionMeta?.claudeCode?.emitRawSDKMessages ?? false,
+        emitRawSDKMessages: rawSDKMessagesOption(sessionMeta),
         forwardSubagentText,
         contextWindowSize: seededWindow.size,
         contextWindowAuthoritative: seededWindow.authoritative,
@@ -12094,20 +12099,6 @@ export class ClaudeAcpAgent {
         );
       });
   }
-}
-
-function shouldEmitRawMessage(
-  config: boolean | SDKMessageFilter[],
-  message: { type: string; subtype?: string; origin?: SDKMessageOrigin },
-): boolean {
-  if (config === true) return true;
-  if (config === false) return false;
-  return config.some(
-    (f) =>
-      f.type === message.type &&
-      (f.subtype === undefined || f.subtype === message.subtype) &&
-      (f.origin === undefined || f.origin === message.origin?.kind),
-  );
 }
 
 function sessionUsage(session: Session) {
