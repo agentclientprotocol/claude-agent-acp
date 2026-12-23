@@ -46,6 +46,8 @@
  *   session setup requests.
  * - The `initialize` response also advertises `_meta.sessionRead` for
  *   `_session/read`.
+ * - The `initialize` response also advertises `_meta.steering.interrupt`: a
+ *   client may ask `_session/steering` to deliver a message at once.
  * - The `initialize` response also advertises
  *   `agentCapabilities.mcpCapabilities.acp`, which origin/main did not: the
  *   agent now takes MCP servers that the client serves over the ACP
@@ -314,6 +316,19 @@ function withoutSessionReadCapability(record: Recorded): Recorded {
   return { ...record, payload: { ...payload, _meta: without(meta, "sessionRead") } };
 }
 
+/** Drops the new `_meta.steering.interrupt` capability from an `initialize` response. */
+function withoutSteeringInterrupt(record: Recorded): Recorded {
+  if (record.kind !== "initialize") return record;
+  const payload = record.payload as Json;
+  const meta = payload._meta as Json | undefined;
+  const steering = meta?.steering as Json | undefined;
+  if (!steering || !("interrupt" in steering)) return record;
+  return {
+    ...record,
+    payload: { ...payload, _meta: { ...meta, steering: without(steering, "interrupt") } },
+  };
+}
+
 /**
  * Returns the differences between the baseline and the current traffic that
  * the compatibility rule does not allow. An empty list means compatible.
@@ -331,6 +346,7 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
   const current = withoutSandboxNetworkSettlements(
     traffic
       .map(withoutSessionReadCapability)
+      .map(withoutSteeringInterrupt)
       .map((record) =>
         withoutTopLevelAgentCapability(
           withoutAgentCapability(
