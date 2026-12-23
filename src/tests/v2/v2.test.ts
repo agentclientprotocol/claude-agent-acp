@@ -36,9 +36,12 @@ import {
   isCursorBeforeMessage,
   thinkingSignature,
   transcriptAssistant,
+  transcriptCall,
+  transcriptCallUsage,
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
+  writeSubagentTranscript,
   writeTranscript,
   sideloadRefusal,
 } from "../helpers.js";
@@ -5155,6 +5158,31 @@ describe("ACP v2 core", () => {
         senderMessageId: "toolu_launch",
         content: [{ type: "text", text: "Find why the test fails" }],
       });
+    });
+
+    it.each([
+      ["its own stream", true],
+      ["the root when no launch call announced it", false],
+    ])("sends the usage of a subagent's model calls on %s", async (_name, announced) => {
+      const client = v2Client();
+      const agentId = "a7f0c1";
+      const sessionId = await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        const child = subagent(agentId, "toolu_launch");
+        claude.send(cycleStart());
+        if (announced) claude.send(child.launch());
+        claude.send(child.started());
+        await writeSubagentTranscript(response.sessionId, agentId, [transcriptCall("msg_1", 10)]);
+        claude.send(child.ended());
+        claude.send(result());
+        await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+        return response.sessionId;
+      });
+
+      const updates = updatesOf(client.notifications, announced ? agentId : sessionId);
+      const usage = updates.findIndex((update) => update.sessionUpdate === "token_usage");
+      expect(updates[usage]).toEqual(transcriptCallUsage(10));
+      expect(updates.at(-1)).toMatchObject({ sessionUpdate: "state_update", state: "idle" });
     });
 
     it("lists a background subagent while it works, after the turn's idle", async () => {

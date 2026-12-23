@@ -56,6 +56,7 @@ import {
   isUsageCommandText,
   parseUsageResponse,
 } from "../../usage-markdown.js";
+import { TokenUsageReports } from "../../token-usage.js";
 import { Pushable } from "../../utils.js";
 import {
   cliSettingsReport,
@@ -64,6 +65,8 @@ import {
   makeMockQuery,
   thinkingSignature,
   transcriptAssistant,
+  transcriptCall,
+  transcriptCallUsage,
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
@@ -17514,6 +17517,47 @@ describe("usage_update computation", () => {
       input,
     });
   }
+
+  it.each([
+    ["its child session", { subagents: {} }, ["agent-42: 10", "child idle"]],
+    ["the root without child sessions", {}, ["test-session: 10"]],
+  ])(
+    "sends token_usage instead of the response's usage, a subagent's on %s",
+    async (_name, capabilities, subagentTraffic) => {
+      vi.spyOn(TokenUsageReports.prototype, "subagentCalls").mockResolvedValueOnce([
+        transcriptCallUsage(10),
+      ]);
+      const { agent, updates } = createMockAgentWithCapture();
+      await initializeClient(agent, { session: { tokenUsage: {} }, ...capabilities });
+      const launch = { type: "tool_use", id: "toolu_agent", name: "Agent", input: {} };
+      const task = { type: "system", task_id: "agent-42", session_id: "test-session" };
+      injectSession(agent, [
+        {
+          ...createAssistantMessage({ model: "claude-haiku-5-5" }),
+          message: { ...transcriptCall("msg_root", 20).message, content: [launch] },
+        },
+        { ...task, subtype: "task_started", tool_use_id: launch.id, subagent_type: "Explore" },
+        { ...task, subtype: "task_updated", patch: { status: "completed" } },
+        createResultMessageWithModel({ modelUsage: {} }),
+        { type: "system", subtype: "session_state_changed", state: "idle" },
+      ]);
+
+      const response = await agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "test" }],
+      });
+
+      expect(response.usage).toBeUndefined();
+      const traffic = updates.flatMap(({ sessionId, update }) =>
+        update.sessionUpdate === "token_usage"
+          ? [`${sessionId}: ${update.usage.outputTokens}`]
+          : update.state?.state === "idle"
+            ? ["child idle"]
+            : [],
+      );
+      expect(traffic).toEqual(["test-session: 20", ...subagentTraffic]);
+    },
+  );
 
   it("used sums all token types as post-turn context occupancy proxy", async () => {
     const { agent, updates } = createMockAgentWithCapture();

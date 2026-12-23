@@ -48,6 +48,7 @@ import {
 import {
   DEFAULT_CONTEXT_WINDOW,
   getMatchingModelUsage,
+  snapshotAfterDelta,
   snapshotFromUsage,
   totalTokens,
   ZERO_USAGE,
@@ -56,6 +57,7 @@ import {
 import { SessionTitles, titleChangedTo, type TitledSession } from "../session-titles.js";
 import type { RetitledSession } from "../session-index/rename.js";
 import type { SettingsManager } from "../settings.js";
+import { cumulativeUsage } from "../token-usage.js";
 import { createTaskHook } from "../tools.js";
 import type { SessionOutput } from "./stream.js";
 import type { SessionTasks } from "./tasks.js";
@@ -395,17 +397,7 @@ export class SessionReports {
         this.idleCompaction?.noteRequest(event.message.usage, event.message.id || undefined);
       }
     } else if (event.type === "message_delta") {
-      const usage = event.usage;
-      const prev: Readonly<UsageSnapshot> = this.lastUsage ?? ZERO_USAGE;
-      // The delta's counters are cumulative; the nullable ones keep the
-      // previous value when the delta leaves them out.
-      this.lastUsage = {
-        input_tokens: usage.input_tokens ?? prev.input_tokens,
-        output_tokens: usage.output_tokens,
-        cache_read_input_tokens: usage.cache_read_input_tokens ?? prev.cache_read_input_tokens,
-        cache_creation_input_tokens:
-          usage.cache_creation_input_tokens ?? prev.cache_creation_input_tokens,
-      };
+      this.lastUsage = snapshotAfterDelta(this.lastUsage ?? ZERO_USAGE, event.usage);
     } else {
       return;
     }
@@ -430,7 +422,7 @@ export class SessionReports {
   }
 
   /**
-   * A result: its cost, and the model's context window. The idle's quota is
+   * A result: the session's cost and tokens, and the model's context window. The idle's quota is
    * `outcome.ts`'s. The CLI predicts the next prompt right after it.
    */
   result(message: SDKResultMessage): void {
@@ -455,6 +447,7 @@ export class SessionReports {
       used: this.lastTotal,
       size: this.contextWindow,
       cost: { amount: message.total_cost_usd, currency: "USD" },
+      cumulativeUsage: cumulativeUsage(message.modelUsage),
       ...(origin !== undefined ? { _meta: { "_claude/origin": origin } } : {}),
     });
   }

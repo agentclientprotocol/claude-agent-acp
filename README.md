@@ -104,6 +104,15 @@ is inserted once, and the retry gets the first `messageId`. The key is known for
 Code stores the message, also after a restart. A prompt that Claude Code does not store, such as a
 local command, keeps its key until `session/close` or the end of the connection.
 
+The adapter reports token usage as the
+[token usage RFD](https://agentclientprotocol.com/rfds/token-usage) describes: a `token_usage`
+update per model call, and the total of the session with its subagents as `cumulativeUsage` on the
+`usage_update` of a turn's end. A v1 client gets `token_usage` only when it declares
+`clientCapabilities.session.tokenUsage`, and `usage` on the `session/prompt` response otherwise. The
+calls of a subagent are reported when its run ends, on its own session, or on the root session for a
+client without subagent sessions. Claude Code's internal calls, such as compactions and title
+generation, count only in `cumulativeUsage`.
+
 A client can [read and follow a stored session](docs/session-read.md) through `_session/read` while a terminal continues writing it.
 
 The adapter announces two kinds of session cursor (`cursor_update`), both for `session/fork`, which

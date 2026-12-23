@@ -23,6 +23,9 @@ export type UsageSnapshot = {
   cache_creation_input_tokens: number;
 };
 
+/** The counters of an API usage object, which a third-party backend can leave out. */
+type ApiUsage = { [Counter in keyof UsageSnapshot]?: number | null };
+
 export const ZERO_USAGE = Object.freeze({
   input_tokens: 0,
   output_tokens: 0,
@@ -80,6 +83,25 @@ function quotaTokenCount(usage: AccumulatedUsage) {
  *  the cache counters, so this is not double-counting (see `totalTokens`). */
 export function tallyTotal(usage: AccumulatedUsage): number {
   return usage.inputTokens + usage.outputTokens + usage.cachedReadTokens + usage.cachedWriteTokens;
+}
+
+/** Project an API usage object into our tally shape. */
+export function usageTally(usage: ApiUsage): AccumulatedUsage {
+  return {
+    inputTokens: finiteCount(usage.input_tokens),
+    outputTokens: finiteCount(usage.output_tokens),
+    cachedReadTokens: finiteCount(usage.cache_read_input_tokens),
+    cachedWriteTokens: finiteCount(usage.cache_creation_input_tokens),
+  };
+}
+
+export function addTallies(a: AccumulatedUsage, b: AccumulatedUsage): AccumulatedUsage {
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    cachedReadTokens: a.cachedReadTokens + b.cachedReadTokens,
+    cachedWriteTokens: a.cachedWriteTokens + b.cachedWriteTokens,
+  };
 }
 
 /** Project `result.modelUsage` into our tally shape. Counters are coerced the
@@ -143,24 +165,11 @@ export function modelUsageIncrement(
  *  the turn's top-level model — `key` is that model's `modelUsage` spelling
  *  when the reading has one, else the assistant message's own. Any subagent
  *  spend on this one turn goes unlisted rather than over-listed. */
-export function resumedFirstResultModelUsage(
-  usage: {
-    input_tokens?: number | null;
-    output_tokens?: number | null;
-    cache_read_input_tokens?: number | null;
-    cache_creation_input_tokens?: number | null;
-  },
-  key: string | null,
-): ModelTokenTally {
+export function resumedFirstResultModelUsage(usage: ApiUsage, key: string | null): ModelTokenTally {
   if (key === null) {
     return {};
   }
-  const row: AccumulatedUsage = {
-    inputTokens: finiteCount(usage.input_tokens),
-    outputTokens: finiteCount(usage.output_tokens),
-    cachedReadTokens: finiteCount(usage.cache_read_input_tokens),
-    cachedWriteTokens: finiteCount(usage.cache_creation_input_tokens),
-  };
+  const row = usageTally(usage);
   return tallyTotal(row) > 0 ? { [key]: row } : {};
 }
 
@@ -170,14 +179,7 @@ export function addModelUsage(base: ModelTokenTally, increment: ModelTokenTally)
   const merged: ModelTokenTally = { ...base };
   for (const [model, usage] of Object.entries(increment)) {
     const existing = merged[model];
-    merged[model] = existing
-      ? {
-          inputTokens: existing.inputTokens + usage.inputTokens,
-          outputTokens: existing.outputTokens + usage.outputTokens,
-          cachedReadTokens: existing.cachedReadTokens + usage.cachedReadTokens,
-          cachedWriteTokens: existing.cachedWriteTokens + usage.cachedWriteTokens,
-        }
-      : usage;
+    merged[model] = existing ? addTallies(existing, usage) : usage;
   }
   return merged;
 }
@@ -202,18 +204,29 @@ export function totalTokens(usage: UsageSnapshot): number {
  *  synthetic or third-party-backend stream events have been observed emitting
  *  them as null/undefined — coerce those too so a malformed upstream event
  *  can't leak NaN into the wire `used` field. Delta events have different
- *  semantics (cumulative + prev fallback) and are handled inline. */
-export function snapshotFromUsage(usage: {
-  input_tokens?: number | null;
-  output_tokens?: number | null;
-  cache_read_input_tokens?: number | null;
-  cache_creation_input_tokens?: number | null;
-}): UsageSnapshot {
+ *  semantics (see `snapshotAfterDelta`). */
+export function snapshotFromUsage(usage: ApiUsage): UsageSnapshot {
   return {
     input_tokens: usage.input_tokens ?? 0,
     output_tokens: usage.output_tokens ?? 0,
     cache_read_input_tokens: usage.cache_read_input_tokens ?? 0,
     cache_creation_input_tokens: usage.cache_creation_input_tokens ?? 0,
+  };
+}
+
+/** The usage of a call after a `message_delta` with `usage`. Its counters are
+ *  cumulative for the call, and the nullable ones (all but `output_tokens`)
+ *  keep the `previous` value when the delta leaves them out. */
+export function snapshotAfterDelta(
+  previous: UsageSnapshot,
+  usage: ApiUsage & { output_tokens: number },
+): UsageSnapshot {
+  return {
+    input_tokens: usage.input_tokens ?? previous.input_tokens,
+    output_tokens: usage.output_tokens,
+    cache_read_input_tokens: usage.cache_read_input_tokens ?? previous.cache_read_input_tokens,
+    cache_creation_input_tokens:
+      usage.cache_creation_input_tokens ?? previous.cache_creation_input_tokens,
   };
 }
 
