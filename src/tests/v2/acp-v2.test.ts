@@ -4763,7 +4763,7 @@ describe("ACP v2 prompts", () => {
     expect(client.updates("state_update").at(-1)).toMatchObject({
       state: "idle",
       stopReason: "end_turn",
-      usage: { inputTokens: 3, outputTokens: 2 },
+      _meta: { quota: { token_count: { inputTokens: 3, outputTokens: 2 } } },
     });
   });
 
@@ -6192,7 +6192,7 @@ describe("ACP v2 prompts", () => {
     ["Claude Code goes idle", false],
     ["the stream dies", true],
   ])(
-    "reports zero usage on the idle of a prompt's turn that a cancel stops before its result, when %s",
+    "reports a zero quota on the idle of a prompt's turn that a cancel stops before its result, when %s",
     async (_, dies) => {
       const interrupted = Promise.withResolvers<void>();
       sdk.interrupt = async () => interrupted.resolve();
@@ -6223,7 +6223,6 @@ describe("ACP v2 prompts", () => {
       const zero = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
       expect(client.updates("state_update").at(-1)).toMatchObject({
         stopReason: "cancelled",
-        usage: { ...zero, cachedReadTokens: 0, cachedWriteTokens: 0 },
         _meta: { quota: { token_count: zero, model_usage: [] } },
       });
     },
@@ -7490,7 +7489,7 @@ describe("ACP v2 model cycles that Claude Code starts on its own", () => {
     return client;
   }
 
-  it("reports a cycle after the turn ended as running, then idle with the cycle's usage", async () => {
+  it("reports a cycle after the turn ended as running, then idle with the cycle's tokens", async () => {
     scriptTurns(async function* (options) {
       yield assistantText(options, "Started the build in the background.");
       yield result(options);
@@ -7518,7 +7517,6 @@ describe("ACP v2 model cycles that Claude Code starts on its own", () => {
     expect(client.updates("state_update").at(-1)).toMatchObject({
       state: "idle",
       stopReason: "end_turn",
-      usage: { inputTokens: 7, outputTokens: 4, totalTokens: 11 },
       _meta: { quota: { token_count: { inputTokens: 7, outputTokens: 4, totalTokens: 11 } } },
     });
   });
@@ -7651,7 +7649,7 @@ describe("ACP v2 model cycles that Claude Code starts on its own", () => {
       client
         .updates("state_update")
         .filter((update: any) => update.stopReason)
-        .map((update: any) => update.usage.inputTokens),
+        .map((update: any) => update._meta.quota.token_count.inputTokens),
     ).toEqual([111, 7]);
   });
 
@@ -8301,7 +8299,7 @@ describe("ACP v2 model cycles that Claude Code starts on its own", () => {
     expect(client.updates("state_update")[1]).toMatchObject({
       state: "idle",
       stopReason: "end_turn",
-      usage: { inputTokens: 3, outputTokens: 2 },
+      _meta: { quota: { token_count: { inputTokens: 3, outputTokens: 2 } } },
     });
   });
 

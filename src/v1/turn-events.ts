@@ -1,3 +1,5 @@
+import type { AccumulatedUsage } from "../session-usage.js";
+
 /**
  * A prompt turn of `ClaudeAcpAgent`. The agent reports how each prompt is
  * answered through {@link TurnEvents}: its `session/prompt` answers when the
@@ -40,20 +42,15 @@ export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refu
 /** How a turn ended. */
 export type TurnOutcome = {
   stopReason: StopReason;
-  /** The tokens that the main agent loop of the turn used. */
-  usage?: TurnUsage;
+  /**
+   * The tokens that the main agent loop of the turn used. ACP removed this
+   * field from the `session/prompt` response in schema v1.39. Still sent,
+   * because clients read it and the replacement (`token_usage`) is not sent yet.
+   */
+  usage?: AccumulatedUsage & { totalTokens: number };
   /**
    * Extension data for the client, such as the quota breakdown of the turn
    * and a terminal session failure.
    */
   _meta?: Record<string, unknown>;
-};
-
-export type TurnUsage = {
-  totalTokens: number;
-  inputTokens: number;
-  outputTokens: number;
-  thoughtTokens?: number;
-  cachedReadTokens?: number;
-  cachedWriteTokens?: number;
 };

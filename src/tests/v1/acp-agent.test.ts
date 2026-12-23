@@ -24622,7 +24622,7 @@ describe("terminal of a command in the background", () => {
    *  Claude Code writes `closingLine` just after the end of the command's task. */
   async function run(
     capabilities: ClientCapabilities,
-    { resultText = launchText, closingLine = "" } = {},
+    { resultText = launchText, closingLine = "", queryDies = false } = {},
   ) {
     const { agent, updates } = await connect(capabilities);
     const ended = Promise.withResolvers<void>();
@@ -24630,7 +24630,8 @@ describe("terminal of a command in the background", () => {
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test it" }] });
     const beforeAnswer = terminalTrace(updates.splice(0));
     const consumer = agent.sessions["test-session"]!.consumer;
-    ended.resolve();
+    if (queryDies) ended.reject(new Error("Claude Code process terminated by signal SIGTERM"));
+    else ended.resolve();
     if (closingLine) await appendFile(outputFile, closingLine);
     await consumer;
     return { beforeAnswer, afterAnswer: terminalTrace(updates) };
@@ -24694,8 +24695,11 @@ describe("terminal of a command in the background", () => {
     },
   );
 
-  it("ends the terminal without the output when the output file is gone", async () => {
-    expect(await run(TERMINAL_CLIENT)).toEqual({
+  it.each([
+    ["the output file is gone", false],
+    ["the query ends before the command's task", true],
+  ])("ends the terminal without the output when %s", async (_, queryDies) => {
+    expect(await run(TERMINAL_CLIENT, { queryDies })).toEqual({
       beforeAnswer: [launchText],
       afterAnswer: [{ exit: null }],
     });

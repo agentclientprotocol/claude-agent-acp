@@ -496,9 +496,9 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     await new Promise((resolve) => setTimeout(resolve, 2000));
     expect(states(sessionId).map((update) => update.state)).toEqual(["running", "idle"]);
     // The idle is the result's: it carries what the work spent.
-    const idle = states(sessionId).at(-1) as { stopReason?: string; usage?: v2.Usage };
+    const idle = states(sessionId).at(-1) as Record<string, any>;
     expect(idle.stopReason).toBe("end_turn");
-    expect(idle.usage?.totalTokens).toBeGreaterThan(0);
+    expect(idle._meta.quota.token_count.totalTokens).toBeGreaterThan(0);
   }, 240_000);
 
   // The chunks need two things of Claude Code that the SDK's `Query` type does

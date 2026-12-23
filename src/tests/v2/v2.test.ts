@@ -1508,13 +1508,6 @@ describe("ACP v2 core", () => {
       stopReason: "end_turn",
       // The session reports its background work, on every state.
       background: [],
-      usage: {
-        inputTokens: 3,
-        outputTokens: 2,
-        cachedReadTokens: 1,
-        cachedWriteTokens: 0,
-        totalTokens: 6,
-      },
       // The turn's tokens, and its rows by model.
       _meta: {
         quota: {
@@ -2870,11 +2863,11 @@ describe("ACP v2 core", () => {
     expect(
       client.sessionUpdates.filter((update) => update.sessionUpdate === "agent_message_chunk"),
     ).toMatchObject([{ messageId: "msg_pong" }]);
-    // The idle carries the result's usage: the result ended the work.
+    // The idle carries the result's tokens: the result ended the work.
     expect(client.sessionUpdates.at(-1)).toMatchObject({
       state: "idle",
       stopReason: "end_turn",
-      usage: { totalTokens: 6 },
+      _meta: { quota: { token_count: { totalTokens: 6 } } },
     });
   });
 
