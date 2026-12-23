@@ -30,7 +30,7 @@ import { toolUpdateFromDiffToolResponse } from "../../diff.js";
 import { ToolCallFieldTracker } from "../../tool-calls/field-tracker.js";
 import { ClaudeAcpAgent, runPromptWithCancellation } from "../../v1/acp-agent.js";
 import { computeSessionFingerprint } from "../../v1/session-fingerprint.js";
-import type { SteerRequest } from "../../v1/steering.js";
+import { parseSteerRequest, type SteerRequest } from "../../v1/steering.js";
 import { buildConfigOptions, discoverCustomAgents } from "../../session-config-options.js";
 import { createFastModeConfigOption } from "../../session-fast-mode.js";
 import {
@@ -28098,6 +28098,7 @@ describe("turn steering (_session/steering)", () => {
     // extension contract. Idle behavior is selected per steering request.
     expect((response._meta as any)?.steering).toEqual({
       supported: true,
+      interrupt: true,
     });
     expect((response._meta as any)?.jetbrains?.air?.goal).toEqual({
       version: 1,
@@ -28563,6 +28564,62 @@ describe("turn steering (_session/steering)", () => {
     expect(injected.priority).toBe("next");
     expect(typeof injected.uuid).toBe("string");
     expect(JSON.stringify(injected.message.content)).toContain("also handle X");
+  });
+
+  /** The priority that a steer with `_meta.steering` gets while a turn runs. */
+  async function steeredPriority(
+    steering: { interrupt?: boolean } | undefined,
+    openRequests: string[] = [],
+  ): Promise<unknown> {
+    const input = new Pushable<any>();
+    const inputPush = vi.spyOn(input, "push");
+    const agent = new ClaudeAcpAgent({ sessionUpdate: async () => {} } as unknown as AcpClient, {
+      log: () => {},
+      error: () => {},
+    });
+    agent.sessions["test-session"] = mockSessionState({
+      input,
+      openUserInputs: new Set(openRequests),
+      turnQueue: [
+        {
+          promptUuid: "running",
+          isLocalOnlyCommand: false,
+          settled: false,
+          resolve: () => {},
+          reject: () => {},
+        },
+      ],
+    });
+    await expect(
+      agent.steer({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "answer now" }],
+        ...(steering ? { _meta: { steering } } : {}),
+      }),
+    ).resolves.toEqual({ outcome: "injected" });
+    return inputPush.mock.calls[0][0].priority;
+  }
+
+  it("delivers a steer with _meta.steering.interrupt at priority now", async () => {
+    await expect(steeredPriority({ interrupt: true })).resolves.toBe("now");
+    await expect(steeredPriority({ interrupt: false })).resolves.toBe("next");
+    await expect(steeredPriority(undefined)).resolves.toBe("next");
+  });
+
+  it("does not let _meta.steering.interrupt cancel an open request", async () => {
+    await expect(steeredPriority({ interrupt: true }, ["open"])).resolves.toBe("later");
+  });
+
+  it("rejects a steering interrupt that is not a boolean", () => {
+    const params = { sessionId: "s", prompt: [{ type: "text", text: "x" }] };
+    expect(() =>
+      parseSteerRequest({ ...params, _meta: { steering: { interrupt: "yes" } } }),
+    ).toThrow("steering interrupt must be a boolean");
+    expect(
+      parseSteerRequest({ ...params, _meta: { steering: { interrupt: true } } })._meta,
+    ).toEqual({
+      steering: { interrupt: true },
+    });
   });
 
   /** Gives test-session a native subagent, agent-42, whose child session the client knows. */

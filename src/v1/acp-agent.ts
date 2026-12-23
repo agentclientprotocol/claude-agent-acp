@@ -2059,6 +2059,7 @@ export class ClaudeAcpAgent {
           : {}),
         steering: {
           supported: true,
+          interrupt: true,
         },
       },
     };
@@ -3587,7 +3588,8 @@ export class ClaudeAcpAgent {
    *  it as a cycle of its own after that cycle's `result`. While a permission
    *  or elicitation is awaiting user input it uses `later`, because
    *  interrupting that SDK callback cancels the ACP request and can strand the
-   *  prompt (IJAI-1191). `interrupt` (the goal control) uses `now`, which
+   *  prompt (IJAI-1191). `interrupt` (the goal control, or
+   *  `_meta.steering.interrupt` of the client) uses `now`, which
    *  aborts the running generation, or moves a foreground tool call (Bash,
    *  Agent, MCP) to the background (CLI 2.1.286). The steered message's own
    *  output streams via `session/update`, not this response.
@@ -3700,7 +3702,7 @@ export class ClaudeAcpAgent {
     // prompt would.
     userMessage.priority = steeringPriority(
       (session.openUserInputs?.size ?? 0) > 0,
-      options.interrupt,
+      options.interrupt ?? params._meta?.steering?.interrupt,
     );
     // Mark before the push and in the same synchronous section as the in-flight
     // check: the interrupt can have the CLI finalizing the aborted cycle by the
