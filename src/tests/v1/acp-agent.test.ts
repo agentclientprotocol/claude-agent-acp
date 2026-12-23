@@ -3152,7 +3152,7 @@ describe("task notification replay", () => {
    * 1. A replayed transcript has a Monitor tool call that started a background task.
    * 2. The task notification completes it.
    * Expected:
-   * - The task spawn is a monitor with no transcript card and no Stop.
+   * - The task spawn is a monitor with no transcript card, and the client can stop it.
    * - The task then reaches the completed state.
    * - The Monitor tool call itself stays in the transcript.
    */
@@ -3183,7 +3183,7 @@ describe("task notification replay", () => {
       sessionUpdate: "async_task_spawned",
       taskType: "monitor",
       showInTranscript: false,
-      canStop: false,
+      canStop: true,
       toolCallId: "toolu_bash",
     });
     expect(taskUpdates.at(-1)).toMatchObject({
@@ -11209,9 +11209,9 @@ describe("subagent permission attribution (issue #851)", () => {
    * 2. The first task has its tool call id at start, the second only in a later progress.
    * 3. The first task completes; the client asks to stop the second.
    * Expected:
-   * - Both tasks are spawned as monitors with no transcript card and no Stop.
+   * - Both tasks are spawned as monitors with no transcript card, and the client can stop them.
    * - The first task reaches the completed state.
-   * - The stop request returns `stopped: false`.
+   * - The stop request returns `stopped: true`.
    * - Both Monitor tool calls stay in the transcript.
    */
   it("publishes the async task of a Monitor tool call as a monitor and keeps the tool call", async () => {
@@ -11327,7 +11327,7 @@ describe("subagent permission attribution (issue #851)", () => {
       ["mon-b", "monitor-b"],
     ]);
     for (const spawn of spawns) {
-      expect(spawn).toMatchObject({ taskType: "monitor", showInTranscript: false, canStop: false });
+      expect(spawn).toMatchObject({ taskType: "monitor", showInTranscript: false, canStop: true });
     }
     expect(
       taskUpdates.some(
@@ -11339,7 +11339,7 @@ describe("subagent permission attribution (issue #851)", () => {
     ).toBe(true);
     await expect(
       agent.stopAsyncTask({ sessionId: "test-session", asyncTaskId: "mon-b" }),
-    ).resolves.toEqual({ stopped: false });
+    ).resolves.toEqual({ stopped: true });
     for (const toolCallId of ["monitor-a", "monitor-b"]) {
       expect(
         updates.some(
@@ -11525,8 +11525,8 @@ describe("subagent permission attribution (issue #851)", () => {
    * 2. The client stops a Bash task and the Monitor task.
    * Expected:
    * - Subagent tasks, including the monitor, go to the subagent session; the root task stays in the root.
-   * - The monitor is spawned with no transcript card and no Stop.
-   * - Only the Bash task is stopped; the Monitor stop returns `stopped: false`.
+   * - The monitor is spawned with no transcript card.
+   * - Each stop returns `stopped: true` and ends its task as `stopped`.
    */
   it("sends the background tasks of a subagent to its session and keeps a root task in the root", async () => {
     const updates: AcpSessionNotification[] = [];
@@ -11663,15 +11663,14 @@ describe("subagent permission attribution (issue #851)", () => {
     await expect(
       agent.stopAsyncTask({ sessionId: "test-session", asyncTaskId: "watch-child" }),
     ).resolves.toEqual({ stopped: true });
-    // A Monitor task is published with canStop false, so the stop request is refused.
     await expect(
       agent.stopAsyncTask({ sessionId: "test-session", asyncTaskId: "monitor-child" }),
-    ).resolves.toEqual({ stopped: false });
+    ).resolves.toEqual({ stopped: true });
     release();
     await prompt;
 
     expect(query.stopTask).toHaveBeenCalledWith("watch-child");
-    expect(query.stopTask).not.toHaveBeenCalledWith("monitor-child");
+    expect(query.stopTask).toHaveBeenCalledWith("monitor-child");
     const lifecycle = updates.flatMap(({ sessionId, update }) =>
       "asyncTaskId" in update
         ? [[sessionId, update.sessionUpdate, update.asyncTaskId, (update as any).state]]
@@ -11686,6 +11685,7 @@ describe("subagent permission attribution (issue #851)", () => {
       ["agent-1", "async_task_state_update", "shell-child", "completed"],
       ["test-session", "async_task_state_update", "shell-root", "completed"],
       ["agent-1", "async_task_state_update", "watch-child", "stopped"],
+      ["agent-1", "async_task_state_update", "monitor-child", "stopped"],
       ["agent-1", "async_task_state_update", "shell-late", "completed"],
       ["agent-1", "async_task_spawned", "shell-held", undefined],
       ["agent-1", "async_task_state_update", "shell-held", "completed"],
@@ -11697,7 +11697,7 @@ describe("subagent permission attribution (issue #851)", () => {
     expect(monitorSpawn).toMatchObject({
       taskType: "monitor",
       showInTranscript: false,
-      canStop: false,
+      canStop: true,
     });
     // The stop acknowledgement goes to the transcript that holds the task.
     const stopAcknowledgement = updates.find(

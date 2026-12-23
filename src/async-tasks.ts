@@ -17,7 +17,7 @@ type AsyncTask = {
   taskType: string;
   description: string;
   showInTranscript: boolean;
-  /** A Monitor tool call or an SDK `local_monitor` task: published as a monitor the client cannot stop. */
+  /** A Monitor tool call or an SDK `local_monitor` task: published as a monitor. */
   monitor: boolean;
   outputFilePath?: string;
   toolCallId?: string;
@@ -437,13 +437,7 @@ export class AsyncTaskRuntime {
 
   canStop(taskId: string): boolean {
     const task = this.tasks.get(taskId);
-    return (
-      task?.announced === true &&
-      !task.monitor &&
-      !task.ignored &&
-      !task.stopping &&
-      !isTerminal(task.state)
-    );
+    return task?.announced === true && !task.ignored && !task.stopping && !isTerminal(task.state);
   }
 
   claimStop(taskId: string): boolean {
@@ -775,9 +769,9 @@ export class AsyncTaskRuntime {
    * A task that a `Monitor` tool call started is published as a monitor. The
    * SDK reports it as `local_bash`, so the adapter names it a monitor instead of
    * a shell. It has no transcript card because Monitor streams its output to
-   * the model only, and no Stop because stopping it only ends the agent's wait
-   * (the agent's own TaskStop still works). The tool_use streams before the
-   * tool runs, so the tool name is known when the spawn has the tool call id.
+   * the model only. The client can stop it, as in `/tasks` of Claude Code. The
+   * tool_use streams before the tool runs, so the tool name is known when the
+   * spawn has the tool call id.
    */
   private async announce(
     task: AsyncTask,
@@ -803,7 +797,7 @@ export class AsyncTaskRuntime {
       taskType: task.taskType,
       description: task.description,
       showInTranscript: task.showInTranscript,
-      canStop: !task.monitor,
+      canStop: true,
       ...(task.outputFilePath ? { outputFilePath: task.outputFilePath } : {}),
       ...(task.toolCallId ? { toolCallId: task.toolCallId } : {}),
     });
