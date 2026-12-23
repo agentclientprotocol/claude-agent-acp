@@ -878,8 +878,8 @@ export class SessionTasks {
   /**
    * Stops the listed terminal or tool call of `sessionId` (`terminal/cancel`
    * and `tool_call/cancel`). It ends when Claude Code reports its task
-   * stopped. Returns false when the session does not list it, also when it
-   * ended while Claude Code tried to stop it.
+   * stopped. Returns false when the session does not list it or its command
+   * ended, also while Claude Code tried to stop it.
    */
   async cancelItem(
     sessionId: string,
@@ -2264,9 +2264,12 @@ export class SessionTasks {
    * The `background` list of each session, from Claude Code's live background
    * tasks: its background terminals, tool calls and other tasks, and its
    * children that work in the background or have background work of their
-   * own. Claude Code marks its housekeeping `ambient`, which is left out,
-   * except a task that a tool call started. A task that a tool call started
-   * is part of that call until the call returns, and is not listed.
+   * own. A child that foreground work waits for is not listed, also when it
+   * has background work of its own: `session/cancel` stops it, and a listed
+   * item goes on after a cancel. Claude Code marks its housekeeping
+   * `ambient`, which is left out, except a task that a tool call started. A
+   * task that a tool call started is part of that call until the call
+   * returns, and is not listed.
    */
   private lists(): Map<string, BackgroundItem[]> {
     const lists = new Map<string, BackgroundItem[]>([[this.host.sessionId, []]]);
@@ -2305,7 +2308,8 @@ export class SessionTasks {
     for (const child of [...children].reverse()) {
       const task = this.level.get(child.sessionId);
       const inBackground = child.working && task !== undefined && !task.ambient;
-      if (inBackground || (lists.get(child.sessionId)?.length ?? 0) > 0) {
+      const waitedFor = child.working && this.agents.get(child.sessionId)?.background === false;
+      if (inBackground || (!waitedFor && (lists.get(child.sessionId)?.length ?? 0) > 0)) {
         lists.get(child.parentSessionId)?.push({ type: "subagent", sessionId: child.sessionId });
       }
     }
@@ -2343,7 +2347,11 @@ export class SessionTasks {
     }
   }
 
-  /** The task of the terminal or tool call `target` that `sessionId` lists. */
+  /**
+   * The task of the terminal or tool call `target` that `sessionId` lists.
+   * None for a terminal whose command ended: it is listed until the rest of
+   * its output went out, and there is nothing left to stop.
+   */
   private listedTask(
     sessionId: string,
     target: { terminalId: string } | { toolCallId: string },
@@ -2352,7 +2360,7 @@ export class SessionTasks {
     const listed = this.lists().get(sessionId) ?? [];
     return "terminalId" in target
       ? listed.some((item) => item.type === "terminal" && item.terminalId === target.terminalId)
-        ? [...this.terminals].find(([, t]) => t.toolCallId === target.terminalId)?.[0]
+        ? [...this.terminals].find(([, t]) => t.toolCallId === target.terminalId && !t.ending)?.[0]
         : undefined
       : listed.some((item) => item.type === "tool_call" && item.toolCallId === target.toolCallId)
         ? [...this.toolCalls].find(([, t]) => t.toolCallId === target.toolCallId)?.[0]

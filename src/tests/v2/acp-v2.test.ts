@@ -10277,8 +10277,8 @@ describe("ACP v2 requests that subagents make", () => {
       session_id: options.sessionId,
     });
     const agent1 = { task_id: "agent-1", task_type: "local_agent", subagent_type: "Explore" };
-    /** The root starts the subagent `agent-1` in the background. */
-    const agentUse = (options: Options) => ({
+    /** The root starts the subagent `agent-1`, in the background unless it waits for it. */
+    const agentUse = (options: Options, background = true) => ({
       type: "assistant",
       message: {
         id: "msg_agent",
@@ -10293,7 +10293,7 @@ describe("ACP v2 requests that subagents make", () => {
             input: {
               description: "Explore the project",
               prompt: "Look around",
-              run_in_background: true,
+              run_in_background: background,
             },
           },
         ],
@@ -10439,14 +10439,67 @@ describe("ACP v2 requests that subagents make", () => {
       });
     });
 
-    it("keeps an idle subagent listed while its own command runs in the background", async () => {
-      const childMessage = (options: Options, message: Record<string, unknown>) => ({
+    const bash = { task_id: "bg1", task_type: "local_bash", parent_task_id: "agent-1" };
+    /** `agent-1` runs the command `bash` in the background, which makes `tasks` the live set. */
+    function* childCommand(options: Options, tasks: Array<Record<string, unknown>>) {
+      const childMessage = (message: Record<string, unknown>) => ({
         ...message,
         parent_tool_use_id: "toolu_agent-1",
         uuid: randomUUID(),
         session_id: options.sessionId,
       });
-      const bash = { task_id: "bg1", task_type: "local_bash", parent_task_id: "agent-1" };
+      yield childMessage({
+        type: "assistant",
+        message: {
+          id: "msg_child_bash",
+          type: "message",
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_bg",
+              name: "Bash",
+              input: { command: "make test", run_in_background: true },
+            },
+          ],
+          stop_reason: "tool_use",
+          stop_sequence: null,
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      });
+      yield level(options, tasks);
+      yield {
+        type: "system",
+        subtype: "task_started",
+        task_id: "bg1",
+        task_type: "local_bash",
+        description: "make test",
+        tool_use_id: "toolu_bg",
+        parent_task_id: "agent-1",
+        owned_by_subagent: true,
+        is_backgrounded: true,
+        uuid: randomUUID(),
+        session_id: options.sessionId,
+      };
+      // As seen live (CLI 2.1.318): a subagent's tool result has no
+      // `tool_use_result`, so only the `task_started` above names the task.
+      yield childMessage({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_bg",
+              content: "Command running in background with ID: bg1.",
+            },
+          ],
+        },
+      });
+    }
+
+    it("keeps an idle subagent listed while its own command runs in the background", async () => {
       scriptTurns(async function* (options) {
         yield agentUse(options);
         yield level(options, [agent1]);
@@ -10454,55 +10507,7 @@ describe("ACP v2 requests that subagents make", () => {
         yield result(options);
         yield idleState(options);
         // The subagent runs a command in the background, and finishes.
-        yield childMessage(options, {
-          type: "assistant",
-          message: {
-            id: "msg_child_bash",
-            type: "message",
-            role: "assistant",
-            model: "claude-sonnet-4-6",
-            content: [
-              {
-                type: "tool_use",
-                id: "toolu_bg",
-                name: "Bash",
-                input: { command: "make test", run_in_background: true },
-              },
-            ],
-            stop_reason: "tool_use",
-            stop_sequence: null,
-            usage: { input_tokens: 1, output_tokens: 1 },
-          },
-        });
-        yield level(options, [agent1, bash]);
-        yield {
-          type: "system",
-          subtype: "task_started",
-          task_id: "bg1",
-          task_type: "local_bash",
-          description: "make test",
-          tool_use_id: "toolu_bg",
-          parent_task_id: "agent-1",
-          owned_by_subagent: true,
-          is_backgrounded: true,
-          uuid: randomUUID(),
-          session_id: options.sessionId,
-        };
-        // As seen live (CLI 2.1.318): a subagent's tool result has no
-        // `tool_use_result`, so only the `task_started` above names the task.
-        yield childMessage(options, {
-          type: "user",
-          message: {
-            role: "user",
-            content: [
-              {
-                type: "tool_result",
-                tool_use_id: "toolu_bg",
-                content: "Command running in background with ID: bg1.",
-              },
-            ],
-          },
-        });
+        yield* childCommand(options, [agent1, bash]);
         yield taskEnd(options, "agent-1", "toolu_agent-1");
         yield level(options, [bash]);
         // The command ends later.
@@ -10525,6 +10530,30 @@ describe("ACP v2 requests that subagents make", () => {
         "root running []",
         "subagent running",
         "agent-1 running []",
+        "root running [agent-1]",
+        "root idle [agent-1]",
+      ]);
+    });
+
+    it("lists a subagent that the root waits for only after its run, when its own command goes on", async () => {
+      scriptTurns(async function* (options) {
+        yield agentUse(options, false);
+        yield taskStarted(options, "agent-1", { prompt: "Look around", is_backgrounded: false });
+        yield* childCommand(options, [bash]);
+        yield taskEnd(options, "agent-1", "toolu_agent-1");
+        yield result(options);
+        yield idleState(options);
+      });
+      const { client, root } = await promptUntil("root idle [agent-1]");
+
+      expect(trace(client, root)).toEqual([
+        "root running []",
+        "subagent running",
+        "agent-1 running []",
+        "subagent running",
+        "agent-1 running [toolu_bg]",
+        "subagent idle",
+        "agent-1 idle [toolu_bg]",
         "root running [agent-1]",
         "root idle [agent-1]",
       ]);
@@ -12801,33 +12830,35 @@ describe("ACP v2 terminal of a command in the background", () => {
     });
 
     it("rejects terminal/cancel with -32602 when the command ends before Claude Code stops it", async () => {
+      // Without Claude Code's closing line, the terminal exits 500 ms after the command's end.
+      await writeFile(outputFile, "compiling\n");
       const ended = Promise.withResolvers<void>();
+      const taken = Promise.withResolvers<void>();
       scriptTurns(async function* (options) {
         yield level(options, [{}]);
         yield taskStarted(options);
         yield bashUse(options);
-        yield backgrounded(options);
+        yield backgrounded(options, outputFile);
         yield result(options);
         yield idleState(options);
         await ended.promise;
         yield* taskEnded(options);
         yield level(options, []);
+        taken.resolve();
       });
-      let rejected: unknown;
+      // The command ends while Claude Code handles the stop, which then finds
+      // no task.
+      sdk.stopTask = async () => {
+        ended.resolve();
+        await taken.promise;
+        throw new Error("No task bg1");
+      };
       await promptUntil("idle end_turn [toolu_bg]", async (agent, sessionId, client) => {
-        // The command ends while Claude Code handles the stop, which then
-        // finds no task.
-        sdk.stopTask = async () => {
-          ended.resolve();
-          await vi.waitFor(() => expect(backgroundTrace(client)).toContain("idle []"));
-          throw new Error("No task bg1");
-        };
-        rejected = await agent
-          .request(v2.methods.agent.terminal.cancel, { sessionId, terminalId: "toolu_bg" })
-          .catch((error: unknown) => error);
+        await expect(
+          agent.request(v2.methods.agent.terminal.cancel, { sessionId, terminalId: "toolu_bg" }),
+        ).rejects.toMatchObject({ code: -32602 });
+        expect(backgroundTrace(client).at(-1)).toBe("idle end_turn [toolu_bg]");
       });
-
-      expect(rejected).toMatchObject({ code: -32602 });
     });
 
     it.each(["terminal", "tool_call"])(
