@@ -399,6 +399,22 @@ describe("the ACP tool call contract", () => {
     });
   });
 
+  it.each([
+    ["Monitor", { command: "tail -f app.log", description: "errors" }, "tail -f app.log"],
+    ["Monitor", { ws: { url: "ws://localhost" }, description: "events" }, "events"],
+    [
+      "ScheduleWakeup",
+      { delaySeconds: 270, reason: "check the build", prompt: "<<autonomous-loop-dynamic>>" },
+      "Wake up in 270s: check the build",
+    ],
+    ["ScheduleWakeup", { stop: true }, "Stop the scheduled wakeups"],
+    ["CronCreate", { cron: "7 * * * *", prompt: "check it" }, 'Schedule "7 * * * *": check it'],
+    ["CronDelete", { id: "48ed3dc4" }, "Delete schedule 48ed3dc4"],
+    ["CronCreate", {}, "CronCreate"],
+  ])("titles a %s call with %j", (name, input, title) => {
+    expect(report({}, name, input).call.title).toBe(title);
+  });
+
   describe("ExitPlanMode", () => {
     const input = { plan: "1. Do it" };
 

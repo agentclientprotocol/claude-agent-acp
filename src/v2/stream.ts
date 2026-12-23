@@ -47,6 +47,7 @@ import { AcpToolCallRenderer, progressToolCallId, V2_CANCELLED } from "../tool-c
 import { changedTaskPlanEntries, unregisterHookCallback, type TaskState } from "../tools.js";
 import { unstreamedRemainder, type StreamedBlock } from "../streamed-text.js";
 import { forkCursorUpdate, hasForkCursor, withRewindCapability } from "../session-cursors.js";
+import { taskOutputFiles } from "../task-notifications.js";
 import { replayClear, type V2UpdateTranslator } from "./update-translator.js";
 
 /** Every v2 client gets the same tool call reports: v2 diffs and display terminals. */
@@ -240,13 +241,15 @@ export class SessionOutput {
    * A user message that Claude Code adds: the results of tool uses. Its other
    * blocks (command output, reminders, a prompt's echo) are not output.
    * `transform` rewrites each update before it goes out, such as a background
-   * command's streamed output. `commandRuns` tells which commands still run
-   * in the background (see `toAcpNotifications`).
+   * command's streamed output. `commandRuns` tells which commands still run in
+   * the background, and `outputFiles` where the others wrote their output (see
+   * `toAcpNotifications`).
    */
   toolResults(
     message: SDKUserMessage,
     transform: (notification: AcpSessionNotification) => AcpSessionNotification = (n) => n,
     commandRuns?: (toolCallId: string) => boolean,
+    outputFiles?: ReadonlyMap<string, string>,
   ): void {
     if (!Array.isArray(message.message.content)) return;
     const all = message.message.content.filter((block) => block.type === "tool_result");
@@ -267,6 +270,7 @@ export class SessionOutput {
         toolResultMeta: (message as { tool_result_meta?: unknown }).tool_result_meta,
         cancelled: this.cancelled,
         commandRuns,
+        outputFiles,
       },
       transform,
     );
@@ -463,6 +467,7 @@ export class SessionOutput {
     // Claude Code resumes a conversation from its newest compaction on, so a
     // rewind can end with no entry before that summary.
     const resumable = messages.findLastIndex(isCompactSummaryMessage);
+    const outputFiles = taskOutputFiles(messages);
     try {
       for (const [index, message] of messages.entries()) {
         if (message.parent_tool_use_id !== null || isReplayHiddenMetaMessage(message)) continue;
@@ -493,7 +498,12 @@ export class SessionOutput {
             content as UserContent,
             "user",
             null,
-            { messageId: message.uuid, replay: true, commandRuns: (id) => live.has(id) },
+            {
+              messageId: message.uuid,
+              replay: true,
+              commandRuns: (id) => live.has(id),
+              outputFiles,
+            },
             running,
           );
           // The client cannot fork a subagent's session, so a child gets no cursors.
@@ -552,6 +562,7 @@ export class SessionOutput {
       cancelled?: boolean;
       replay?: boolean;
       commandRuns?: (toolCallId: string) => boolean;
+      outputFiles?: ReadonlyMap<string, string>;
     },
     transform: (notification: AcpSessionNotification) => AcpSessionNotification = (n) => n,
   ): void {
