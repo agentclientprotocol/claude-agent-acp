@@ -107,6 +107,7 @@ import { ClientCapabilities } from "../tool-calls/client-capabilities.js";
 import { AcpToolCallRenderer } from "../tool-calls/renderer.js";
 import type { BackgroundItem, V2Background, WorkStateName } from "./background.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
+import type { TokenUsageReports } from "../token-usage.js";
 import { type WorkflowCardProgress, workflowCard, workflowSnapshot } from "../workflow-progress.js";
 import { childTaskState } from "../tools.js";
 import { ChildConfigurations } from "./child-config.js";
@@ -121,6 +122,7 @@ export interface TaskHost {
   readonly logger: Logger;
   readonly translator: V2UpdateTranslator;
   readonly background: V2Background;
+  readonly tokenUsage: TokenUsageReports;
   /**
    * Whether the session reports its background work: only when Claude Code's
    * interrupt spares background tasks (`perTaskStopAffordance`).
@@ -241,6 +243,9 @@ type Child = {
   /** Its tool calls that ended with a stop of its run: Claude Code's later results are dropped. */
   stopped: Set<string>;
 };
+
+/** How a task ended. */
+type EndStatus = "completed" | "failed" | "stopped";
 
 type ToolResultBlock = { type: "tool_result"; tool_use_id: string; is_error?: boolean };
 
@@ -397,8 +402,8 @@ export class SessionTasks {
    * until the call's final update.
    */
   private readonly targetByToolCall = new Map<string, string>();
-  /** The restore of a subagent from the session's history, while it reads it (see {@link restore}). */
-  private restoring: Promise<void> | undefined;
+  /** What {@link handle} still does with its message (see {@link handled}). */
+  private handling: Promise<void> | undefined;
 
   constructor(
     private readonly host: TaskHost,
@@ -457,13 +462,15 @@ export class SessionTasks {
   }
 
   /**
-   * The restore of a subagent that {@link handle} started, once: the session
-   * handles its next message after it, so the child's traffic finds it.
+   * The rest of what {@link handle} started, once: the restore of a subagent
+   * from the history, or the end of one, whose model calls are read first. The
+   * session handles its next message after it, so the child's traffic finds
+   * the child, and the root's idle comes after the calls.
    */
-  restored(): Promise<void> | undefined {
-    const restoring = this.restoring;
-    this.restoring = undefined;
-    return restoring;
+  handled(): Promise<void> | undefined {
+    const handling = this.handling;
+    this.handling = undefined;
+    return handling;
   }
 
   /**
@@ -1152,7 +1159,7 @@ export class SessionTasks {
     } else if (toolUseId !== undefined && this.senderByToolUse.has(toolUseId)) {
       // A SendMessage call resumed an agent that this process does not know,
       // such as one from before a restart.
-      this.restoring = this.restore(message.task_id, prompt, toolUseId);
+      this.handling = this.restore(message.task_id, prompt, toolUseId);
       return;
     } else {
       // A child's parent is the subagent that launched it. One Claude Code
@@ -1204,10 +1211,10 @@ export class SessionTasks {
     switch (patch.status) {
       case "completed":
       case "failed":
-        this.taskEnded(taskId, patch.status, patch.error);
+        this.endReported(taskId, patch.status, patch.error);
         return;
       case "killed":
-        this.taskEnded(taskId, "stopped");
+        this.endReported(taskId, "stopped");
         return;
       case "paused":
       case "running":
@@ -1243,7 +1250,7 @@ export class SessionTasks {
     ) {
       return;
     }
-    this.taskEnded(message.task_id, message.status);
+    this.endReported(message.task_id, message.status);
   }
 
   /**
@@ -1274,15 +1281,25 @@ export class SessionTasks {
   }
 
   /**
+   * A task event reports the end of the task `taskId`. The token usage of a
+   * subagent's model calls goes out before its end, and on the root when the
+   * subagent is not announced.
+   */
+  private endReported(taskId: string, status: EndStatus, error?: string): void {
+    if (!this.agents.has(taskId)) return this.taskEnded(taskId, status, error);
+    this.handling = this.host.tokenUsage.subagentCalls(taskId).then((updates) => {
+      const sessionId = this.childSession(taskId) ?? this.host.sessionId;
+      for (const update of updates) this.host.send({ sessionId, update });
+      this.taskEnded(taskId, status, error);
+    });
+  }
+
+  /**
    * The task `taskId` ended. Claude Code can report one end twice (a
    * terminal `task_updated` and a `task_notification`), so a second is a
    * no-op, unless it gives the error text of a failure that the first lacked.
    */
-  private taskEnded(
-    taskId: string,
-    status: "completed" | "failed" | "stopped",
-    error?: string,
-  ): void {
+  private taskEnded(taskId: string, status: EndStatus, error?: string): void {
     const child = this.children.get(taskId);
     const foreground = this.agents.get(taskId)?.background === false;
     if (this.agents.delete(taskId)) this.host.foregroundRequestsChanged();
@@ -1462,7 +1479,7 @@ export class SessionTasks {
       this.host.logger.error(`Subagent ${agentId}: reading its history failed`, error);
       return [];
     });
-    // The session handles no message while the history is read (see `restored`).
+    // The session handles no message while the history is read (see `handled`).
     if (this.closed || this.children.has(agentId) || lineage.at(-1)?.agentId !== agentId) {
       this.host.foregroundRequestsChanged();
       return;
@@ -1576,9 +1593,9 @@ export class SessionTasks {
         // user]", which the child's session does not show.
         const content = message.message.content;
         if (Array.isArray(content) && content.some((block) => block.type === "tool_result")) {
-          // The session handles its next message after the restore (see `restored`).
+          // The session handles its next message after the restore (see `handled`).
           const restoring = this.restoreResumed(output, message);
-          if (restoring) this.restoring = restoring.then(() => this.toolResults(output, message));
+          if (restoring) this.handling = restoring.then(() => this.toolResults(output, message));
           else this.toolResults(output, message);
         }
         return;

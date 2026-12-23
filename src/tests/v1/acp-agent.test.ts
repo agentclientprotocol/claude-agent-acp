@@ -1,4 +1,14 @@
-import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  beforeEach,
+  afterAll,
+  afterEach,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { spawn, spawnSync } from "child_process";
 import {
   type AnyMessage,
@@ -64,10 +74,12 @@ import {
   makeMockQuery,
   thinkingSignature,
   transcriptAssistant,
+  transcriptCall,
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
   usageRead,
+  writeSubagentTranscript,
   writeTranscript,
 } from "../helpers.js";
 import { acpProtocolRouter } from "../../serve.js";
@@ -17464,7 +17476,7 @@ describe("usage_update computation", () => {
   }
 
   function createStreamEvent(
-    eventType: "message_start" | "message_delta",
+    eventType: "message_start" | "message_delta" | "message_stop",
     payload: Record<string, unknown>,
     parentToolUseId: string | null = null,
   ) {
@@ -17476,7 +17488,7 @@ describe("usage_update computation", () => {
       event:
         eventType === "message_start"
           ? { type: "message_start" as const, message: payload }
-          : { type: "message_delta" as const, ...payload },
+          : { type: eventType, ...payload },
     };
   }
 
@@ -17491,7 +17503,7 @@ describe("usage_update computation", () => {
     return { agent, updates };
   }
 
-  function injectSession(agent: ClaudeAcpAgent, messages: any[]) {
+  function injectSession(agent: ClaudeAcpAgent, messages: any[] | AsyncIterable<any>) {
     const input = new Pushable<any>();
     async function* messageGenerator() {
       // Wait for the prompt to push its user message so we can replay it
@@ -17514,6 +17526,67 @@ describe("usage_update computation", () => {
       input,
     });
   }
+
+  it.each([
+    ["its child session", { subagents: {} }, ["agent-42: 10", "child idle"]],
+    ["the root without child sessions", {}, ["test-session: 10"]],
+  ])(
+    "sends token_usage instead of the response's usage, a subagent's on %s",
+    async (_name, capabilities, subagentTraffic) => {
+      const configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-token-usage-"));
+      vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+      onTestFinished(async () => {
+        vi.unstubAllEnvs();
+        await rm(configDir, { recursive: true, force: true });
+      });
+      const { agent, updates } = createMockAgentWithCapture();
+      await initializeClient(agent, { session: { tokenUsage: {} }, ...capabilities });
+      const task = (subtype: string, fields: object) => ({
+        type: "system",
+        subtype,
+        task_id: "agent-42",
+        uuid: randomUUID(),
+        session_id: "test-session",
+        ...fields,
+      });
+      const end = { status: "completed", tool_use_id: "toolu_agent" };
+      injectSession(
+        agent,
+        (async function* () {
+          const { message } = transcriptCall("msg_root", 20);
+          const launch = { type: "tool_use", id: "toolu_agent", name: "Agent", input: {} };
+          yield createStreamEvent("message_start", message);
+          yield {
+            ...createAssistantMessage({ model: message.model }),
+            message: { ...message, content: [launch] },
+          };
+          yield createStreamEvent("message_delta", { usage: message.usage });
+          yield createStreamEvent("message_stop", {});
+          yield task("task_started", { tool_use_id: "toolu_agent", subagent_type: "Explore" });
+          await writeSubagentTranscript("test-session", "agent-42", [transcriptCall("msg_1", 10)]);
+          yield task("task_updated", { patch: { status: "completed" } });
+          yield task("task_notification", end);
+          yield createResultMessageWithModel({ modelUsage: {} });
+          yield { type: "system", subtype: "session_state_changed", state: "idle" };
+        })(),
+      );
+
+      const response = await agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "test" }],
+      });
+
+      expect(response.usage).toBeUndefined();
+      const traffic = updates.flatMap(({ sessionId, update }) =>
+        update.sessionUpdate === "token_usage"
+          ? [`${sessionId}: ${update.usage.outputTokens}`]
+          : update.state?.state === "idle"
+            ? ["child idle"]
+            : [],
+      );
+      expect(traffic).toEqual(["test-session: 20", ...subagentTraffic]);
+    },
+  );
 
   it("used sums all token types as post-turn context occupancy proxy", async () => {
     const { agent, updates } = createMockAgentWithCapture();

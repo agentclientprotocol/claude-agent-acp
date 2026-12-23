@@ -44,8 +44,8 @@ export type TurnOutcome = {
   stopReason: StopReason;
   /**
    * The tokens that the main agent loop of the turn used. ACP removed this
-   * field from the `session/prompt` response in schema v1.39. Still sent,
-   * because clients read it and the replacement (`token_usage`) is not sent yet.
+   * field from the `session/prompt` response in schema v1.39. Still sent to a
+   * client that does not take `token_usage` updates, which replaced it.
    */
   usage?: AccumulatedUsage & { totalTokens: number };
   /**

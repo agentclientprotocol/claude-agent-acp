@@ -372,6 +372,25 @@ async function withSubagentBranches(
   return withReplyBranches(entries, messages, read);
 }
 
+/**
+ * Every record of the transcript of the subagent `agentId` in file order,
+ * without the context that a fork inherited. Empty without a transcript.
+ */
+export async function readSubagentRecords(
+  sessionId: string,
+  agentId: string,
+): Promise<SessionStoreEntry[]> {
+  const transcript = await findTranscript(sessionId);
+  if (!transcript) return [];
+  const file = subagentTranscript(subagentsDirectory(transcript, sessionId), agentId);
+  try {
+    return stripForkPrefix(await readTranscriptEntries(file));
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw error;
+  }
+}
+
 /** Whether a filesystem error means a file does not exist. */
 export function isMissing(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "ENOENT";
@@ -453,7 +472,7 @@ function isForkDirectiveMessage(message: { type?: unknown; message?: unknown }):
  * This drops every record before the directive message, and reduces that
  * message to the prompt. Other transcripts are returned unchanged.
  */
-export function stripForkPrefix(messages: SessionMessage[]): SessionMessage[] {
+export function stripForkPrefix<T extends { type: string; message?: unknown }>(messages: T[]): T[] {
   const index = messages.findIndex(isForkDirectiveMessage);
   if (index === -1) return messages;
   const directive = messages[index];

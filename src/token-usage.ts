@@ -1,0 +1,131 @@
+/**
+ * Token usage as the token usage RFD of ACP reports it
+ * (https://agentclientprotocol.com/rfds/token-usage): a `token_usage` update
+ * per model call, and a session's running total (`cumulativeUsage`). Shared by
+ * the v1 core and the v2 core.
+ */
+import type { CumulativeUsage, SessionUpdate, Usage } from "@agentclientprotocol/sdk/unstable";
+import type {
+  ModelUsage,
+  SDKAssistantMessage,
+  SDKPartialAssistantMessage,
+} from "@anthropic-ai/claude-agent-sdk";
+import type { Logger } from "./logger.js";
+import {
+  addTallies,
+  normalizeModelUsage,
+  snapshotAfterDelta,
+  snapshotFromUsage,
+  tallyTotal,
+  usageTally,
+  type AccumulatedUsage,
+} from "./session-usage.js";
+import { readSubagentRecords } from "./subagent-history.js";
+
+type TokenUsageUpdate = Extract<SessionUpdate, { sessionUpdate: "token_usage" }>;
+type ApiMessage = Pick<SDKAssistantMessage["message"], "id" | "model" | "usage">;
+
+/** ACP counts the cached tokens as part of `inputTokens`. Claude Code counts them apart. */
+function acpUsage(tally: AccumulatedUsage): Usage {
+  const { inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens } = tally;
+  return {
+    totalTokens: tallyTotal(tally),
+    inputTokens: inputTokens + cachedReadTokens + cachedWriteTokens,
+    outputTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
+  };
+}
+
+function tokenUsageUpdate({ model, usage }: ApiMessage): TokenUsageUpdate {
+  return {
+    sessionUpdate: "token_usage",
+    model,
+    usage: {
+      ...acpUsage(usageTally(usage)),
+      thoughtTokens: usage.output_tokens_details?.thinking_tokens,
+    },
+  };
+}
+
+/**
+ * The running total of a session from a result's `modelUsage`, which also
+ * counts its subagents, compactions and other internal calls, and goes on from
+ * the transcript's total after a resume. Without `thoughtTokens`: Claude Code's
+ * count leaves out the turns that ran on a version that did not record it.
+ */
+export function cumulativeUsage(modelUsage: Record<string, ModelUsage>): CumulativeUsage {
+  const models = Object.entries(normalizeModelUsage(modelUsage));
+  return {
+    ...acpUsage(models.map(([, tally]) => tally).reduce(addTallies, usageTally({}))),
+    models: models.map(([model, tally]) => ({ model, usage: acpUsage(tally) })),
+  };
+}
+
+/** The `token_usage` updates of one session, each model call once. */
+export class TokenUsageReports {
+  /** A subagent's calls before it are history, such as those of a resumed session. */
+  private readonly createdAt = Date.now();
+  /** The main conversation's latest call. */
+  private call: ApiMessage | undefined;
+  /** The ids of the reported subagent calls. */
+  private readonly reported = new Set<string>();
+
+  constructor(
+    private readonly sessionId: string,
+    private readonly logger: Logger,
+  ) {}
+
+  /**
+   * The update for a call of the main conversation, at its end: the counts of
+   * each `message_delta` replace the ones before. For an interrupted call,
+   * Claude Code repeats the counts from the start of the call.
+   */
+  streamEvent({ event }: SDKPartialAssistantMessage): TokenUsageUpdate | undefined {
+    if (event.type === "message_start") {
+      this.call = event.message;
+    } else if (event.type === "message_delta" && this.call) {
+      const { output_tokens_details } = event.usage;
+      const usage = snapshotAfterDelta(snapshotFromUsage(this.call.usage), event.usage);
+      this.call = { ...this.call, usage: { ...this.call.usage, ...usage, output_tokens_details } };
+    } else if (event.type === "message_stop" && this.call) {
+      return tokenUsageUpdate(this.call);
+    }
+    return undefined;
+  }
+
+  /**
+   * The update for a call of the main conversation that did not stream (Claude
+   * Code's fallback when streaming fails). Its first message has the final counts.
+   */
+  assistant({ message }: SDKAssistantMessage): TokenUsageUpdate | undefined {
+    if (message.model === "<synthetic>" || message.id === this.call?.id) return undefined;
+    this.call = message;
+    return tokenUsageUpdate(message);
+  }
+
+  /**
+   * The updates for the calls of the subagent `agentId` that no earlier update
+   * reported, from its transcript, once Claude Code reports the end of its run.
+   * Claude Code streams no events for a subagent, and the output count of its
+   * `assistant` messages is the one from the start of the call. The transcript
+   * has the final counts by then, except for a call that a stop interrupted.
+   * Empty for a subagent without a transcript.
+   */
+  async subagentCalls(agentId: string): Promise<TokenUsageUpdate[]> {
+    const updates: TokenUsageUpdate[] = [];
+    try {
+      for (const record of await readSubagentRecords(this.sessionId, agentId)) {
+        if (record.type !== "assistant" || Date.parse(record.timestamp!) < this.createdAt) continue;
+        // One record per content block, each with the counts of the whole call.
+        const message = record.message as ApiMessage;
+        if (message.model === "<synthetic>" || this.reported.has(message.id)) continue;
+        this.reported.add(message.id);
+        updates.push(tokenUsageUpdate(message));
+      }
+    } catch (error) {
+      this.logger.error(`Failed to read the token usage of subagent ${agentId}:`, error);
+    }
+    return updates;
+  }
+}

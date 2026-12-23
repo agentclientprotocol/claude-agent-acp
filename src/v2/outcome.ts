@@ -26,7 +26,7 @@ import {
   normalizeModelUsage,
   quotaMeta,
   resumedFirstResultModelUsage,
-  type AccumulatedUsage,
+  usageTally,
   type ModelTokenTally,
 } from "../session-usage.js";
 
@@ -233,12 +233,6 @@ export class ResultUsage {
 
   /** What `result` spent. Every result moves the reading on, also a placeholder. */
   record(result: SDKResultMessage): TurnEnd {
-    const tally: AccumulatedUsage = {
-      inputTokens: result.usage.input_tokens ?? 0,
-      outputTokens: result.usage.output_tokens ?? 0,
-      cachedReadTokens: result.usage.cache_read_input_tokens ?? 0,
-      cachedWriteTokens: result.usage.cache_creation_input_tokens ?? 0,
-    };
     const reading = normalizeModelUsage(result.modelUsage);
     const key =
       this.model === null
@@ -249,6 +243,6 @@ export class ResultUsage {
         ? resumedFirstResultModelUsage(result.usage, key)
         : modelUsageIncrement(reading, this.reading);
     this.reading = reading;
-    return { result, _meta: quotaMeta(tally, rows) };
+    return { result, _meta: quotaMeta(usageTally(result.usage), rows) };
   }
 }
