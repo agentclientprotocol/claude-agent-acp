@@ -23,6 +23,7 @@ import {
 } from "../air-extension.js";
 import {
   getAvailableModels,
+  modelToAlias,
   type SessionModelState,
   sessionModelRows,
   withCurrentModelInfo,
@@ -54,8 +55,8 @@ export function withClientHooks(
  * a resumed session's model row under its family alias (`aliasResumedModelRow`),
  * narrowed by the `availableModels` allowlist of `configuredSettings`, the
  * settings that the query got, and then by the provider (`narrow`, see
- * `sessionModelRows`), with the current model from `ANTHROPIC_MODEL`, the
- * settings' `model`, or the transcript of a resumed session
+ * `sessionModelRows`), with the current model from the query's `model`
+ * option, `ANTHROPIC_MODEL`, the resumed session, or the settings' `model`
  * (`getAvailableModels`, which sets it on the query when needed), and the
  * current model's capabilities, also for a resumed model outside the
  * allowlist (`withCurrentModelInfo`).
@@ -72,19 +73,27 @@ export async function sessionModels(
   configuredSettings?: Settings,
   /** Claude Code's `get_settings` answer for this query (see `followQueryPolicy`). */
   cliSettings?: QuerySettings,
+  clientModel?: string,
 ): Promise<{
   models: SessionModelState;
+  aliasedModel: string | undefined;
   modelInfos: ModelInfo[];
   currentModelInfo: ModelInfo | undefined;
   allowlistedModelInfo: ModelInfo | undefined;
 }> {
-  // A resumed Fable 5.2 session lists Fable 5.2 as `fable`, as a new session does.
+  // A resumed Fable 5.2 session lists Fable 5.2 as a new session does: as
+  // `fable`, or under the id that a pin names.
+  const aliasedModel = modelToAlias(
+    resumed?.model,
+    cliSettings?.effective ?? settings.getSettings(),
+    clientModel,
+  );
   const { models: narrowed, sdkModels: listed } = await sessionModelRows(
     sdkModels,
     settings,
     configuredSettings,
     narrow,
-    resumed?.model,
+    aliasedModel,
   );
   const models = await getAvailableModels(
     query,
@@ -97,8 +106,9 @@ export async function sessionModels(
     resumed?.model,
     narrowedByProvider,
     cliSettings,
+    clientModel,
   );
-  return { models, ...withCurrentModelInfo(narrowed, listed, models.currentModelId) };
+  return { models, aliasedModel, ...withCurrentModelInfo(narrowed, listed, models.currentModelId) };
 }
 
 /**
@@ -133,10 +143,18 @@ export function replayEndUpdate(
  * orders the two. A restart calls it on the new query too: closing the old
  * one withdrew the old one's OAuth runs. The restart starts Remote Control
  * itself, before the prompts that wait for it (see `restarts.ts`), so the
- * timer's connect finds the request used up then.
+ * timer's connect finds the request used up then. A session that has a
+ * conversation also gets its context usage, as ACP's session usage RFD asks.
  */
 export function afterSetupResponse(session: V2Session, params: SetupParams): void {
-  setTimeout(() => session.connectRemoteControlAtStartup(), 0);
+  // Not in the timer: a prompt can give a new session its first turn by then.
+  const hasConversation = !session.isUnwritten();
+  setTimeout(() => {
+    session.connectRemoteControlAtStartup();
+    if (hasConversation) {
+      void session.reports.refreshContextUsage(() => session.atTurnBoundary(false));
+    }
+  }, 0);
   // The setup already rejected servers of an unknown transport.
   const names = (params.mcpServers ?? []).flatMap((server) =>
     typeof server.name === "string" ? [server.name] : [],

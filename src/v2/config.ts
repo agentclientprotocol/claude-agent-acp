@@ -147,7 +147,7 @@ export interface ConfigSetup {
 type ModelSelection = {
   settings: SettingsManager;
   configured: Settings | undefined;
-  /** The model of the transcript that the session resumed, if it resumed one. */
+  /** The model of the transcript that the session resumed, unless it is pinned (`modelToAlias`). */
   resumedModel?: string;
 };
 

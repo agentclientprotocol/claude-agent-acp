@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import type { ClaudeAcpAgent as ClaudeAcpAgentType } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
-import { cliSettingsReport, makeMockQuery } from "../helpers.js";
+import { catalogRows, cliSettingsReport, makeMockQuery } from "../helpers.js";
 
 const { querySpy } = vi.hoisted(() => ({
   querySpy: vi.fn(),
@@ -454,10 +454,10 @@ describe("ClaudeAcpAgent settings", () => {
       return { agent, projectDir, getCapturedOptions, setModelSpy };
     }
 
-    async function resume(records: unknown[], meta: object = {}) {
+    async function resume(records: unknown[]) {
       const { agent, projectDir, getCapturedOptions } = await setup(records);
       const response = await (agent as any).createSession(
-        { cwd: projectDir, mcpServers: [], _meta: { disableBuiltInTools: true, ...meta } },
+        { cwd: projectDir, mcpServers: [], _meta: { disableBuiltInTools: true } },
         { resume: sessionId },
       );
       return { permissionMode: getCapturedOptions().permissionMode, response };
@@ -525,16 +525,10 @@ describe("ClaudeAcpAgent settings", () => {
       );
     });
 
-    it("uses permissions.defaultMode when bypass is not available now", async () => {
-      const { permissionMode, response } = await resume([user("bypassPermissions")], {
-        claudeCode: { options: { allowDangerouslySkipPermissions: false } },
-      });
-
-      expect(permissionMode).toBe("plan");
-      expect(response.modes.currentModeId).toBe("plan");
-    });
-
-    it("offers Fable 5.1 as `fable` when the CLI resumed on it", async () => {
+    it.each([
+      { pin: "claude-opus-5-5", value: "fable" },
+      { pin: "claude-fable-5-1", value: "claude-fable-5-1" },
+    ])("offers a resumed Fable 5.1 as $value with the pin $pin", async ({ pin, value }) => {
       // The CLI names the Fable 5.1 row after its startup model, which on
       // resume is the transcript's model; a fresh session lists it as `fable`.
       const fable = (value: string, resolvedModel: string, displayName: string) => ({
@@ -551,6 +545,10 @@ describe("ClaudeAcpAgent settings", () => {
           fable("claude-fable-5", "claude-fable-5", "Fable 5"),
         ],
       );
+      await fs.promises.writeFile(
+        path.join(tempDir, "settings.json"),
+        JSON.stringify({ model: pin }),
+      );
 
       const response = await (agent as any).createSession(
         { cwd: projectDir, mcpServers: [], _meta: { disableBuiltInTools: true } },
@@ -559,10 +557,10 @@ describe("ClaudeAcpAgent settings", () => {
 
       const model = response.configOptions.find((option: any) => option.id === "model");
       expect(model).toMatchObject({
-        currentValue: "fable",
+        currentValue: value,
         options: [
           { value: "default" },
-          { value: "fable", name: "Fable 5.1" },
+          { value, name: "Fable 5.1" },
           { value: "claude-fable-5", name: "Fable 5" },
         ],
       });
@@ -682,6 +680,26 @@ describe("ClaudeAcpAgent settings", () => {
     // Settings resolution drops the bad mode; session creation must not throw.
     expect(getCapturedOptions().permissionMode).toBe("auto");
     expect(response.modes.currentModeId).toBe("auto");
+  });
+
+  it("keeps the model that the client passes to a new session over `settings.model`", async () => {
+    await fs.promises.writeFile(
+      path.join(tempDir, "settings.json"),
+      JSON.stringify({ model: "opus[1m]" }),
+    );
+    const { setModelSpy } = mockQuery(catalogRows({}));
+    const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
+    const agent = new ClaudeAcpAgent(createMockClient());
+    const response = await (agent as any).createSession({
+      cwd: tempDir,
+      mcpServers: [],
+      _meta: { claudeCode: { options: { model: "sonnet" } } },
+    });
+
+    expect(response.configOptions.find((option: any) => option.id === "model").currentValue).toBe(
+      "sonnet",
+    );
+    expect(setModelSpy).not.toHaveBeenCalled();
   });
 
   it("reports the CLI's managed model instead of the host resolver's user model", async () => {

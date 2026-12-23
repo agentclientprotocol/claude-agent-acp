@@ -34,10 +34,14 @@ import {
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
+  thinkingSignature,
   transcriptAssistant,
+  transcriptCall,
+  transcriptCallUsage,
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
+  writeSubagentTranscript,
   writeTranscript,
   sideloadRefusal,
 } from "../helpers.js";
@@ -923,7 +927,7 @@ describe("ACP v2 core", () => {
         baseUrl: "https://gateway.example.com",
       });
       await expect(agent.request(v2.methods.agent.session.new, { cwd })).rejects.toMatchObject({
-        code: -32603,
+        code: -32012,
         message: expect.stringContaining(
           "The selected provider offers no compatible Claude models.",
         ),
@@ -1329,9 +1333,9 @@ describe("ACP v2 core", () => {
         await expect(
           agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT }),
         ).rejects.toMatchObject({
-          code: -32603,
+          code: -32012,
           message:
-            "Internal error: The selected provider offers no compatible Claude models. Choose a different provider and try again. Then resume the session to continue.",
+            "The selected provider offers no compatible Claude models. Choose a different provider and try again. Then resume the session to continue.",
           data: { providerId: "main" },
         });
         expect(sdk.processes.every((process) => process.prompts.length === 0)).toBe(true);
@@ -1347,7 +1351,7 @@ describe("ACP v2 core", () => {
         await expect(
           agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT }),
         ).rejects.toMatchObject({
-          code: -32603,
+          code: -32012,
           message: expect.stringContaining("Then resume the session to continue."),
           data: { providerId: "main" },
         });
@@ -1507,13 +1511,6 @@ describe("ACP v2 core", () => {
       stopReason: "end_turn",
       // The session reports its background work, on every state.
       background: [],
-      usage: {
-        inputTokens: 3,
-        outputTokens: 2,
-        cachedReadTokens: 1,
-        cachedWriteTokens: 0,
-        totalTokens: 6,
-      },
       // The turn's tokens, and its rows by model.
       _meta: {
         quota: {
@@ -1894,6 +1891,35 @@ describe("ACP v2 core", () => {
     });
 
     expect(decision).toMatchObject({ behavior: "deny", decisionClassification: "user_reject" });
+  });
+
+  it("denies a dangerous rm in bypassPermissions without asking the client", async () => {
+    const client = v2Client();
+    const decision = await client.connect(async (agent) => {
+      const { response, claude } = await openSession(agent);
+      await agent.request(v2.methods.agent.session.setConfigOption, {
+        sessionId: response.sessionId,
+        configId: "mode",
+        type: "id",
+        value: "bypassPermissions",
+      } as v2.SetSessionConfigOptionRequest);
+      return askPermission(
+        claude,
+        "Bash",
+        { command: "rm -rf $P/build" },
+        {
+          decisionReason: "Dangerous rm operation on possibly-empty variable path: $P/build",
+          decisionReasonType: "safetyCheck",
+          suppressAlwaysAllowRule: true,
+        },
+      );
+    });
+
+    expect(decision).toMatchObject({
+      behavior: "deny",
+      message: expect.stringContaining("possibly-empty variable path: $P/build"),
+    });
+    expect(client.permissionRequests).toEqual([]);
   });
 
   it("sets a config option on the query and sends it as an update too", async () => {
@@ -2422,7 +2448,7 @@ describe("ACP v2 core", () => {
     expect(sdk.processes[1].close).not.toHaveBeenCalled();
   });
 
-  it("starts a session again for a resume that waited for a start that failed", async () => {
+  it("starts a session once more for the resumes that waited for a start that failed", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {
       await openSession(agent);
@@ -2434,15 +2460,18 @@ describe("ACP v2 core", () => {
         .request(v2.methods.agent.session.resume, { sessionId, cwd })
         .catch((error: unknown) => error);
       await vi.waitFor(() => expect(sdk.processes).toHaveLength(2));
-      const resumed = agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
-      // The second resume reaches the agent while the first start waits.
+      const resumed = [1, 2].map(() =>
+        agent.request(v2.methods.agent.session.resume, { sessionId, cwd }),
+      );
+      // Both resumes reach the agent while the first start waits.
       await new Promise((resolve) => setTimeout(resolve, 20));
       started.resolve();
       expect(await failed).toMatchObject({ code: -32603 });
       sdk.startFailure = undefined;
-      await resumed;
+      await Promise.all(resumed);
     });
 
+    // The first session's start, the failed start, and one start for both resumes that waited.
     expect(sdk.processes).toHaveLength(3);
   });
 
@@ -2837,11 +2866,11 @@ describe("ACP v2 core", () => {
     expect(
       client.sessionUpdates.filter((update) => update.sessionUpdate === "agent_message_chunk"),
     ).toMatchObject([{ messageId: "msg_pong" }]);
-    // The idle carries the result's usage: the result ended the work.
+    // The idle carries the result's tokens: the result ended the work.
     expect(client.sessionUpdates.at(-1)).toMatchObject({
       state: "idle",
       stopReason: "end_turn",
-      usage: { totalTokens: 6 },
+      _meta: { quota: { token_count: { totalTokens: 6 } } },
     });
   });
 
@@ -3034,6 +3063,30 @@ describe("ACP v2 core", () => {
         (candidate) => candidate.sessionUpdate === "config_option_update",
       ) as { configOptions: v2.SessionConfigOption[] } | undefined;
       expect(entryMetas(update?.configOptions)).toEqual(expected);
+    });
+
+    it("starts the query of session/options with the user's helper settings, not the folder's", async () => {
+      await mkdir(path.join(cwd, ".claude"), { recursive: true });
+      await writeFile(
+        path.join(cwd, ".claude", "settings.json"),
+        JSON.stringify({ apiKeyHelper: "folder-helper", awsAuthRefresh: "folder-refresh" }),
+      );
+      const configDir = path.join(tempDir, "claude");
+      await mkdir(configDir, { recursive: true });
+      await writeFile(
+        path.join(configDir, "settings.json"),
+        JSON.stringify({ awsAuthRefresh: "user-refresh" }),
+      );
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.options, { cwd });
+      });
+
+      expect(sdk.processes[0].options.settings).toMatchObject({
+        apiKeyHelper: "",
+        awsAuthRefresh: "user-refresh",
+      });
     });
 
     it("answers session/options with what session/new returns, from a query that it closes", async () => {
@@ -3446,6 +3499,46 @@ describe("ACP v2 core", () => {
       { sessionUpdate: "replay_complete" },
       // A snapshot, not a completion: no stop reason.
       { sessionUpdate: "state_update", state: "idle", background: [] },
+    ]);
+  });
+
+  it("replays a narration block as an agent_message", async () => {
+    const thinking = "I'll run the tests.\n\n";
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([
+      {
+        type: "assistant",
+        uuid: "a1",
+        session_id: "s",
+        parent_tool_use_id: null,
+        parent_agent_id: null,
+        message: {
+          id: "msg_a",
+          role: "assistant",
+          content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+        },
+      },
+    ]);
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+        capabilities: {},
+      });
+      await agent.request(v2.methods.agent.session.resume, {
+        sessionId: randomUUID(),
+        cwd,
+        replayFrom: { type: "start" },
+      });
+    });
+
+    expect(client.sessionUpdates.slice(0, 2)).toEqual([
+      { sessionUpdate: "agent_message", messageId: "msg_a", content: [] },
+      {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg_a",
+        content: { type: "text", text: thinking },
+      },
     ]);
   });
 
@@ -4115,19 +4208,25 @@ describe("ACP v2 core", () => {
       expect(receivedAtRequest).toContain("replay_complete");
     });
 
-    it("goes out without a replay_complete when the replay fails", async () => {
+    it("goes out after the error response, without a replay_complete, when the replay fails", async () => {
       const read = Promise.withResolvers<Awaited<ReturnType<typeof getSessionMessages>>>();
-      const client = v2Client();
-      const error = await client.connect(async (agent) => {
-        const { resume } = await resumeWhileWorking(agent, read.promise);
+      let receivedAtRequest: string[] = [];
+      const client = v2Client({
+        answerPermission: () => {
+          receivedAtRequest = kinds(client.sessionUpdates);
+          return { outcome: { outcome: "cancelled" } };
+        },
+      });
+      await client.connect(async (agent) => {
+        const { resume, asked } = await resumeWhileWorking(agent, read.promise);
         read.reject(new Error("The transcript cannot be read"));
-        const error = await resume.catch((error: unknown) => error);
-        await vi.waitFor(() => expect(client.permissionRequests).toHaveLength(1));
-        return error;
+        await expect(resume).rejects.toMatchObject({ code: -32603 });
+        expect(client.sessionUpdates).toEqual([]);
+        await asked;
       });
 
-      expect(error).toMatchObject({ code: -32603 });
-      expect(kinds(client.sessionUpdates)).toContain("agent_message_chunk");
+      // In the order it was sent: the message first, then the permission request.
+      expect(receivedAtRequest).toContain("agent_message_chunk");
       expect(kinds(client.sessionUpdates)).not.toContain("replay_complete");
     });
   });
@@ -5059,6 +5158,31 @@ describe("ACP v2 core", () => {
         senderMessageId: "toolu_launch",
         content: [{ type: "text", text: "Find why the test fails" }],
       });
+    });
+
+    it.each([
+      ["its own stream", true],
+      ["the root when no launch call announced it", false],
+    ])("sends the usage of a subagent's model calls on %s", async (_name, announced) => {
+      const client = v2Client();
+      const agentId = "a7f0c1";
+      const sessionId = await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        const child = subagent(agentId, "toolu_launch");
+        claude.send(cycleStart());
+        if (announced) claude.send(child.launch());
+        claude.send(child.started());
+        await writeSubagentTranscript(response.sessionId, agentId, [transcriptCall("msg_1", 10)]);
+        claude.send(child.ended());
+        claude.send(result());
+        await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+        return response.sessionId;
+      });
+
+      const updates = updatesOf(client.notifications, announced ? agentId : sessionId);
+      const usage = updates.findIndex((update) => update.sessionUpdate === "token_usage");
+      expect(updates[usage]).toEqual(transcriptCallUsage(10));
+      expect(updates.at(-1)).toMatchObject({ sessionUpdate: "state_update", state: "idle" });
     });
 
     it("lists a background subagent while it works, after the turn's idle", async () => {

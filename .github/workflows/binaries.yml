@@ -1,9 +1,9 @@
 # Builds the standalone executables (scripts/build-binary.mjs) and smoke-tests
 # each one on a runner of its own platform. Each archive holds
 # `claude-agent-acp` and the Claude CLI (`claude`) it runs from its directory.
-# CI calls this to check that every target still builds and starts; the
-# release calls it with `upload: true` and attaches the archives to the GitHub
-# release.
+# check-binaries.yml calls this to check that every target still builds and
+# starts; the release calls it with `upload: true` and attaches the archives to
+# the GitHub release.
 name: Binaries
 
 on:

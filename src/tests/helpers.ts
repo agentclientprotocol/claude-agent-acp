@@ -16,6 +16,7 @@ import type {
   SDKControlGetUsageResponse,
   Settings,
 } from "@anthropic-ai/claude-agent-sdk";
+import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import path from "node:path";
@@ -301,6 +302,27 @@ export function heldRequest<T>(_params?: unknown, signal?: AbortSignal): Promise
   });
 }
 
+/**
+ * A thinking block's signature, laid out like the ones Claude Code gets from
+ * the API: base64 of a protobuf message whose field 2 holds a header in its
+ * field 1 and the encrypted part after it. The header's field 8 is the kind:
+ * "narration" for the server's summary of the prose between tool calls,
+ * "thinking" for the model's reasoning.
+ */
+export function thinkingSignature(kind: "narration" | "thinking"): string {
+  const varint = (value: number): number[] =>
+    value < 0x80 ? [value] : [(value & 0x7f) | 0x80, ...varint(value >>> 7)];
+  const bytes = (field: number, value: Iterable<number>) => [
+    (field << 3) | 2,
+    ...varint([...value].length),
+    ...value,
+  ];
+  // 0x08, 0x18 and 0x38 open the number fields 1, 3 and 7.
+  const header = [0x08, 36, 0x18, 2, 0x38, 1, ...bytes(8, Buffer.from(kind))];
+  const envelope = [...bytes(1, header), ...bytes(5, Buffer.alloc(1500))];
+  return Buffer.from([0x08, 4, ...bytes(2, envelope), 0x18, 1]).toString("base64");
+}
+
 /** A transcript record of a user message. */
 export function transcriptUser(uuid: string, content: string, extra: object = {}) {
   return { type: "user", uuid, message: { role: "user", content }, ...extra };
@@ -457,6 +479,60 @@ export async function writeTranscript(
     return JSON.stringify(line);
   });
   await writeFile(path.join(directory, `${sessionId}.jsonl`), lines.join("\n") + "\n");
+}
+
+/**
+ * An `assistant` record of a subagent's transcript, written now. Claude Code
+ * 2.1.355 writes one per content block, each with the final counts of the call `id`.
+ */
+export function transcriptCall(id: string, output: number, extra: Record<string, unknown> = {}) {
+  return {
+    type: "assistant",
+    uuid: randomUUID(),
+    timestamp: new Date().toISOString(),
+    message: {
+      id,
+      role: "assistant",
+      model: "claude-haiku-5-5",
+      content: [{ type: "text", text: "Working" }],
+      stop_reason: "end_turn",
+      usage: {
+        input_tokens: 2,
+        output_tokens: output,
+        cache_read_input_tokens: 100,
+        cache_creation_input_tokens: 10,
+        output_tokens_details: { thinking_tokens: 1 },
+      },
+    },
+    ...extra,
+  };
+}
+
+/** The `token_usage` update of a {@link transcriptCall}. */
+export function transcriptCallUsage(output: number) {
+  return {
+    sessionUpdate: "token_usage" as const,
+    model: "claude-haiku-5-5",
+    usage: {
+      totalTokens: 112 + output,
+      inputTokens: 112,
+      outputTokens: output,
+      cachedReadTokens: 100,
+      cachedWriteTokens: 10,
+      thoughtTokens: 1,
+    },
+  };
+}
+
+/** Writes the transcripts of the session `sessionId` and its subagent `agentId`. */
+export async function writeSubagentTranscript(
+  sessionId: string,
+  agentId: string,
+  records: Record<string, unknown>[],
+): Promise<void> {
+  const project = path.join(process.env.CLAUDE_CONFIG_DIR!, "projects", "-tmp-proj");
+  await writeTranscript(project, sessionId, [transcriptUser("u1", "Go")]);
+  await writeTranscript(path.join(project, sessionId, "subagents"), `agent-${agentId}`, records);
 }
 
 /** The `_meta` of every MCP 2026-07-28 request of Claude Code 2.1.325, as its HTTP client sends it. */

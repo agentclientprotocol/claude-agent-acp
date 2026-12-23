@@ -7,7 +7,6 @@ import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-ag
 import {
   activeSessionMessages,
   cutAtRewindPoint,
-  isRewindRefusal,
   loadRewindableHistory,
   parseSessionRewindRequest,
   pendingRewindEnd,
@@ -489,13 +488,6 @@ describe("rewindSession", () => {
       expect(host.replaceQuery).toHaveBeenCalledTimes(2);
       expect(host.abandon).toHaveBeenCalledWith(refusal);
     });
-  });
-});
-
-describe("isRewindRefusal", () => {
-  it("matches the message prefix of the CLI's refusal only", () => {
-    expect(isRewindRefusal(new Error("Resume rejected by --resume-drops-turn: x"))).toBe(true);
-    expect(isRewindRefusal(new Error("No message found with message.uuid of x"))).toBe(false);
   });
 });
 

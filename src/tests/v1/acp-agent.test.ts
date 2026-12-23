@@ -56,13 +56,17 @@ import {
   isUsageCommandText,
   parseUsageResponse,
 } from "../../usage-markdown.js";
+import { TokenUsageReports } from "../../token-usage.js";
 import { Pushable } from "../../utils.js";
 import {
   cliSettingsReport,
   heldRequest,
   initializeClient,
   makeMockQuery,
+  thinkingSignature,
   transcriptAssistant,
+  transcriptCall,
+  transcriptCallUsage,
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
@@ -88,7 +92,7 @@ import {
   type SDKControlGetUsageResponse,
 } from "@anthropic-ai/claude-agent-sdk";
 import { createHash, randomUUID } from "crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -3151,7 +3155,7 @@ describe("task notification replay", () => {
    * 1. A replayed transcript has a Monitor tool call that started a background task.
    * 2. The task notification completes it.
    * Expected:
-   * - The task spawn is a monitor with no transcript card and no Stop.
+   * - The task spawn is a monitor with no transcript card, and the client can stop it.
    * - The task then reaches the completed state.
    * - The Monitor tool call itself stays in the transcript.
    */
@@ -3182,7 +3186,7 @@ describe("task notification replay", () => {
       sessionUpdate: "async_task_spawned",
       taskType: "monitor",
       showInTranscript: false,
-      canStop: false,
+      canStop: true,
       toolCallId: "toolu_bash",
     });
     expect(taskUpdates.at(-1)).toMatchObject({
@@ -3893,6 +3897,47 @@ describe("session/list", () => {
       [{ dir: "/workspace", includeWorktrees: false, limit: 1001, offset: 0 }],
       [{ dir: "/workspace", includeWorktrees: false, limit: 1001, offset: 1000 }],
     ]);
+  });
+
+  it.each([
+    { params: { cwd: "/local/project" }, expectedCwd: "/local/project" },
+    { params: {}, expectedCwd: "/workspace" },
+  ])("reports the SDK session directory for $params", async ({ params, expectedCwd }) => {
+    const recorded = sdkSession(0);
+    vi.mocked(listSessions).mockResolvedValueOnce([recorded, { ...sdkSession(1), cwd: undefined }]);
+
+    const { sessions } = await agent().listSessions(params);
+
+    expect(sessions.map(({ sessionId, cwd }) => ({ sessionId, cwd }))).toEqual([
+      { sessionId: recorded.sessionId, cwd: expectedCwd },
+    ]);
+  });
+
+  it("lists a session whose cwd lies past the part of the transcript that the SDK reads", async () => {
+    // Its own config folder: a real-CLI run (`RUN_INTEGRATION_TESTS`) sets none.
+    const configDir = await mkdtemp(path.join(os.tmpdir(), "session-list-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    try {
+      const sessionId = randomUUID();
+      // As Claude Code stores a first prompt with an image: the record names its
+      // cwd after the message, and the SDK looks for it in the first 64 KB only.
+      const source = { type: "base64", media_type: "image/png", data: "A".repeat(100_000) };
+      const content = [
+        { type: "text", text: "What is on this screenshot?" },
+        { type: "image", source },
+      ];
+      await writeTranscript(path.join(configDir, "projects", "-screenshots"), sessionId, [
+        { type: "user", uuid: "u1", message: { role: "user", content }, cwd: "/screenshots" },
+      ]);
+
+      // The SDK itself lists the stored session, without a cwd.
+      const { sessions } = await agent().listSessions({});
+
+      expect(sessions).toMatchObject([{ sessionId, cwd: "/screenshots" }]);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(configDir, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
 
   it("rejects a relative cwd", async () => {
@@ -5107,13 +5152,14 @@ describe("subagent transcript replay", () => {
             records: [user("s1", "Sleep")],
           },
           open1: {
-            meta: { toolUseId: "toolu_open", requestShape: "background" },
+            // It moved to the background after its launch.
+            meta: { toolUseId: "toolu_open", requestShape: "foreground" },
             records: [user("o1", "Wait")],
           },
         },
       );
 
-      expect(trace.filter((line) => line.includes("idle"))).toEqual([
+      expect(trace.filter((line) => /idle|:reply/.test(line))).toEqual([
         'root subagent_update open1 {"state":"idle"}',
         'root subagent_update stopped1 {"state":"idle","stopReason":"cancelled"}',
       ]);
@@ -6988,6 +7034,26 @@ describe("canUseTool in bypassPermissions mode", () => {
     expect(result).toMatchObject({ behavior: "allow", toolUseID: "tool-1" });
   });
 
+  it("denies a dangerous rm without asking the client", async () => {
+    const { agent, events } = setup();
+
+    const result = await agent.canUseTool("session-1")("Bash", { command: "rm -rf $P/build" }, {
+      signal: new AbortController().signal,
+      suggestions: [],
+      toolUseID: "tool-1",
+      decisionReason: "Dangerous rm operation on possibly-empty variable path: $P/build",
+      decisionReasonType: "safetyCheck",
+      suppressAlwaysAllowRule: true,
+    } as any);
+
+    expect(events).toEqual([]);
+    expect(result).toMatchObject({
+      behavior: "deny",
+      toolUseID: "tool-1",
+      message: expect.stringContaining("possibly-empty variable path: $P/build"),
+    });
+  });
+
   // The asks that still reach canUseTool in bypass mode are the ones the CLI
   // insists on prompting for even under --dangerously-skip-permissions. When
   // one was forced by the user's own permissions.ask rule (matchedAskRule),
@@ -8540,6 +8606,31 @@ describe("subagent permission attribution (issue #851)", () => {
           },
         },
       ]);
+    });
+
+    it("sends no reply for a child that moved to the background", async () => {
+      const updates = await run([
+        { ...taskStarted("agent-42", "toolu_parent"), subagent_type: "Explore" },
+        taskUpdated({ is_backgrounded: true }),
+        {
+          type: "user",
+          uuid: randomUUID(),
+          session_id: "test-session",
+          parent_tool_use_id: null,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "toolu_parent",
+                content: "Async agent launched successfully.",
+              },
+            ],
+          },
+        },
+      ]);
+
+      expect(updates.map(({ update }) => update.sessionUpdate)).not.toContain("session_message");
     });
 
     it("reports a failed child as idle, with the SDK's error", async () => {
@@ -11121,9 +11212,9 @@ describe("subagent permission attribution (issue #851)", () => {
    * 2. The first task has its tool call id at start, the second only in a later progress.
    * 3. The first task completes; the client asks to stop the second.
    * Expected:
-   * - Both tasks are spawned as monitors with no transcript card and no Stop.
+   * - Both tasks are spawned as monitors with no transcript card, and the client can stop them.
    * - The first task reaches the completed state.
-   * - The stop request returns `stopped: false`.
+   * - The stop request returns `stopped: true`.
    * - Both Monitor tool calls stay in the transcript.
    */
   it("publishes the async task of a Monitor tool call as a monitor and keeps the tool call", async () => {
@@ -11239,7 +11330,7 @@ describe("subagent permission attribution (issue #851)", () => {
       ["mon-b", "monitor-b"],
     ]);
     for (const spawn of spawns) {
-      expect(spawn).toMatchObject({ taskType: "monitor", showInTranscript: false, canStop: false });
+      expect(spawn).toMatchObject({ taskType: "monitor", showInTranscript: false, canStop: true });
     }
     expect(
       taskUpdates.some(
@@ -11251,7 +11342,7 @@ describe("subagent permission attribution (issue #851)", () => {
     ).toBe(true);
     await expect(
       agent.stopAsyncTask({ sessionId: "test-session", asyncTaskId: "mon-b" }),
-    ).resolves.toEqual({ stopped: false });
+    ).resolves.toEqual({ stopped: true });
     for (const toolCallId of ["monitor-a", "monitor-b"]) {
       expect(
         updates.some(
@@ -11437,8 +11528,8 @@ describe("subagent permission attribution (issue #851)", () => {
    * 2. The client stops a Bash task and the Monitor task.
    * Expected:
    * - Subagent tasks, including the monitor, go to the subagent session; the root task stays in the root.
-   * - The monitor is spawned with no transcript card and no Stop.
-   * - Only the Bash task is stopped; the Monitor stop returns `stopped: false`.
+   * - The monitor is spawned with no transcript card.
+   * - Each stop returns `stopped: true` and ends its task as `stopped`.
    */
   it("sends the background tasks of a subagent to its session and keeps a root task in the root", async () => {
     const updates: AcpSessionNotification[] = [];
@@ -11575,15 +11666,14 @@ describe("subagent permission attribution (issue #851)", () => {
     await expect(
       agent.stopAsyncTask({ sessionId: "test-session", asyncTaskId: "watch-child" }),
     ).resolves.toEqual({ stopped: true });
-    // A Monitor task is published with canStop false, so the stop request is refused.
     await expect(
       agent.stopAsyncTask({ sessionId: "test-session", asyncTaskId: "monitor-child" }),
-    ).resolves.toEqual({ stopped: false });
+    ).resolves.toEqual({ stopped: true });
     release();
     await prompt;
 
     expect(query.stopTask).toHaveBeenCalledWith("watch-child");
-    expect(query.stopTask).not.toHaveBeenCalledWith("monitor-child");
+    expect(query.stopTask).toHaveBeenCalledWith("monitor-child");
     const lifecycle = updates.flatMap(({ sessionId, update }) =>
       "asyncTaskId" in update
         ? [[sessionId, update.sessionUpdate, update.asyncTaskId, (update as any).state]]
@@ -11598,6 +11688,7 @@ describe("subagent permission attribution (issue #851)", () => {
       ["agent-1", "async_task_state_update", "shell-child", "completed"],
       ["test-session", "async_task_state_update", "shell-root", "completed"],
       ["agent-1", "async_task_state_update", "watch-child", "stopped"],
+      ["agent-1", "async_task_state_update", "monitor-child", "stopped"],
       ["agent-1", "async_task_state_update", "shell-late", "completed"],
       ["agent-1", "async_task_spawned", "shell-held", undefined],
       ["agent-1", "async_task_state_update", "shell-held", "completed"],
@@ -11609,7 +11700,7 @@ describe("subagent permission attribution (issue #851)", () => {
     expect(monitorSpawn).toMatchObject({
       taskType: "monitor",
       showInTranscript: false,
-      canStop: false,
+      canStop: true,
     });
     // The stop acknowledgement goes to the transcript that holds the task.
     const stopAcknowledgement = updates.find(
@@ -16732,6 +16823,7 @@ describe("session/close", () => {
     const agent = createMockAgent();
 
     await expect(agent.closeSession({ sessionId: "non-existent" })).resolves.toEqual({});
+    await expect(agent.closeSession({ sessionId: "__proto__" })).resolves.toEqual({});
     injectSession(agent, "session-1");
     await agent.closeSession({ sessionId: "session-1" });
     await expect(agent.closeSession({ sessionId: "session-1" })).resolves.toEqual({});
@@ -16833,7 +16925,9 @@ describe("session/delete", () => {
 
   /** The error the SDK delete throws for a session without a transcript. */
   const sdkNotFound = (sessionId: string) =>
-    new Error(`Session ${sessionId} not found in any project directory`);
+    Object.assign(new Error(`Session ${sessionId} not found in any project directory`), {
+      code: "SESSION_NOT_FOUND",
+    });
 
   beforeEach(() => {
     vi.mocked(deleteSession).mockReset();
@@ -17566,6 +17660,47 @@ describe("usage_update computation", () => {
       input,
     });
   }
+
+  it.each([
+    ["its child session", { subagents: {} }, ["agent-42: 10", "child idle"]],
+    ["the root without child sessions", {}, ["test-session: 10"]],
+  ])(
+    "sends token_usage instead of the response's usage, a subagent's on %s",
+    async (_name, capabilities, subagentTraffic) => {
+      vi.spyOn(TokenUsageReports.prototype, "subagentCalls").mockResolvedValueOnce([
+        transcriptCallUsage(10),
+      ]);
+      const { agent, updates } = createMockAgentWithCapture();
+      await initializeClient(agent, { session: { tokenUsage: {} }, ...capabilities });
+      const launch = { type: "tool_use", id: "toolu_agent", name: "Agent", input: {} };
+      const task = { type: "system", task_id: "agent-42", session_id: "test-session" };
+      injectSession(agent, [
+        {
+          ...createAssistantMessage({ model: "claude-haiku-5-5" }),
+          message: { ...transcriptCall("msg_root", 20).message, content: [launch] },
+        },
+        { ...task, subtype: "task_started", tool_use_id: launch.id, subagent_type: "Explore" },
+        { ...task, subtype: "task_updated", patch: { status: "completed" } },
+        createResultMessageWithModel({ modelUsage: {} }),
+        { type: "system", subtype: "session_state_changed", state: "idle" },
+      ]);
+
+      const response = await agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "test" }],
+      });
+
+      expect(response.usage).toBeUndefined();
+      const traffic = updates.flatMap(({ sessionId, update }) =>
+        update.sessionUpdate === "token_usage"
+          ? [`${sessionId}: ${update.usage.outputTokens}`]
+          : update.state?.state === "idle"
+            ? ["child idle"]
+            : [],
+      );
+      expect(traffic).toEqual(["test-session: 20", ...subagentTraffic]);
+    },
+  );
 
   it("used sums all token types as post-turn context occupancy proxy", async () => {
     const { agent, updates } = createMockAgentWithCapture();
@@ -18580,7 +18715,7 @@ describe("usage_update computation", () => {
         setModel: vi.fn(async () => {}),
         setPermissionMode: vi.fn(async () => {}),
         applyFlagSettings: vi.fn(async () => {}),
-        getContextUsage: vi.fn(async () => ({ rawMaxTokens: 200000 })),
+        getContextUsage: () => new Promise<never>(() => {}),
         supportedCommands: vi.fn(async () => []),
       },
     });
@@ -19001,7 +19136,7 @@ describe("assembled assistant text fallback", () => {
 
   const idle = { type: "system", subtype: "session_state_changed", state: "idle" };
 
-  function injectSession(agent: ClaudeAcpAgent, messages: any[]) {
+  function injectSession(agent: ClaudeAcpAgent, messages: Iterable<any>) {
     const input = new Pushable<any>();
     async function* messageGenerator() {
       const iter = input[Symbol.asyncIterator]();
@@ -19096,6 +19231,34 @@ describe("assembled assistant text fallback", () => {
 
     // Only the two streamed deltas — the assembled block is filtered out.
     expect(messageChunkTexts(updates)).toEqual(["hello ", "world"]);
+  });
+
+  it.each([
+    {
+      sends: "nothing of a block that a MessageDisplay hook rewrote after it streamed",
+      id: "msg-streamed",
+      consolidated: "[11:05:31] Done.",
+      chunks: ["Done."],
+    },
+    {
+      sends: "the whole answer that Claude Code requested after the stream broke",
+      id: "msg-retried",
+      consolidated: "All done.",
+      chunks: ["Done.", "All done."],
+    },
+  ])("sends $sends", async ({ id, consolidated, chunks }) => {
+    const { agent, updates } = createMockAgentWithCapture();
+    injectSession(agent, [
+      messageStart("msg-streamed"),
+      textDelta("Done."),
+      assistantMessage(id, [{ type: "text", text: consolidated }]),
+      result(),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    expect(messageChunkTexts(updates)).toEqual(chunks);
   });
 
   it("dedupes streamed text even when the stream arrives before the user echo", async () => {
@@ -19474,6 +19637,89 @@ describe("assembled assistant text fallback", () => {
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
 
     expect(messageChunkTexts(updates)).toEqual(["answer", "answer"]);
+  });
+
+  describe("a thinking block", () => {
+    const thinking = "I'll run the tests.\n\n";
+
+    function streamEvent(event: object) {
+      return {
+        type: "stream_event" as const,
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        event,
+      };
+    }
+
+    // The frames of Claude Code 2.1.347 for one block: its consolidated
+    // message follows its signature and precedes its content_block_stop.
+    it.each([
+      ["narration", "in one burst", [thinking], []],
+      ["thinking", "in one burst", [], [thinking]],
+      ["thinking", "slowly", [], ["I'll run ", "the tests.\n\n"]],
+      ["narration", "slowly", [thinking], ["I'll run ", "the tests.\n\n"]],
+    ] as const)("of the %s kind streams %s", async (kind, pace, messages, thoughts) => {
+      const { agent, updates } = createMockAgentWithCapture();
+      const signature = thinkingSignature(kind);
+      const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+      function* frames() {
+        yield messageStart("msg-thinking");
+        yield streamEvent({
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "thinking", thinking: "", signature: "" },
+        });
+        yield thinkingDelta("I'll ");
+        if (pace === "slowly") clock.mockReturnValue(1000);
+        yield thinkingDelta("run ");
+        yield thinkingDelta("the tests.\n\n");
+        yield streamEvent({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "signature_delta", signature },
+        });
+        yield {
+          ...assistantMessage("msg-thinking", [{ type: "thinking", thinking, signature }]),
+          ...(kind === "narration" && { narration_block_indexes: [0] }),
+        };
+        yield streamEvent({ type: "content_block_stop", index: 0 });
+        yield result();
+        yield idle;
+      }
+      injectSession(agent, frames());
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+      clock.mockRestore();
+
+      expect(messageChunkTexts(updates)).toEqual(messages);
+      expect(thoughtChunkTexts(updates)).toEqual(thoughts);
+    });
+
+    it("of the narration kind replays as an agent_message_chunk", async () => {
+      const { agent, updates } = createMockAgentWithCapture();
+      vi.mocked(getSessionMessages).mockResolvedValueOnce([
+        {
+          type: "assistant",
+          uuid: "a1",
+          session_id: "s1",
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+          message: {
+            id: "msg_a",
+            role: "assistant",
+            content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+          },
+        },
+      ] as Awaited<ReturnType<typeof getSessionMessages>>);
+
+      await (
+        agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+      ).replaySessionHistory("s1");
+
+      expect(messageChunkTexts(updates)).toEqual([thinking]);
+      expect(thoughtChunkTexts(updates)).toEqual([]);
+    });
   });
 
   // A cache-replayed turn reports output_tokens: 0 and, on some CLIs, carries
@@ -24441,10 +24687,23 @@ describe("output after a cancel", () => {
 });
 
 // A client that renders terminals (here Zed's terminal extension) sees the
-// terminal of a command in the background run until the command's task ends.
+// terminal of a command in the background run until the command's task ends,
+// and gets the command's output then.
 // AIR shows such a command through its async tasks, so its terminal exits at
 // the Bash result, as before.
 describe("terminal of a command in the background", () => {
+  const TERMINAL_CLIENT: ClientCapabilities = { _meta: { terminal_output: true } };
+  let dir: string;
+  let outputFile: string;
+  let launchText: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), "background-terminal-"));
+    outputFile = path.join(dir, "tasks", "bg1.output");
+    await mkdir(path.dirname(outputFile));
+    launchText = `Command running in background with ID: bg1. Output is being written to: ${outputFile}.`;
+  });
+  afterEach(() => rm(dir, { recursive: true, force: true }));
+
   const idle = { type: "system", subtype: "session_state_changed", state: "idle" };
   const taskEvent = (subtype: string, fields: Record<string, unknown>) => ({
     type: "system",
@@ -24455,9 +24714,20 @@ describe("terminal of a command in the background", () => {
     ...fields,
   });
 
-  /** A turn that sends `make test` to the background; the command's task ends
-   *  once `ended` resolves. */
-  function backgroundCommand(ended: Promise<void>) {
+  const bashUse = {
+    type: "tool_use",
+    id: "toolu_bg",
+    name: "Bash",
+    input: { command: "make test", run_in_background: true },
+  };
+  const bashResult = (content: string) => ({
+    role: "user",
+    content: [{ type: "tool_result", tool_use_id: "toolu_bg", content }],
+  });
+
+  /** A turn that sends `make test` to the background with the Bash result
+   *  `resultText`; the command's task ends once `ended` resolves. */
+  function backgroundCommand(resultText: string, ended: Promise<void>) {
     return (input: Pushable<any>) =>
       (async function* () {
         const iter = input[Symbol.asyncIterator]();
@@ -24477,14 +24747,7 @@ describe("terminal of a command in the background", () => {
             id: "msg_bg",
             role: "assistant",
             model: "claude-sonnet-4-20250514",
-            content: [
-              {
-                type: "tool_use",
-                id: "toolu_bg",
-                name: "Bash",
-                input: { command: "make test", run_in_background: true },
-              },
-            ],
+            content: [bashUse],
             usage: {
               input_tokens: 0,
               output_tokens: 0,
@@ -24495,16 +24758,7 @@ describe("terminal of a command in the background", () => {
         };
         yield {
           type: "user",
-          message: {
-            role: "user",
-            content: [
-              {
-                type: "tool_result",
-                tool_use_id: "toolu_bg",
-                content: "Command running in background with ID: bg1.",
-              },
-            ],
-          },
+          message: bashResult(resultText),
           tool_use_result: {
             stdout: "",
             stderr: "",
@@ -24523,57 +24777,158 @@ describe("terminal of a command in the background", () => {
         yield taskEvent("task_notification", {
           tool_use_id: "toolu_bg",
           status: "completed",
-          output_file: "/tmp/tasks/bg1.output",
+          output_file: outputFile,
           summary: 'Background command "make test" completed',
         });
       })();
   }
 
-  /** Runs the turn for a client with `capabilities`, and returns the
-   *  `terminal_exit` of each report about the Bash call, with whether it came
-   *  before or after the prompt's answer. */
-  async function terminalExits(capabilities: ClientCapabilities) {
+  /** The outputs and exits that the updates of the Bash call give its terminal. */
+  const terminalTrace = (updates: SessionNotification[]) =>
+    updates.flatMap(({ update }) => {
+      const meta = (update.sessionUpdate === "tool_call_update" ? update._meta : undefined) as
+        Record<string, { data: string; exit_code: number | null } | undefined> | undefined;
+      const output = meta?.terminal_output ?? meta?.terminal_output_delta;
+      return [
+        ...(output ? [output.data] : []),
+        ...(meta?.terminal_exit ? [{ exit: meta.terminal_exit.exit_code }] : []),
+      ];
+    });
+
+  async function connect(capabilities: ClientCapabilities) {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(
       { sessionUpdate: async (n: SessionNotification) => void updates.push(n) } as AcpClient,
       { log: () => {}, error: () => {} },
     );
     await initializeClient(agent, capabilities);
-    const ended = Promise.withResolvers<void>();
-    injectGeneratorSession(agent, backgroundCommand(ended.promise));
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test it" }] });
-    const answeredAt = updates.length;
-    const consumer = agent.sessions["test-session"]!.consumer;
-    ended.resolve();
-    await consumer;
-    return updates.flatMap((notification, index) => {
-      const update = notification.update;
-      const exit =
-        update.sessionUpdate === "tool_call_update" && update.toolCallId === "toolu_bg"
-          ? (update._meta as { terminal_exit?: unknown } | undefined)?.terminal_exit
-          : undefined;
-      return exit ? [{ exit, afterAnswer: index >= answeredAt }] : [];
-    });
+    return { agent, updates };
   }
 
-  it("ends the terminal when the command's task ends", async () => {
-    expect(await terminalExits({ _meta: { terminal_output: true } })).toEqual([
-      {
-        exit: { terminal_id: "toolu_bg", exit_code: null, signal: null },
-        afterAnswer: true,
-      },
-    ]);
+  /** Runs the turn, and returns the terminal's trace before and after the prompt's answer.
+   *  Claude Code writes `closingLine` just after the end of the command's task. */
+  async function run(
+    capabilities: ClientCapabilities,
+    { resultText = launchText, closingLine = "", queryDies = false } = {},
+  ) {
+    const { agent, updates } = await connect(capabilities);
+    const ended = Promise.withResolvers<void>();
+    injectGeneratorSession(agent, backgroundCommand(resultText, ended.promise));
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test it" }] });
+    const beforeAnswer = terminalTrace(updates.splice(0));
+    const consumer = agent.sessions["test-session"]!.consumer;
+    if (queryDies) ended.reject(new Error("Claude Code process terminated by signal SIGTERM"));
+    else ended.resolve();
+    if (closingLine) await appendFile(outputFile, closingLine);
+    await consumer;
+    return { beforeAnswer, afterAnswer: terminalTrace(updates) };
+  }
+
+  /** Replays a Bash call with `input` from the history, and returns the terminal's trace. */
+  async function replay(
+    { agent, updates }: Awaited<ReturnType<typeof connect>>,
+    input: Record<string, unknown> = bashUse.input,
+  ) {
+    updates.length = 0;
+    const entry = (type: string, uuid: string, message: unknown) => ({
+      type,
+      uuid,
+      session_id: "test-session",
+      parent_tool_use_id: null,
+      parent_agent_id: null,
+      message,
+    });
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([
+      entry("assistant", "a1", {
+        id: "msg_bg",
+        role: "assistant",
+        content: [{ ...bashUse, input }],
+      }),
+      entry("user", "u1", bashResult(launchText)),
+    ] as Awaited<ReturnType<typeof getSessionMessages>>);
+    await (
+      agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+    ).replaySessionHistory("test-session");
+    return terminalTrace(updates);
+  }
+
+  it.each([
+    ["after the Bash result's text", TERMINAL_CLIENT, "", "\none\ntwo\n[exited with code 3]\n"],
+    // The Bash result of a command that passed its timeout starts with its output so far.
+    [
+      "without the lines that the Bash result showed",
+      TERMINAL_CLIENT,
+      "one\n",
+      "\ntwo\n[exited with code 3]\n",
+    ],
+    [
+      "in place of the Bash result's text for a client that appends chunks",
+      { _meta: { terminal_output_delta: true } },
+      "",
+      "one\ntwo\n[exited with code 3]\n",
+    ],
+  ])(
+    "gives the terminal the command's output %s when its task ends, then the exit",
+    async (_, capabilities, shown, output) => {
+      await writeFile(outputFile, "one\ntwo\n");
+      const resultText = shown + launchText;
+
+      expect(
+        await run(capabilities, { resultText, closingLine: "[exited with code 3]\n" }),
+      ).toEqual({
+        beforeAnswer: [resultText],
+        afterAnswer: [output, { exit: null }],
+      });
+    },
+  );
+
+  it.each([
+    ["the output file is gone", false],
+    ["the query ends before the command's task", true],
+  ])("ends the terminal without the output when %s", async (_, queryDies) => {
+    expect(await run(TERMINAL_CLIENT, { queryDies })).toEqual({
+      beforeAnswer: [launchText],
+      afterAnswer: [{ exit: null }],
+    });
   });
 
   it("ends an AIR client's terminal at the Bash result, as before", async () => {
+    await writeFile(outputFile, "one\n");
+
     expect(
-      await terminalExits({
+      await run({
         ...AIR_CLIENT_CAPABILITIES,
         _meta: { ...AIR_CLIENT_CAPABILITIES._meta, terminal_output: true },
       }),
-    ).toEqual([
-      { exit: { terminal_id: "toolu_bg", exit_code: 0, signal: null }, afterAnswer: false },
-    ]);
+    ).toEqual({
+      beforeAnswer: [launchText, { exit: 0 }],
+      afterAnswer: [],
+    });
+  });
+
+  it("replays the command's output, or the launch text once the output file is gone", async () => {
+    const client = await connect(TERMINAL_CLIENT);
+    await writeFile(outputFile, "one\n");
+    expect(await replay(client)).toEqual(["one\n", { exit: null }]);
+
+    await rm(outputFile);
+    expect(await replay(client)).toEqual([launchText, { exit: null }]);
+  });
+
+  it("replays what a foreground command printed, also a launch text", async () => {
+    await writeFile(outputFile, "one\n");
+    const client = await connect(TERMINAL_CLIENT);
+
+    expect(await replay(client, { command: "cat log" })).toEqual([launchText, { exit: 0 }]);
+  });
+
+  it("keeps the terminal of a command that still runs open in a replay", async () => {
+    await writeFile(outputFile, "one\n");
+    const client = await connect(TERMINAL_CLIENT);
+    const session = (client.agent.sessions["test-session"] = mockSessionState());
+    session.background.terminalStarted("bg1", { toolCallId: "toolu_bg" });
+
+    expect(await replay(client)).toEqual([launchText]);
   });
 });
 
@@ -27241,6 +27596,74 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
           asyncTaskId: spawned.asyncTaskId,
           state: "completed",
         },
+      ]);
+    });
+
+    // A fork of a session with live background tasks gets a "This conversation
+    // is a copy" notification per task, which Claude Code answers with no model call.
+    it.each([
+      ["one placeholder", 1],
+      ["two placeholders that share the idle", 2],
+    ])("ends at the idle when only %s came", async (_name, placeholders) => {
+      const { agent, asyncTaskUpdates } = await airAgent();
+      let finish = () => {};
+      const finished = new Promise<void>((resolve) => (finish = resolve));
+      injectGeneratorSession(agent, () => {
+        async function* messageGenerator() {
+          yield running();
+          for (let i = 0; i < placeholders; i++) {
+            yield resultMessage({ origin: { kind: "task-notification" }, num_turns: 0 });
+          }
+          yield idle();
+          // The stream stays open: its end would end the task too.
+          await finished;
+        }
+        return messageGenerator();
+      });
+
+      (agent as any).ensureConsumer(agent.sessions["test-session"], "test-session");
+      try {
+        await waitFor(() => asyncTaskUpdates().length === 2);
+        expect(asyncTaskUpdates().map((update) => update.state ?? update.sessionUpdate)).toEqual([
+          "async_task_spawned",
+          "completed",
+        ]);
+      } finally {
+        finish();
+        await agent.sessions["test-session"]?.consumer;
+      }
+    });
+
+    it("keeps the turn open at the idle of the turn before, also after a placeholder", async () => {
+      const { agent, asyncTaskUpdates } = await airAgent();
+      let wake = () => {};
+      const woken = new Promise<void>((resolve) => (wake = resolve));
+      let statesAtIdle: unknown[] = [];
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          yield userEcho((await iter.next()).value);
+          yield running();
+          yield resultMessage();
+          await woken;
+          yield assistantText("the first build passed");
+          yield resultMessage({ origin: { kind: "task-notification" }, num_turns: 0 });
+          yield idle(); // The prompt's late trailer.
+          statesAtIdle = asyncTaskUpdates().map((update) => update.state ?? update.sessionUpdate);
+          yield resultMessage({ origin: { kind: "task-notification" } });
+          yield idle();
+        }
+        return messageGenerator();
+      });
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+      wake();
+      await agent.sessions["test-session"]?.consumer;
+
+      expect(statesAtIdle).toEqual(["async_task_spawned"]);
+      expect(asyncTaskUpdates().map((update) => update.state ?? update.sessionUpdate)).toEqual([
+        "async_task_spawned",
+        "completed",
       ]);
     });
 

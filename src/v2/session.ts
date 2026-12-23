@@ -14,7 +14,7 @@
  * - The foreground work is Claude Code's turn: it starts with a prompt's
  *   `started` frame or echo, or with the main conversation's output (a
  *   cycle that Claude Code starts on its own, such as after a background
- *   task ends), and ends with the turn's `result`, whose stop reason, usage
+ *   task ends), and ends with the turn's `result`, whose stop reason
  *   and quota the idle carries (see `outcome.ts`). Claude Code's own
  *   `session_state_changed` stays `running` while background subagents work,
  *   which v2 lists as background work instead (`background`), so its `idle`
@@ -108,6 +108,7 @@ import { SessionOutput } from "./stream.js";
 import type { AdapterCommandContext } from "../adapter-command.js";
 import { SessionAdapterCommands } from "./adapter-commands.js";
 import { RemoteControlAtStartup } from "../remote-control.js";
+import { TokenUsageReports } from "../token-usage.js";
 import { clearTaskState } from "../tools.js";
 import { SessionTasks, type RequestTarget, type RequestContext } from "./tasks.js";
 
@@ -264,6 +265,7 @@ export class V2Session implements RequestTarget {
   readonly output: SessionOutput;
   /** Usage, quota, notices, compactions and the title (see {@link SessionReports}). */
   readonly reports: SessionReports;
+  private readonly tokenUsage: TokenUsageReports;
   /** Resolves the adapter's own `/compact` once a turn ends (see {@link compact}). */
   private ownCommandDone: (() => void) | undefined;
   /** The `background` lists of the session and its children, stamped on each state. */
@@ -340,6 +342,7 @@ export class V2Session implements RequestTarget {
       },
       cwd,
     };
+    this.tokenUsage = new TokenUsageReports(sessionId, connection.logger);
     this.reports = new SessionReports({
       sessionId,
       logger: connection.logger,
@@ -370,6 +373,7 @@ export class V2Session implements RequestTarget {
         translator: connection.translator,
         background: this.background,
         reportsBackground,
+        tokenUsage: this.tokenUsage,
         send: (notification) => this.sendNotification(notification),
         rootState: () => this.foregroundState(),
         // A cancel withdraws the requests of the subagents that the work waits on.
@@ -982,6 +986,10 @@ export class V2Session implements RequestTarget {
     return this.connection.air.client;
   }
 
+  currentMode(): string {
+    return this.config.currentMode();
+  }
+
   availableModes(): string[] {
     return this.config.availableModeIds();
   }
@@ -1190,9 +1198,9 @@ export class V2Session implements RequestTarget {
 
   /**
    * Handles one message. Only a `/mcp` turn's result, a result whose turn
-   * reads file-change reports, a subagent's restore from the history and the
+   * reads file-change reports, the reads of a subagent's history and the
    * usage read of a rejected rate limit are awaited (see {@link result},
-   * {@link endTurn}, `SessionTasks.restored` and
+   * {@link endTurn}, `SessionTasks.handled` and
    * `QuotaStatusReporter.noteRateLimit`).
    */
   private handle(message: SDKMessage): void | Promise<void> {
@@ -1202,8 +1210,10 @@ export class V2Session implements RequestTarget {
     // Before the tasks take a subagent's messages: its file edits are the turn's.
     this.fileChanges?.message(message);
     // Task events, and a subagent's messages, which go to its session.
-    // A subagent that a task restores from the history is read before the next message.
-    if (this.tasks.handle(message)) return this.tasks.restored();
+    // What a task reads from a subagent's history is read before the next message.
+    if (this.tasks.handle(message)) return this.tasks.handled();
+    const modelCall = this.tokenUsage.modelCall(message);
+    if (modelCall) this.send(modelCall);
     this.lastEntry = endEntryAfter(message, this.lastEntry);
     switch (message.type) {
       case "conversation_reset":

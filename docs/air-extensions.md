@@ -748,12 +748,19 @@ The adapter accepts the internal `dontAsk` mode from settings but does not offer
 A host removes `Bypass permissions` with `_meta.claudeCode.options.allowDangerouslySkipPermissions: false` on `session/new` and on `session/load`.
 A `bypassPermissions` settings default then falls back to `default`.
 
+A session that is not live continues in the mode of its last prompt on `session/load`, `session/resume` and `session/fork`, but not in `bypassPermissions`.
+The transcript does not record that the user left bypass after that prompt, so the session then starts in the mode of a new session, or in `default` when it does not offer that mode.
+
 `ExitPlanMode` offers one elevated choice by priority: `auto`, then `bypassPermissions`, then `acceptEdits`.
 It offers no choice that clears the context, even with Claude Code's `showClearContextOnPlanAccept` setting on: a `session/load` could not find the conversation that a clear starts.
 
 The adapter does not allow a callback only because the session mode is `bypassPermissions`.
 Claude Code applies bypass before it calls `canUseTool`.
-A request that still arrives is bypass-immune, safety-sensitive, interactive, or forced by an explicit ask rule.
+A request that still arrives is bypass-immune, safety-sensitive, interactive, or forced by an explicit ask rule or a hook.
+
+In `bypassPermissions`, the adapter denies an `rm` or `rmdir` that Claude Code calls dangerous, such as `rm -rf $DIR/build`, without asking the client, as Claude Code does in its Desktop app.
+The denial gives Claude the reason, so it can rewrite the command, and the tool call fails with it.
+The client still gets such a request when an ask rule of the user matches it or the session is in another mode, and every other request.
 
 ### Cancellation and failures
 
@@ -1300,11 +1307,11 @@ Claude can run work in the background, for example a backgrounded Bash command o
 The adapter publishes that work as async tasks when the client declares `asyncTasks`.
 Without the capability, the adapter sends no async task update.
 A subagent task (`local_agent`) is not an async task. Native subagent sessions report it.
-A task that a `Monitor` tool call started is not an async task either.
-Monitor streams its output to the model only, so the client gets nothing for it.
+A task that a `Monitor` tool call started has `taskType: "monitor"` and `showInTranscript: false`.
+Monitor streams its output to the model only, so the task has no transcript card. The `Monitor` tool call stays in the transcript.
+The client can stop the task, as in `/tasks` of Claude Code.
 The SDK reports such a task as `local_bash`, so the adapter finds it by the tool of its tool call.
-The `Monitor` tool call stays in the transcript.
-The adapter also ignores a `local_monitor` task.
+A `local_monitor` task of the SDK is published in the same way.
 A task that a subagent tool call started goes to the subagent session.
 Its spawn, progress and state updates go there also after the subagent finished.
 
@@ -1360,7 +1367,8 @@ Its description is the summary of the last task notification, when there is one.
 The task starts at the SDK `running` state while no prompt is active or queued.
 When the state stays `running`, as it does while background agents run, it starts at the first root output with no prompt open.
 It ends `completed` at the result of the turn or at the SDK `idle` state, and `failed` at an error result.
-A coalesced placeholder result (`num_turns: 0`) does not end it.
+A placeholder result (`num_turns: 0`) does not end it, because the result of a model call usually follows.
+When none follows, as for the notification that a forked session gets, the SDK `idle` state ends it.
 A prompt that the turn takes in ends the task, because that prompt owns the turn now.
 A stop request interrupts the turn instead of stopping an SDK task.
 A prompt that waits for its turn survives the stop and runs next.
@@ -2266,7 +2274,7 @@ It adds this object to the `session/fork` request:
 
 AIR edits a user message by removing that message and everything after it from the provider's context, in the same session: same session id, no fork.
 `_session/rewind` asks the agent for that, at a session cursor.
-The standard method for it is [`session/rewind`](session-rewind.md). The extension differs in three ways: it refuses with `rewound: false` where the standard method stops the work, it sends no `session_rewound` update, and it makes Claude Code check the removed range of the last turn.
+The standard method for it is [`session/rewind`](session-rewind.md), on ACP v2 only. The extension differs in three ways: it refuses with `rewound: false` where the standard method stops the work, it sends no `session_rewound` update, and it makes Claude Code check the removed range of the last turn.
 
 The request:
 
@@ -2277,7 +2285,7 @@ The request:
 The response is `{ "rewound": true }`, which means that the cut is live and persisted, or `{ "rewound": false, "reason": "<reason>" }` when the conversation was left as it was.
 The client keeps its own history then.
 
-- ACP v1 only. The agent advertises `sessionRewind` to a client that declares it, and then announces each `cursor_update` with the capabilities `{ "fork": {}, "rewind": {} }`, except a cursor whose resume point is before the newest compaction (`beforeCompaction`), which gets `{ "fork": {} }`. A client that declared [`session.rewind`](session-rewind.md#capability) gets the same capabilities. Every other client gets `{ "fork": {} }` on all cursors. The method is not found (`-32601`) for a client that did not declare `sessionRewind`. ACP v2 does not list `sessionRewind` and has no `_session/rewind`; it honours a cut that v1 made, and serves `session/rewind`.
+- ACP v1 only. The agent advertises `sessionRewind` to a client that declares it, and then announces each `cursor_update` with the capabilities `{ "fork": {}, "rewind": {} }`, except a cursor whose resume point is before the newest compaction (`beforeCompaction`), which gets `{ "fork": {} }`. Every other client gets `{ "fork": {} }` on all cursors. The method is not found (`-32601`) for a client that did not declare `sessionRewind`. ACP v2 does not list `sessionRewind` and has no `_session/rewind`; it honours a cut that v1 made, and serves `session/rewind`.
 - `cursorId` is one that the session announced with `rewind`: the cursor before a user message of its history. The first user message has no cursor, since Claude Code has no entry before it to resume at, so a client offers no edit for it.
 - The adapter resumes the stored conversation of the session at the entry before the cursor's message (`resumeSessionAt`). The agent replaces its query with that resume and restores the model, mode, effort, agent and Fast mode as the user left them. Claude Code deletes nothing: the dropped entries stay in the transcript as an orphan branch, and the agent records the cut in `rewind.json` beside the session's `subagents/` directory before it replaces the query, and puts the file back as it was when the cut does not happen (`busy`, `backgroundWork` or `providerRefused` after the file was written). When putting it back fails, the request fails with an internal error instead of `rewound: false`: the rewind did not happen and its point could not be removed, so the next load of the session applies the cut. A failed cut then still resumes the conversation first, so the session can be prompted. A crash between the two leaves the point on disk: the next resume of the session applies the cut, and the client's next load replays the cut history.
 - A live prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity the client holds. After a rewind it is the entity the client held before the removed message; if the agent holds no such record, the next prompt gets no cursor. When a turn reports no entity (it was cancelled or failed before any output, or it was a slash command), the next prompt's cursor has the same `after <entity>` anchor as the previous prompt's cursor, with a different `cursorId`: the client uses the latest.
