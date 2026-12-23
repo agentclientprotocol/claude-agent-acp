@@ -291,6 +291,10 @@ export function toAcpNotifications(
     // Whether the command of the Bash call `toolCallId` still runs in the
     // background. Its terminal then stays open after its result.
     commandRuns?: (toolCallId: string) => boolean | undefined;
+    // The output files of the background tasks that ended, by tool call id. In
+    // a replay, the history names them (see `taskOutputFiles`). A live task can
+    // end before the result of the call that started it.
+    outputFiles?: ReadonlyMap<string, string>;
   },
 ): SessionNotification[] {
   const taskState = options?.taskState ?? new Map();
@@ -638,6 +642,7 @@ export function toAcpNotifications(
               nonExecution,
               cancelled: options?.cancelled,
               running: options?.commandRuns?.(chunk.tool_use_id),
+              outputFilePath: options?.outputFiles?.get(chunk.tool_use_id),
             })
             .reverse();
           for (const outputUpdate of rest.reverse()) {

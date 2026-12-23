@@ -45,33 +45,6 @@ export function backgroundedBashToolCall(
 }
 
 /**
- * Gives the tool result update of the Monitor call `toolCallId` a display
- * terminal (`terminal_info`). The Monitor tool returns once its watch is
- * spawned, so the terminal stands for the watch: it runs until the watch's
- * task ends, when the consumer sends its exit (see `Session.background`).
- */
-export function withMonitorTerminal(
-  notification: SessionNotification,
-  toolCallId: string | undefined,
-): SessionNotification {
-  const update = notification.update;
-  if (
-    toolCallId === undefined ||
-    update.sessionUpdate !== "tool_call_update" ||
-    update.toolCallId !== toolCallId
-  ) {
-    return notification;
-  }
-  return {
-    ...notification,
-    update: {
-      ...update,
-      _meta: { ...update._meta, terminal_info: { terminal_id: toolCallId } },
-    },
-  };
-}
-
-/**
  * How the tool result of each command whose terminal got output as the command
  * ran reaches that terminal, by tool call id (see `withStreamedTerminal`).
  */

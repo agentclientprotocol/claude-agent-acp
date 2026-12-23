@@ -393,14 +393,15 @@ export class AcpToolCallRenderer {
     toolUse: ToolUse,
     result: ResultBlock,
     structured?: unknown,
-    running?: boolean,
+    options: { running?: boolean; outputFilePath?: string } = {},
   ): ToolResultFacts {
     const reporter = reporterFor(toolUse.name);
     const context: ToolResultContext = {
       toolUse,
       result,
       structured,
-      running,
+      running: options.running,
+      outputFilePath: options.outputFilePath,
       capabilities: this.capabilities,
     };
     const content = result.content;
@@ -493,9 +494,10 @@ export class AcpToolCallRenderer {
       nonExecution?: ToolResultMeta;
       cancelled?: boolean;
       running?: boolean;
+      outputFilePath?: string;
     } = {},
   ): ToolCallUpdate[] {
-    const facts = this.resultFacts(toolUse, result, options.structured, options.running);
+    const facts = this.resultFacts(toolUse, result, options.structured, options);
     const { _meta: resultMeta, ...fields } = this.fieldsOfResult(toolUse, result, facts);
     // AIR shows a read or a search that names a path as the list of viewed
     // files. That view does not show the text of the result, so it stays out.

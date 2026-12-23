@@ -66,14 +66,15 @@ const CLOSING_LINE_WAIT_MS = 500;
  * {@link readBackgroundOutput} for a command whose task just ended. Claude
  * Code adds the closing line, such as "[exited with code 3]", after it reports
  * the end: 1 to 14 ms after it with CLI 2.1.355, and later on a busy machine.
- * Only that line gives the exit code, so this waits for it, but not forever: a
- * Claude Code process that was killed never writes it.
+ * The file of a Monitor whose command printed nothing appears only with that
+ * line. Only that line gives the exit code, so this waits for it, but not
+ * forever: a Claude Code process that was killed never writes it.
  */
 export async function readEndedBackgroundOutput(path: string): Promise<string | undefined> {
   const giveUpAt = performance.now() + CLOSING_LINE_WAIT_MS;
   for (;;) {
     const output = readBackgroundOutput(path);
-    if (output === undefined || CLOSING_LINE.test(output) || performance.now() >= giveUpAt) {
+    if (CLOSING_LINE.test(output ?? "") || performance.now() >= giveUpAt) {
       return output;
     }
     await delay(5);
@@ -205,12 +206,13 @@ export interface TaskOutput {
 const CUT_CHARACTER_BYTES = 4;
 
 /**
- * Follows the output of a command that runs in the foreground, read with
- * `read` (Claude Code's `get_task_output`), and hands each piece of new text
- * to `publish`, in order. Claude Code streams no output of a foreground Bash
- * command either: the output arrives in the tool result. Claude Code writes
- * the output to the command's task before then, and `get_task_output` reads
- * it, though the task's `task_started` names no output file.
+ * Follows the output of a command that runs in the foreground or for a
+ * Monitor, read with `read` (Claude Code's `get_task_output`), and hands each
+ * piece of new text to `publish`, in order. Claude Code streams no output of
+ * these commands either: that of a foreground command arrives in the tool
+ * result, and that of a Monitor goes to Claude. Claude Code writes the output
+ * to the command's task before then, and `get_task_output` reads it, though
+ * the task's `task_started` names no output file.
  *
  * The new text is the output past the bytes already sent. When `output` does
  * not hold all of it, or its bytes may not match the command's (not UTF-8),
@@ -241,6 +243,8 @@ export class TaskOutputPoll {
   constructor(
     private readonly read: () => Promise<TaskOutput>,
     private readonly publish: (output: BackgroundOutput) => Promise<void>,
+    /** Whether the next text replaces what the terminal shows: the text of a background command's result. */
+    private replaces = false,
   ) {
     this.timer = setInterval(() => void this.poll(), BACKGROUND_OUTPUT_POLL_MS);
     // A command that runs on must not keep the agent process alive.
@@ -269,6 +273,12 @@ export class TaskOutputPoll {
     return this.sent;
   }
 
+  /** Sends the output from its start at the next read, as {@link BackgroundOutputTail.restart}. */
+  restart(): void {
+    this.sentBytes = 0;
+    this.replaces = true;
+  }
+
   /** Stops without waiting: the command's task, the query or the session ended. */
   stop(): void {
     clearInterval(this.timer);
@@ -288,6 +298,7 @@ export class TaskOutputPoll {
       const output = this.newText(read);
       if (output === undefined) return;
       this.sentBytes = read.total_bytes;
+      this.replaces = false;
       this.sent = true;
       this.publishing = this.publish(output);
       await this.publishing;
@@ -312,7 +323,8 @@ export class TaskOutputPoll {
     // `sentBytes` ends a read that ended in a whole character, so the cut is
     // at a character boundary.
     if (exact) {
-      return { text: bytes.subarray(bytes.length - added).toString("utf8"), replaces: false };
+      const text = bytes.subarray(bytes.length - added).toString("utf8");
+      return { text, replaces: this.replaces };
     }
     return { text: output, replaces: true };
   }

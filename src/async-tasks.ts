@@ -939,12 +939,13 @@ function recordPublished(task: AsyncTask, fields: Record<string, unknown>): void
 
 /**
  * Recovers a background Bash task from the structured `backgroundTaskId` of
- * its tool result. The text of a tool result never gives a task id: a
- * foreground command can print any text.
+ * its tool result, or the task of a Monitor. The text of a tool result never
+ * gives a task id: a foreground command can print any text.
  *
- * Claude Code sends no `tool_use_result` with a subagent's Bash results. For
- * those, `startedTaskOf` gives the background `local_bash` task whose
- * `task_started` named the Bash call, which comes before the result.
+ * Claude Code sends no `tool_use_result` with a subagent's Bash results, and a
+ * Monitor's names its task in another field. For those, `startedTaskOf` gives
+ * the background task whose `task_started` named the call, which comes before
+ * the result.
  */
 export function backgroundBashTaskFromToolResult(
   content: unknown,
@@ -962,7 +963,9 @@ export function backgroundBashTaskFromToolResult(
   | undefined {
   if (!Array.isArray(content)) return undefined;
   const toolResults = content.flatMap(toolResultBlock);
-  const bashResults = toolResults.filter((result) => toolUses[result.toolUseId]?.name === "Bash");
+  const bashResults = toolResults.filter((result) =>
+    ["Bash", "Monitor"].includes(toolUses[result.toolUseId]?.name ?? ""),
+  );
   if (bashResults.length === 0) return undefined;
 
   let backgroundResults = structuredBackgroundResults(toolUseResult, toolUses);
@@ -999,7 +1002,7 @@ export function backgroundBashTaskFromToolResult(
   return {
     taskId,
     taskType: "local_bash",
-    description: nonBlankString(input?.command),
+    description: nonBlankString(toolUse?.name === "Bash" ? input?.command : input?.description),
     isBackgrounded: true,
     outputFilePath: asyncTaskOutputFilePath(match.content, taskId),
     toolCallId: match.toolUseId,

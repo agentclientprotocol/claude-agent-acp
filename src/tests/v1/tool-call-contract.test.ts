@@ -8,11 +8,10 @@ import { toAcpNotifications, ToolUseCache } from "../../sdk-to-acp.js";
 import { ClientCapabilities as ToolCallCapabilities } from "../../tool-calls/client-capabilities.js";
 import {
   backgroundedBashToolCall,
-  withMonitorTerminal,
   streamedTerminals,
   withStreamedTerminal,
 } from "../../tool-calls/background.js";
-import { foregroundBashTerminal, liveMonitorTask } from "../../v1/background-work.js";
+import { foregroundBashTerminal } from "../../v1/background-work.js";
 import { ChangedMetaFilter } from "../../v1/tool-calls/changed-meta-filter.js";
 import { ToolCallFieldTracker } from "../../tool-calls/field-tracker.js";
 import { AcpToolCallRenderer } from "../../tool-calls/renderer.js";
@@ -398,6 +397,22 @@ describe("the ACP tool call contract", () => {
         content: text("````\n" + error + "\n````"),
       });
     });
+  });
+
+  it.each([
+    ["Monitor", { command: "tail -f app.log", description: "errors" }, "tail -f app.log"],
+    ["Monitor", { ws: { url: "ws://localhost" }, description: "events" }, "events"],
+    [
+      "ScheduleWakeup",
+      { delaySeconds: 270, reason: "check the build", prompt: "<<autonomous-loop-dynamic>>" },
+      "Wake up in 270s: check the build",
+    ],
+    ["ScheduleWakeup", { stop: true }, "Stop the scheduled wakeups"],
+    ["CronCreate", { cron: "7 * * * *", prompt: "check it" }, 'Schedule "7 * * * *": check it'],
+    ["CronDelete", { id: "48ed3dc4" }, "Delete schedule 48ed3dc4"],
+    ["CronCreate", {}, "CronCreate"],
+  ])("titles a %s call with %j", (name, input, title) => {
+    expect(report({}, name, input).call.title).toBe(title);
   });
 
   describe("ExitPlanMode", () => {
@@ -829,50 +844,6 @@ describe("background Bash", () => {
 
   it("sends no marker to a client without the asyncTasks capability", () => {
     expect(backgroundedBashToolCall(completed, new Set(["t"]), false)).toBe(completed);
-  });
-
-  it("gives a Monitor's result a terminal that stands for its running watch", () => {
-    const monitorResult = {
-      ...completed,
-      update: { ...completed.update, _meta: { claudeCode: { toolName: "Monitor" } } },
-    };
-    expect(withMonitorTerminal(monitorResult, "t")).toEqual({
-      ...completed,
-      update: {
-        ...completed.update,
-        _meta: { claudeCode: { toolName: "Monitor" }, terminal_info: { terminal_id: "t" } },
-      },
-    });
-    expect(withMonitorTerminal(monitorResult, "other")).toBe(monitorResult);
-    expect(withMonitorTerminal(monitorResult, undefined)).toBe(monitorResult);
-  });
-
-  describe("liveMonitorTask", () => {
-    const toolUseCache = { m: { name: "Monitor" }, b: { name: "Bash" } };
-    const running = new Map([
-      ["task-m", { parentToolUseId: "m" }],
-      ["task-b", { parentToolUseId: "b" }],
-    ]);
-    const result = (id: string, isError = false) => [
-      { type: "tool_result", tool_use_id: id, content: "Monitor started", is_error: isError },
-    ];
-
-    it.each([
-      { why: "a Monitor whose watch runs", id: "m", isError: false, tasks: running, found: true },
-      { why: "another tool's result", id: "b", isError: false, tasks: running, found: false },
-      { why: "a failed Monitor call", id: "m", isError: true, tasks: running, found: false },
-      {
-        why: "a Monitor whose watch ended",
-        id: "m",
-        isError: false,
-        tasks: new Map(),
-        found: false,
-      },
-    ])("finds the watch only for $why", ({ id, isError, tasks, found }) => {
-      expect(
-        liveMonitorTask(result(id, isError), { toolUseCache, liveBackgroundTasks: tasks }),
-      ).toEqual(found ? { taskId: "task-m", toolCallId: "m" } : undefined);
-    });
   });
 
   describe("the result of a command whose terminal showed output as the command ran", () => {

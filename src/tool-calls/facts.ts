@@ -104,6 +104,8 @@ export interface ToolResultContext {
   structured?: unknown;
   /** The command still runs in the background, so its terminal stays open. */
   running?: boolean;
+  /** The output file that the end of the call's background task named, if it ended. */
+  outputFilePath?: string;
   capabilities: ClientCapabilities;
 }
 
