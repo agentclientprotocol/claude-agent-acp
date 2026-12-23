@@ -156,6 +156,8 @@ export class AsyncTaskRuntime {
   private readonly outputPathsByToolCall = new Map<string, string[]>();
   /** The task of the autonomous turn that runs now. */
   private autonomousTurn?: AsyncTask;
+  /** The placeholder results of the autonomous turn that runs now, see {@link autonomousTurnPlaceholder}. */
+  private autonomousTurnPlaceholders = 0;
   /**
    * Whether a stop interrupted the autonomous turn and its aborted result has
    * not come yet. Stopping ends the task, so this is the only trace that the
@@ -513,12 +515,34 @@ export class AsyncTaskRuntime {
     task.showInTranscript = false;
     this.lastNotificationSummary = undefined;
     this.autonomousTurn = task;
+    this.autonomousTurnPlaceholders = 0;
     await this.announce(task, { withoutToolCall: true });
   }
 
   /** Whether the task of an autonomous turn is open. */
   get autonomousTurnOpen(): boolean {
     return this.autonomousTurn !== undefined;
+  }
+
+  /**
+   * The autonomous turn got a result with `num_turns: 0`. Usually the result
+   * of a model call follows and ends the turn. For a notification that needs no
+   * model call, such as the "This conversation is a copy" note of a fork, none
+   * follows, and only an idle ends the turn, see {@link idleEndsAutonomousTurn}.
+   */
+  autonomousTurnPlaceholder(): void {
+    if (this.autonomousTurn) this.autonomousTurnPlaceholders++;
+  }
+
+  /**
+   * Whether an idle ends the cycle that Claude Code started, given how many
+   * trailing idles the results so far owe. An idle that an earlier cycle's
+   * result owes does not. When only placeholder results of this turn owe one,
+   * the turn's own result did not come before the idle and never will. Several
+   * placeholders can share one idle.
+   */
+  idleEndsAutonomousTurn(owedIdles: number): boolean {
+    return owedIdles <= (this.autonomousTurn ? this.autonomousTurnPlaceholders : 0);
   }
 
   /** Ends the task of the autonomous turn that runs now, if there is one. */
