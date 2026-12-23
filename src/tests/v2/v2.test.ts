@@ -30,6 +30,8 @@ import { SettingsManager } from "../../settings.js";
 import type { AgentHandle } from "../../v2/agent.js";
 import { v2ElicitationRequest } from "../../v2/elicitation.js";
 import { StoppedWork } from "../../v2/stopped-work.js";
+import { V2Session } from "../../v2/session.js";
+import { SessionTasks } from "../../v2/tasks.js";
 import {
   cliSettingsReport,
   controlRequestRefusal,
@@ -288,6 +290,7 @@ beforeEach(async () => {
   sdk.settingsReport = undefined;
   sdk.reconnectGate = undefined;
   vi.mocked(forkSession).mockClear();
+  vi.mocked(getSessionMessages).mockClear();
 });
 
 afterEach(async () => {
@@ -375,22 +378,34 @@ function v2Client({
 /** Claude Code's setting that offers clearing the context on plan approval. */
 const CLEAR_CONTEXT_SHOWN: Settings = { showClearContextOnPlanAccept: true };
 
+function initialize(agent: v2.ClientContext, capabilities: v2.ClientCapabilities = {}) {
+  return agent.request(v2.methods.agent.initialize, {
+    protocolVersion: v2.PROTOCOL_VERSION,
+    info: { name: "v2-test-client", version: "1.0.0" },
+    capabilities,
+  });
+}
+
 /** `settings` reaches the query as the client's `settings` option (`--settings`). */
 async function openSession(
   agent: v2.ClientContext,
   capabilities: v2.ClientCapabilities = {},
   settings?: Settings,
 ) {
-  await agent.request(v2.methods.agent.initialize, {
-    protocolVersion: v2.PROTOCOL_VERSION,
-    info: { name: "v2-test-client", version: "1.0.0" },
-    capabilities,
-  });
+  await initialize(agent, capabilities);
   const response = await agent.request(v2.methods.agent.session.new, {
     cwd,
     ...(settings && { _meta: { claudeCode: { options: { settings } } } }),
   });
   return { response, claude: sdk.processes.at(-1)! };
+}
+
+function replaySession(agent: v2.ClientContext, sessionId: string) {
+  return agent.request(v2.methods.agent.session.resume, {
+    sessionId,
+    cwd,
+    replayFrom: { type: "start" },
+  });
 }
 
 function lifecycle(prompt: SDKUserMessage, state: string) {
@@ -2429,6 +2444,74 @@ describe("ACP v2 core", () => {
     expect(sdk.processes[1].options.resume).toBe(sdk.processes[0].options.sessionId);
   });
 
+  it.each(["history", "snapshot"])(
+    "keeps the session inactive when the first resume fails during %s",
+    async (step) => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await initialize(agent);
+        const sessionId = randomUUID();
+        const failure = new Error("Cannot finish resume");
+        if (step === "history") vi.mocked(getSessionMessages).mockRejectedValueOnce(failure);
+        else {
+          const snapshot = vi
+            .spyOn(V2Session.prototype, "resumeSnapshot")
+            .mockImplementationOnce(() => {
+              throw failure;
+            });
+          onTestFinished(() => snapshot.mockRestore());
+        }
+        await expect(replaySession(agent, sessionId)).rejects.toMatchObject({ code: -32603 });
+        expect(client.sessionUpdates.some(v2.SessionUpdate.isReplayComplete)).toBe(
+          step === "snapshot",
+        );
+        if (step === "history") expect(sdk.processes).toHaveLength(0);
+        else expect(sdk.processes[0].close).toHaveBeenCalled();
+        await expect(
+          agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT }),
+        ).rejects.toMatchObject({ code: -32002 });
+        await replaySession(agent, sessionId);
+        expect(sdk.processes.at(-1)!.options.resume).toBe(sessionId);
+      });
+    },
+  );
+
+  it("discards queued child updates and requests when the first resume fails", async () => {
+    const client = v2Client();
+    const history = Promise.withResolvers<never>();
+    const load = vi
+      .spyOn(SessionTasks.prototype, "loadReplay")
+      .mockReturnValueOnce(history.promise);
+    onTestFinished(() => load.mockRestore());
+    await client.connect(async (agent) => {
+      await initialize(agent);
+      const sessionId = randomUUID();
+      const resume = replaySession(agent, sessionId);
+      await vi.waitFor(() => expect(load).toHaveBeenCalled());
+      const [claude] = sdk.processes;
+      const child = subagent("a5966d", "toolu_agent");
+      claude.send(child.launch());
+      claude.send(child.started());
+      claude.send(child.says("Live report"));
+      const asked = askPermission(claude, "Bash", { command: "make" });
+      const configure = await agent
+        .request(v2.methods.agent.session.setConfigOption, {
+          sessionId,
+          configId: "mode",
+          type: "id",
+          value: "plan",
+        })
+        .catch((error: unknown) => error);
+      history.reject(new Error("Cannot finish replay"));
+      await expect(resume).rejects.toMatchObject({ code: -32603 });
+      await asked;
+      expect(configure).toMatchObject({ code: -32002 });
+      expect(claude.close).toHaveBeenCalled();
+      expect(client.sessionUpdates).toEqual([]);
+      expect(client.permissionRequests).toEqual([]);
+    });
+  });
+
   it("starts an inactive session once for concurrent resumes", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {
@@ -2518,36 +2601,53 @@ describe("ACP v2 core", () => {
     });
   });
 
-  it("answers a session/close that comes during a resume's replay after the resume, and sends nothing after it", async () => {
-    const client = v2Client();
-    const read = Promise.withResolvers<never[]>();
-    await client.connect(async (agent) => {
-      const { response } = await openSession(agent);
-      const sessionId = response.sessionId;
-      vi.mocked(getSessionMessages).mockReturnValueOnce(read.promise);
-      const order: string[] = [];
-      const resume = agent
-        .request(v2.methods.agent.session.resume, { sessionId, cwd, replayFrom: { type: "start" } })
-        .then(() => order.push("resume"));
-      await vi.waitFor(() => expect(getSessionMessages).toHaveBeenCalled());
-      let sentBeforeClose = -1;
-      const close = agent.request(v2.methods.agent.session.close, { sessionId }).then(() => {
-        order.push("close");
-        sentBeforeClose = client.notifications.length;
-      });
-      // The close reaches the agent while the replay reads the transcript.
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      read.resolve([]);
-      await Promise.all([resume, close]);
-      await new Promise((resolve) => setTimeout(resolve, 20));
+  it.each(["success", "failure"])(
+    "sends the final updates before confirming a close during replay (%s)",
+    async (outcome) => {
+      const client = v2Client();
+      const read = Promise.withResolvers<never[]>();
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        const sessionId = response.sessionId;
+        vi.mocked(getSessionMessages).mockReturnValueOnce(read.promise);
+        const order: string[] = [];
+        const resume = replaySession(agent, sessionId).then(
+          () => order.push("success"),
+          (error) => {
+            expect(error).toMatchObject({ code: -32603 });
+            order.push("failure");
+          },
+        );
+        await vi.waitFor(() => expect(getSessionMessages).toHaveBeenCalled());
+        for (const message of textDelta("msg_live", "Live")) claude.send(message);
+        const close = agent.request(v2.methods.agent.session.close, { sessionId }).then(() => {
+          order.push("close");
+          return client.notifications.length;
+        });
+        const lateResume = await replaySession(agent, sessionId).catch((error: unknown) => error);
+        if (outcome === "failure") read.reject(new Error("Cannot read history"));
+        else read.resolve([]);
+        const [, sentBeforeClose] = await Promise.all([resume, close]);
+        await agent.request(v2.methods.agent.session.list, {});
 
-      expect(order).toEqual(["resume", "close"]);
-      expect(client.notifications.slice(sentBeforeClose)).toEqual([]);
-      const restarts = (agents[0] as unknown as { restarts: { setups: Map<string, unknown> } })
-        .restarts;
-      expect(restarts.setups.has(sessionId)).toBe(false);
-    });
-  });
+        expect(lateResume).toMatchObject({ code: -32600 });
+        expect(order).toEqual([outcome, "close"]);
+        expect(client.sessionUpdates.find(v2.SessionUpdate.isAgentMessageChunk)?.content).toEqual({
+          type: "text",
+          text: "Live",
+        });
+        expect(client.sessionUpdates.at(-1)).toMatchObject({
+          sessionUpdate: "state_update",
+          state: "idle",
+          stopReason: "cancelled",
+        });
+        expect(client.notifications).toHaveLength(sentBeforeClose);
+        const restarts = (agents[0] as unknown as { restarts: { setups: Map<string, unknown> } })
+          .restarts;
+        expect(restarts.setups.has(sessionId)).toBe(false);
+      });
+    },
+  );
 
   it("ends the work at the turn's result while background subagents keep Claude Code running", async () => {
     const client = v2Client();
@@ -2985,13 +3085,6 @@ describe("ACP v2 core", () => {
     const STORED = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
     const values = (options: v2.SessionConfigOption[] | undefined) =>
       Object.fromEntries((options ?? []).map((o) => [o.configId, o.currentValue]));
-    const initialize = (agent: v2.ClientContext) =>
-      agent.request(v2.methods.agent.initialize, {
-        protocolVersion: v2.PROTOCOL_VERSION,
-        info: { name: "v2-test-client", version: "1.0.0" },
-        capabilities: {},
-      });
-
     beforeEach(() => {
       sdk.models = [
         {
@@ -3392,6 +3485,27 @@ describe("ACP v2 core", () => {
       expect(client.sessionUpdates.map((update) => update.sessionUpdate)).not.toContain(
         "config_option_update",
       );
+    });
+
+    it("reports changed options after the resume error on an active session", async () => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response } = await openSession(agent);
+        vi.mocked(getSessionMessages).mockRejectedValueOnce(new Error("Cannot read history"));
+        await expect(
+          agent.request(v2.methods.agent.session.resume, {
+            sessionId: response.sessionId,
+            cwd,
+            replayFrom: { type: "start" },
+            configOptions: [{ configId: "mode", type: "id", value: "plan" }],
+          }),
+        ).rejects.toMatchObject({ code: -32603 });
+        expect(client.sessionUpdates).toEqual([]);
+        await vi.waitFor(() => {
+          const update = client.sessionUpdates.find(v2.SessionUpdate.isConfigOptionUpdate);
+          expect(values(update?.configOptions).mode).toBe("plan");
+        });
+      });
     });
 
     it("leaves the notice of an Auto mode fallback for the first prompt", async () => {
@@ -4143,6 +4257,24 @@ describe("ACP v2 core", () => {
   });
 
   describe("what an active session sends while a resume replays it", () => {
+    it("sends held updates after a replay error and before the next replay", async () => {
+      const client = v2Client();
+      const read = Promise.withResolvers<never[]>();
+      await client.connect(async (agent) => {
+        const { resume, asked, sessionId } = await resumeWhileWorking(agent, read.promise);
+        const second = replaySession(agent, sessionId);
+        await agent.request(v2.methods.agent.session.status, { sessionId });
+        read.reject(new Error("Cannot read history"));
+        await expect(resume).rejects.toMatchObject({ code: -32603 });
+        await asked;
+        await second;
+        const updates = kinds(client.sessionUpdates).filter(
+          (kind) => kind === "agent_message_chunk" || kind === "replay_complete",
+        );
+        expect(updates).toEqual(["agent_message_chunk", "replay_complete"]);
+      });
+    });
+
     const kinds = (updates: v2.SessionUpdate[]) => updates.map((update) => update.sessionUpdate);
 
     /**
@@ -4157,16 +4289,12 @@ describe("ACP v2 core", () => {
     ) {
       const { response, claude } = await openSession(agent);
       vi.mocked(getSessionMessages).mockReturnValueOnce(read);
-      const resume = agent.request(v2.methods.agent.session.resume, {
-        sessionId: response.sessionId,
-        cwd,
-        replayFrom: { type: "start" },
-      });
+      const resume = replaySession(agent, response.sessionId);
       await vi.waitFor(() => expect(getSessionMessages).toHaveBeenCalled());
       for (const message of textDelta("msg_live", "Live")) claude.send(message);
       const asked = askPermission(claude, "Bash", { command: "make" });
       await new Promise((resolve) => setTimeout(resolve, 20));
-      return { resume, asked };
+      return { resume, asked, sessionId: response.sessionId };
     }
 
     it("goes out after replay_complete, a permission request too", async () => {
