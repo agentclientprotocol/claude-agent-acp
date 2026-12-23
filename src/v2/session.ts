@@ -55,6 +55,8 @@ import type {
   SDKUserMessage,
   SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
+import type { SDKMessageFilter } from "../new-session-meta.js";
+import { shouldEmitRawMessage } from "../raw-sdk-messages.js";
 import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
 import { promptToClaude } from "../prompt-to-claude.js";
 import type { Logger } from "../logger.js";
@@ -122,6 +124,12 @@ export interface SessionConnection {
   readonly air: AirSupport;
   /** Sends an update of the session. Updates go out in the order of the calls. */
   send(notification: v2.UpdateSessionNotification): void;
+  /**
+   * Sends `_claude/sdkMessage`, one raw SDK message of the session. Like
+   * {@link send}, it keeps the order of the calls, waits behind a replay that
+   * holds the session, and returns at once; a failed send is only logged.
+   */
+  sendRawSDKMessage(sessionId: string, message: SDKMessage): void;
   requestPermission(
     request: v2.RequestPermissionRequest,
     signal: AbortSignal,
@@ -209,6 +217,12 @@ export class V2Session implements RequestTarget {
   private readonly requests = new Set<OpenRequest>();
   /** Whether `session/cancel` stops the open turn: its idle reports `cancelled`. */
   private cancelledWork = false;
+  /**
+   * Which raw SDK messages go out: `_meta.claudeCode.emitRawSDKMessages` of the
+   * request that started the query, or of the last `session/resume` of the
+   * running session.
+   */
+  rawSDKMessages: boolean | SDKMessageFilter[] = false;
   /** What a cancel stopped before the client saw it, and the reach of its interrupt. */
   readonly stopped = new StoppedWork();
   /** The interrupt of the last `session/cancel`, while it runs. */
@@ -1150,6 +1164,11 @@ export class V2Session implements RequestTarget {
       for await (const message of query) {
         if (this.closed) break;
         try {
+          // As on v1, the raw message goes out before the updates of its handling,
+          // and a subagent's message under the root session's id, not its child's.
+          if (shouldEmitRawMessage(this.rawSDKMessages, message)) {
+            this.connection.sendRawSDKMessage(this.sessionId, message);
+          }
           await this.handle(message);
           this.reportState(this.cancelledWork);
         } catch (error) {

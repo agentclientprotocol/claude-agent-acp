@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { SDKMessage, SDKMessageOrigin } from "@anthropic-ai/claude-agent-sdk";
 import type { SDKMessageFilter } from "../new-session-meta.js";
 import {
+  assertRawSDKMessagesOption,
   rawSDKMessagesOption,
   sendRawSDKMessage,
   shouldEmitRawMessage,
@@ -32,6 +33,26 @@ describe("rawSDKMessagesOption", () => {
   ])("reads %j as %j", (emitRawSDKMessages, option) => {
     expect(rawSDKMessagesOption({ claudeCode: { emitRawSDKMessages } })).toEqual(option);
   });
+});
+
+describe("assertRawSDKMessagesOption", () => {
+  it.each([undefined, true, [{ type: "system", subtype: "init", origin: "human" }]])(
+    "accepts %j",
+    (emitRawSDKMessages) => {
+      expect(() =>
+        assertRawSDKMessagesOption({ claudeCode: { emitRawSDKMessages } }),
+      ).not.toThrow();
+    },
+  );
+
+  it.each(["all", [{ type: "result" }, null], [{ type: "system", subtype: 2 }]])(
+    "rejects %j",
+    (emitRawSDKMessages) => {
+      expect(() => assertRawSDKMessagesOption({ claudeCode: { emitRawSDKMessages } })).toThrow(
+        expect.objectContaining({ code: -32602 }),
+      );
+    },
+  );
 });
 
 describe("sendRawSDKMessage", () => {

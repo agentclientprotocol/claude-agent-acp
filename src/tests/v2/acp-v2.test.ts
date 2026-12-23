@@ -337,6 +337,8 @@ function v2Client({
   const acpAuthUpdates: v2.AuthStatusUpdateNotification[] = [];
   const sessionUpdates: v2.UpdateSessionNotification[] = [];
   const listChanges: ListChanges[] = [];
+  /** The `_claude/sdkMessage` notifications. */
+  const rawMessages: { sessionId: string; message: { type: string } }[] = [];
   const elicitations: v2.CreateElicitationRequest[] = [];
   const completedElicitations: v2.CompleteElicitationNotification[] = [];
   const permissionRequests: v2.RequestPermissionRequest[] = [];
@@ -367,6 +369,13 @@ function v2Client({
     .onNotification(v2.methods.client.auth.statusUpdate, ({ params }) => {
       acpAuthUpdates.push(params);
     })
+    .onNotification(
+      "_claude/sdkMessage",
+      (params) => params as { sessionId: string; message: { type: string } },
+      ({ params }) => {
+        rawMessages.push(params);
+      },
+    )
     .onNotification(v2.methods.client.session.update, ({ params }) => {
       sessionUpdates.push(params);
     })
@@ -415,6 +424,7 @@ function v2Client({
     acpAuthUpdates,
     sessionUpdates,
     listChanges,
+    rawMessages,
     updates,
     elicitations,
     completedElicitations,
@@ -4738,6 +4748,116 @@ describe("ACP v2 prompts", () => {
       stopReason: "end_turn",
       usage: { inputTokens: 3, outputTokens: 2 },
     });
+  });
+
+  it.each([
+    { emit: [{ type: "assistant" }, { type: "result" }], types: ["assistant", "result"] },
+    { emit: undefined, types: [] },
+  ])(
+    "sends _claude/sdkMessage for the messages that emitRawSDKMessages names: $types",
+    async ({ emit, types }) => {
+      scriptTurns(async function* (options) {
+        yield assistantText(options, "Hello!");
+        yield result(options);
+      });
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, {
+          cwd,
+          _meta: { claudeCode: { emitRawSDKMessages: emit } },
+        });
+        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+        await vi.waitFor(() =>
+          expect(turnTrace(client.sessionUpdates).at(-1)).toBe("idle end_turn"),
+        );
+        await client.authUpdate(1);
+        expect(client.rawMessages.map((raw) => raw.message.type)).toEqual(types);
+        for (const raw of client.rawMessages) expect(raw.sessionId).toBe(sessionId);
+      });
+    },
+  );
+
+  it("sends _claude/sdkMessage as the emitRawSDKMessages of a resume of the running session names", async () => {
+    scriptTurns(async function* (options) {
+      yield result(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      await agent.request(v2.methods.agent.session.resume, {
+        sessionId,
+        cwd,
+        _meta: { claudeCode: { emitRawSDKMessages: [{ type: "result" }] } },
+      });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+      await vi.waitFor(() => expect(turnTrace(client.sessionUpdates).at(-1)).toBe("idle end_turn"));
+      await client.authUpdate(1);
+      expect(client.rawMessages).toEqual([
+        { sessionId, message: expect.objectContaining({ type: "result" }) },
+      ]);
+    });
+  });
+
+  it("rejects an emitRawSDKMessages that is not a boolean or a list of filters", async () => {
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await expect(
+        agent.request(v2.methods.agent.session.new, {
+          cwd,
+          _meta: { claudeCode: { emitRawSDKMessages: [{ type: "result" }, null] } },
+        }),
+      ).rejects.toMatchObject({ code: -32602 });
+    });
+  });
+
+  it("holds _claude/sdkMessage back while a resume replays the history, as it holds updates", async () => {
+    const released = Promise.withResolvers<void>();
+    const handled = Promise.withResolvers<void>();
+    const history = Promise.withResolvers<Awaited<ReturnType<typeof getSessionMessages>>>();
+    scriptTurns(async function* (options) {
+      await released.promise;
+      yield assistantText(options, "Hello!");
+      yield result(options);
+      // Claude Code asks for the next message once the result is handled.
+      handled.resolve();
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      // A resume sets the option again, so it repeats it.
+      const _meta = {
+        claudeCode: { emitRawSDKMessages: [{ type: "assistant" }, { type: "result" }] },
+      };
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, {
+        cwd,
+        _meta,
+      });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+      const reads = vi.mocked(getSessionMessages).mock.calls.length;
+      vi.mocked(getSessionMessages).mockReturnValueOnce(history.promise);
+      const resumed = agent.request(v2.methods.agent.session.resume, {
+        sessionId,
+        cwd,
+        replayFrom: { type: "start" },
+        _meta,
+      });
+      await vi.waitFor(() =>
+        expect(vi.mocked(getSessionMessages).mock.calls.length).toBeGreaterThan(reads),
+      );
+      released.resolve();
+      await handled.promise;
+      // The answer follows on the same stream whatever went out before it.
+      await agent.request(v2.methods.agent.session.list, { cwd });
+      expect(client.rawMessages).toEqual([]);
+      history.resolve([]);
+      await resumed;
+      await vi.waitFor(() => expect(client.rawMessages).toHaveLength(2));
+    });
+
+    expect(client.rawMessages.map((raw) => raw.message.type)).toEqual(["assistant", "result"]);
   });
 
   it.each([true, false])("keeps custom answers beside their questions for AIR=%s", async (air) => {

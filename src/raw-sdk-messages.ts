@@ -1,8 +1,10 @@
 /**
  * `_claude/sdkMessage`: the raw SDK messages that a client asks for with
- * `_meta.claudeCode.emitRawSDKMessages`, sent beside the session's updates
- * from the loop over the query's messages.
+ * `_meta.claudeCode.emitRawSDKMessages`, sent beside the session's updates.
+ * Shared by the v1 and v2 cores, which each send them from their own loop
+ * over the query's messages.
  */
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import type { SDKMessage, SDKMessageOrigin } from "@anthropic-ai/claude-agent-sdk";
 import type { Logger } from "./logger.js";
 import type { NewSessionMeta, SDKMessageFilter } from "./new-session-meta.js";
@@ -23,6 +25,27 @@ export function rawSDKMessagesOption(meta: unknown): boolean | SDKMessageFilter[
   if (typeof option === "boolean") return option;
   if (!Array.isArray(option)) return false;
   return option.filter(isFilter);
+}
+
+/**
+ * Rejects a value of `_meta.claudeCode.emitRawSDKMessages` that
+ * {@link rawSDKMessagesOption} would not read whole: one that is neither a
+ * boolean nor an array, or an array with an entry that is no filter. ACP v2
+ * rejects it; v1 reads what it can, as it always did.
+ */
+export function assertRawSDKMessagesOption(meta: unknown): void {
+  const option: unknown = (meta as NewSessionMeta | undefined)?.claudeCode?.emitRawSDKMessages;
+  if (
+    option === undefined ||
+    typeof option === "boolean" ||
+    (Array.isArray(option) && option.every(isFilter))
+  ) {
+    return;
+  }
+  throw RequestError.invalidParams(
+    { emitRawSDKMessages: option },
+    "_meta.claudeCode.emitRawSDKMessages must be a boolean or a list of filters, each with a string `type` and an optional string `subtype` and `origin`.",
+  );
 }
 
 function isFilter(value: unknown): value is SDKMessageFilter {

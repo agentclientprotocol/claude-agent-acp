@@ -31,14 +31,15 @@ export type NewSessionMeta = {
     /**
      * When set, raw SDK messages are emitted as the extension notification
      * `_claude/sdkMessage` with the params `{ sessionId, message }`, in addition
-     * to normal processing. Each `session/new`, `session/load`,
+     * to normal processing. Each `session/new`, `session/load` (v1 only),
      * `session/resume` and `session/fork` sets it, also for a session that is
      * already running.
      * - true: emit all messages
      * - false/undefined: emit nothing (default)
      * - SDKMessageFilter[]: emit only messages matching at least one filter
-     * Any other value emits nothing, and a filter without a string `type` (or
-     * with a `subtype` or `origin` that is not a string) is skipped.
+     * A filter needs a string `type`, and its `subtype` and `origin` must be
+     * strings if given. ACP v2 rejects any other value; v1 emits nothing for a
+     * value that is no boolean or array, and skips the filters that are invalid.
      */
     emitRawSDKMessages?: boolean | SDKMessageFilter[];
   };
