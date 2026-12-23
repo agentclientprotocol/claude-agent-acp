@@ -58,8 +58,6 @@
  *   that the tool result does not say (see `CommandOutput.exitCode`): 1 for a
  *   failure that names no code or an interrupted command, 0 for a
  *   backgrounded command.
- * - A `session/prompt` response has no `usage`: the schema removed it. Its
- *   `_meta.quota` still carries the same counts.
  */
 import type { Recorded } from "./harness.js";
 
@@ -326,8 +324,6 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
       withoutSessionCapabilities(withoutAirOnlyKeys(record) as Recorded, ["subagents"]),
     )
     .map(withMcpToolTitle)
-    // Only a prompt response has a top-level `usage`.
-    .map((record) => ({ ...record, payload: without(record.payload as Json, "usage") }))
     .filter((record) => {
       const update = updateOf(record);
       return !(update?.sessionUpdate === "session_info_update" && Object.keys(update).length === 1);

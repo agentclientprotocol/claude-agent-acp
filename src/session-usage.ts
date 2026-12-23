@@ -40,13 +40,7 @@ export const ZERO_USAGE = Object.freeze({
 export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
 
 /** `_meta.quota` for work that spent `usage` in its main agent loop and
- *  `modelUsage` by model, shaped like codex-acp's (snake_case container keys,
- *  camelCase counters) so a client reads one shape from either agent.
- *
- *  The two halves have different scopes, and by design don't have to add up:
- *  `result.modelUsage` also counts Task subagents, sidechains and internal
- *  calls such as compaction, so the `model_usage` rows can total more than
- *  `token_count`. */
+ *  `modelUsage` by model (see `turnQuotaMeta` in `v1/acp-agent.ts`). */
 export function quotaMeta(usage: AccumulatedUsage, modelUsage: ModelTokenTally | undefined) {
   return {
     quota: {
@@ -61,8 +55,8 @@ export function quotaMeta(usage: AccumulatedUsage, modelUsage: ModelTokenTally |
 
 /** One `token_count` object. `cachedInputTokens` is cache reads, matching
  *  codex's field; Claude also reports cache writes, which codex has no slot
- *  for, so those ride along in an extra sibling (the name ACP's `Usage` has for
- *  them) and are counted in `totalTokens`. `reasoningOutputTokens`
+ *  for, so those ride along in an extra sibling (the same name the ACP `usage`
+ *  field already uses) and are counted in `totalTokens`. `reasoningOutputTokens`
  *  is always 0: Claude bills thinking inside its output tokens and never breaks
  *  it out — the key is kept so the shape stays uniform across agents. */
 function quotaTokenCount(usage: AccumulatedUsage) {
@@ -78,7 +72,7 @@ function quotaTokenCount(usage: AccumulatedUsage) {
 
 /** Sum a tally's four counters. Per the Anthropic API `inputTokens` excludes
  *  the cache counters, so this is not double-counting (see `totalTokens`). */
-function tallyTotal(usage: AccumulatedUsage): number {
+export function tallyTotal(usage: AccumulatedUsage): number {
   return usage.inputTokens + usage.outputTokens + usage.cachedReadTokens + usage.cachedWriteTokens;
 }
 
@@ -139,7 +133,7 @@ export function modelUsageIncrement(
  *  0.3.277+; older transcripts may hold none), so there is no earlier reading
  *  to subtract from, and taking the reading itself would charge the whole
  *  pre-resume history to this one turn. The result's own `usage` is per-turn
- *  (main agent loop only, like `token_count`), so it stands in under
+ *  (main agent loop only, like the response's `usage`), so it stands in under
  *  the turn's top-level model — `key` is that model's `modelUsage` spelling
  *  when the reading has one, else the assistant message's own. Any subagent
  *  spend on this one turn goes unlisted rather than over-listed. */

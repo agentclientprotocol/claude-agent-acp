@@ -211,7 +211,7 @@ describe.each(runProfiles.map((profile) => profile.name))("folded prompt (%s)", 
 
   it("answers the folded prompt with the background cycle's result", () => {
     const { response } = responses()[1];
-    expect(response._meta.quota.token_count).toMatchObject({ inputTokens: 20, outputTokens: 7 });
+    expect(response.usage).toMatchObject({ inputTokens: 20, outputTokens: 7 });
   });
 
   it("streams the folded prompt's output before its response", () => {
@@ -229,6 +229,6 @@ describe.each(runProfiles.map((profile) => profile.name))("folded prompt (%s)", 
 
   it("keeps the background answer's tokens out of the next prompt", () => {
     const { response } = responses()[2];
-    expect(response._meta.quota.token_count).toMatchObject({ inputTokens: 40, outputTokens: 11 });
+    expect(response.usage).toMatchObject({ inputTokens: 40, outputTokens: 11 });
   });
 });

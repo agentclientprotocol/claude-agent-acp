@@ -376,6 +376,7 @@ import {
   quotaMeta,
   resumedFirstResultModelUsage,
   snapshotFromUsage,
+  tallyTotal,
   totalTokens,
   ZERO_USAGE,
   type AccumulatedUsage,
@@ -2751,7 +2752,7 @@ export class ClaudeAcpAgent {
    * the request with invalid params (-32602) before anything is queued:
    * `promptToClaude` would drop it.
    */
-  async prompt(params: PromptRequest, origin: TurnOrigin = "client"): Promise<PromptResponse> {
+  async prompt(params: PromptRequest, origin: TurnOrigin = "client"): Promise<TurnOutcome> {
     for (const block of params.prompt) {
       if (!SUPPORTED_PROMPT_CONTENT_TYPES.includes(block.type)) {
         throw RequestError.invalidParams(
@@ -6446,7 +6447,7 @@ export class ClaudeAcpAgent {
               // usage_update below, and `session.accumulatedUsage` is only reset on
               // turn activation — so folding an autonomous result that lands
               // after the next turn is active (but before it settles) would leak
-              // those tokens into that turn's `_meta.quota`.
+              // those tokens into that turn's PromptResponse.usage.
               if (!isAutonomousResult) {
                 session.accumulatedUsage.inputTokens += message.usage.input_tokens;
                 session.accumulatedUsage.outputTokens += message.usage.output_tokens;
@@ -8072,7 +8073,7 @@ export class ClaudeAcpAgent {
         if (turn !== session.activeTurn && !turn.settled && turn.received <= cancelledThrough) {
           session.fileChangeReporter?.finish(turn.fileChangeReport, "cancelled");
           turn.settled = true;
-          // Deliberately no `_meta.quota`: a queued turn never ran, so the session
+          // Deliberately no `usage`: a queued turn never ran, so the session
           // accumulator (the active turn's tally) is not its spend.
           turn.resolve({ stopReason: "cancelled" });
           orphanedTurns.push(turn);
@@ -12027,9 +12028,21 @@ function shouldEmitRawMessage(
   );
 }
 
-/** The prompt response for a turn ending in `stopReason`, with the
- *  `_meta.quota` breakdown read off the session accumulators. `extraMeta`
- *  merges in alongside quota — a terminal session failure, today. */
+function sessionUsage(session: Session) {
+  return {
+    inputTokens: session.accumulatedUsage.inputTokens,
+    outputTokens: session.accumulatedUsage.outputTokens,
+    cachedReadTokens: session.accumulatedUsage.cachedReadTokens,
+    cachedWriteTokens: session.accumulatedUsage.cachedWriteTokens,
+    totalTokens: tallyTotal(session.accumulatedUsage),
+  };
+}
+
+/** The prompt response for a turn ending in `stopReason`: its usage and the
+ *  `_meta.quota` breakdown, both read off the session accumulators in the same
+ *  breath so a stored outcome (see Turn.deferredSettle / Turn.steeredSettle)
+ *  can't carry a usage and a quota from different moments. `extraMeta` merges
+ *  in alongside quota — a terminal session failure, today. */
 function turnOutcome(
   session: Session,
   stopReason: StopReason,
@@ -12037,20 +12050,23 @@ function turnOutcome(
 ): TurnOutcome {
   return {
     stopReason,
-    _meta: {
-      ...quotaMeta(session.accumulatedUsage, session.accumulatedModelUsage),
-      ...extraMeta,
-    },
+    usage: sessionUsage(session),
+    _meta: { ...turnQuotaMeta(session), ...extraMeta },
   };
 }
 
 /** The outcome of `turn` when a cancel ends it. A turn that already has its
  *  result, because it is held open for its background subagents (see
  *  Turn.deferredSettle) or is settling (see Turn.settlingOutcome), keeps the
- *  metadata that result recorded (issue #844). */
+ *  usage and metadata that result recorded (issue #844). */
 function cancelledOutcome(session: Session, turn: Turn | null | undefined): TurnOutcome {
   const recorded = turn?.deferredSettle ?? turn?.settlingOutcome;
-  return recorded ? { ...recorded, stopReason: "cancelled" } : turnOutcome(session, "cancelled");
+  if (!recorded) return turnOutcome(session, "cancelled");
+  return {
+    stopReason: "cancelled",
+    usage: recorded.usage,
+    ...(recorded._meta ? { _meta: recorded._meta } : {}),
+  };
 }
 
 /** Whether the model request that `status` (a `status: requesting` frame)
@@ -12086,6 +12102,21 @@ function servesCancelledWork(session: Session, status: object): boolean {
         (cancelled.has(uuid) || unsettled.some((turn) => turn.promptUuid === uuid)),
     )
   );
+}
+
+/** `_meta.quota` for a prompt response: what the turn spent, shaped like
+ *  codex-acp's (snake_case container keys, camelCase counters) so a client
+ *  reads one shape from either agent.
+ *
+ *  The two halves have different scopes, and by design don't have to add up.
+ *  `token_count` mirrors the response's own `usage`, which the SDK reports for
+ *  the MAIN AGENT LOOP only. The `model_usage` rows come from
+ *  `result.modelUsage`, which also counts Task subagents, sidechains and
+ *  internal calls such as compaction — the accounting-grade figure per the SDK,
+ *  so the rows can total more than `token_count`. They are the fuller picture,
+ *  not a decomposition of it. */
+function turnQuotaMeta(session: Session) {
+  return quotaMeta(session.accumulatedUsage, session.accumulatedModelUsage);
 }
 
 /** Whether a request that awaits the user for the subagent `agentID` (absent

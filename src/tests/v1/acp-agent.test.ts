@@ -195,6 +195,17 @@ function requesting(...prompts: string[]) {
   };
 }
 
+/** The `usage` a cancelled active turn settles with when the cancel pre-empted
+ *  its result: all zeros, since only a turn's terminal result feeds the
+ *  accumulator (issue #844). */
+const cancelledTurnUsage = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cachedReadTokens: 0,
+  cachedWriteTokens: 0,
+  totalTokens: 0,
+};
+
 type TokenCounts = {
   inputTokens: number;
   outputTokens: number;
@@ -217,12 +228,6 @@ function expectedTokenCount(usage: TokenCounts) {
   };
 }
 
-/** The turn's tokens that a prompt response reports. */
-function tokenCount(response: PromptResponse) {
-  const { quota } = response._meta as { quota: { token_count: Record<string, number> } };
-  return quota.token_count;
-}
-
 /** The whole `_meta` a settled turn carries: its totals plus one `model_usage`
  *  row per model it ran on (none when no result was accounted for it). */
 function expectedQuotaMeta(usage: TokenCounts, modelUsage: Array<[string, TokenCounts]> = []) {
@@ -237,15 +242,8 @@ function expectedQuotaMeta(usage: TokenCounts, modelUsage: Array<[string, TokenC
   };
 }
 
-/** The `_meta` a cancelled active turn settles with when the cancel pre-empted
- *  its result: all zeros, since only a turn's terminal result feeds the
- *  accumulator (issue #844). */
-const cancelledTurnQuotaMeta = expectedQuotaMeta({
-  inputTokens: 0,
-  outputTokens: 0,
-  cachedReadTokens: 0,
-  cachedWriteTokens: 0,
-});
+/** The `_meta` companion of {@link cancelledTurnUsage}. */
+const cancelledTurnQuotaMeta = expectedQuotaMeta(cancelledTurnUsage);
 
 /** Install a mock session whose query is a caller-supplied async generator
  *  driven by the session's streaming input. Returns the input Pushable so the
@@ -12265,8 +12263,8 @@ describe("stop reason propagation", () => {
     // The prompt resolves with its OWN result's usage; the background
     // task-notification result's tokens are reported separately (via
     // usage_update), not folded into the user turn's response.
-    expect(tokenCount(response).inputTokens).toBe(promptResult.usage.input_tokens);
-    expect(tokenCount(response).outputTokens).toBe(promptResult.usage.output_tokens);
+    expect(response.usage?.inputTokens).toBe(promptResult.usage.input_tokens);
+    expect(response.usage?.outputTokens).toBe(promptResult.usage.output_tokens);
   });
 
   it("only reconciles Fast mode from user-driven results, not task-notification followups", async () => {
@@ -12383,8 +12381,8 @@ describe("stop reason propagation", () => {
     });
 
     expect(response.stopReason).toBe("end_turn");
-    expect(tokenCount(response).inputTokens).toBe(promptResult.usage.input_tokens);
-    expect(tokenCount(response).outputTokens).toBe(promptResult.usage.output_tokens);
+    expect(response.usage?.inputTokens).toBe(promptResult.usage.input_tokens);
+    expect(response.usage?.outputTokens).toBe(promptResult.usage.output_tokens);
   });
 
   it("ignores command_lifecycle frames without logging an unexpected-case error", async () => {
@@ -16380,7 +16378,7 @@ describe("session/fork", () => {
         prompt: [{ type: "text", text: "go on" }],
       });
 
-      expect(tokenCount(response)).toMatchObject({ inputTokens: 7, outputTokens: 3 });
+      expect(response.usage).toMatchObject({ inputTokens: 7, outputTokens: 3 });
     },
   );
 
@@ -19269,6 +19267,7 @@ describe("assembled assistant text fallback", () => {
     releaseCancel();
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
 
@@ -21618,8 +21617,8 @@ describe("post-error recovery", () => {
       prompt: [{ type: "text", text: "second" }],
     });
     expect(second.stopReason).toBe("end_turn");
-    expect(tokenCount(second).inputTokens).toBe(10);
-    expect(tokenCount(second).outputTokens).toBe(5);
+    expect(second.usage?.inputTokens).toBe(10);
+    expect(second.usage?.outputTokens).toBe(5);
   });
 
   it("rejects only the failed turn; a queued prompt still runs", async () => {
@@ -21709,7 +21708,7 @@ describe("post-error recovery", () => {
     // If turn 1's lagging idle had settled turn 2, it would have resolved with
     // the reset (zero) usage before turn 2's result accumulated; turn 2's real
     // result carries 10 input tokens.
-    expect(tokenCount(second).inputTokens).toBe(10);
+    expect(second.usage?.inputTokens).toBe(10);
   });
 
   it("rejects later prompts after the query stream errors instead of hanging on a dead consumer", async () => {
@@ -21801,6 +21800,7 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual(expect.objectContaining({ stopReason: "end_turn" }));
@@ -21838,6 +21838,13 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: {
+        inputTokens: 10,
+        outputTokens: 5,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 0,
+        totalTokens: 15,
+      },
       _meta: expectedQuotaMeta({
         inputTokens: 10,
         outputTokens: 5,
@@ -21974,6 +21981,7 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).rejects.toThrow(/start a new session/);
@@ -22018,6 +22026,7 @@ describe("post-error recovery", () => {
     releaseAfterCancel();
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
 
@@ -22086,13 +22095,14 @@ describe("post-error recovery", () => {
     // turn 2 never ran, so its cancelled settle carries none.
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     const thirdResult = await third;
     expect(thirdResult.stopReason).toBe("end_turn");
     // Turn 3's own result carries 10 input tokens; the orphan's 999 must not leak.
-    expect(tokenCount(thirdResult).inputTokens).toBe(10);
+    expect(thirdResult.usage?.inputTokens).toBe(10);
     await agent.sessions["test-session"]?.consumer;
   });
 
@@ -22223,6 +22233,7 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
@@ -22230,7 +22241,7 @@ describe("post-error recovery", () => {
     expect(compactResult.stopReason).toBe("end_turn");
     // /compact settled with its OWN result (10 tokens), proving the orphan was
     // skipped — not promoted onto the /compact turn (which would leak its 999).
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     await agent.sessions["test-session"]?.consumer;
   });
 
@@ -22293,12 +22304,13 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     await agent.sessions["test-session"]?.consumer;
   });
 
@@ -22368,6 +22380,7 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
@@ -22375,7 +22388,7 @@ describe("post-error recovery", () => {
     expect(compactResult.stopReason).toBe("end_turn");
     // /compact settled with its OWN result, proving the surviving orphan was
     // skipped rather than promoted onto it (which would leak the 999).
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     await agent.sessions["test-session"]?.consumer;
   });
 
@@ -22457,6 +22470,7 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
@@ -22465,7 +22479,7 @@ describe("post-error recovery", () => {
     expect(compactResult.stopReason).toBe("end_turn");
     // /compact settled with its own result — the coalesced orphan's 999 was
     // skipped, draining both map entries it covered.
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     expect(agent.sessions["test-session"]?.orphanCommands?.size).toBe(0);
     await agent.sessions["test-session"]?.consumer;
   });
@@ -22520,12 +22534,13 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     await agent.sessions["test-session"]?.consumer;
   });
 
@@ -22590,12 +22605,13 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     expect(agent.sessions["test-session"]?.orphanCommands?.size).toBe(0);
     await agent.sessions["test-session"]?.consumer;
   });
@@ -22657,12 +22673,13 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     await agent.sessions["test-session"]?.consumer;
   });
 
@@ -22739,6 +22756,7 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
@@ -22747,7 +22765,7 @@ describe("post-error recovery", () => {
     // one-skip would have consumed it for turn 2 and hung this prompt.
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     // Turn 3's entry was consumed by name; turn 2's leftover pending entry
     // is swept by /compact's activation.
     expect(agent.sessions["test-session"]?.orphanCommands?.size).toBe(0);
@@ -22816,12 +22834,13 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     expect(agent.sessions["test-session"]?.orphanCommands?.size).toBe(0);
     await agent.sessions["test-session"]?.consumer;
   });
@@ -22896,13 +22915,14 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     await expect(third).resolves.toEqual({ stopReason: "cancelled" });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     expect(agent.sessions["test-session"]?.orphanCommands?.size).toBe(0);
     await agent.sessions["test-session"]?.consumer;
   });
@@ -22970,12 +22990,13 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     await agent.sessions["test-session"]?.consumer;
   });
 
@@ -23042,12 +23063,13 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     // The orphan's own result already deleted the entry.
     expect(agent.sessions["test-session"]?.orphanCommands?.size).toBe(0);
     await agent.sessions["test-session"]?.consumer;
@@ -23113,6 +23135,7 @@ describe("post-error recovery", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
@@ -23128,7 +23151,7 @@ describe("post-error recovery", () => {
     });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     await agent.sessions["test-session"]?.consumer;
   });
 
@@ -23202,11 +23225,11 @@ describe("post-error recovery", () => {
     expect(firstResult.stopReason).toBe("cancelled");
     // The shared result arrived pre-idle, so its usage is the cancelled
     // turn's spend.
-    expect(tokenCount(firstResult).inputTokens).toBe(999);
+    expect(firstResult.usage?.inputTokens).toBe(999);
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     expect(agent.sessions["test-session"]?.orphanCommands?.size).toBe(0);
     await agent.sessions["test-session"]?.consumer;
   });
@@ -23286,7 +23309,7 @@ describe("post-error recovery", () => {
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     await agent.sessions["test-session"]?.consumer;
   });
 
@@ -23362,7 +23385,7 @@ describe("post-error recovery", () => {
     });
     const compactResult = await compact;
     expect(compactResult.stopReason).toBe("end_turn");
-    expect(tokenCount(compactResult).inputTokens).toBe(10);
+    expect(compactResult.usage?.inputTokens).toBe(10);
     await agent.sessions["test-session"]?.consumer;
   });
 });
@@ -23930,7 +23953,7 @@ describe("output after a cancel", () => {
     });
     await consumer;
     expect(third.stopReason).toBe("end_turn");
-    expect(tokenCount(third).inputTokens).toBe(0);
+    expect(third.usage?.inputTokens).toBe(0);
     expect(texts).toEqual(["Starting the build.", "Here is the third answer."]);
   });
 
@@ -25156,7 +25179,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     expect(response.stopReason).toBe("end_turn");
     // The user turn's own usage — the task-notification followup's tokens are
     // reported separately, not folded into the prompt response.
-    expect(tokenCount(response).totalTokens).toBe(15);
+    expect(response.usage?.totalTokens).toBe(15);
     // The followup summary streamed BEFORE the prompt resolved, i.e. inside
     // the turn, where every client is still listening.
     const summaryIndex = events.indexOf("chunk:promised summary");
@@ -25239,7 +25262,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
 
       expect(response.stopReason).toBe("cancelled");
       // The user turn's own usage, not the followup's.
-      expect(tokenCount(response).totalTokens).toBe(15);
+      expect(response.usage?.totalTokens).toBe(15);
       expect(agent.sessions["test-session"].pendingExitPlanModeInterruption).toBeUndefined();
     });
 
@@ -25559,6 +25582,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     // must still report it (issue #844).
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: expect.objectContaining({ totalTokens: 15 }),
       _meta: expect.objectContaining({
         quota: expect.objectContaining({
           token_count: expect.objectContaining({ totalTokens: 15 }),
@@ -25925,7 +25949,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       events.push("resolved");
 
       expect(response.stopReason).toBe("end_turn");
-      expect(tokenCount(response).totalTokens).toBe(15);
+      expect(response.usage?.totalTokens).toBe(15);
       expect(session.activeTurn).toBeNull();
       expect(session.liveBackgroundTasks.get("agent-1")).toMatchObject({
         parentToolUseId: "toolu_agent-1",
@@ -26082,7 +26106,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
 
       // The second prompt settles at its own result, with its own usage.
       expect(second.stopReason).toBe("end_turn");
-      expect(tokenCount(second).totalTokens).toBe(27);
+      expect(second.usage?.totalTokens).toBe(27);
       expect(events).toEqual(["chunk:late summary", "chunk:second answer", "resolved:second"]);
       await session.consumer;
       expect(session.owedTrailingIdles).toBe(0);
@@ -26465,10 +26489,12 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       prompt: [{ type: "text", text: "next" }],
     });
     // With the usage its own result recorded (issue #844).
-    await expect(first).resolves.toMatchObject({
-      stopReason: "cancelled",
-      _meta: { quota: { token_count: { totalTokens: 15 } } },
-    });
+    await expect(first).resolves.toEqual(
+      expect.objectContaining({
+        stopReason: "cancelled",
+        usage: expect.objectContaining({ totalTokens: 15 }),
+      }),
+    );
     expect(second.stopReason).toBe("end_turn");
     await agent.sessions["test-session"]?.consumer;
   });
@@ -27095,8 +27121,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       });
 
       expect(response.stopReason).toBe("end_turn");
-      expect(tokenCount(response).inputTokens).toBe(10);
-      expect(tokenCount(response).outputTokens).toBe(5);
+      expect(response.usage?.inputTokens).toBe(10);
+      expect(response.usage?.outputTokens).toBe(5);
       stream.end();
       await agent.sessions["test-session"]?.consumer;
     });
@@ -27128,8 +27154,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       });
 
       expect(response.stopReason).toBe("end_turn");
-      expect(tokenCount(response).inputTokens).toBe(10);
-      expect(tokenCount(response).outputTokens).toBe(5);
+      expect(response.usage?.inputTokens).toBe(10);
+      expect(response.usage?.outputTokens).toBe(5);
       stream.end();
       await agent.sessions["test-session"]?.consumer;
     });
@@ -27177,8 +27203,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       await expect(first).resolves.toEqual(expect.objectContaining({ stopReason: "end_turn" }));
       const secondResponse = await second;
       expect(secondResponse.stopReason).toBe("end_turn");
-      expect(tokenCount(secondResponse).inputTokens).toBe(10);
-      expect(tokenCount(secondResponse).outputTokens).toBe(5);
+      expect(secondResponse.usage?.inputTokens).toBe(10);
+      expect(secondResponse.usage?.outputTokens).toBe(5);
       stream.end();
       await agent.sessions["test-session"]?.consumer;
     });
@@ -27217,8 +27243,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       });
 
       expect(response.stopReason).toBe("end_turn");
-      expect(tokenCount(response).inputTokens).toBe(10);
-      expect(tokenCount(response).outputTokens).toBe(5);
+      expect(response.usage?.inputTokens).toBe(10);
+      expect(response.usage?.outputTokens).toBe(5);
       await agent.sessions["test-session"]?.consumer;
     });
 
@@ -27277,8 +27303,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
 
       const response = await prompt;
       expect(response.stopReason).toBe("end_turn");
-      expect(tokenCount(response).inputTokens).toBe(10);
-      expect(tokenCount(response).outputTokens).toBe(5);
+      expect(response.usage?.inputTokens).toBe(10);
+      expect(response.usage?.outputTokens).toBe(5);
       stream.end();
       await agent.sessions["test-session"]?.consumer;
     });
@@ -28929,14 +28955,13 @@ describe("turn steering (_session/steering)", () => {
     expect(report).toHaveBeenCalledTimes(1);
     // Both cycles ran for this one prompt, so its usage covers both (2 × the
     // mock result's 10 in / 5 out) rather than stopping at the interrupt.
-    expect(tokenCount(response)).toEqual(
-      expectedTokenCount({
-        inputTokens: 20,
-        outputTokens: 10,
-        cachedReadTokens: 0,
-        cachedWriteTokens: 0,
-      }),
-    );
+    expect(response.usage).toEqual({
+      inputTokens: 20,
+      outputTokens: 10,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+      totalTokens: 30,
+    });
     // Still exactly one response for one prompt, and nothing left behind.
     expect(agent.sessions["test-session"].turnQueue).toHaveLength(0);
   });
@@ -29376,14 +29401,13 @@ describe("turn steering (_session/steering)", () => {
     // The steered turn ends at the hand-off — before the new turn's output — and
     // carries the interrupted cycle's own usage, not the next turn's.
     expect(timeline).toEqual(["working on it", "first:end_turn", "second turn", "second:end_turn"]);
-    expect(tokenCount(firstResponse)).toEqual(
-      expectedTokenCount({
-        inputTokens: 10,
-        outputTokens: 5,
-        cachedReadTokens: 0,
-        cachedWriteTokens: 0,
-      }),
-    );
+    expect(firstResponse.usage).toEqual({
+      inputTokens: 10,
+      outputTokens: 5,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+      totalTokens: 15,
+    });
     expect(agent.sessions["test-session"].turnQueue).toHaveLength(0);
   });
 
@@ -29494,7 +29518,7 @@ describe("turn steering (_session/steering)", () => {
     // Settles before any idle arrives.
     const response = await turn;
     expect(timeline).toEqual(["working on it", "STEERED-OK", "prompt:end_turn"]);
-    expect(tokenCount(response).inputTokens).toBe(20);
+    expect(response.usage?.inputTokens).toBe(20);
     expect(agent.sessions["test-session"].owedTrailingIdles).toBe(1);
 
     releaseIdle();
@@ -29551,7 +29575,7 @@ describe("turn steering (_session/steering)", () => {
 
     expect(timeline).toEqual(["working on it", "STEERED-OK", "prompt:end_turn"]);
     // One cycle ran, so usage is the single result's.
-    expect(tokenCount(response).inputTokens).toBe(10);
+    expect(response.usage?.inputTokens).toBe(10);
     expect(agent.sessions["test-session"].turnQueue).toHaveLength(0);
     expect(agent.sessions["test-session"].owedTrailingIdles ?? 0).toBe(0);
   });
@@ -29653,7 +29677,7 @@ describe("turn steering (_session/steering)", () => {
 
     expect(timeline).toEqual(["working on it", "STEERED-OK", "prompt:end_turn"]);
     // Both cycles' usage, not just the interrupted one's.
-    expect(tokenCount(response).inputTokens).toBe(20);
+    expect(response.usage?.inputTokens).toBe(20);
     expect(agent.sessions["test-session"].owedTrailingIdles).toBe(0);
   });
 
@@ -29926,6 +29950,7 @@ describe("session/cancel wedge recovery (issue #680)", () => {
     await agent.closeSession({ sessionId: "test-session" });
     await expect(promptPromise).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
   });
@@ -29948,6 +29973,7 @@ describe("session/cancel wedge recovery (issue #680)", () => {
 
     await expect(promptPromise).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     expect(agent.sessions["test-session"]).toBeUndefined();
@@ -30421,7 +30447,7 @@ describe("turn abandoned by the SDK (issue #825)", () => {
       prompt: [{ type: "text", text: "second" }],
     });
     expect(second.stopReason).toBe("end_turn");
-    expect(tokenCount(second).inputTokens).toBe(10);
+    expect(second.usage?.inputTokens).toBe(10);
   });
 
   it("absorbs a cancelled turn's lagged trailing idle without failing the next turn", async () => {
@@ -30460,11 +30486,12 @@ describe("turn abandoned by the SDK (issue #825)", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     const secondResult = await second;
     expect(secondResult.stopReason).toBe("end_turn");
-    expect(tokenCount(secondResult).inputTokens).toBe(10);
+    expect(secondResult.usage?.inputTokens).toBe(10);
   });
 
   it("counts an orphaned queued turn's trailer so it cannot false-fail a later prompt", async () => {
@@ -30509,6 +30536,7 @@ describe("turn abandoned by the SDK (issue #825)", () => {
 
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
     await expect(second).resolves.toEqual({ stopReason: "cancelled" });
@@ -30517,7 +30545,7 @@ describe("turn abandoned by the SDK (issue #825)", () => {
       prompt: [{ type: "text", text: "third" }],
     });
     expect(third.stopReason).toBe("end_turn");
-    expect(tokenCount(third).inputTokens).toBe(10);
+    expect(third.usage?.inputTokens).toBe(10);
   });
 
   it("skips a force-cancelled turn's late result and absorbs its trailer after recovery", async () => {
@@ -30557,6 +30585,7 @@ describe("turn abandoned by the SDK (issue #825)", () => {
     await agent.cancel({ sessionId: "test-session" }); // backstop (10ms) settles turn 1
     await expect(first).resolves.toEqual({
       stopReason: "cancelled",
+      usage: cancelledTurnUsage,
       _meta: cancelledTurnQuotaMeta,
     });
 
@@ -30570,7 +30599,7 @@ describe("turn abandoned by the SDK (issue #825)", () => {
     const secondResult = await second;
     expect(secondResult.stopReason).toBe("end_turn");
     // Turn 2 settles with its OWN result's usage — not the stale 999.
-    expect(tokenCount(secondResult).inputTokens).toBe(10);
+    expect(secondResult.usage?.inputTokens).toBe(10);
   });
 
   it("does not leak the owed idle when a cancel lands between a result and its trailer", async () => {
