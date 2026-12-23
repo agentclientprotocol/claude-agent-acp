@@ -12028,16 +12028,6 @@ function shouldEmitRawMessage(
   );
 }
 
-function sessionUsage(session: Session) {
-  return {
-    inputTokens: session.accumulatedUsage.inputTokens,
-    outputTokens: session.accumulatedUsage.outputTokens,
-    cachedReadTokens: session.accumulatedUsage.cachedReadTokens,
-    cachedWriteTokens: session.accumulatedUsage.cachedWriteTokens,
-    totalTokens: tallyTotal(session.accumulatedUsage),
-  };
-}
-
 /** The prompt response for a turn ending in `stopReason`: its usage and the
  *  `_meta.quota` breakdown, both read off the session accumulators in the same
  *  breath so a stored outcome (see Turn.deferredSettle / Turn.steeredSettle)
@@ -12050,8 +12040,11 @@ function turnOutcome(
 ): TurnOutcome {
   return {
     stopReason,
-    usage: sessionUsage(session),
-    _meta: { ...turnQuotaMeta(session), ...extraMeta },
+    usage: { ...session.accumulatedUsage, totalTokens: tallyTotal(session.accumulatedUsage) },
+    _meta: {
+      ...quotaMeta(session.accumulatedUsage, session.accumulatedModelUsage),
+      ...extraMeta,
+    },
   };
 }
 
@@ -12061,12 +12054,7 @@ function turnOutcome(
  *  usage and metadata that result recorded (issue #844). */
 function cancelledOutcome(session: Session, turn: Turn | null | undefined): TurnOutcome {
   const recorded = turn?.deferredSettle ?? turn?.settlingOutcome;
-  if (!recorded) return turnOutcome(session, "cancelled");
-  return {
-    stopReason: "cancelled",
-    usage: recorded.usage,
-    ...(recorded._meta ? { _meta: recorded._meta } : {}),
-  };
+  return recorded ? { ...recorded, stopReason: "cancelled" } : turnOutcome(session, "cancelled");
 }
 
 /** Whether the model request that `status` (a `status: requesting` frame)
@@ -12102,21 +12090,6 @@ function servesCancelledWork(session: Session, status: object): boolean {
         (cancelled.has(uuid) || unsettled.some((turn) => turn.promptUuid === uuid)),
     )
   );
-}
-
-/** `_meta.quota` for a prompt response: what the turn spent, shaped like
- *  codex-acp's (snake_case container keys, camelCase counters) so a client
- *  reads one shape from either agent.
- *
- *  The two halves have different scopes, and by design don't have to add up.
- *  `token_count` mirrors the response's own `usage`, which the SDK reports for
- *  the MAIN AGENT LOOP only. The `model_usage` rows come from
- *  `result.modelUsage`, which also counts Task subagents, sidechains and
- *  internal calls such as compaction — the accounting-grade figure per the SDK,
- *  so the rows can total more than `token_count`. They are the fuller picture,
- *  not a decomposition of it. */
-function turnQuotaMeta(session: Session) {
-  return quotaMeta(session.accumulatedUsage, session.accumulatedModelUsage);
 }
 
 /** Whether a request that awaits the user for the subagent `agentID` (absent
