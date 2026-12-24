@@ -1295,7 +1295,7 @@ export class SessionTasks {
    */
   private endReported(taskId: string, status: EndStatus, error?: string): void {
     if (!this.agents.has(taskId)) return this.taskEnded(taskId, status, error);
-    this.handling = this.host.tokenUsage.subagentCalls(taskId).then((updates) => {
+    this.handling = this.host.tokenUsage.subagentCalls(taskId, status).then((updates) => {
       const sessionId = this.childSession(taskId) ?? this.host.sessionId;
       for (const update of updates) this.host.send({ sessionId, update });
       this.taskEnded(taskId, status, error);

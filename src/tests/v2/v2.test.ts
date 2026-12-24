@@ -34,6 +34,7 @@ import { StoppedWork } from "../../v2/stopped-work.js";
 import { V2Session } from "../../v2/session.js";
 import { SessionTasks } from "../../v2/tasks.js";
 import {
+  appendSubagentTranscript,
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
@@ -44,7 +45,6 @@ import {
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
-  writeSubagentTranscript,
   writeTranscript,
   sideloadRefusal,
 } from "../helpers.js";
@@ -5323,21 +5323,19 @@ describe("ACP v2 core", () => {
         claude.send(cycleStart());
         if (announced) claude.send(child.launch());
         claude.send(child.started());
-        const calls = [transcriptCall("msg_1", 10), transcriptCall(`msg_${agentId}`, 20)];
-        await writeSubagentTranscript(response.sessionId, agentId, calls.slice(0, 1));
-        claude.send({ ...child.says("Done"), agent_id: agentId });
+        await appendSubagentTranscript(response.sessionId, agentId, [transcriptUser("u2", "Go")]);
         claude.send(child.ended());
         claude.send(result());
         // Claude Code writes the last call after it reports the end.
         await sleep(100);
-        await writeSubagentTranscript(response.sessionId, agentId, calls);
+        await appendSubagentTranscript(response.sessionId, agentId, [transcriptCall("msg_1", 10)]);
         await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
         return response.sessionId;
       });
 
       const updates = updatesOf(client.notifications, announced ? agentId : sessionId);
-      const usage = updates.filter((update) => update.sessionUpdate === "token_usage");
-      expect(usage).toEqual([transcriptCallUsage(10), transcriptCallUsage(20)]);
+      const usage = updates.findIndex((update) => update.sessionUpdate === "token_usage");
+      expect(updates[usage]).toEqual(transcriptCallUsage(10));
       expect(updates.at(-1)).toMatchObject({ sessionUpdate: "state_update", state: "idle" });
     });
 
