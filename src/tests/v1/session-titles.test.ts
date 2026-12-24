@@ -689,4 +689,88 @@ describe("session titles", () => {
 
     expect(updates).toEqual([{ sessionUpdate: "session_info_update", title: "aaa" }]);
   });
+
+  it("reads the new conversation id after conversation_reset and keeps publishing to the ACP session", async () => {
+    const sessionUpdates: Array<{ sessionId: string; update: Record<string, unknown> }> = [];
+    const agent = newAgent({
+      sessionUpdate: async (u: any) => {
+        if (u.update?.sessionUpdate === "session_info_update") sessionUpdates.push(u);
+      },
+    } as unknown as AcpClient);
+
+    const freshId = randomUUID();
+    vi.mocked(getSessionInfo).mockImplementation(async (sessionId: string) => {
+      if (sessionId === "test-session") {
+        return {
+          sessionId: "test-session",
+          summary: "Initial plan",
+          customTitle: "Initial plan",
+          lastModified: 1_700_000_000_000,
+        } as any;
+      }
+      if (sessionId === freshId) {
+        return {
+          sessionId: freshId,
+          summary: "Implement plan",
+          customTitle: "Updated after clear context",
+          lastModified: 1_700_000_005_000,
+        } as any;
+      }
+      return undefined;
+    });
+
+    const input = new Pushable<any>();
+    async function* twoTurnsWithReset() {
+      const iter = input[Symbol.asyncIterator]();
+      const first = await iter.next();
+      yield userEcho(first.value);
+      yield successfulResultMessage();
+      yield { type: "system", subtype: "session_state_changed", state: "idle" };
+
+      const second = await iter.next();
+      yield userEcho(second.value);
+      yield {
+        type: "conversation_reset",
+        new_conversation_id: freshId,
+        trigger: "plan_mode_exit",
+        uuid: randomUUID(),
+        session_id: "test-session",
+      };
+      yield successfulResultMessage();
+      yield { type: "system", subtype: "session_state_changed", state: "idle" };
+    }
+
+    agent.sessions["test-session"] = mockSessionState(
+      { query: wrapQuery(twoTurnsWithReset()), input },
+      agent,
+    );
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "plan" }] });
+    await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "implement" }],
+    });
+    await agent.sessions["test-session"]?.consumer;
+
+    expect(getSessionInfo).toHaveBeenCalledWith(freshId, { dir: "/test" });
+    expect(agent.sessions["test-session"]!.titles.conversationId).toBe(freshId);
+    expect(sessionUpdates).toEqual([
+      {
+        sessionId: "test-session",
+        update: {
+          sessionUpdate: "session_info_update",
+          title: "Initial plan",
+          updatedAt: new Date(1_700_000_000_000).toISOString(),
+        },
+      },
+      {
+        sessionId: "test-session",
+        update: {
+          sessionUpdate: "session_info_update",
+          title: "Updated after clear context",
+          updatedAt: new Date(1_700_000_005_000).toISOString(),
+        },
+      },
+    ]);
+  });
 });

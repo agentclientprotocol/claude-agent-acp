@@ -7769,8 +7769,8 @@ export class ClaudeAcpAgent {
             }
             // A reset mounts a fresh transcript (`new_conversation_id`), so our
             // cached title no longer describes the session: drop it and
-            // re-evaluate at the next turn-end.
-            session.titles.reset();
+            // re-evaluate against the new conversation at the next turn-end.
+            session.titles.reset(message.new_conversation_id);
             // The follow-up prompt was predicted from the transcript the reset
             // dropped, so it no longer follows from anything.
             const cleared = session.promptSuggestions?.clear();

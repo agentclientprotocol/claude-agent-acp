@@ -1134,7 +1134,7 @@ export class V2Session implements RequestTarget {
    * of the approved ExitPlanMode plan) before a follow-up prompt can
    * republish stale tasks, and the title and the idle compaction start over.
    */
-  private conversationReset(): void {
+  private conversationReset(newConversationId?: string): void {
     // First, the subagents of the dropped conversation end.
     this.tasks.conversationReset();
     clearTaskState(this.output.taskState);
@@ -1142,7 +1142,7 @@ export class V2Session implements RequestTarget {
     // under the plain `plan-mode` id, also to AIR (see `planModeUpdate`).
     const updates = resetPlanUpdates(true, false);
     this.output.emitV1(updates.map((update) => ({ sessionId: this.sessionId, update })));
-    this.reports.conversationReset();
+    this.reports.conversationReset(newConversationId);
   }
 
   // --- The query's messages ----------------------------------------------
@@ -1215,7 +1215,7 @@ export class V2Session implements RequestTarget {
     this.lastEntry = endEntryAfter(message, this.lastEntry);
     switch (message.type) {
       case "conversation_reset":
-        this.conversationReset();
+        this.conversationReset(message.new_conversation_id);
         return;
       case "stream_event":
         if (this.stopped.drops(message)) return;

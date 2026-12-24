@@ -351,13 +351,13 @@ export class SessionReports {
    * the next idle, and the idle compaction's request and TTL describe the
    * dropped conversation.
    */
-  conversationReset(): void {
+  conversationReset(newConversationId?: string): void {
     void this.compaction.reset();
     // The fresh conversation's context is empty.
     this.lastUsage = null;
     this.lastTotal = null;
     this.contextUsed = 0;
-    this.titles.reset();
+    this.titles.reset(newConversationId);
     this.idleCompaction?.reset();
     // The prediction came from the transcript that the reset dropped.
     this.sendSuggestions(this.suggestions?.clear());

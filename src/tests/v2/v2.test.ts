@@ -2084,6 +2084,74 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it("reads the new conversation id for titles after conversation_reset", async () => {
+    const freshId = randomUUID();
+    const client = v2Client();
+    try {
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        vi.mocked(getSessionInfo).mockImplementation(async (id: string) =>
+          id === freshId
+            ? {
+                sessionId: freshId,
+                summary: "Implement",
+                customTitle: "Post-reset title",
+                lastModified: Date.UTC(2026, 9, 3),
+              }
+            : {
+                sessionId: response.sessionId,
+                summary: "Plan",
+                customTitle: "Pre-reset title",
+                lastModified: Date.UTC(2026, 9, 2),
+              },
+        );
+        const first = agent.request(v2.methods.agent.session.prompt, {
+          sessionId: response.sessionId,
+          prompt: PROMPT,
+        });
+        const prompt1 = await claude.prompt(0);
+        claude.send(lifecycle(prompt1, "started"));
+        await first;
+        claude.send(result());
+        claude.send(sessionState("idle"));
+        await vi.waitFor(() =>
+          expect(client.sessionUpdates).toContainEqual({
+            sessionUpdate: "session_info_update",
+            title: "Pre-reset title",
+            updatedAt: "2026-10-02T00:00:00.000Z",
+          }),
+        );
+
+        const second = agent.request(v2.methods.agent.session.prompt, {
+          sessionId: response.sessionId,
+          prompt: PROMPT,
+        });
+        const prompt2 = await claude.prompt(1);
+        claude.send({
+          type: "conversation_reset",
+          new_conversation_id: freshId,
+          trigger: "plan_mode_exit",
+          uuid: randomUUID(),
+          session_id: response.sessionId,
+        });
+        claude.send(lifecycle(prompt2, "started"));
+        await second;
+        claude.send(result());
+        claude.send(sessionState("idle"));
+        await vi.waitFor(() =>
+          expect(client.sessionUpdates.at(-1)).toEqual({
+            sessionUpdate: "session_info_update",
+            title: "Post-reset title",
+            updatedAt: "2026-10-03T00:00:00.000Z",
+          }),
+        );
+        expect(getSessionInfo).toHaveBeenCalledWith(freshId, { dir: cwd });
+      });
+    } finally {
+      vi.mocked(getSessionInfo).mockImplementation(async () => undefined);
+    }
+  });
+
   it("starts a session without the MCP servers that Claude Code refuses, and says so once", async () => {
     sdk.mcpServersRefusal = sideloadRefusal();
     const client = v2Client();

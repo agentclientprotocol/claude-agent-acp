@@ -24,7 +24,7 @@ export interface RetitledSession {
   readonly titles: Pick<
     SessionTitles,
     "setExplicitTitle" | "storedTitle" | "rememberStoredTitle" | "shownTitle"
-  >;
+  > & { readonly conversationId?: string };
 }
 
 type RenamingQuery = Query & {
@@ -92,7 +92,8 @@ export async function retitleSession(
     const live = running
       ? {
           cwd: session.cwd,
-          rename: (title: string) => query!.renameSession!(title, sessionId),
+          rename: (title: string) =>
+            query!.renameSession!(title, loaded!.titles.conversationId ?? sessionId),
           stored: () => loaded!.titles.storedTitle,
           remember: (title: string) => loaded!.titles.rememberStoredTitle(title),
           shown: loaded!.titles.shownTitle,

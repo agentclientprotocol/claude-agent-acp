@@ -187,10 +187,22 @@ export class SessionTitles {
     return this.lastTitle;
   }
 
+  /** The Claude Code conversation id behind the active query. Starts as
+   *  `sessionId` and moves to `new_conversation_id` on `conversation_reset`,
+   *  while ACP updates keep going to the public `sessionId`. */
+  private claudeSessionId: string;
+
+  /** The Claude Code conversation id of the active transcript. */
+  get conversationId(): string {
+    return this.claudeSessionId;
+  }
+
   constructor(
     private readonly agent: TitleOwner,
     private readonly sessionId: string,
-  ) {}
+  ) {
+    this.claudeSessionId = sessionId;
+  }
 
   /** Collect a prompt's own text for the title, skipping openers not worth
    *  titling after. No-op once the title is settled. */
@@ -237,8 +249,12 @@ export class SessionTitles {
   }
 
   /** Drop the title state so the next turn re-evaluates. Used on
-   *  `conversation_reset`, which mounts a fresh transcript. */
-  reset(): void {
+   *  `conversation_reset`, which mounts a fresh transcript under
+   *  `newConversationId`. */
+  reset(newConversationId?: string): void {
+    if (newConversationId) {
+      this.claudeSessionId = newConversationId;
+    }
     this.settled = false;
     this.askedAtPrompt = false;
     this.explicit.reset();
@@ -413,7 +429,7 @@ export class SessionTitles {
    *  error is non-fatal: the title is best-effort and another turn will retry. */
   private async readSessionInfo(session: TitledSession): Promise<SDKSessionInfo | undefined> {
     try {
-      return await getSessionInfo(this.sessionId, { dir: session.cwd });
+      return await getSessionInfo(this.claudeSessionId, { dir: session.cwd });
     } catch (error) {
       this.agent.logger.error(`Session ${this.sessionId}: failed to read session info: ${error}`);
       return undefined;
@@ -486,7 +502,7 @@ export class SessionTitles {
    *  fork, which a title generated for the session replaces. */
   private async isInherited(title: string | undefined): Promise<boolean> {
     if (!title) return false;
-    this.forkTitle ??= findTranscript(this.sessionId)
+    this.forkTitle ??= findTranscript(this.claudeSessionId)
       .then((file) => (file ? readForkTitle(file) : undefined))
       .catch((error) => {
         this.agent.logger.error(
@@ -542,7 +558,7 @@ export class SessionTitles {
 
     if (replacing) {
       try {
-        await query.renameSession!(title, this.sessionId);
+        await query.renameSession!(title, this.claudeSessionId);
       } catch (error) {
         this.agent.logger.error(
           `Session ${this.sessionId}: failed to store the generated title: ${error}`,
