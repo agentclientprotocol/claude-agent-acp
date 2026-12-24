@@ -60,6 +60,12 @@ import {
   startAroundRefusedMcpServers,
 } from "../mcp-servers.js";
 import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
+import {
+  clientTakesMcpApps,
+  MCP_APPS_CAPABILITY,
+  NOT_MCP_TOOLS,
+  onMcpAppsRequests,
+} from "../mcp-apps.js";
 import { followQueryPolicy } from "../query-settings.js";
 import {
   clientTakesPromptSuggestions,
@@ -174,7 +180,7 @@ export function v2AgentApp(
 ): v2.AgentApp {
   let agent!: V2Agent;
   const mcp = new McpOverAcp();
-  return (
+  return onMcpAppsRequests(
     v2
       .agent({ name: "claude-code-acp" })
       .onConnect((connection) => {
@@ -259,7 +265,8 @@ export function v2AgentApp(
       // subagent's session advertises `cancel`: it stops the subagent's run.
       .onNotification(v2.methods.agent.session.cancel, ({ params }) =>
         agent.cancel(params.sessionId),
-      )
+      ),
+    (sessionId) => agent.queryOf(sessionId),
   );
 }
 
@@ -315,6 +322,8 @@ class V2Agent implements AgentHandle, SessionConnection {
   promptSuggestions: PromptSuggestionForms = { meta: false, update: false };
   /** Whether the client declared `session.rewind`, read at `initialize`. */
   rewind = false;
+  /** Whether the client takes the page of an MCP tool, read at `initialize`. */
+  mcpApps = false;
 
   constructor(
     private readonly ctx: v2.AgentContext,
@@ -531,6 +540,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       update: clientTakesPromptSuggestions(request.capabilities?.session),
     };
     this.rewind = request.capabilities?.session?.rewind != null;
+    this.mcpApps = clientTakesMcpApps(request.capabilities);
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
     const airMeta = airInitializeMeta(this.air, ...this.sessionIndex.capabilities());
     return {
@@ -544,7 +554,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         auth,
         // `quota/status` and `quota/status_update`.
         quota: {},
-        _meta,
+        _meta: { ..._meta, ...MCP_APPS_CAPABILITY },
       },
       authMethods,
     };
@@ -1050,6 +1060,15 @@ class V2Agent implements AgentHandle, SessionConnection {
     return {};
   }
 
+  /** The query of an active session. */
+  queryOf(sessionId: string): Query {
+    const session = this.sessions.get(sessionId);
+    if (session?.liveQuery) return session.liveQuery;
+    if (session || this.stopped.has(sessionId))
+      throw RequestError.invalidRequest({ sessionId }, "The session has stopped. Resume it first.");
+    throw RequestError.resourceNotFound(sessionId);
+  }
+
   /** Deleting a session that does not exist succeeds, as v2 asks. */
   async deleteSession({ sessionId }: v2.DeleteSessionRequest): Promise<v2.DeleteSessionResponse> {
     if (this.children.has(sessionId)) throw restrictedChild(sessionId, "delete");
@@ -1477,6 +1496,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     );
     const elicitationOptions = session.elicitations.queryOptions();
     const subagent = subagentHooks((input) => session.tasks.subagentHook(input));
+    const notMcpTools = this.mcpApps ? { matcher: NOT_MCP_TOOLS } : {};
     // None for a query without `acp` servers. A resume cannot give a running
     // query these hooks (see `McpOverAcp.sessionServersChanged`).
     const mcpToolUse = this.mcp.toolUseHooks(
@@ -1558,9 +1578,10 @@ class V2Agent implements AgentHandle, SessionConnection {
           ...(mcpToolUse ? [mcpToolUse.PreToolUse] : []),
         ],
         PostToolUse: [
-          subagent.PostToolUse,
+          { ...subagent.PostToolUse, ...notMcpTools },
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
           {
+            ...notMcpTools,
             hooks: [
               createPostToolUseHook({ onEnterPlanMode: async () => session.modeChanged("plan") }),
             ],

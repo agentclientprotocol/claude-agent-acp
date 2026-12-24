@@ -50,6 +50,8 @@
  *   `agentCapabilities.mcpCapabilities.acp`, which origin/main did not: the
  *   agent now takes MCP servers that the client serves over the ACP
  *   connection (`"type": "acp"`).
+ * - The `initialize` response also advertises
+ *   `agentCapabilities._meta.mcpApps` for `_session/mcp/*`.
  * - The `usage_update` of a result also has `cumulativeUsage`, which
  *   origin/main did not send.
  * - A SandboxNetworkAccess tool call is settled by a `tool_call_update` with
@@ -341,6 +343,7 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
   const current = withoutSandboxNetworkSettlements(
     traffic
       .map(withoutSessionReadCapability)
+      .map((record) => withoutAgentCapability(record, "_meta", "mcpApps"))
       .map(withoutCumulativeUsage)
       .map((record) =>
         withoutTopLevelAgentCapability(

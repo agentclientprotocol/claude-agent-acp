@@ -1,4 +1,11 @@
 import {
+  clientTakesMcpApps,
+  MCP_APPS_CAPABILITY,
+  mcpAppUpdates,
+  NOT_MCP_TOOLS,
+  onMcpAppsRequests,
+} from "../mcp-apps.js";
+import {
   agent as acpAgent,
   AgentApp,
   AuthenticateRequest,
@@ -1985,6 +1992,7 @@ export class ClaudeAcpAgent {
           // never a status payload. The state itself travels on
           // `_auth/status_update`; there is nothing for a client to ask for.
           authStatus: authStatusCapability(),
+          ...MCP_APPS_CAPABILITY,
         },
         promptCapabilities: {
           image: true,
@@ -7646,6 +7654,10 @@ export class ClaudeAcpAgent {
               }
             }
 
+            const apps =
+              message.type === "user" && clientTakesMcpApps(this.clientCapabilities)
+                ? mcpAppUpdates(session.query, message, session.toolUseCache, this.logger)
+                : undefined;
             for (const notification of toAcpNotifications(
               content,
               message.message.role,
@@ -7685,6 +7697,8 @@ export class ClaudeAcpAgent {
                 ),
               );
             }
+            for (const update of (await apps) ?? [])
+              await sendUpdate({ sessionId: params.sessionId, update });
             break;
           }
           case "tool_progress": {
@@ -8548,6 +8562,14 @@ export class ClaudeAcpAgent {
   /** See {@link sessionIndex.V1SessionIndex.setTitle}. */
   setSessionTitle(params: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
     return this.sessionIndex.setTitle(params);
+  }
+
+  /** The query of an active session. */
+  queryOf(sessionId: string): Query {
+    const session = this.sessions[sessionId];
+    if (!session) throw RequestError.resourceNotFound(sessionId);
+    if (session.queryClosed) throw RequestError.invalidRequest(undefined, SESSION_ENDED_MESSAGE);
+    return session.query;
   }
 
   /** Per client: see {@link sessionIndex.V1SessionIndex.deleteSession}. */
@@ -11265,6 +11287,7 @@ export class ClaudeAcpAgent {
         PostToolUse: [
           ...(userProvidedOptions?.hooks?.PostToolUse || []),
           {
+            ...(clientTakesMcpApps(this.clientCapabilities) ? { matcher: NOT_MCP_TOOLS } : {}),
             hooks: [
               ...(subagentConfigHook ? [subagentConfigHook] : []),
               createPostToolUseHook({
@@ -12472,6 +12495,7 @@ export function v1AgentApp(
       { parse: parseGoalRequest },
       (ctx) => agent.goal(ctx.params),
     );
+  onMcpAppsRequests(app, (sessionId) => agent.queryOf(sessionId));
   return sessionIndex.onSessionIndexRequests(app, () => agent);
 }
 

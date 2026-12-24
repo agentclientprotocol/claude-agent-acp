@@ -7586,3 +7586,33 @@ describe("StoppedWork", () => {
     ).toBe(0);
   });
 });
+
+it("reports the page of an MCP tool after its result", async () => {
+  const _meta = { ui: { resourceUri: "ui://chart/page.html" } };
+  const charts = { name: "charts", status: "connected", tools: [{ name: "draw", _meta }] };
+  sdk.mcpServers = [charts];
+  const client = v2Client();
+  await client.connect(async (agent) => {
+    const { claude } = await openSession(agent, { _meta: { mcpApps: { version: 1 } } });
+    // A hook on the tool would strip the result of a page's checked call.
+    for (const { matcher } of claude.options.hooks!.PostToolUse!) {
+      expect("mcp__charts__draw").not.toMatch(new RegExp(matcher!));
+      expect("EnterPlanMode").toMatch(new RegExp(matcher!));
+    }
+    const call = { type: "tool_use", id: "chart", name: "mcp__charts__draw", input: {} };
+    claude.send(cycleStart());
+    claude.send(assistant("msg_chart", [call]));
+    claude.send({
+      ...echo({ message: { role: "user", content: [] } } as unknown as SDKUserMessage),
+      message: { content: [{ type: "tool_result", tool_use_id: "chart", content: "3" }] },
+      isReplay: false,
+    });
+    await vi.waitFor(() =>
+      expect(client.sessionUpdates.slice(-2)).toMatchObject([
+        { toolCallId: "chart", status: "completed" },
+        { toolCallId: "chart", _meta: { mcpApp: { server: "charts", tool: "draw" } } },
+      ]),
+    );
+  });
+  sdk.mcpServers = [];
+});
