@@ -24,5 +24,5 @@ The Agent SDK can only talk to a Claude Code process that it starts, so it canno
 - A prompt has the id that Claude Code gives it. A prompt sent again with the same `idempotencyKey` is recognized only until the adapter restarts.
 - A background command is not listed as background work of the session. A subagent is.
 - These fail with an error that names the mode: Fast mode, ultracode, a change of provider, turning an MCP server on or off, reconnecting it or signing in to it, reloading plugins, and Remote Control.
-- An MCP App page's call with `checkPermissions: true` is refused: the session cannot ask for it.
+- An MCP App page's call with `checkPermissions: true` asks the user where no rule decides, also in auto mode: the classifier is not asked.
 - `_meta.claudeCode.options` takes only `model`, `agent`, `allowedTools`, `disallowedTools` and `additionalDirectories`. A session with another option is refused.

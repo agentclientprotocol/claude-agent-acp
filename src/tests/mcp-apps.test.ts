@@ -76,6 +76,18 @@ describe("requests of a page", () => {
     });
     expect(() => parseMcpToolsCall({ ...call, checkPermissions: "no" })).toThrow("checkPerm");
   });
+
+  it("goes through the mod of a background session, with an image as MCP has it", async () => {
+    const source = { type: "base64", media_type: "image/png", data: "AA" };
+    const mcpCall = vi.fn().mockResolvedValue({ content: [{ type: "image", source }] });
+    const capabilities = ["mcp_call_result_not_for_model_v1", "mcp_call_check_permissions_v1"];
+    const session = query({ mcpCall, initializationResult: async () => ({ capabilities }) });
+    const call = { sessionId: "s", server: "my charts", name: "draw", checkPermissions: true };
+    expect(await mcpToolsCall(session, call)).toEqual({
+      content: [{ type: "image", data: "AA", mimeType: "image/png" }],
+    });
+    expect(mcpCall).toHaveBeenCalledWith("my charts", "draw", {}, "mcp__my_charts__draw");
+  });
 });
 
 describe("the page of a tool call", () => {

@@ -176,6 +176,17 @@ export function decideAlone(
   return undefined;
 }
 
+/** Rejects unless the rules, or `ask` where they ask, allow a page's call. */
+export async function permitPageCall(
+  { decision, reason }: { decision: "allow" | "ask" | "deny"; reason?: string },
+  ask: () => Decision | Promise<Decision>,
+): Promise<void> {
+  if (decision === "allow") return;
+  const answer = decision === "ask" ? await ask() : { behavior: "deny", message: reason };
+  if (answer.behavior !== "allow")
+    throw new Error(`The tool did not run: ${"message" in answer ? answer.message : "denied"}`);
+}
+
 export function backgroundQuery(
   { prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: Options },
   request: LaunchRequest,
@@ -578,8 +589,26 @@ export function backgroundQuery(
     renameSession: (title: string, id: string = sessionId) =>
       renameSession(id, title, options.cwd ? { dir: options.cwd } : {}),
     stopTask: (taskId: string) => bridge.request("stopTask", { taskId }),
-    mcpCall: async (server: string, tool: string, args: object) =>
-      withStructuredContent(await bridge.request("mcpCall", { server, tool, args })),
+    mcpCall: async (server: string, tool: string, args: object, checkedAs?: string) => {
+      if (checkedAs) {
+        const input = args as Record<string, unknown>;
+        await permitPageCall(await bridge.request("mcpCheck", { tool: checkedAs, args }), () => {
+          const alone = decideAlone(
+            { tool_name: checkedAs },
+            { mode, disallowed: options.disallowedTools },
+          );
+          if (alone) return alone;
+          const signal = new AbortController().signal;
+          const ask = { signal, toolUseID: randomUUID() };
+          return canUseTool!(
+            checkedAs,
+            input,
+            ask as Parameters<NonNullable<typeof canUseTool>>[2],
+          ) as Promise<Decision>;
+        });
+      }
+      return withStructuredContent(await bridge.request("mcpCall", { server, tool, args }));
+    },
     // Claude Code took the prompt when the mod submitted it.
     cancelAsyncMessage: async () => false,
     rewindFiles: async () => ({ canRewind: false, error: "Not kept for a background session" }),

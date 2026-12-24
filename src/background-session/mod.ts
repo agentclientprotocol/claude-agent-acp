@@ -109,6 +109,7 @@ async function execute($, c) {
       if (r.deny !== undefined) throw new Error(r.deny)
       return
     }
+    case 'mcpCheck': return $.tool.check({ tool: c.tool, input: c.args })
     case 'mcpCall': return $.mcp.call(c.server, c.tool, c.args, { asApp: true })
   }
   throw new Error('unknown command ' + c.op)

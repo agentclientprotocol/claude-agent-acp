@@ -7,7 +7,12 @@ import { createInterface } from "node:readline";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Bridge, type BridgeEvent } from "../background-session/bridge.js";
 import { pluginFiles } from "../background-session/mod.js";
-import { decideAlone, promptText, withStructuredContent } from "../background-session/query.js";
+import {
+  decideAlone,
+  permitPageCall,
+  promptText,
+  withStructuredContent,
+} from "../background-session/query.js";
 import { launchArgs, mcpConfig } from "../background-session/supervisor.js";
 
 let directory: string;
@@ -254,4 +259,15 @@ describe("the result of a page's tool call", () => {
     const plain = { content: [{ type: "text", text: "done" }] };
     expect(withStructuredContent(plain)).toBe(plain);
   });
+});
+
+it("runs a page's checked call only when the rules or the user allow it", async () => {
+  const user = (behavior: "allow" | "deny") => () =>
+    ({ behavior, message: "no" }) as ReturnType<typeof decideAlone> & object;
+  await permitPageCall({ decision: "allow" }, user("deny"));
+  await permitPageCall({ decision: "ask" }, user("allow"));
+  await expect(permitPageCall({ decision: "ask" }, user("deny"))).rejects.toThrow("no");
+  await expect(
+    permitPageCall({ decision: "deny", reason: "a rule" }, user("allow")),
+  ).rejects.toThrow("a rule");
 });

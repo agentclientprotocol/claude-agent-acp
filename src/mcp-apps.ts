@@ -132,7 +132,12 @@ export async function mcpToolsCall(query: Query, request: McpToolsCallRequest) {
   const { server, name, arguments: args = {}, checkPermissions = false } = request;
   const { mcpCall, request: control } = query as unknown as {
     /** Of a background session (see `background-session/query.ts`). */
-    mcpCall?(server: string, tool: string, args: object): Promise<Record<string, unknown>>;
+    mcpCall?(
+      server: string,
+      tool: string,
+      args: object,
+      checkedAs?: string,
+    ): Promise<Record<string, unknown>>;
     /** The SDK's control request, which has no typed method for `mcp_call`. */
     request(body: object): Promise<{ response: Record<string, unknown> }>;
   };
@@ -144,17 +149,20 @@ export async function mcpToolsCall(query: Query, request: McpToolsCallRequest) {
     "mcp_call_result_not_for_model_v1",
     ...(checkPermissions ? ["mcp_call_check_permissions_v1"] : []),
   ];
-  // The mod of a background session cannot ask for a page's call.
-  if ((mcpCall && checkPermissions) || !needed.every((name) => capabilities?.includes(name)))
+  if (!needed.every((name) => capabilities?.includes(name)))
     throw RequestError.invalidRequest(
       undefined,
-      `This Claude Code cannot ${checkPermissions ? "check" : "make"} a page's tool call${mcpCall ? " in a background session" : ". Update it."}`,
+      `This Claude Code cannot ${checkPermissions ? "check" : "make"} a page's tool call. Update it.`,
     );
   return failing(async () => {
-    if (mcpCall) return mcpCall(server, name, args);
+    const tool = claudeToolName(server, name);
+    if (mcpCall) {
+      const result = await mcpCall(server, name, args, checkPermissions ? tool : undefined);
+      return { ...result, content: mcpContent(result.content) };
+    }
     const { response } = await control.call(query, {
       subtype: "mcp_call",
-      tool: claudeToolName(server, name),
+      tool,
       arguments: args,
       result_not_for_model: true,
       soft_error_result: true,
@@ -272,6 +280,14 @@ function appOf(servers: McpServerStatus[], toolName: string) {
   return typeof resourceUri === "string" ? { server, tool, resourceUri } : undefined;
 }
 
+/** Content blocks as MCP has them: Claude Code gives an image as the Anthropic API has it. */
+const mcpContent = (content: unknown) =>
+  (content as Record<string, unknown>[]).map((item) =>
+    item.type === "image" && isRecord(item.source)
+      ? { type: "image", data: item.source.data, mimeType: item.source.media_type }
+      : item,
+  );
+
 type ResultBlock = { content?: unknown; is_error?: boolean };
 
 /** The MCP result that Claude Code turned into `block` and the message's `tool_use_result`. */
@@ -279,11 +295,7 @@ function callToolResult({ content: shown, is_error }: ResultBlock, structured: u
   const { structuredContent, _meta } = isRecord(structured) ? structured : {};
   const content = typeof shown === "string" ? [{ type: "text", text: shown }] : (shown ?? []);
   return {
-    content: (content as Record<string, unknown>[]).map((item) =>
-      item.type === "image" && isRecord(item.source)
-        ? { type: "image", data: item.source.data, mimeType: item.source.media_type }
-        : item,
-    ),
+    content: mcpContent(content),
     ...(structuredContent !== undefined ? { structuredContent } : {}),
     ...(isRecord(_meta) ? { _meta } : {}),
     ...(is_error ? { isError: true } : {}),
