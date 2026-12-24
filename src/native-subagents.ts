@@ -1098,8 +1098,9 @@ export class NativeSubagentRuntime {
    * sending a task's `task_started` before the end of the child that
    * launched it, as the child's tool call starts the task within its turn.
    *
-   * A subagent that the child launched does not count: it reports to the root
-   * session when it ends, and Claude Code does not run the child again.
+   * A subagent that the child launched does not count: now that the child has
+   * ended, it reports to the root session, and Claude Code does not run the
+   * child again.
    */
   private waitsOnOwnTask(taskId: string, status: unknown): boolean {
     if (this.form !== "air" || nativeSubagentState(status) !== "completed") return false;

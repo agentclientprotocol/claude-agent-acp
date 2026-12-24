@@ -10492,7 +10492,7 @@ describe("subagent permission attribution (issue #851)", () => {
   /**
    * The frames that Claude Code 2.1.355 sends when a background child ends
    * its turn while a background subagent that it launched still runs. That
-   * one reports to the root session, so the child does not run again.
+   * one then reports to the root session, so the child does not run again.
    */
   it("ends a child at once although a subagent that it launched still runs", async () => {
     const frame = (subtype: string, fields: Record<string, unknown>) => ({
