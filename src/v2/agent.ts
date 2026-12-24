@@ -62,17 +62,9 @@ import {
 import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
 import {
   clientTakesMcpApps,
-  exceptMcpTools,
   MCP_APPS_CAPABILITY,
-  MCP_RESOURCES_READ_METHOD,
-  MCP_TOOLS_CALL_METHOD,
-  MCP_TOOLS_LIST_METHOD,
-  mcpResourcesRead,
-  mcpToolsCall,
-  mcpToolsList,
-  parseMcpResourcesRead,
-  parseMcpToolsCall,
-  parseMcpToolsList,
+  NOT_MCP_TOOLS,
+  onMcpAppsRequests,
 } from "../mcp-apps.js";
 import { followQueryPolicy } from "../query-settings.js";
 import {
@@ -188,7 +180,7 @@ export function v2AgentApp(
 ): v2.AgentApp {
   let agent!: V2Agent;
   const mcp = new McpOverAcp();
-  return (
+  return onMcpAppsRequests(
     v2
       .agent({ name: "claude-code-acp" })
       .onConnect((connection) => {
@@ -250,15 +242,6 @@ export function v2AgentApp(
         { parse: parseSessionIdRequest },
         ({ params }) => agent.sessionIndex.unarchive(params),
       )
-      .onRequest(MCP_TOOLS_LIST_METHOD, { parse: parseMcpToolsList }, async ({ params }) =>
-        mcpToolsList(agent.queryOf(params.sessionId), params),
-      )
-      .onRequest(MCP_RESOURCES_READ_METHOD, { parse: parseMcpResourcesRead }, async ({ params }) =>
-        mcpResourcesRead(agent.queryOf(params.sessionId), params),
-      )
-      .onRequest(MCP_TOOLS_CALL_METHOD, { parse: parseMcpToolsCall }, async ({ params }) =>
-        mcpToolsCall(agent.queryOf(params.sessionId), params),
-      )
       .onRequest(v2.methods.agent.session.close, ({ params }) => agent.closeSession(params))
       .onRequest(v2.methods.agent.session.status, ({ params }) => agent.sessionStatus(params))
       .onRequest(v2.methods.agent.session.options, ({ params }) => agent.sessionOptions(params))
@@ -282,7 +265,8 @@ export function v2AgentApp(
       // subagent's session advertises `cancel`: it stops the subagent's run.
       .onNotification(v2.methods.agent.session.cancel, ({ params }) =>
         agent.cancel(params.sessionId),
-      )
+      ),
+    (sessionId) => agent.queryOf(sessionId),
   );
 }
 
@@ -1512,6 +1496,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     );
     const elicitationOptions = session.elicitations.queryOptions();
     const subagent = subagentHooks((input) => session.tasks.subagentHook(input));
+    const notMcpTools = this.mcpApps ? { matcher: NOT_MCP_TOOLS } : {};
     // None for a query without `acp` servers. A resume cannot give a running
     // query these hooks (see `McpOverAcp.sessionServersChanged`).
     const mcpToolUse = this.mcp.toolUseHooks(
@@ -1593,15 +1578,14 @@ class V2Agent implements AgentHandle, SessionConnection {
           ...(mcpToolUse ? [mcpToolUse.PreToolUse] : []),
         ],
         PostToolUse: [
+          { ...subagent.PostToolUse, ...notMcpTools },
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
-          ...[
-            subagent.PostToolUse,
-            {
-              hooks: [
-                createPostToolUseHook({ onEnterPlanMode: async () => session.modeChanged("plan") }),
-              ],
-            },
-          ].map((hook) => (this.mcpApps ? exceptMcpTools(hook) : hook)),
+          {
+            ...notMcpTools,
+            hooks: [
+              createPostToolUseHook({ onEnterPlanMode: async () => session.modeChanged("plan") }),
+            ],
+          },
         ],
         PostModelSwitch: [
           subagent.PostModelSwitch,

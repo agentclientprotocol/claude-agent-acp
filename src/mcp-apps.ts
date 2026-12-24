@@ -5,19 +5,14 @@
  * the page itself, the calls that the page makes, and which tools it may call.
  */
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import type {
-  HookCallbackMatcher,
-  McpServerStatus,
-  Query,
-  SDKUserMessage,
-} from "@anthropic-ai/claude-agent-sdk";
+import type { McpServerStatus, Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Logger } from "./logger.js";
 import { unregisterHookCallback } from "./tools.js";
 import { raceTimeoutAndAbort } from "./utils.js";
 
-export const MCP_RESOURCES_READ_METHOD = "_session/mcp/resources/read";
-export const MCP_TOOLS_CALL_METHOD = "_session/mcp/tools/call";
-export const MCP_TOOLS_LIST_METHOD = "_session/mcp/tools/list";
+const MCP_RESOURCES_READ_METHOD = "_session/mcp/resources/read";
+const MCP_TOOLS_CALL_METHOD = "_session/mcp/tools/call";
+const MCP_TOOLS_LIST_METHOD = "_session/mcp/tools/list";
 
 /** Under the `_meta` of the agent's capabilities: the methods that it serves. */
 export const MCP_APPS_CAPABILITY = {
@@ -64,8 +59,8 @@ function parse<T>(...strings: (keyof T & string)[]) {
     return value as T;
   };
 }
-export const parseMcpToolsList = parse<McpToolsListRequest>("sessionId", "server");
-export const parseMcpResourcesRead = parse<McpResourcesReadRequest>("sessionId", "server", "uri");
+const parseMcpToolsList = parse<McpToolsListRequest>("sessionId", "server");
+const parseMcpResourcesRead = parse<McpResourcesReadRequest>("sessionId", "server", "uri");
 export const parseMcpToolsCall = parse<McpToolsCallRequest>("sessionId", "server", "name");
 
 /** Claude Code's name for a server's tool, `mcp__<server>__<tool>`. */
@@ -85,6 +80,13 @@ async function serverNamed(query: Query, name: string) {
 /** How long to wait for the server's connection, as after a resume, or for its status. */
 const STATUS_WAIT_MS = 5_000;
 
+/** What a tool declares of its page, also by the older `ui/resourceUri` alone. */
+function uiOf(meta: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (isRecord(meta?.ui)) return meta.ui;
+  const resourceUri = meta?.["ui/resourceUri"];
+  return resourceUri === undefined ? undefined : { resourceUri };
+}
+
 /** The tools of one server, with what the client needs to decide on a page's call. */
 export async function mcpToolsList(query: Query, { server }: McpToolsListRequest) {
   const until = Date.now() + STATUS_WAIT_MS;
@@ -103,7 +105,7 @@ export async function mcpToolsList(query: Query, { server }: McpToolsListRequest
       destructiveHint: annotations?.destructive,
       openWorldHint: annotations?.openWorld,
     },
-    ...(isRecord(_meta?.ui) ? { ui: _meta.ui } : {}),
+    ui: uiOf(_meta),
   }));
   return { tools };
 }
@@ -118,14 +120,12 @@ export async function mcpResourcesRead(query: Query, { server, uri }: McpResourc
 }
 
 /**
- * `hook` for every tool but the MCP ones. Claude Code takes `structuredContent`,
- * `_meta` and `isError` from the result of a checked call when a PostToolUse
- * hook runs for its tool, even one that changes nothing.
+ * Matches every tool but the MCP ones, for the adapter's own PostToolUse hooks:
+ * Claude Code takes `structuredContent`, `_meta` and `isError` from the result
+ * of a checked call when such a hook runs for its tool, even one that changes
+ * nothing.
  */
-export const exceptMcpTools = (hook: HookCallbackMatcher): HookCallbackMatcher => ({
-  ...hook,
-  matcher: "^(?!mcp__).*$",
-});
+export const NOT_MCP_TOOLS = "^(?!mcp__).*$";
 
 /** The page's own `tools/call`. Its result goes to the page and not to Claude. */
 export async function mcpToolsCall(query: Query, request: McpToolsCallRequest) {
@@ -158,6 +158,31 @@ export async function mcpToolsCall(query: Query, request: McpToolsCallRequest) {
     });
     return response;
   });
+}
+
+type RequestApp = {
+  onRequest<Request, Response>(
+    method: string,
+    params: { parse(value: unknown): Request },
+    handler: (ctx: { params: Request }) => Promise<Response>,
+  ): unknown;
+};
+
+/** Serves the three methods on `app`, for the sessions that `queryOf` finds. */
+export function onMcpAppsRequests<App extends RequestApp>(
+  app: App,
+  queryOf: (sessionId: string) => Query,
+): App {
+  const serve = <Request extends { sessionId: string }, Response>(
+    method: string,
+    parse: (value: unknown) => Request,
+    run: (query: Query, request: Request) => Promise<Response>,
+  ) =>
+    app.onRequest(method, { parse }, async ({ params }) => run(queryOf(params.sessionId), params));
+  serve(MCP_TOOLS_LIST_METHOD, parseMcpToolsList, mcpToolsList);
+  serve(MCP_RESOURCES_READ_METHOD, parseMcpResourcesRead, mcpResourcesRead);
+  serve(MCP_TOOLS_CALL_METHOD, parseMcpToolsCall, mcpToolsCall);
+  return app;
 }
 
 async function failing<T>(run: () => Promise<T>): Promise<T> {
@@ -200,7 +225,7 @@ export function mcpAppUpdates(
       ? [{ block, toolName }]
       : [];
   });
-  // No PostToolUse hook comes for them (see `exceptMcpTools`).
+  // No PostToolUse hook comes for them (see `NOT_MCP_TOOLS`).
   for (const { block } of results) unregisterHookCallback(block.tool_use_id);
   if (!results.length || message.parent_tool_use_id !== null) return undefined;
   const updatesOf = (servers: McpServerStatus[]) =>
@@ -239,8 +264,8 @@ function appOf(servers: McpServerStatus[], toolName: string) {
   );
   if (!match || other) return undefined;
   const { server, tool, _meta } = match;
-  const uri = (isRecord(_meta?.ui) ? _meta.ui.resourceUri : undefined) ?? _meta?.["ui/resourceUri"];
-  return typeof uri === "string" ? { server, tool, resourceUri: uri } : undefined;
+  const resourceUri = uiOf(_meta)?.resourceUri;
+  return typeof resourceUri === "string" ? { server, tool, resourceUri } : undefined;
 }
 
 type ResultBlock = { content?: unknown; is_error?: boolean };

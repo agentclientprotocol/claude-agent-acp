@@ -7595,8 +7595,10 @@ it("reports the page of an MCP tool after its result", async () => {
   await client.connect(async (agent) => {
     const { claude } = await openSession(agent, { _meta: { mcpApps: { version: 1 } } });
     // A hook on the tool would strip the result of a page's checked call.
-    for (const { matcher } of claude.options.hooks!.PostToolUse!)
-      expect(matcher).toBe("^(?!mcp__).*$");
+    for (const { matcher } of claude.options.hooks!.PostToolUse!) {
+      expect("mcp__charts__draw").not.toMatch(new RegExp(matcher!));
+      expect("EnterPlanMode").toMatch(new RegExp(matcher!));
+    }
     const call = { type: "tool_use", id: "chart", name: "mcp__charts__draw", input: {} };
     claude.send(cycleStart());
     claude.send(assistant("msg_chart", [call]));
