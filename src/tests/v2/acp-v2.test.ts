@@ -10112,7 +10112,14 @@ describe("ACP v2 requests that subagents make", () => {
             ],
             "abc123",
             { agentType: "Explore", name: "scout", toolUseId: "toolu_old" },
-            [transcriptRecord(sessionId, "c1", null, { role: "user", content: "Look around" })],
+            [
+              transcriptRecord(sessionId, "c1", null, { role: "user", content: "Look around" }),
+              transcriptRecord(sessionId, "c2", "c1", {
+                role: "assistant",
+                content: [{ type: "text", text: "Still fine." }],
+                stop_reason: "end_turn",
+              }),
+            ],
           );
           yield toolUseMessage(options, "toolu_send", "SendMessage", {
             to: "scout",

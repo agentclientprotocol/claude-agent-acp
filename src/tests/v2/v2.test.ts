@@ -27,12 +27,14 @@ import { acpProtocolRouter } from "../../serve.js";
 import { validateV2Notification } from "../acp-scenarios/schema.js";
 import { writeRewindPoint } from "../../session-rewind.js";
 import { SettingsManager } from "../../settings.js";
+import { sleep } from "../../utils.js";
 import type { AgentHandle } from "../../v2/agent.js";
 import { v2ElicitationRequest } from "../../v2/elicitation.js";
 import { StoppedWork } from "../../v2/stopped-work.js";
 import { V2Session } from "../../v2/session.js";
 import { SessionTasks } from "../../v2/tasks.js";
 import {
+  appendSubagentTranscript,
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
@@ -43,7 +45,6 @@ import {
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
-  writeSubagentTranscript,
   writeTranscript,
   sideloadRefusal,
 } from "../helpers.js";
@@ -5322,9 +5323,12 @@ describe("ACP v2 core", () => {
         claude.send(cycleStart());
         if (announced) claude.send(child.launch());
         claude.send(child.started());
-        await writeSubagentTranscript(response.sessionId, agentId, [transcriptCall("msg_1", 10)]);
+        await appendSubagentTranscript(response.sessionId, agentId, [transcriptUser("u2", "Go")]);
         claude.send(child.ended());
         claude.send(result());
+        // Claude Code writes the last call after it reports the end.
+        await sleep(100);
+        await appendSubagentTranscript(response.sessionId, agentId, [transcriptCall("msg_1", 10)]);
         await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
         return response.sessionId;
       });

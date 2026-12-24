@@ -17,7 +17,7 @@ import type {
   Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import path from "node:path";
 
@@ -524,15 +524,20 @@ export function transcriptCallUsage(output: number) {
   };
 }
 
-/** Writes the transcripts of the session `sessionId` and its subagent `agentId`. */
-export async function writeSubagentTranscript(
+/**
+ * Adds `records` to the transcript of the subagent `agentId`. Appends, like
+ * Claude Code, so that a reader never finds a file empty.
+ */
+export async function appendSubagentTranscript(
   sessionId: string,
   agentId: string,
   records: Record<string, unknown>[],
 ): Promise<void> {
   const project = path.join(process.env.CLAUDE_CONFIG_DIR!, "projects", "-tmp-proj");
-  await writeTranscript(project, sessionId, [transcriptUser("u1", "Go")]);
-  await writeTranscript(path.join(project, sessionId, "subagents"), `agent-${agentId}`, records);
+  const file = path.join(project, sessionId, "subagents", `agent-${agentId}.jsonl`);
+  await mkdir(path.dirname(file), { recursive: true });
+  await appendFile(path.join(project, `${sessionId}.jsonl`), '{"type":"user"}\n');
+  for (const record of records) await appendFile(file, `${JSON.stringify(record)}\n`);
 }
 
 /** The `_meta` of every MCP 2026-07-28 request of Claude Code 2.1.325, as its HTTP client sends it. */

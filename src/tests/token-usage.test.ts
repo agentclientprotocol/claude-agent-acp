@@ -4,7 +4,13 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModelUsage, SDKAssistantMessage, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { cumulativeUsage, TokenUsageReports } from "../token-usage.js";
-import { transcriptCall, transcriptCallUsage, writeSubagentTranscript } from "./helpers.js";
+import { sleep } from "../utils.js";
+import {
+  appendSubagentTranscript,
+  transcriptCall,
+  transcriptCallUsage,
+  transcriptUser,
+} from "./helpers.js";
 
 const event = (event: object) =>
   ({ type: "stream_event", event, parent_tool_use_id: null }) as SDKMessage;
@@ -65,24 +71,53 @@ describe("TokenUsageReports", () => {
     const history = transcriptCall("msg_0", 1, { timestamp: "2026-10-11T00:00:00.000Z" });
     const reports = new TokenUsageReports(sessionId, logger);
     const run = [transcriptCall("msg_1", 10), transcriptCall("msg_1", 10)];
-    await writeSubagentTranscript(sessionId, "agent1", [history, ...run]);
-    await expect(reports.subagentCalls("agent1")).resolves.toEqual([transcriptCallUsage(10)]);
+    await appendSubagentTranscript(sessionId, "agent1", [history, ...run]);
+    await expect(reports.subagentCalls("agent1", "completed")).resolves.toEqual([
+      transcriptCallUsage(10),
+    ]);
 
     // A SendMessage call resumed it.
-    await writeSubagentTranscript(sessionId, "agent1", [
-      history,
-      ...run,
-      transcriptCall("msg_2", 20),
+    await appendSubagentTranscript(sessionId, "agent1", [transcriptCall("msg_2", 20)]);
+    await expect(reports.subagentCalls("agent1", "completed")).resolves.toEqual([
+      transcriptCallUsage(20),
     ]);
-    await expect(reports.subagentCalls("agent1")).resolves.toEqual([transcriptCallUsage(20)]);
-    await expect(reports.subagentCalls("no-transcript")).resolves.toEqual([]);
+  });
+
+  it("does not wait in a session that stores no transcript", async () => {
+    const calls = new TokenUsageReports(sessionId, logger).subagentCalls("agent1", "completed");
+
+    await expect(Promise.race([calls, sleep(500)])).resolves.toEqual([]);
     expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["waits for the transcript of a run that", "completed", [transcriptCallUsage(10)]],
+    ["does not wait for the transcript of a run that was", "stopped", []],
+  ])("%s %s", async (_name, status, usage) => {
+    const reports = new TokenUsageReports(sessionId, logger);
+    await appendSubagentTranscript(sessionId, "agent1", []);
+
+    const calls = reports.subagentCalls("agent1", status);
+    await sleep(100);
+    await appendSubagentTranscript(sessionId, "agent1", [transcriptCall("msg_1", 10)]);
+
+    await expect(calls).resolves.toEqual(usage);
+  });
+
+  it("reports the other calls when the transcript never gets the last one", async () => {
+    const reports = new TokenUsageReports(sessionId, logger);
+    const run = [transcriptCall("msg_1", 10), transcriptUser("u2", "Go on")];
+    await appendSubagentTranscript(sessionId, "agent1", run);
+
+    await expect(reports.subagentCalls("agent1", "completed")).resolves.toEqual([
+      transcriptCallUsage(10),
+    ]);
   });
 
   it("leaves out the parent's call that a fork's transcript starts with", async () => {
     const reports = new TokenUsageReports(sessionId, logger);
     const directive = "<fork-boilerplate>\n</fork-boilerplate>\nYour directive: Go";
-    await writeSubagentTranscript(sessionId, "fork", [
+    await appendSubagentTranscript(sessionId, "fork", [
       transcriptCall("msg_parent", 5),
       {
         type: "user",
@@ -92,7 +127,9 @@ describe("TokenUsageReports", () => {
       transcriptCall("msg_1", 10),
     ]);
 
-    await expect(reports.subagentCalls("fork")).resolves.toEqual([transcriptCallUsage(10)]);
+    await expect(reports.subagentCalls("fork", "completed")).resolves.toEqual([
+      transcriptCallUsage(10),
+    ]);
   });
 });
 

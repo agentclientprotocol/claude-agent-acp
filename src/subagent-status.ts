@@ -317,7 +317,7 @@ async function readTail(file: string): Promise<ChildTail | undefined> {
       const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
       // The first line of a window that starts inside the file is cut.
       if (length < size) lines.shift();
-      const tail = tailOf(lines);
+      const tail = tailOf(lines.map((line) => parse(line) as TailRecord | null));
       if (tail.done || length === size || length === MAX_TAIL) {
         return {
           size,
@@ -358,12 +358,12 @@ function endsTurn(record: TailRecord): boolean {
 }
 
 /**
- * What the whole `lines` at the end of a transcript say, from the last one
+ * What the `records` at the end of a transcript say, from the last one
  * back. `done` when they had all of it. The last turn ended with an
  * answer that ends it (see `endsTurn`), or with a successful SubagentHandback call whose result
  * is the last record: the child then waits, as after an answer.
  */
-function tailOf(lines: string[]): Omit<ChildTail, "size" | "turnEnded"> & {
+export function tailOf(records: (TailRecord | null)[]): Omit<ChildTail, "size" | "turnEnded"> & {
   turnEnded?: boolean;
   done: boolean;
 } {
@@ -372,8 +372,8 @@ function tailOf(lines: string[]): Omit<ChildTail, "size" | "turnEnded"> & {
   let turnEnded: boolean | undefined;
   /** The calls of the results in the last record, while their calls are not found yet. */
   let pending: Set<string> | undefined;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const record = parse(lines[i]!) as TailRecord | null;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i];
     if (!record) continue;
     if (typeof record.timestamp === "string") updatedAt ??= record.timestamp;
     const content = Array.isArray(record.message?.content)

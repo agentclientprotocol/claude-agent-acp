@@ -17525,9 +17525,9 @@ describe("usage_update computation", () => {
   ])(
     "sends token_usage instead of the response's usage, a subagent's on %s",
     async (_name, capabilities, subagentTraffic) => {
-      vi.spyOn(TokenUsageReports.prototype, "subagentCalls").mockResolvedValueOnce([
-        transcriptCallUsage(10),
-      ]);
+      const subagentCalls = vi
+        .spyOn(TokenUsageReports.prototype, "subagentCalls")
+        .mockResolvedValueOnce([transcriptCallUsage(10)]);
       const { agent, updates } = createMockAgentWithCapture();
       await initializeClient(agent, { session: { tokenUsage: {} }, ...capabilities });
       const launch = { type: "tool_use", id: "toolu_agent", name: "Agent", input: {} };
@@ -17549,6 +17549,7 @@ describe("usage_update computation", () => {
       });
 
       expect(response.usage).toBeUndefined();
+      expect(subagentCalls).toHaveBeenCalledExactlyOnceWith("agent-42", "completed");
       const traffic = updates.flatMap(({ sessionId, update }) =>
         update.sessionUpdate === "token_usage"
           ? [`${sessionId}: ${update.usage.outputTokens}`]
