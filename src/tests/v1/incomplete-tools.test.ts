@@ -1356,6 +1356,166 @@ describe("tool calls of a background subagent that a cancel stops", () => {
     );
   });
 
+  const task = { type: "system", session_id: sessionId, task_id: "agent-bg" };
+  const taskUpdate = (run_id: string, status: string) => ({
+    ...task,
+    subtype: "task_updated",
+    run_id,
+    patch: { status },
+  });
+  const resumeResult = (id: string) => ({
+    ...toolResult(id),
+    tool_use_result: { success: true, resumedAgentId: task.task_id },
+  });
+
+  /** The SDK names the SendMessage on the new run, but its output can
+   *  still name the original Agent call. */
+  function* startResumedAgent() {
+    yield toolUse("launch", null, "Agent", {
+      description: "Work",
+      prompt: "Work",
+      run_in_background: true,
+    });
+    yield { ...taskStarted(task.task_id, "launch", "general-purpose", true), run_id: "1" };
+    yield toolResult("launch");
+    yield taskUpdate("1", "completed");
+    yield toolUse("send", null, "SendMessage", { to: task.task_id, message: "Continue" });
+    yield { ...taskStarted(task.task_id, "send", "general-purpose", true), run_id: "2" };
+  }
+
+  it.each(["launch", "send-again"])(
+    "checks permissions after cancel for a resumed subagent reporting under %s",
+    async (parent) => {
+      const requested: string[] = [];
+      const decisions: unknown[] = [];
+      const reported = Promise.withResolvers<void>();
+      const { agent, prompt, updates } = createTestSession(
+        async function* (input, agent) {
+          yield* echoNextPrompt(input);
+          yield* startResumedAgent();
+          yield resumeResult("send");
+          yield taskUpdate("2", "completed");
+          yield toolUse("send-again", null, "SendMessage", { to: task.task_id, message: "Retry" });
+          yield taskUpdate("3", "running");
+          yield {
+            ...taskStarted(task.task_id, "send-again", "general-purpose", true),
+            run_id: "3",
+          };
+          yield resumeResult("send-again");
+          yield { ...taskStopped(task.task_id, "send"), run_id: "2" };
+          yield toolUse("open", parent);
+          yield successfulResultMessage();
+          await reported.promise;
+          yield toolResult("open", parent);
+          const ask = async (toolUseID: string) => {
+            const decision = await agent.canUseTool(sessionId)("Bash", { command: "ls" }, {
+              toolUseID,
+              agentID: task.task_id,
+              signal: new AbortController().signal,
+              suggestions: [],
+            } as any);
+            decisions.push(decision);
+          };
+          yield toolStart("streamed", parent);
+          await ask("streamed");
+          yield toolUse("whole", parent);
+          await ask("whole");
+          yield toolUse("previous", "send");
+          await ask("previous");
+          yield {
+            type: "system",
+            subtype: "background_tasks_changed",
+            session_id: sessionId,
+            tasks: [],
+          };
+          yield toolUse("absent", parent);
+          await ask("absent");
+          yield taskUpdate("3", "completed");
+          yield toolUse("ended", parent);
+          await ask("ended");
+        },
+        {
+          requestPermission: async ({ toolCall }) => {
+            requested.push(toolCall.toolCallId);
+            const optionId = toolCall.toolCallId === "streamed" ? "allow-once" : "reject";
+            return { outcome: { outcome: "selected", optionId } };
+          },
+        },
+      );
+      const response = prompt();
+      await vi.waitFor(() =>
+        expect(agent.sessions[sessionId].activeTurn?.deferredSettle).toBeDefined(),
+      );
+      await agent.cancel({ sessionId });
+      await expect(response).resolves.toMatchObject({ stopReason: "cancelled" });
+      reported.resolve();
+      await agent.sessions[sessionId].consumer;
+
+      expect(requested).toEqual(["streamed", "whole"]);
+      const cancelled = { behavior: "deny", message: "The user cancelled this prompt." };
+      expect(decisions).toMatchObject([
+        { behavior: "allow" },
+        { behavior: "deny", message: "User refused permission to run tool" },
+        cancelled,
+        cancelled,
+        cancelled,
+      ]);
+      expect(ends(updates, "open").map((u) => u.status)).toEqual(["completed"]);
+    },
+  );
+
+  it.each(["update", "notification"])(
+    "closes both parents' open tools when a resumed subagent stops after cancel (%s)",
+    async (report) => {
+      const reported = Promise.withResolvers<void>();
+      const { agent, prompt, updates } = createTestSession(async function* (input) {
+        yield* echoNextPrompt(input);
+        yield* startResumedAgent();
+        yield resumeResult("send");
+        yield toolUse("first", "launch");
+        yield toolUse("second", "send");
+        yield successfulResultMessage();
+        await reported.promise;
+        yield report === "update" ? taskUpdate("2", "killed") : taskStopped(task.task_id, "send");
+      });
+      const response = prompt();
+      await vi.waitFor(() =>
+        expect(agent.sessions[sessionId].activeTurn?.deferredSettle).toBeDefined(),
+      );
+      await agent.cancel({ sessionId });
+      await response;
+      const before = updates.length;
+      reported.resolve();
+      await agent.sessions[sessionId].consumer;
+
+      for (const id of ["first", "second"]) {
+        expect(ends(updates.slice(before), id).map((u) => u.status)).toEqual(["failed"]);
+      }
+    },
+  );
+
+  it.each(["last", "earlier", "duplicate"])(
+    "does not revive a finished run on a late SendMessage result (%s)",
+    async (which) => {
+      const { agent, prompt } = createTestSession(async function* (input) {
+        yield* echoNextPrompt(input);
+        yield* startResumedAgent();
+        if (which === "duplicate") yield resumeResult("send");
+        yield taskUpdate("2", "completed");
+        if (which === "earlier") {
+          yield toolUse("again", null, "SendMessage", { to: task.task_id, message: "Retry" });
+          yield { ...taskStarted(task.task_id, "again", "general-purpose", true), run_id: "3" };
+          yield resumeResult("again");
+          yield taskUpdate("3", "completed");
+        }
+        yield resumeResult("send");
+        yield successfulResultMessage();
+      });
+      await prompt();
+      expect(agent.sessions[sessionId].liveBackgroundTasks.has(task.task_id)).toBe(false);
+    },
+  );
+
   it("still drops what a stopped subagent sends after its stop was reported", async () => {
     const { afterReports } = await endFirstSubagent("held turn");
 
