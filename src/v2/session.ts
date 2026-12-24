@@ -1182,19 +1182,19 @@ export class V2Session implements RequestTarget {
         ? mcpAppUpdates(this.query, message, this.output.toolUses(), this.connection.logger)
         : undefined;
     const restoring = this.tasks.restoreResumed(this.output, message);
-    if (restoring)
-      return restoring.then(() => {
-        this.toolResults(message);
-        return this.appResults(apps);
-      });
-    this.toolResults(message);
-    if (apps) return this.appResults(apps);
+    const sent = restoring
+      ? restoring.then(() => this.toolResults(message))
+      : this.toolResults(message);
+    return apps ? this.appResults(sent, apps) : sent;
   }
 
-  /** The pages of the MCP tools whose results went out. */
-  private async appResults(apps: ReturnType<typeof mcpAppUpdates>): Promise<void> {
-    const updates = (await apps) ?? [];
-    this.output.emitV1(updates.map((update) => ({ sessionId: this.sessionId, update })));
+  /** Reports the pages of MCP tools once their results are `sent`. */
+  private async appResults(
+    sent: void | Promise<void>,
+    apps: NonNullable<ReturnType<typeof mcpAppUpdates>>,
+  ): Promise<void> {
+    await sent;
+    this.output.emitV1((await apps).map((update) => ({ sessionId: this.sessionId, update })));
   }
 
   private toolResults(message: SDKUserMessage): void {

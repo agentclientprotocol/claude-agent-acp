@@ -1,17 +1,9 @@
 import {
   clientTakesMcpApps,
-  exceptMcpTools,
   MCP_APPS_CAPABILITY,
-  MCP_RESOURCES_READ_METHOD,
-  MCP_TOOLS_CALL_METHOD,
-  MCP_TOOLS_LIST_METHOD,
   mcpAppUpdates,
-  mcpResourcesRead,
-  mcpToolsCall,
-  mcpToolsList,
-  parseMcpResourcesRead,
-  parseMcpToolsCall,
-  parseMcpToolsList,
+  NOT_MCP_TOOLS,
+  onMcpAppsRequests,
 } from "../mcp-apps.js";
 import { backgroundQuery } from "../background-session/query.js";
 import { BACKGROUND_SESSIONS, launch, remove } from "../background-session/supervisor.js";
@@ -84,7 +76,6 @@ import {
   FastModeState,
   getSessionMessages,
   HookCallback,
-  HookCallbackMatcher,
   listSessions,
   ModelInfo,
   OnElicitation,
@@ -11178,9 +11169,6 @@ export class ClaudeAcpAgent {
     const subagentConfigHook = subagentForm(this.clientCapabilities)
       ? this.subagentConfigurationHook(sessionId)
       : undefined;
-    const ownPostToolUse = clientTakesMcpApps(this.clientCapabilities)
-      ? exceptMcpTools
-      : (hook: HookCallbackMatcher) => hook;
     // None for a session without `acp` MCP servers: it has no MCP request to
     // name a session for, so Claude Code waits on no hook of these.
     // The bridge hears of no server that the query starts without.
@@ -11307,7 +11295,8 @@ export class ClaudeAcpAgent {
           : {}),
         PostToolUse: [
           ...(userProvidedOptions?.hooks?.PostToolUse || []),
-          ownPostToolUse({
+          {
+            ...(clientTakesMcpApps(this.clientCapabilities) ? { matcher: NOT_MCP_TOOLS } : {}),
             hooks: [
               ...(subagentConfigHook ? [subagentConfigHook] : []),
               createPostToolUseHook({
@@ -11319,7 +11308,7 @@ export class ClaudeAcpAgent {
                 },
               }),
             ],
-          }),
+          },
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
         ],
         // Mirror model switches the adapter didn't drive into the ACP picker
@@ -12502,15 +12491,6 @@ export function v1AgentApp(
       ofRootSession("prompt", (ctx) => runPromptWithCancellation(agent, ctx.params, ctx.signal)),
     )
     .onNotification(methods.agent.session.cancel, (ctx) => agent.cancel(ctx.params))
-    .onRequest(MCP_TOOLS_LIST_METHOD, { parse: parseMcpToolsList }, async (ctx) =>
-      mcpToolsList(agent.queryOf(ctx.params.sessionId), ctx.params),
-    )
-    .onRequest(MCP_RESOURCES_READ_METHOD, { parse: parseMcpResourcesRead }, async (ctx) =>
-      mcpResourcesRead(agent.queryOf(ctx.params.sessionId), ctx.params),
-    )
-    .onRequest(MCP_TOOLS_CALL_METHOD, { parse: parseMcpToolsCall }, async (ctx) =>
-      mcpToolsCall(agent.queryOf(ctx.params.sessionId), ctx.params),
-    )
     .onRequest<SteerRequest, SteerResponse>(STEER_METHOD, { parse: parseSteerRequest }, (ctx) =>
       agent.steer(ctx.params),
     )
@@ -12524,6 +12504,7 @@ export function v1AgentApp(
       { parse: parseGoalRequest },
       (ctx) => agent.goal(ctx.params),
     );
+  onMcpAppsRequests(app, (sessionId) => agent.queryOf(sessionId));
   return sessionIndex.onSessionIndexRequests(app, () => agent);
 }
 

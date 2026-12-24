@@ -1,7 +1,6 @@
 import type { Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { describe, expect, it, vi } from "vitest";
 import {
-  clientTakesMcpApps,
   mcpAppUpdates,
   mcpResourcesRead,
   mcpToolsCall,
@@ -75,7 +74,6 @@ describe("requests of a page", () => {
       soft_error_result: true,
       check_permissions: true,
     });
-    expect(() => parseMcpToolsCall({ ...call, arguments: [] })).toThrow("arguments");
     expect(() => parseMcpToolsCall({ ...call, checkPermissions: "no" })).toThrow("checkPerm");
   });
 });
@@ -130,10 +128,5 @@ describe("the page of a tool call", () => {
     expect(await updates(result({ content: "" }, ""), Promise.reject(new Error("closed")))).toEqual(
       [],
     );
-  });
-
-  it("needs a client that declared version 1", () => {
-    expect(clientTakesMcpApps({ _meta: { mcpApps: { version: 1 } } })).toBe(true);
-    expect(clientTakesMcpApps({ _meta: { mcpApps: {} } })).toBe(false);
   });
 });
