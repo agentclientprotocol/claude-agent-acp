@@ -75,7 +75,7 @@ export interface ElicitationHost {
   readonly logger: Logger;
   /** The modes that the client advertised in `initialize`. */
   readonly support: ElicitationSupport;
-  /** The client is JetBrains AIR: AskUserQuestion's "Other" fields carry AIR's custom answer marker. */
+  /** The client is JetBrains AIR: AskUserQuestion also carries AIR's `customAnswer` and `customAnswerFields` keys. */
   readonly airClient: boolean;
   createElicitation(
     request: CreateElicitationRequest,

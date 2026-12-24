@@ -230,18 +230,16 @@ export function askUserQuestionsToCreateRequest(
       description: question.multiSelect
         ? "Type your own answer to add to your selection above (optional)."
         : "Type your own answer, or add a note to the option you chose above (optional).",
-      // Marks the field as the custom answer companion of a select question,
-      // under `_meta.jetbrains.air.customAnswer` and under the root key that
-      // released AIR versions read. Only AIR gets the marker.
-      ...(airClient
-        ? {
-            _meta: withAirMeta(
-              { [LEGACY_AIR_CUSTOM_ANSWER_KEY]: customAnswer },
-              AIR_CUSTOM_ANSWER_KEY,
-              customAnswer,
-            ),
-          }
-        : {}),
+      // Marks the field as the custom answer companion of a select question for
+      // every client under `_askUserQuestionCustomAnswer`, and also under
+      // `_meta.jetbrains.air.customAnswer` for AIR.
+      _meta: airClient
+        ? withAirMeta(
+            { [LEGACY_AIR_CUSTOM_ANSWER_KEY]: customAnswer },
+            AIR_CUSTOM_ANSWER_KEY,
+            customAnswer,
+          )
+        : { [LEGACY_AIR_CUSTOM_ANSWER_KEY]: customAnswer },
     };
   });
 
