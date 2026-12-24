@@ -50,8 +50,8 @@
  *   `agentCapabilities.mcpCapabilities.acp`, which origin/main did not: the
  *   agent now takes MCP servers that the client serves over the ACP
  *   connection (`"type": "acp"`).
- * - The `initialize` response also advertises `_meta.mcpApps` for
- *   `_session/mcp/*`.
+ * - The `initialize` response also advertises
+ *   `agentCapabilities._meta.mcpApps` for `_session/mcp/*`.
  * - The `usage_update` of a result also has `cumulativeUsage`, which
  *   origin/main did not send.
  * - A SandboxNetworkAccess tool call is settled by a `tool_call_update` with
@@ -317,16 +317,13 @@ function withoutTopLevelAgentCapability(record: Recorded, key: string): Recorded
   } as Recorded;
 }
 
-/** Drops the new `_session/*` capabilities from an `initialize` response. */
-function withoutSessionExtensions(record: Recorded): Recorded {
+/** Drops the new `_session/read` capability from an `initialize` response. */
+function withoutSessionReadCapability(record: Recorded): Recorded {
   if (record.kind !== "initialize") return record;
   const payload = record.payload as Json;
   const meta = payload._meta as Json | undefined;
-  if (!meta) return record;
-  return {
-    ...record,
-    payload: { ...payload, _meta: without(without(meta, "sessionRead"), "mcpApps") },
-  };
+  if (!meta || !("sessionRead" in meta)) return record;
+  return { ...record, payload: { ...payload, _meta: without(meta, "sessionRead") } };
 }
 
 /**
@@ -345,7 +342,8 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
     });
   const current = withoutSandboxNetworkSettlements(
     traffic
-      .map(withoutSessionExtensions)
+      .map(withoutSessionReadCapability)
+      .map((record) => withoutAgentCapability(record, "_meta", "mcpApps"))
       .map(withoutCumulativeUsage)
       .map((record) =>
         withoutTopLevelAgentCapability(

@@ -63,16 +63,18 @@ import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/m
 import { backgroundQuery } from "../background-session/query.js";
 import { BACKGROUND_SESSIONS, launch, remove } from "../background-session/supervisor.js";
 import {
+  clientTakesMcpApps,
+  exceptMcpTools,
   MCP_APPS_CAPABILITY,
-  MCP_CALL_TOOL_METHOD,
-  MCP_READ_RESOURCE_METHOD,
-  MCP_TOOLS_METHOD,
-  mcpCallTool,
-  mcpReadResource,
-  mcpTools,
-  parseMcpCallTool,
-  parseMcpReadResource,
-  parseMcpTools,
+  MCP_RESOURCES_READ_METHOD,
+  MCP_TOOLS_CALL_METHOD,
+  MCP_TOOLS_LIST_METHOD,
+  mcpResourcesRead,
+  mcpToolsCall,
+  mcpToolsList,
+  parseMcpResourcesRead,
+  parseMcpToolsCall,
+  parseMcpToolsList,
 } from "../mcp-apps.js";
 import { followQueryPolicy } from "../query-settings.js";
 import {
@@ -250,14 +252,14 @@ export function v2AgentApp(
         { parse: parseSessionIdRequest },
         ({ params }) => agent.sessionIndex.unarchive(params),
       )
-      .onRequest(MCP_TOOLS_METHOD, { parse: parseMcpTools }, async ({ params }) =>
-        mcpTools(agent.queryOf(params.sessionId)),
+      .onRequest(MCP_TOOLS_LIST_METHOD, { parse: parseMcpToolsList }, async ({ params }) =>
+        mcpToolsList(agent.queryOf(params.sessionId), params),
       )
-      .onRequest(MCP_READ_RESOURCE_METHOD, { parse: parseMcpReadResource }, async ({ params }) =>
-        mcpReadResource(agent.queryOf(params.sessionId), params),
+      .onRequest(MCP_RESOURCES_READ_METHOD, { parse: parseMcpResourcesRead }, async ({ params }) =>
+        mcpResourcesRead(agent.queryOf(params.sessionId), params),
       )
-      .onRequest(MCP_CALL_TOOL_METHOD, { parse: parseMcpCallTool }, async ({ params }) =>
-        mcpCallTool(agent.queryOf(params.sessionId), params),
+      .onRequest(MCP_TOOLS_CALL_METHOD, { parse: parseMcpToolsCall }, async ({ params }) =>
+        mcpToolsCall(agent.queryOf(params.sessionId), params),
       )
       .onRequest(v2.methods.agent.session.close, ({ params }) => agent.closeSession(params))
       .onRequest(v2.methods.agent.session.status, ({ params }) => agent.sessionStatus(params))
@@ -338,6 +340,8 @@ class V2Agent implements AgentHandle, SessionConnection {
   promptSuggestions: PromptSuggestionForms = { meta: false, update: false };
   /** Whether the client declared `session.rewind`, read at `initialize`. */
   rewind = false;
+  /** Whether the client takes the page of an MCP tool, read at `initialize`. */
+  mcpApps = false;
 
   constructor(
     private readonly ctx: v2.AgentContext,
@@ -554,10 +558,11 @@ class V2Agent implements AgentHandle, SessionConnection {
       update: clientTakesPromptSuggestions(request.capabilities?.session),
     };
     this.rewind = request.capabilities?.session?.rewind != null;
+    this.mcpApps = clientTakesMcpApps(request.capabilities);
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
     const airMeta = airInitializeMeta(this.air, ...this.sessionIndex.capabilities());
     return {
-      _meta: { ...airMeta, ...MCP_APPS_CAPABILITY, sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY },
+      _meta: { ...airMeta, sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY },
       protocolVersion: v2.PROTOCOL_VERSION,
       info: { name: packageJson.name, title: "Claude Agent", version: packageJson.version },
       capabilities: {
@@ -567,7 +572,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         auth,
         // `quota/status` and `quota/status_update`.
         quota: {},
-        _meta,
+        _meta: { ..._meta, ...MCP_APPS_CAPABILITY },
       },
       authMethods,
     };
@@ -1078,9 +1083,11 @@ class V2Agent implements AgentHandle, SessionConnection {
 
   /** The query of an active session. */
   queryOf(sessionId: string): Query {
-    const query = this.sessions.get(sessionId)?.liveQuery;
-    if (!query) throw RequestError.resourceNotFound(sessionId);
-    return query;
+    const session = this.sessions.get(sessionId);
+    if (session?.liveQuery) return session.liveQuery;
+    if (session || this.stopped.has(sessionId))
+      throw RequestError.invalidRequest({ sessionId }, "The session has stopped. Resume it first.");
+    throw RequestError.resourceNotFound(sessionId);
   }
 
   /** Deleting a session that does not exist succeeds, as v2 asks. */
@@ -1592,13 +1599,15 @@ class V2Agent implements AgentHandle, SessionConnection {
           ...(mcpToolUse ? [mcpToolUse.PreToolUse] : []),
         ],
         PostToolUse: [
-          subagent.PostToolUse,
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
-          {
-            hooks: [
-              createPostToolUseHook({ onEnterPlanMode: async () => session.modeChanged("plan") }),
-            ],
-          },
+          ...[
+            subagent.PostToolUse,
+            {
+              hooks: [
+                createPostToolUseHook({ onEnterPlanMode: async () => session.modeChanged("plan") }),
+              ],
+            },
+          ].map((hook) => (this.mcpApps ? exceptMcpTools(hook) : hook)),
         ],
         PostModelSwitch: [
           subagent.PostModelSwitch,

@@ -553,7 +553,6 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
         .payload as Record<string, any>;
       expect(initialize.agentCapabilities._meta.claudeCode).toEqual({ promptQueueing: true });
       expect(initialize._meta).toEqual({
-        mcpApps: {},
         sessionRead: { supported: true },
         steering: { supported: true },
       });
@@ -608,7 +607,6 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
             goal: expect.objectContaining({ version: 1 }),
           },
         },
-        mcpApps: {},
         sessionRead: { supported: true, subagents: {}, filters: { subagents: {} } },
         steering: { supported: true },
       });

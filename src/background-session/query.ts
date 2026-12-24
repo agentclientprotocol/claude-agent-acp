@@ -277,7 +277,12 @@ export function backgroundQuery(
       : {};
     if (message.type === "user") {
       const body = { role: "user", content: message.content };
-      const structured = result === undefined ? {} : { tool_use_result: result };
+      const read =
+        typeof result === "string"
+          ? withStructuredContent({ content: [{ type: "text", text: result }] })
+          : {};
+      const output = "structuredContent" in read ? read : result;
+      const structured = output === undefined ? {} : { tool_use_result: output };
       return push({ type: "user", uuid, message: body, ...structured, ...from });
     }
     const id = agent ? `msg_${uuid}` : messageId;
