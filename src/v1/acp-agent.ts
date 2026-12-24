@@ -589,10 +589,7 @@ function settleLiveBackgroundTask(session: Session, taskId: string): void {
   if (!record.isSubagent) return;
   const resumable = (session.resumableSubagents ??= new Map());
   resumable.delete(taskId);
-  resumable.set(taskId, {
-    parentToolUseId: record.parentToolUseId,
-    launchToolUseId: record.launchToolUseId,
-  });
+  resumable.set(taskId, { parentToolUseId: record.parentToolUseId });
   if (resumable.size > MAX_RESUMABLE_SUBAGENTS) {
     const oldest = resumable.keys().next().value;
     if (oldest !== undefined) resumable.delete(oldest);
@@ -1306,8 +1303,9 @@ export type Session = {
    *  bookend can't leak an entry. One structure for both of its concerns so
    *  a future terminal path can't prune one and not the other:
    *
-   *  `parentToolUseId` — the tool_use id that started the current run, which
-   *  can be a SendMessage. The SDK keys subagent tasks by agent id, so
+   *  `parentToolUseId` — the tool_use id of the Agent/Task call that spawned
+   *  the task (of a resumed subagent, the SendMessage call until its first
+   *  message comes). For subagent tasks the SDK keys its registry by agent id, so
    *  `task_started.task_id` IS the `agentID` that `canUseTool` later
    *  receives. Lets the permission flow attribute a subagent's
    *  eagerly-emitted `tool_call` (and the permission request itself) to its
@@ -1344,8 +1342,6 @@ export type Session = {
     string,
     {
       parentToolUseId?: string;
-      /** In plain v1, the Agent call that first launched the subagent, if known. */
-      launchToolUseId?: string;
       isSubagent: boolean;
       /** The task's kind (`task_started.task_type`), such as `local_bash` or
        *  `local_workflow`. Absent when Claude Code did not say. */
@@ -1398,7 +1394,7 @@ export type Session = {
    *  gets no hold (see `endsTurnsWithLiveSubagents`) the resuming turn does
    *  not hold, and the attribution stays the same. Bounded by
    *  `MAX_RESUMABLE_SUBAGENTS`, oldest first. */
-  resumableSubagents?: Map<string, { parentToolUseId?: string; launchToolUseId?: string }>;
+  resumableSubagents?: Map<string, { parentToolUseId?: string }>;
   /** The latest `run_id` seen on each task's events, so a late frame of an
    *  earlier run is dropped (see `isLateTaskRun`). Run ids are per CLI
    *  process, as is a session. Bounded by `MAX_TASK_RUN_IDS`, oldest first. */
@@ -4471,11 +4467,6 @@ export class ClaudeAcpAgent {
       return markdown;
     };
 
-    const plainSubagents = !airClient && !subagents.form;
-    // A SendMessage result can arrive after its task_started and even after
-    // later runs have finished. Such a result must not start another run.
-    const registeredResumes = new Set<string>();
-
     /** Registers a live background task (see `liveBackgroundTasks`). A
      *  subagent is also recorded on the active turn, so that turn holds until
      *  the subagent settles (see `Turn.spawnedTaskIds`), unless the client
@@ -4488,32 +4479,8 @@ export class ClaudeAcpAgent {
       isSubagent: boolean,
       placement: { backgrounded?: boolean; parentTaskId?: string; taskType?: string } = {},
     ) => {
-      // A resumed task_started names SendMessage, but the subagent's output
-      // can still name the first Agent call. A running patch can arrive first.
-      let launchToolUseId: string | undefined;
-      if (isSubagent && plainSubagents) {
-        const live = session.liveBackgroundTasks.get(taskId);
-        const previous = live?.isSubagent ? live : session.resumableSubagents?.get(taskId);
-        if (previous) {
-          launchToolUseId = previous.launchToolUseId;
-        } else if (parentToolUseId) {
-          // On a restored session the first call we see may already be a resume.
-          const name =
-            session.toolUseCache[parentToolUseId]?.name ??
-            session.resolvedToolNames?.get(parentToolUseId);
-          if (name !== "SendMessage") launchToolUseId = parentToolUseId;
-        }
-        if (parentToolUseId && parentToolUseId !== launchToolUseId) {
-          registeredResumes.add(parentToolUseId);
-          if (registeredResumes.size > MAX_RESUMABLE_SUBAGENTS) {
-            const oldest = registeredResumes.values().next().value;
-            if (oldest !== undefined) registeredResumes.delete(oldest);
-          }
-        }
-      }
       session.liveBackgroundTasks.set(taskId, {
         parentToolUseId,
-        ...(launchToolUseId && { launchToolUseId }),
         isSubagent,
         ...(placement.taskType !== undefined ? { taskType: placement.taskType } : {}),
         ...(placement.backgrounded !== undefined ? { backgrounded: placement.backgrounded } : {}),
@@ -4552,6 +4519,11 @@ export class ClaudeAcpAgent {
       for (const update of updates) await sendUpdate({ sessionId, update });
     };
 
+    /** Settles a task. */
+    const settleLiveTask = (taskId: string) => {
+      settleLiveBackgroundTask(session, taskId);
+    };
+
     /** Registers a settled subagent again when the SDK resumes it without a
      *  new `task_started`. The active turn is the one that resumed it, so it
      *  holds until the subagent settles again, unless the client gets no
@@ -4560,10 +4532,8 @@ export class ClaudeAcpAgent {
     const resumeLiveTask = (taskId: string) => {
       if (session.liveBackgroundTasks.has(taskId)) return;
       const settled = session.resumableSubagents?.get(taskId);
-      if (!settled) return;
       // Claude Code always resumes a subagent in the background.
-      const parent = plainSubagents ? settled.launchToolUseId : settled.parentToolUseId;
-      registerLiveTask(taskId, parent, true, { backgrounded: true });
+      if (settled) registerLiveTask(taskId, settled.parentToolUseId, true, { backgrounded: true });
     };
 
     /** Whether any background subagent this turn spawned is still live —
@@ -4673,14 +4643,15 @@ export class ClaudeAcpAgent {
       await closeOpenToolCalls((_parent, toolCallId) => ended.has(toolCallId), "retracted");
     };
 
-    /** Whether a live background subagent reports under this parent. */
-    const runsInBackground = (parentToolUseId: string): boolean =>
+    /** Whether the subagent that the Agent call `agentToolUseId` started runs in
+     *  the background and has not ended. */
+    const runsInBackground = (agentToolUseId: string): boolean =>
       [...session.liveBackgroundTasks.values()].some(
         (task) =>
           task.isSubagent &&
           task.backgrounded === true &&
           !task.endedPerLevel &&
-          (task.parentToolUseId === parentToolUseId || task.launchToolUseId === parentToolUseId),
+          task.parentToolUseId === agentToolUseId,
       );
 
     /** Whether output of the conversation `parentToolUseId` (null for the main
@@ -4749,15 +4720,16 @@ export class ClaudeAcpAgent {
      *  subagent keeps its tool calls open until the SDK reports its end, which
      *  Claude Code 2.1.293 does for the ones it stops, before the turn's result
      *  (see `NativeSubagentRuntime.parentCancelled`). When the SDK reports it
-     *  only after the work ended, `settleLiveTask` closes them.
+     *  only after the work ended, `closeStoppedSubagentToolCalls` closes them.
      *  Runs once per turn: a second call, from the other settling path, waits
      *  for the first (see `Turn.closingCancelledToolCalls`). */
     const closeCancelledToolCalls = (turn: Turn): Promise<void> =>
       (turn.closingCancelledToolCalls ??= closeOpenToolCalls(closedAtCancel));
     session.closeCancelledToolCalls = closeCancelledToolCalls;
 
-    /** Discards a finished task's streams. If a cancel stopped a subagent
-     *  after the work that waited on it ended, also close its open calls.
+    /** Closes the tool calls of the subagent that the Agent call `agentToolUseId`
+     *  started, once the SDK reports the subagent stopped, if a cancel stopped it
+     *  after the work that waited on it ended. Nothing else ends them then.
      *  Example: the cancel settles a turn that v1 holds for a background
      *  subagent, so `closeCancelledToolCalls` leaves the subagent's command
      *  open, since the subagent runs. Claude Code's interrupt then stops the
@@ -4766,26 +4738,12 @@ export class ClaudeAcpAgent {
      *  end (see the `session.cancelled` check of the user/assistant case).
      *  While the work still runs, the calls of a stopped subagent get Claude
      *  Code's result, or `closeCancelledToolCalls` at the work's end. */
-    const settleLiveTask = async (
-      taskId: string,
-      toolUseId: string | undefined,
-      stopped: boolean,
+    const closeStoppedSubagentToolCalls = async (
+      agentToolUseId: string | null | undefined,
     ): Promise<void> => {
-      const task = session.liveBackgroundTasks.get(taskId);
-      const parents =
-        task?.launchToolUseId && task.launchToolUseId !== task.parentToolUseId
-          ? [task.launchToolUseId, task.parentToolUseId]
-          : [toolUseId];
-      for (const id of parents) {
-        if (!id) continue;
-        streamedBlocksByParent.delete(id);
-        droppedStreams.delete(id);
-        serverToolCalls.forget(id);
-      }
-      if (stopped && session.cancelled && this.workEndReported(params.sessionId, session)) {
-        await closeOpenToolCalls((parent) => parent !== undefined && parents.includes(parent));
-      }
-      settleLiveBackgroundTask(session, taskId);
+      if (!agentToolUseId || !session.cancelled) return;
+      if (!this.workEndReported(params.sessionId, session)) return;
+      await closeOpenToolCalls((parentToolUseId) => parentToolUseId === agentToolUseId);
     };
 
     /** Delivers the results that the work a cancel stopped sends for tool calls
@@ -6001,7 +5959,7 @@ export class ClaudeAcpAgent {
                 }
                 // For subagent tasks `task_id` is the subagent's agent id (the
                 // SDK keys its task registry by agent id) and `tool_use_id` is
-                // the call that started this run — recorded so the
+                // the Agent/Task tool_use that spawned it — recorded so the
                 // subagent's permission requests, which reach canUseTool with
                 // only `agentID`, can attribute their eagerly-emitted
                 // tool_call to the parent tool call. Non-subagent tasks (e.g.
@@ -6083,6 +6041,10 @@ export class ClaudeAcpAgent {
                 });
                 if (message.tool_use_id) {
                   subagents.discardPending(message.tool_use_id);
+                  // The subagent streams no more text under this parent.
+                  streamedBlocksByParent.delete(message.tool_use_id);
+                  droppedStreams.delete(message.tool_use_id);
+                  serverToolCalls.forget(message.tool_use_id);
                   outputFiles.set(message.tool_use_id, message.output_file);
                 }
                 await session.background.taskEnded(
@@ -6090,11 +6052,12 @@ export class ClaudeAcpAgent {
                   sendUpdate,
                   message.output_file,
                 );
-                await settleLiveTask(
-                  message.task_id,
-                  message.tool_use_id,
-                  message.status === "stopped",
-                );
+                if (message.status === "stopped") {
+                  await closeStoppedSubagentToolCalls(
+                    session.liveBackgroundTasks.get(message.task_id)?.parentToolUseId,
+                  );
+                }
+                settleLiveTask(message.task_id);
                 break;
               case "task_updated":
                 if (isLateTaskRun(session, message.task_id, message.run_id)) {
@@ -6132,11 +6095,18 @@ export class ClaudeAcpAgent {
                         session.liveBackgroundTasks.get(message.task_id)?.backgrounded === false,
                     },
                   );
-                  await settleLiveTask(
+                  const parentToolUseId = session.liveBackgroundTasks.get(
                     message.task_id,
-                    session.liveBackgroundTasks.get(message.task_id)?.parentToolUseId,
-                    message.patch.status === "killed",
-                  );
+                  )?.parentToolUseId;
+                  if (parentToolUseId) {
+                    streamedBlocksByParent.delete(parentToolUseId);
+                    droppedStreams.delete(parentToolUseId);
+                    serverToolCalls.forget(parentToolUseId);
+                  }
+                  if (message.patch.status === "killed") {
+                    await closeStoppedSubagentToolCalls(parentToolUseId);
+                  }
+                  settleLiveTask(message.task_id);
                 } else if (
                   message.patch.status === "running" ||
                   message.patch.status === "pending"
@@ -7170,6 +7140,12 @@ export class ClaudeAcpAgent {
           }
           case "user":
           case "assistant": {
+            // The `task_started` of a subagent that SendMessage resumed names that
+            // call, but its messages name the Agent call that first launched it.
+            if ("agent_id" in message && message.agent_id && message.parent_tool_use_id) {
+              const task = session.liveBackgroundTasks.get(message.agent_id);
+              if (task) task.parentToolUseId = message.parent_tool_use_id;
+            }
             if (message.type === "assistant") {
               await closeRetractedToolCalls(message);
               retractedToolCallsOf(session).sent(message);
@@ -7647,21 +7623,18 @@ export class ClaudeAcpAgent {
               );
               const resumedAgentId = resumedNativeSubagentId(toolUseResult);
               if (resumedAgentId) {
-                const resultIds = Array.isArray(content)
-                  ? content.flatMap((block) =>
-                      block.type === "tool_result" ? [block.tool_use_id] : [],
-                    )
-                  : [];
-                const resume = sendMessageResume(session.toolUseCache, resumedAgentId, resultIds);
-                // A repeated result no longer has a cached tool use.
-                const resumeId =
-                  resume?.toolUseId ?? (resultIds.length === 1 ? resultIds[0] : undefined);
+                const resume = sendMessageResume(
+                  session.toolUseCache,
+                  resumedAgentId,
+                  Array.isArray(content)
+                    ? content.flatMap((block) =>
+                        block.type === "tool_result" ? [block.tool_use_id] : [],
+                      )
+                    : [],
+                );
                 // In the RFD form the result can arrive after the run it
                 // started ended, and then resumes nothing.
-                if (
-                  !(resumeId && registeredResumes.has(resumeId)) &&
-                  !subagents.isEndedDelegation(resumedAgentId, resume?.toolUseId)
-                ) {
+                if (!subagents.isEndedDelegation(resumedAgentId, resume?.toolUseId)) {
                   resumeLiveTask(resumedAgentId);
                   await subagents.sendMessageResumed(
                     resumedAgentId,
