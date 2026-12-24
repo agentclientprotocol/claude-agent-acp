@@ -100,7 +100,7 @@ export type NativeSubagentSession = {
    */
   liveBackgroundTasks?: ReadonlyMap<
     string,
-    { backgrounded?: boolean; parentTaskId?: string; endedPerLevel?: unknown }
+    { isSubagent?: boolean; backgrounded?: boolean; parentTaskId?: string; endedPerLevel?: unknown }
   >;
 };
 
@@ -1097,11 +1097,14 @@ export class NativeSubagentRuntime {
    * the child comes with no live task of its own. Relies on Claude Code
    * sending a task's `task_started` before the end of the child that
    * launched it, as the child's tool call starts the task within its turn.
+   *
+   * A subagent that the child launched does not count: it reports to the root
+   * session when it ends, and Claude Code does not run the child again.
    */
   private waitsOnOwnTask(taskId: string, status: unknown): boolean {
     if (this.form !== "air" || nativeSubagentState(status) !== "completed") return false;
     for (const task of this.session.liveBackgroundTasks?.values() ?? []) {
-      if (task.parentTaskId === taskId && !task.endedPerLevel) return true;
+      if (!task.isSubagent && task.parentTaskId === taskId && !task.endedPerLevel) return true;
     }
     return false;
   }

@@ -10489,6 +10489,80 @@ describe("subagent permission attribution (issue #851)", () => {
     ]);
   });
 
+  /**
+   * The frames that Claude Code 2.1.355 sends when a background child ends
+   * its turn while a background subagent that it launched still runs. That
+   * one reports to the root session, so the child does not run again.
+   */
+  it("ends a child at once although a subagent that it launched still runs", async () => {
+    const frame = (subtype: string, fields: Record<string, unknown>) => ({
+      type: "system",
+      subtype,
+      ...fields,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    });
+    const agentTask = (taskId: string) => ({
+      task_id: taskId,
+      task_type: "local_agent",
+      subagent_type: "general-purpose",
+      description: taskId,
+    });
+    const agentInput = {
+      description: "Explore",
+      prompt: "Explore it",
+      subagent_type: "general-purpose",
+      run_in_background: true,
+    };
+    const updates: AcpSessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: AcpSessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await agent.initialize({ protocolVersion: 1, clientCapabilities: AIR_NATIVE_SUBAGENTS });
+    let statesBeforeStreamEnd: unknown[] = [];
+    const states = () =>
+      updates.flatMap(({ update }) =>
+        update.sessionUpdate === "subagent_state_update" ? [update.subagentSessionId] : [],
+      );
+    injectGeneratorSession(agent, (input) =>
+      (async function* () {
+        yield* makeGenerator([
+          rootToolUse("toolu_outer", "Agent", agentInput),
+          frame("task_started", { ...agentTask("outer"), tool_use_id: "toolu_outer" }),
+          {
+            ...rootToolUse("toolu_inner", "Agent", agentInput),
+            parent_tool_use_id: "toolu_outer",
+          },
+          frame("task_started", {
+            ...agentTask("inner"),
+            tool_use_id: "toolu_inner",
+            parent_task_id: "outer",
+          }),
+          frame("task_updated", { task_id: "outer", patch: { status: "completed" } }),
+          frame("task_notification", {
+            task_id: "outer",
+            tool_use_id: "toolu_outer",
+            status: "completed",
+            output_file: "/tmp/outer.output",
+            summary: "Launched it.",
+          }),
+          successResult(),
+        ])(input);
+        statesBeforeStreamEnd = states();
+      })(),
+    );
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+    await agent.sessions["test-session"]?.consumer;
+
+    expect(statesBeforeStreamEnd).toEqual(["outer"]);
+  });
+
   /** After an adapter restart the child's messages carry the old launch id; SendMessage resumes it. */
   describe("an agent from before an adapter restart, in the AIR form", () => {
     /**
