@@ -41,13 +41,13 @@ import {
   continuedInSessionId,
   hasHistory,
   isSidechainTranscript,
-  lastTimestamp,
   readHeadTail,
   readTranscriptTitles,
   relocatedCwd,
   scanTranscriptFile,
   transcriptAgentName,
   transcriptProjectCwd,
+  transcriptUpdatedAt,
   type PreviousScan,
   type TranscriptFacts,
 } from "./transcript-scan.js";
@@ -1138,10 +1138,11 @@ export class SessionIndex {
     const { title = sdk.summary, archived } = effectiveTitle(transcriptAgentName(headTail), sdk);
     // A last message longer than the tail search still ends with its
     // timestamp; the mtime moves with every metadata record.
-    const lastMessageAt =
-      facts.lastMessageAt ??
-      (await lastTimestamp(candidate.filePath, candidate.size)) ??
-      candidate.mtimeMs;
+    const updatedAtMs = await transcriptUpdatedAt(
+      candidate.filePath,
+      candidate,
+      facts.lastMessageAt,
+    );
     const continuedIn = continuedInSessionId(headTail.tail);
     const projectCwd = transcriptProjectCwd(headTail);
     return {
@@ -1150,7 +1151,7 @@ export class SessionIndex {
       ...(fileCwd && { fileCwd }),
       ...(projectCwd && { projectCwd }),
       ...(continuedIn && { continuedIn }),
-      updatedAtMs: Math.min(lastMessageAt, candidate.mtimeMs),
+      updatedAtMs,
       facts,
     };
   }
