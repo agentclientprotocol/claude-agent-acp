@@ -1304,7 +1304,8 @@ export type Session = {
    *  a future terminal path can't prune one and not the other:
    *
    *  `parentToolUseId` — the tool_use id of the Agent/Task call that spawned
-   *  the task. For subagent tasks the SDK keys its registry by agent id, so
+   *  the task (of a resumed subagent, the SendMessage call until its first
+   *  message comes). For subagent tasks the SDK keys its registry by agent id, so
    *  `task_started.task_id` IS the `agentID` that `canUseTool` later
    *  receives. Lets the permission flow attribute a subagent's
    *  eagerly-emitted `tool_call` (and the permission request itself) to its
@@ -6052,7 +6053,9 @@ export class ClaudeAcpAgent {
                   message.output_file,
                 );
                 if (message.status === "stopped") {
-                  await closeStoppedSubagentToolCalls(message.tool_use_id);
+                  await closeStoppedSubagentToolCalls(
+                    session.liveBackgroundTasks.get(message.task_id)?.parentToolUseId,
+                  );
                 }
                 settleLiveTask(message.task_id);
                 break;
@@ -7137,6 +7140,12 @@ export class ClaudeAcpAgent {
           }
           case "user":
           case "assistant": {
+            // The `task_started` of a subagent that SendMessage resumed names that
+            // call, but its messages name the Agent call that first launched it.
+            if ("agent_id" in message && message.agent_id && message.parent_tool_use_id) {
+              const task = session.liveBackgroundTasks.get(message.agent_id);
+              if (task) task.parentToolUseId = message.parent_tool_use_id;
+            }
             if (message.type === "assistant") {
               await closeRetractedToolCalls(message);
               retractedToolCallsOf(session).sent(message);
