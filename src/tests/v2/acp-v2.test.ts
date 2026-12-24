@@ -9091,6 +9091,47 @@ describe("ACP v2 model cycles that Claude Code starts on its own", () => {
       { type: "text", text: "The build passed." },
     ]);
   });
+
+  // Claude Code stays `running` while a background subagent works, so no `idle`
+  // comes between the turn's result and the follow-up's request.
+  it.each([
+    { end: "its output", output: ["The build passed."], overrides: {}, idle: "idle end_turn" },
+    {
+      end: "a failed request",
+      output: ["API Error: 400 bad request"],
+      overrides: { is_error: true },
+      idle: "idle error",
+    },
+    { end: "a cancel before any output", output: [], overrides: ABORTED, idle: "idle cancelled" },
+  ])(
+    "reports a follow-up as running from its model request until $end",
+    async ({ output, overrides, idle }) => {
+      const answer = Promise.withResolvers<void>();
+      sdk.interrupt = async () => answer.resolve();
+      scriptTurns(async function* (options) {
+        yield markersInit(options);
+        yield assistantText(options, "Started the build.");
+        yield result(options);
+        yield requesting(options);
+        await answer.promise;
+        for (const value of output) yield assistantText(options, value, "msg_followup");
+        yield followupResult(options, overrides);
+        yield idleState(options);
+      });
+      const client = await promptAndWait(2, async (agent, sessionId, client) => {
+        await vi.waitFor(() =>
+          expect(turnTrace(client.sessionUpdates)).toEqual([...endedTurn, "running"]),
+        );
+        if (overrides === ABORTED) {
+          await agent.notify(v2.methods.agent.session.cancel, { sessionId });
+        } else {
+          answer.resolve();
+        }
+      });
+
+      expect(turnTrace(client.sessionUpdates).at(-1)).toBe(idle);
+    },
+  );
 });
 
 // The session reports `requires_action` only for a request that blocks its

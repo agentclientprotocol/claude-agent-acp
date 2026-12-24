@@ -12,9 +12,10 @@
  *   `discarded` or `refused` fails the prompt. A prompt with an
  *   `idempotencyKey` is pushed once per key (see `prompt-keys.ts`).
  * - The foreground work is Claude Code's turn: it starts with a prompt's
- *   `started` frame or echo, or with the main conversation's output (a
- *   cycle that Claude Code starts on its own, such as after a background
- *   task ends), and ends with the turn's `result`, whose stop reason
+ *   `started` frame or echo, or with a cycle that Claude Code starts on its
+ *   own, such as after a background task ends: at its model request when
+ *   Claude Code reported no `idle` since the last result, else at the main
+ *   conversation's output. It ends with the turn's `result`, whose stop reason
  *   and quota the idle carries (see `outcome.ts`). Claude Code's own
  *   `session_state_changed` stays `running` while background subagents work,
  *   which v2 lists as background work instead (`background`), so its `idle`
@@ -1285,6 +1286,11 @@ export class V2Session implements RequestTarget {
             if (message.status === "requesting") {
               const prompts = (message as { user_message_uuids?: unknown }).user_message_uuids;
               this.stopped.requesting(Array.isArray(prompts) ? prompts : []);
+              // With no `idle` since the last result, Claude Code stayed
+              // `running`, as it does while background subagents work: the
+              // client was told `idle` at that result, and this request's
+              // first output can take long to come.
+              if (this.idleOwed && !this.stopped.drops(message)) this.outputStarts();
             }
             this.report(message);
             return;
@@ -1443,7 +1449,8 @@ export class V2Session implements RequestTarget {
   }
 
   /**
-   * Output of the main conversation while no turn is open starts a cycle
+   * Output of the main conversation, or a model request after a result that
+   * no `idle` followed, while no turn is open starts a cycle
    * that Claude Code started on its own. Without lifecycle frames, a pushed
    * prompt's output can come before its echo, so output while one waits is
    * that prompt's, and its echo opens the turn.
