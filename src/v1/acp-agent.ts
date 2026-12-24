@@ -156,6 +156,7 @@ import {
   withAirMeta,
 } from "../air-extension.js";
 import { defaultSessionWriters } from "./session-writers.js";
+import { DiedSessions } from "./died-sessions.js";
 import * as sessionIndex from "./session-index.js";
 import type {
   BatchGetSessionsRequest,
@@ -1763,6 +1764,8 @@ export class ClaudeAcpAgent {
   private readonly configurationChanges = new Map<string, Promise<void>>();
   /** The rewind of each session that one is running for. It never rejects. */
   private readonly sessionRewinds = new Map<string, Promise<void>>();
+  /** Sessions evicted because their Claude Code process died; a request for one resumes it (`reviveDiedSession`). */
+  private readonly diedSessions = new DiedSessions<Session>();
   /** The session a finished rewind left in place of the one it closed, so a prompt that still holds the old one can follow it. */
   private readonly rewoundSessions = new WeakMap<Session, Session>();
   /** The connection's `authStatus` state and pushes, connection-scoped like
@@ -2806,7 +2809,8 @@ export class ClaudeAcpAgent {
     // A rewind closes the session's query and resumes a new one.
     const rewinding = this.sessionRewinds.get(params.sessionId);
     if (rewinding) await rewinding;
-    let session = this.sessions[params.sessionId];
+    let session =
+      this.sessions[params.sessionId] ?? (await this.reviveDiedSession(params.sessionId));
     if (!session) {
       throw RequestError.sessionNotFound(params.sessionId);
     }
@@ -3342,6 +3346,50 @@ export class ClaudeAcpAgent {
   }
 
   /**
+   * Resumes the transcript of a session that `diedSessions` holds, under the
+   * same id, creation params, mode and model, and returns the live session.
+   * Returns `undefined` for an id it does not hold: an unknown id, or one the
+   * client closed. Concurrent callers share one revival (see `DiedSessions`).
+   */
+  private reviveDiedSession(sessionId: string): Promise<Session | undefined> {
+    const live = this.sessions[sessionId];
+    if (live) return Promise.resolve(live);
+    // The lifecycle queue orders the revival with `session/load`, `session/resume`
+    // and `session/close`, so they never start a second Claude process for the id.
+    const revival = this.diedSessions.revive(sessionId, (husk) =>
+      this.inLifecycleQueue(sessionId, () =>
+        this.serializeConfigurationChange(sessionId, () => this.resumeDiedSession(sessionId, husk)),
+      ),
+    );
+    return revival ?? Promise.resolve(undefined);
+  }
+
+  private async resumeDiedSession(sessionId: string, husk: Session): Promise<Session> {
+    // A `session/load` during the wait already brought the session back.
+    const loaded = this.sessions[sessionId];
+    if (loaded && !loaded.tornDown) return loaded;
+    const creationParams = husk.creationParams;
+    if (!creationParams || this.disposed) throw RequestError.sessionNotFound(sessionId);
+    if (husk.tornDown) throw RequestError.sessionNotFound(sessionId);
+    this.logger.log(`Resuming Claude session ${sessionId} after its process died`);
+    // The husk stays out of `sessions`, so requests during the revival wait
+    // for it here. A close meanwhile marks the husk torn down (`teardownSession`),
+    // and `createSession` then refuses to install the new query.
+    try {
+      await this.replaceSessionQuery(sessionId, husk, creationParams);
+    } catch (error) {
+      // A close during the revival makes `createSession` refuse the install.
+      if (husk.tornDown || this.disposed) throw RequestError.sessionNotFound(sessionId);
+      throw error;
+    }
+    const revived = this.sessions[sessionId];
+    if (!revived || revived === husk || revived.tornDown) {
+      throw RequestError.sessionNotFound(sessionId);
+    }
+    return revived;
+  }
+
+  /**
    * Starts the query that a held session would resume with. Claude Code writes
    * the conversation at the first prompt. If there's nothing to resume, start
    * fresh: a replacement keeps the session's id; an options probe keeps neither
@@ -3532,7 +3580,7 @@ export class ClaudeAcpAgent {
    *  `startedNewTurn` result are preserved for compatibility. */
   async steer(params: SteerRequest, options: { interrupt?: boolean } = {}): Promise<SteerResponse> {
     const sessionId = params.sessionId;
-    let session = this.sessions[sessionId];
+    let session = this.sessions[sessionId] ?? (await this.reviveDiedSession(sessionId));
     if (!session) {
       throw RequestError.sessionNotFound(sessionId);
     }
@@ -7857,7 +7905,7 @@ export class ClaudeAcpAgent {
         failAllTurns(
           RequestError.internalError(
             undefined,
-            "The Claude Agent process exited unexpectedly. Please start a new session.",
+            "The Claude Agent process exited unexpectedly. Send the prompt again to resume the session.",
           ),
         );
         this.closeQueryStream(session);
@@ -7867,7 +7915,11 @@ export class ClaudeAcpAgent {
         session.nativeSubagentRuntime?.clear();
         session.asyncTaskRuntime?.clear();
         this.replayedChildModels.delete(params.sessionId);
-        delete this.sessions[params.sessionId];
+        // Only the session's own record: a replacement may already hold the id.
+        if (this.sessions[params.sessionId] === session) {
+          delete this.sessions[params.sessionId];
+          if (!session.tornDown) this.diedSessions.remember(params.sessionId, session);
+        }
       } else {
         this.logger.error(`Session ${params.sessionId}: query stream error: ${message}`);
         failAllTurns(
@@ -8424,6 +8476,9 @@ export class ClaudeAcpAgent {
    *  wedged consumer or command holds it at most
    *  {@link TEARDOWN_TURN_END_TIMEOUT_MS}. */
   private async teardownSession(sessionId: string): Promise<void> {
+    // A closed session stays closed, also one whose process died before the close.
+    const died = this.diedSessions.forget(sessionId);
+    if (died) died.tornDown = true;
     const session = this.sessions[sessionId];
     if (!session) {
       return;
@@ -8497,6 +8552,7 @@ export class ClaudeAcpAgent {
     this.disposed = true;
     this.sessionReads.dispose();
     this.sessionIndex.dispose();
+    this.diedSessions.clear();
     await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
   }
 
@@ -8548,15 +8604,17 @@ export class ClaudeAcpAgent {
     );
   }
 
-  setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
+  async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
+    await this.reviveDiedSession(params.sessionId);
     return this.serializeConfigurationChange(params.sessionId, () =>
       this.sessionModes.setSessionMode(params),
     );
   }
 
-  setSessionConfigOption(
+  async setSessionConfigOption(
     params: SetSessionConfigOptionRequest,
   ): Promise<SetSessionConfigOptionResponse> {
+    await this.reviveDiedSession(params.sessionId);
     return this.serializeConfigurationChange(params.sessionId, () =>
       this.selectSessionConfigOption(params),
     );
@@ -11641,6 +11699,11 @@ export class ClaudeAcpAgent {
       if (this.disposed || creationOpts.replacingSession?.tornDown) {
         throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
       }
+      // A new or loaded session with the id supersedes a dead record of it.
+      // A replacement (rewind, sign-out respawn, revival) also supersedes it.
+      const superseded = this.diedSessions.forget(sessionId);
+      // Mark it torn down so that a revival already queued cannot install it again.
+      if (superseded && superseded !== creationOpts.replacingSession) superseded.tornDown = true;
       this.sessions[sessionId] = {
         query: q,
         input: input,

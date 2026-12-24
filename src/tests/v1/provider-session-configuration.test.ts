@@ -117,6 +117,10 @@ describe("provider updates preserve session configuration", { timeout: 10_000 },
         if (request.options.resume) yield* backlog;
         for await (const message of request.prompt) {
           calls.push({ prompt: message.message.content, state: { ...state } });
+          // What the SDK reports when something outside kills Claude Code (`pkill`).
+          if (message.message.content?.[0]?.text === "die") {
+            throw new Error("Claude Code process terminated by signal SIGTERM");
+          }
           yield userEcho(message);
           // The CLI reports MCP server statuses in the `system`/init of every turn.
           if (mcpServers.length > 0) {
@@ -825,5 +829,105 @@ describe("provider updates preserve session configuration", { timeout: 10_000 },
 
     expect(lastQuery().state).toMatchObject({ model: "opus", effort: "high" });
     expect(lastQuery().request.options.env?.ANTHROPIC_BASE_URL).toBe("https://recovered.example");
+  });
+
+  describe("after the Claude Code process dies", () => {
+    async function killedSession() {
+      const { sessionId } = await newSession();
+      await select(sessionId, "model", "opus");
+      await expect(prompt(sessionId, "die")).rejects.toThrow("exited unexpectedly");
+      await vi.waitFor(() => expect(agent.sessions[sessionId]).toBeUndefined());
+      return sessionId;
+    }
+
+    it("resumes the transcript under the same id and runs the prompt", async () => {
+      const sessionId = await killedSession();
+
+      await expect(prompt(sessionId, "again")).resolves.toMatchObject({ stopReason: "end_turn" });
+
+      expect(queries).toHaveLength(2);
+      expect(lastQuery().request.options.resume).toBe(sessionId);
+      expect(lastQuery().request.options.cwd).toBe(cwd);
+      expect(lastQuery().calls.filter((call) => call.prompt)).toEqual([
+        {
+          prompt: [{ type: "text", text: "again" }],
+          state: expect.objectContaining({ model: "opus" }),
+        },
+      ]);
+    });
+
+    it("resumes the session for a config option", async () => {
+      const sessionId = await killedSession();
+
+      await select(sessionId, "effort", "high");
+
+      expect(lastQuery().request.options.resume).toBe(sessionId);
+      expect(lastQuery().state).toMatchObject({ model: "opus", effort: "high" });
+    });
+
+    it("starts one Claude Code process for concurrent prompts", async () => {
+      const sessionId = await killedSession();
+
+      await Promise.all([prompt(sessionId, "one"), prompt(sessionId, "two")]);
+
+      expect(queries).toHaveLength(2);
+      expect(lastQuery().calls.filter((call) => call.prompt)).toHaveLength(2);
+    });
+
+    it("starts one Claude Code process for a prompt and a config option together", async () => {
+      const sessionId = await killedSession();
+
+      await Promise.all([prompt(sessionId, "one"), select(sessionId, "effort", "high")]);
+
+      expect(queries).toHaveLength(2);
+      expect(lastQuery().state).toMatchObject({ model: "opus", effort: "high" });
+    });
+
+    it.each(["resumeSession", "loadSession"] as const)(
+      "leaves no orphaned process when %s overlaps a revival",
+      async (method) => {
+        const sessionId = await killedSession();
+
+        const [, loaded] = await Promise.allSettled([
+          prompt(sessionId, "one"),
+          agent[method]({ sessionId, cwd, mcpServers: [] }),
+        ]);
+
+        expect(loaded.status).toBe("fulfilled");
+        const live: unknown = agent.sessions[sessionId].query;
+        // Each process the agent started is either the live one or closed.
+        for (const query of queries.slice(1)) {
+          if (query !== live) expect(query.close).toHaveBeenCalled();
+        }
+      },
+    );
+
+    it("keeps a session closed when the close overlaps a revival", async () => {
+      const sessionId = await killedSession();
+
+      const [prompted] = await Promise.allSettled([
+        prompt(sessionId, "one"),
+        agent.closeSession({ sessionId }),
+      ]);
+
+      // The prompt either ran before the close or found no session.
+      if (prompted.status === "rejected") {
+        expect(String(prompted.reason)).not.toContain("session has ended");
+      }
+      expect(agent.sessions[sessionId]).toBeUndefined();
+      for (const query of queries.slice(1)) expect(query.close).toHaveBeenCalled();
+      await expect(prompt(sessionId)).rejects.toThrow("Resource not found");
+    });
+
+    it.each([
+      ["a session the client closed", true],
+      ["an unknown session", false],
+    ])("does not resume %s", async (_name, close) => {
+      const sessionId = close ? await killedSession() : randomUUID();
+      if (close) await agent.closeSession({ sessionId });
+
+      await expect(prompt(sessionId)).rejects.toThrow("Resource not found");
+      expect(queries).toHaveLength(close ? 1 : 0);
+    });
   });
 });
