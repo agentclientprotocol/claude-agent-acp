@@ -6,6 +6,8 @@ import { deriveActivity, selectCost, type ActivityState } from "../session-index
 import {
   LiveSessionRegistry,
   linuxProcessStarts,
+  sameProcessStart,
+  windowsProcessStarts,
   type LiveRecord,
 } from "../session-index/live-registry.js";
 import { isSessionId } from "../paths.js";
@@ -711,6 +713,65 @@ describe("live registry", () => {
     await registry.readFiles(["10.json"]);
     expect(asked).toEqual([[10], [10]]);
     await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it("skips the start time of a pid that the caller knows", async () => {
+    const dir = await registryWith({
+      "10.json": {
+        pid: 10,
+        sessionId: "live",
+        procStart: "Mon Jan 1 00:00:00 2026",
+        updatedAt: now,
+      },
+      "12.json": {
+        pid: 12,
+        sessionId: "live",
+        procStart: "Sun Jan 1 00:00:00 2025",
+        updatedAt: now,
+      },
+    });
+    const asked: number[][] = [];
+    const registry = new LiveSessionRegistry({
+      dir: () => dir,
+      now: () => now,
+      isAlive: () => true,
+      processStarts: async (pids) => {
+        asked.push(pids);
+        return new Map([[12, "Mon Jan 1 00:00:00 2026"]]);
+      },
+      pidDomain: async () => "darwin",
+    });
+    const records = await registry.recordsOf("live", new Set([10]));
+    expect(records.map((record) => record.pid)).toEqual([10]);
+    expect(asked).toEqual([[12]]);
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it("compares a Windows creation time in microseconds", () => {
+    // The CLI records the exact FILETIME; WMI gives it in whole microseconds.
+    expect(sameProcessStart("134422640676746525", "134422640676746520", "win32")).toBe(true);
+    expect(sameProcessStart("134422640676746525", "134422640676746510", "win32")).toBe(false);
+    expect(sameProcessStart("134422640676746525", "134422640676746520", "linux")).toBe(false);
+    // .NET ticks of local time from the CLI's PowerShell fallback cannot be compared.
+    expect(sameProcessStart("639334016676746520", "134422640676746520", "win32")).toBe(true);
+    expect(sameProcessStart("Mon Jan 1 00:00:00 2026", "Mon Jan  1 00:00:00 2026", "darwin")).toBe(
+      true,
+    );
+  });
+
+  it("reads Windows creation times with one PowerShell run", async () => {
+    const scripts: string[] = [];
+    const starts = await windowsProcessStarts([10, 12, -1], async (script) => {
+      scripts.push(script);
+      return "10 134422640676746520\r\n99 1\r\n\r\n";
+    });
+    expect(scripts).toHaveLength(1);
+    expect(scripts[0]).toContain("'ProcessId=10 OR ProcessId=12'");
+    expect([...starts]).toEqual([[10, "134422640676746520"]]);
+    const failed = await windowsProcessStarts([10], async () => {
+      throw new Error("powershell.exe not found");
+    });
+    expect(failed.size).toBe(0);
   });
 
   it("is empty when the registry does not exist", async () => {
