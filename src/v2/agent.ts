@@ -1475,6 +1475,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       additionalDirectories,
       sessionAdapterOptions(params),
     );
+    const scheduleHooks =
+      !optionsOnly && perTaskStopAffordance ? session.tasks.schedules.hooks() : {};
     const elicitationOptions = session.elicitations.queryOptions();
     const subagent = subagentHooks((input) => session.tasks.subagentHook(input));
     // None for a query without `acp` servers. A resume cannot give a running
@@ -1557,7 +1559,9 @@ class V2Agent implements AgentHandle, SessionConnection {
           fileChangePreviewHook(session, this.logger),
           ...(mcpToolUse ? [mcpToolUse.PreToolUse] : []),
         ],
+        ...scheduleHooks,
         PostToolUse: [
+          ...(scheduleHooks.PostToolUse ?? []),
           subagent.PostToolUse,
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
           {

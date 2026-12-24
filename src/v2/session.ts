@@ -1460,6 +1460,7 @@ export class V2Session implements RequestTarget {
     // Every result moves the usage reading on, also one that ends nothing.
     const end = this.usage.record(message);
     if (isPlaceholderResult(message)) return;
+    if (this.tasks.schedules.takeChanges()) this.tasks.publish();
     this.idleOwed = true;
     const served =
       message.user_message_uuids ?? (message.user_message_uuid ? [message.user_message_uuid] : []);

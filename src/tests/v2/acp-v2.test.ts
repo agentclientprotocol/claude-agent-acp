@@ -11854,6 +11854,149 @@ describe("ACP v2 terminal of a command in the background", () => {
       return client;
     }
 
+    it("keeps an observed schedule listed until the SDK confirms its removal", async () => {
+      const cron = { id: "ce7a8a2b", schedule: "*/15 * * * *", recurring: true, prompt: "Check" };
+      const wakeup = { id: "5ab2d145", schedule: "5 10 * * *", recurring: false, prompt: "Wake" };
+      const cronItem = { type: "_claude/scheduled", scheduleId: cron.id };
+      const wakeupItem = { type: "_claude/scheduled", scheduleId: wakeup.id };
+      const provisional = { type: "_claude/scheduled" };
+      const scheduleWakeup = {
+        event: "PostToolUse",
+        tool_name: "ScheduleWakeup",
+        tool_use_id: "toolu_wakeup",
+        tool_input: { delaySeconds: 600, prompt: wakeup.prompt },
+        tool_response: { scheduledFor: 1797929220000, clampedDelaySeconds: 600, wasClamped: false },
+      } as const;
+      const steps = [
+        {
+          fields: {
+            event: "PostToolUse",
+            tool_name: "CronCreate",
+            tool_use_id: "toolu_cron",
+            tool_input: { cron: cron.schedule, prompt: cron.prompt },
+            tool_response: {
+              id: cron.id,
+              recurring: true,
+              durable: false,
+              humanSchedule: cron.schedule,
+            },
+          },
+          background: [cronItem],
+        },
+        { fields: scheduleWakeup, background: [cronItem, provisional] },
+        {
+          fields: {
+            event: "Stop",
+            stop_hook_active: false,
+            session_crons: [cron, wakeup],
+            background_tasks: [],
+          },
+          background: [wakeupItem, cronItem],
+        },
+        {
+          fields: {
+            event: "PostToolUse",
+            tool_name: "CronDelete",
+            tool_use_id: "toolu_delete",
+            tool_input: { id: cron.id },
+            tool_response: { id: cron.id },
+          },
+          background: [wakeupItem],
+        },
+        {
+          fields: {
+            event: "Stop",
+            stop_hook_active: false,
+            session_crons: [],
+            background_tasks: [],
+          },
+          background: [],
+        },
+        { fields: scheduleWakeup, background: [provisional] },
+        {
+          fields: {
+            event: "PostToolUse",
+            tool_name: "ScheduleWakeup",
+            tool_use_id: "toolu_stop_unconfirmed",
+            tool_input: { stop: true },
+            tool_response: {
+              scheduledFor: 0,
+              clampedDelaySeconds: 0,
+              wasClamped: false,
+              stopped: true,
+              cancelledWakeups: 0,
+            },
+          },
+          background: [provisional],
+        },
+        {
+          fields: {
+            event: "PostToolUse",
+            tool_name: "ScheduleWakeup",
+            tool_use_id: "toolu_stop",
+            tool_input: { stop: true },
+            tool_response: {
+              scheduledFor: 0,
+              clampedDelaySeconds: 0,
+              wasClamped: false,
+              stopped: true,
+              cancelledWakeups: 1,
+            },
+          },
+          background: [],
+        },
+      ] as const;
+      scriptTurns(
+        ...steps.map(
+          ({ fields: { event, ...fields } }) =>
+            async function* (options: Options) {
+              const input = {
+                cwd,
+                session_id: options.sessionId!,
+                transcript_path: "",
+                hook_event_name: event,
+                ...fields,
+              };
+              for (const matcher of options.hooks?.[event] ?? []) {
+                const toolName = "tool_name" in fields ? fields.tool_name : "";
+                if (matcher.matcher && !new RegExp(matcher.matcher).test(toolName)) continue;
+                for (const hook of matcher.hooks) {
+                  await hook(
+                    input as never,
+                    "tool_use_id" in fields ? fields.tool_use_id : undefined,
+                    {
+                      signal: new AbortController().signal,
+                    },
+                  );
+                }
+              }
+              yield result(options);
+              yield idleState(options);
+            },
+        ),
+      );
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        for (const [index, { background }] of steps.entries()) {
+          await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+          await vi.waitFor(() => {
+            const idles = client.sessionUpdates.flatMap(({ update }) =>
+              update.sessionUpdate === "state_update" &&
+              update.state === "idle" &&
+              "stopReason" in update &&
+              update.stopReason === "end_turn"
+                ? [update]
+                : [],
+            );
+            expect(idles).toHaveLength(index + 1);
+            expect(idles[index]).toMatchObject({ background });
+          });
+        }
+      });
+    });
+
     it("lists the terminal from the Bash result until the command's task ends, and lets the client cancel it meanwhile", async () => {
       const exited = Promise.withResolvers<void>();
       scriptTurns(async function* (options) {
