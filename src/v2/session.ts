@@ -33,6 +33,7 @@
  * {@link SessionOutput}).
  */
 import { randomUUID } from "node:crypto";
+import { isEffortCommand } from "../session-effort.js";
 import { steeringPriority } from "../steering-priority.js";
 import {
   RequestError,
@@ -214,6 +215,7 @@ export class V2Session implements RequestTarget {
   readonly stopped = new StoppedWork();
   /** The interrupt of the last `session/cancel`, while it runs. */
   private interrupting: Promise<void> | undefined;
+  private refreshEffort = false;
   /** Pushes prompts in the order they came (see {@link prompt}). */
   private pushes: Promise<void> = Promise.resolve();
   /** The result that ended the open turn, with what the turn spent. */
@@ -1392,6 +1394,7 @@ export class V2Session implements RequestTarget {
         this.stopped.promptEnded(uuid);
         if (uuid === this.cycleCommand) {
           this.steeredPrompts.delete(uuid);
+          if (this.refreshEffort) return this.endTurn();
           this.closeTurn();
         }
         return;
@@ -1428,6 +1431,9 @@ export class V2Session implements RequestTarget {
   private inserted(uuid: string): void {
     const prompt = this.takePrompt(uuid);
     if (!prompt) return;
+    const first = prompt.prompt[0];
+    if (first?.type === "text" && typeof first.text === "string" && isEffortCommand(first.text))
+      this.refreshEffort = true;
     this.fileChanges?.promptStarted(uuid);
     this.send({ sessionUpdate: "user_message", messageId: uuid, content: prompt.prompt });
     // Claude Code stores a prompt that gets a cursor: it is the newest entry now.
@@ -1553,6 +1559,24 @@ export class V2Session implements RequestTarget {
     }
     const { stopReason } = idleOutcome(this.lastEnd, this.cancelledWork, this.turnReport);
     const reporting = this.fileChanges?.turnEnding(stopReason, this.query);
+    if (this.refreshEffort) {
+      this.refreshEffort = false;
+      const command = this.turnCommand;
+      return (async () => {
+        await reporting;
+        const changed = await this.config.refreshEffort(
+          () => this.foreground && this.turnCommand === command && !this.cancelledWork,
+        );
+        if (!this.foreground || this.turnCommand !== command) return;
+        if (changed) {
+          this.send({
+            sessionUpdate: "config_option_update",
+            configOptions: this.config.options(),
+          });
+        }
+        this.closeTurn();
+      })();
+    }
     if (!reporting) return this.closeTurn();
     return reporting.then(() => this.closeTurn());
   }
@@ -1709,6 +1733,7 @@ export class V2Session implements RequestTarget {
     this.output.cancelled = false;
     this.lastEnd = undefined;
     this.turnCommand = undefined;
+    this.refreshEffort = false;
     this.cycleOpen = false;
     this.cycleCommand = undefined;
     this.turnReport.reset();

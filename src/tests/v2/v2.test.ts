@@ -103,6 +103,8 @@ const sdk = vi.hoisted(() => ({
   remoteControlAtStartup: false,
   /** Claude Code's answer to `get_settings`, with a policy that this process has not loaded. */
   settingsReport: undefined as ReturnType<typeof cliSettingsReport> | undefined,
+  settingsGate: undefined as Promise<void> | undefined,
+  settingsRead: undefined as (() => void) | undefined,
   /** When set, `reconnectMcpServer` waits for it. */
   reconnectGate: undefined as Promise<void> | undefined,
   /** The `rate_limits` of the usage read. Null is an account without plan limits. */
@@ -197,7 +199,15 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         cancelAsyncMessage: fake.cancelAsyncMessage,
         setPermissionMode: fake.setPermissionMode,
         setModel: fake.setModel,
-        ...(sdk.settingsReport ? { getSettings: async () => sdk.settingsReport } : {}),
+        ...(sdk.settingsReport
+          ? {
+              getSettings: async () => {
+                sdk.settingsRead?.();
+                await sdk.settingsGate;
+                return sdk.settingsReport;
+              },
+            }
+          : {}),
         stopTask: fake.stopTask,
         close: fake.close,
         applyFlagSettings: fake.applyFlagSettings,
@@ -288,6 +298,8 @@ beforeEach(async () => {
   sdk.enableRemoteControl = undefined;
   sdk.remoteControlAtStartup = false;
   sdk.settingsReport = undefined;
+  sdk.settingsGate = undefined;
+  sdk.settingsRead = undefined;
   sdk.reconnectGate = undefined;
   vi.mocked(forkSession).mockClear();
   vi.mocked(getSessionMessages).mockClear();
@@ -720,6 +732,143 @@ describe("ACP v2 core", () => {
         const { response, claude } = await openSession(agent);
         expect(option(response, "model").currentValue).toBe("sonnet");
         expect(claude.setModel).not.toHaveBeenCalled();
+      });
+    });
+
+    describe("Default effort", () => {
+      beforeEach(() => {
+        sdk.models = ["default", "sonnet"].map((value) => ({
+          value,
+          displayName: value,
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high"],
+        }));
+        sdk.settingsReport = cliSettingsReport({});
+      });
+      const describedAs = (description: string | undefined) => ({
+        options: expect.arrayContaining([{ value: "default", name: "Default", description }]),
+      });
+      const effortOf = (response: unknown) => option(response as v2.NewSessionResponse, "effort");
+      /** Runs `/effort high` up to its result, after which Claude Code runs High. */
+      async function typeEffortHigh(
+        agent: v2.ClientContext,
+        sessionId: string,
+        claude: (typeof sdk.processes)[number],
+      ) {
+        const answer = agent.request(v2.methods.agent.session.prompt, {
+          sessionId,
+          prompt: [{ type: "text", text: "/effort high" }],
+        });
+        claude.send(lifecycle(await claude.prompt(0), "started"));
+        await answer;
+        sdk.settingsReport = cliSettingsReport({ policy: { effortLevel: "high" } });
+        claude.send(result());
+      }
+
+      it("refreshes Default after a typed effort command", async () => {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { response, claude } = await openSession(agent);
+          expect(effortOf(response)).toMatchObject(describedAs("Medium"));
+          await typeEffortHigh(agent, response.sessionId, claude);
+          await vi.waitFor(() =>
+            expect(client.sessionUpdates).toContainEqual(
+              expect.objectContaining({
+                sessionUpdate: "config_option_update",
+                configOptions: expect.arrayContaining([
+                  expect.objectContaining({
+                    configId: "effort",
+                    currentValue: "default",
+                    ...describedAs("High"),
+                  }),
+                ]),
+              }),
+            ),
+          );
+        });
+      });
+
+      it("does not change options when cancelled during the settings read", async () => {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { response, claude } = await openSession(agent);
+          let release!: () => void;
+          const started = new Promise<void>((resolve) => (sdk.settingsRead = resolve));
+          sdk.settingsGate = new Promise<void>((resolve) => (release = resolve));
+          try {
+            await typeEffortHigh(agent, response.sessionId, claude);
+            await started;
+            await agent.notify(v2.methods.agent.session.cancel, { sessionId: response.sessionId });
+            await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
+            release();
+            await vi.waitFor(() => expect(client.states()).toContain("idle"));
+            const updated = await agent.request(v2.methods.agent.session.setConfigOption, {
+              sessionId: response.sessionId,
+              configId: "mode",
+              type: "id",
+              value: "plan",
+            });
+            expect(effortOf(updated)).toMatchObject(describedAs("Medium"));
+          } finally {
+            release();
+          }
+        });
+      });
+
+      it("keeps a mode update while reading the new model's effort", async () => {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { response, claude } = await openSession(agent);
+          let release!: () => void;
+          const started = new Promise<void>((resolve) => (sdk.settingsRead = resolve));
+          sdk.settingsGate = new Promise<void>((resolve) => (release = resolve));
+          const switching = agent.request(v2.methods.agent.session.setConfigOption, {
+            sessionId: response.sessionId,
+            configId: "model",
+            type: "id",
+            value: "sonnet",
+          });
+          await started;
+          claude.send({ type: "system", subtype: "status", status: null, permissionMode: "plan" });
+          await vi.waitFor(() =>
+            expect(client.sessionUpdates).toContainEqual(
+              expect.objectContaining({
+                sessionUpdate: "config_option_update",
+                configOptions: expect.arrayContaining([
+                  expect.objectContaining({ configId: "mode", currentValue: "plan" }),
+                ]),
+              }),
+            ),
+          );
+          release();
+          const switched = await switching;
+          expect(option(switched as v2.NewSessionResponse, "mode").currentValue).toBe("plan");
+          expect(effortOf(switched)).toMatchObject(describedAs("Medium"));
+        });
+      });
+
+      it("names the level after selecting default effort", async () => {
+        await v2Client().connect(async (agent) => {
+          const { response, claude } = await openSession(agent);
+          const pick = (value: string) =>
+            agent.request(v2.methods.agent.session.setConfigOption, {
+              sessionId: response.sessionId,
+              configId: "effort",
+              type: "id",
+              value,
+            });
+          expect(effortOf(await pick("high"))).toMatchObject({
+            currentValue: "high",
+            ...describedAs(undefined),
+          });
+          const result = await pick("default");
+          expect(claude.applyFlagSettings).toHaveBeenLastCalledWith({ effortLevel: null });
+          expect(effortOf(result)).toMatchObject({
+            currentValue: "default",
+            ...describedAs("Medium"),
+          });
+        });
       });
     });
 

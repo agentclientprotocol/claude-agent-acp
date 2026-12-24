@@ -29,6 +29,86 @@ const confirmId = "confirm_0b7c5f3e-5a7e-4d55-9a54-2f7f0a1c9e11";
 
 afterEach(() => clearHookCallbacks(sessionId));
 
+describe("typed effort", () => {
+  /** Shows Default as Medium while Claude Code answers High after `settings`. */
+  function onDefault(session: any, settings: () => Promise<unknown> = async () => undefined) {
+    session.configOptions = [
+      {
+        id: "effort",
+        name: "Effort",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default", description: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ];
+    session.query.getSettings = async () => {
+      await settings();
+      return { applied: { effort: "high" } };
+    };
+  }
+  const describedHigh = {
+    sessionUpdate: "config_option_update",
+    configOptions: [
+      expect.objectContaining({
+        currentValue: "default",
+        options: expect.arrayContaining([
+          { value: "default", name: "Default", description: "High" },
+        ]),
+      }),
+    ],
+  };
+
+  it("updates Default after the command finishes", async () => {
+    const { agent, updates } = createTestSession(async function* (input) {
+      yield* echoNextPrompt(input);
+      yield successfulResultMessage();
+    });
+    onDefault(agent.sessions[sessionId]);
+    await agent.prompt({ sessionId, prompt: [{ type: "text", text: "/effort high" }] });
+    expect(updates).toContainEqual(describedHigh);
+  });
+
+  it("updates Default after a steered effort command", async () => {
+    const { agent, updates, prompt } = createTestSession(async function* (input, agent) {
+      const messages = input[Symbol.asyncIterator]();
+      yield userEcho((await messages.next()).value);
+      await agent.steer({ sessionId, prompt: [{ type: "text", text: "/effort high" }] });
+      yield userEcho((await messages.next()).value);
+      yield successfulResultMessage();
+    });
+    onDefault(agent.sessions[sessionId]);
+    await prompt();
+    expect(updates).toContainEqual(describedHigh);
+  });
+
+  it("does not change options when cancelled during the settings read", async () => {
+    let reading!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => (reading = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { agent } = createTestSession(async function* (input) {
+      yield* echoNextPrompt(input);
+      yield successfulResultMessage();
+    });
+    const session = agent.sessions[sessionId];
+    onDefault(session, () => {
+      reading();
+      return gate;
+    });
+    const before = session.configOptions;
+    const result = agent.prompt({ sessionId, prompt: [{ type: "text", text: "/effort high" }] });
+    await started;
+    await agent.cancel({ sessionId });
+    release();
+    await result;
+    await session.consumer;
+    expect(session.configOptions).toBe(before);
+  });
+});
+
 describe("incomplete foreground tools", () => {
   it.each(["result", "EOF"] as const)(
     "fails the tool and prompt at %s even after the input stream closes",
