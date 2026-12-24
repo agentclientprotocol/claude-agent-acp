@@ -859,6 +859,54 @@ describe("ACP v2 core", () => {
     },
   );
 
+  it("preserves per-model effort when programmatic modelSettings only overrides autoCompactWindow", async () => {
+    const configDir = path.join(tempDir, "claude");
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      path.join(configDir, "settings.json"),
+      JSON.stringify({
+        effortLevel: "xhigh",
+        modelSettings: { "claude-opus-5-5": { effortLevel: "high" } },
+      }),
+    );
+    sdk.models = [
+      {
+        value: "opus",
+        resolvedModel: "claude-opus-5-5",
+        displayName: "Opus 5.5",
+        description: "",
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "medium", "high", "xhigh"],
+      },
+    ];
+    await v2Client().connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1" },
+      });
+      const response = await agent.request(v2.methods.agent.session.new, {
+        cwd,
+        _meta: {
+          claudeCode: {
+            options: {
+              model: "claude-opus-5-5",
+              settings: {
+                modelSettings: { "claude-opus-5-5": { autoCompactWindow: 1_000_000 } },
+              },
+            },
+          },
+        },
+      });
+      const effort = response.configOptions?.find((option) => option.configId === "effort");
+      expect(effort).toMatchObject({ currentValue: "high" });
+      expect(sdk.processes[0].options.settings).toMatchObject({
+        modelSettings: {
+          "claude-opus-5-5": { effortLevel: "high", autoCompactWindow: 1_000_000 },
+        },
+      });
+    });
+  });
+
   it("routes the sessions started after a gateway login through the gateway", async () => {
     const client = v2Client();
     const baseUrl = "https://gateway.example.com";

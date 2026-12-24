@@ -104,26 +104,66 @@ export function settingsEffortForModel(
   return settings.effortLevel;
 }
 
-/** Programmatic query settings have higher priority than file-backed settings,
- * matching the SDK. Keep unrelated per-model entries from lower tiers while
- * replacing entries supplied at the programmatic tier. */
-export function mergeEffortSettings(base: Settings, override: Settings | undefined): Settings {
-  if (!override) return base;
-  const overriddenModelKeys = new Set(
-    Object.keys(override.modelSettings ?? {}).map(canonicalizeModelSettingsKey),
-  );
-  const unshadowedBaseModelSettings = Object.fromEntries(
-    Object.entries(base.modelSettings ?? {}).filter(
-      ([key]) => !overriddenModelKeys.has(canonicalizeModelSettingsKey(key)),
+type ModelSettingsMap = NonNullable<Settings["modelSettings"]>;
+type ModelSettingsEntry = ModelSettingsMap[string];
+
+function mergeDefinedFields(
+  base: ModelSettingsEntry,
+  override: ModelSettingsEntry,
+): ModelSettingsEntry {
+  const merged: ModelSettingsEntry = { ...base };
+  for (const [field, value] of Object.entries(override)) {
+    if (value !== undefined) merged[field] = value;
+  }
+  return merged;
+}
+
+/** Merge `override` `modelSettings` entries over canonically-matching entries
+ *  of `base` field by field (preserving fields like `effortLevel` when an
+ *  override sets only `autoCompactWindow`), keeping `override`'s key spelling.
+ *  Unrelated entries from `base` stay when `includeBase` is true (default). */
+export function mergeModelSettings(
+  base: Settings["modelSettings"] | undefined,
+  override: Settings["modelSettings"] | undefined,
+  { includeBase = true }: { includeBase?: boolean } = {},
+): Settings["modelSettings"] {
+  if (!base && !override) return undefined;
+  const baseByCanonical = new Map<string, ModelSettingsEntry>();
+  for (const [key, entry] of Object.entries(base ?? {})) {
+    if (!entry) continue;
+    const canonical = canonicalizeModelSettingsKey(key);
+    baseByCanonical.set(canonical, mergeDefinedFields(baseByCanonical.get(canonical) ?? {}, entry));
+  }
+  const overriddenCanonical = new Set<string>();
+  const result: ModelSettingsMap = {};
+  for (const [key, entry] of Object.entries(override ?? {})) {
+    if (!entry) continue;
+    const canonical = canonicalizeModelSettingsKey(key);
+    overriddenCanonical.add(canonical);
+    const baseEntry = baseByCanonical.get(canonical);
+    result[key] = baseEntry ? mergeDefinedFields(baseEntry, entry) : { ...entry };
+  }
+  if (!includeBase) {
+    return Object.keys(result).length > 0 ? result : undefined;
+  }
+  const unshadowedBase = Object.fromEntries(
+    Object.entries(base ?? {}).filter(
+      ([key]) => !overriddenCanonical.has(canonicalizeModelSettingsKey(key)),
     ),
   );
+  return { ...unshadowedBase, ...result };
+}
+
+/** Programmatic query settings have higher priority than file-backed settings.
+ *  Keep unrelated per-model entries from lower tiers while merging fields of
+ *  matching entries so partial overrides (e.g. `autoCompactWindow` alone)
+ *  preserve file-backed per-model fields like `effortLevel`. */
+export function mergeEffortSettings(base: Settings, override: Settings | undefined): Settings {
+  if (!override) return base;
   return {
     ...base,
     ...override,
-    modelSettings:
-      base.modelSettings || override.modelSettings
-        ? { ...unshadowedBaseModelSettings, ...override.modelSettings }
-        : undefined,
+    modelSettings: mergeModelSettings(base.modelSettings, override.modelSettings),
   };
 }
 
