@@ -195,7 +195,11 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         interrupt: () => sdk.interrupt(),
         stopTask: (taskId: string) => sdk.stopTask(taskId),
         getTaskOutput: (taskId: string) => sdk.getTaskOutput(taskId),
-        close: () => sdk.close(),
+        close: () => {
+          sdk.close();
+          // As the SDK: it reports the exit of the process that it spawned.
+          (options as { onProcessExit?: (code: number) => void }).onProcessExit?.(0);
+        },
         getSettings: () => sdk.getSettings(),
         accountInfo: () => sdk.accountInfo(),
         setMcpServers: (servers: Record<string, unknown>) => sdk.setMcpServers(servers),
@@ -10108,7 +10112,14 @@ describe("ACP v2 requests that subagents make", () => {
             ],
             "abc123",
             { agentType: "Explore", name: "scout", toolUseId: "toolu_old" },
-            [transcriptRecord(sessionId, "c1", null, { role: "user", content: "Look around" })],
+            [
+              transcriptRecord(sessionId, "c1", null, { role: "user", content: "Look around" }),
+              transcriptRecord(sessionId, "c2", "c1", {
+                role: "assistant",
+                content: [{ type: "text", text: "Still fine." }],
+                stop_reason: "end_turn",
+              }),
+            ],
           );
           yield toolUseMessage(options, "toolu_send", "SendMessage", {
             to: "scout",

@@ -27,12 +27,14 @@ import { acpProtocolRouter } from "../../serve.js";
 import { validateV2Notification } from "../acp-scenarios/schema.js";
 import { writeRewindPoint } from "../../session-rewind.js";
 import { SettingsManager } from "../../settings.js";
+import { sleep } from "../../utils.js";
 import type { AgentHandle } from "../../v2/agent.js";
 import { v2ElicitationRequest } from "../../v2/elicitation.js";
 import { StoppedWork } from "../../v2/stopped-work.js";
 import { V2Session } from "../../v2/session.js";
 import { SessionTasks } from "../../v2/tasks.js";
 import {
+  appendSubagentTranscript,
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
@@ -43,7 +45,6 @@ import {
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
-  writeSubagentTranscript,
   writeTranscript,
   sideloadRefusal,
 } from "../helpers.js";
@@ -2582,6 +2583,26 @@ describe("ACP v2 core", () => {
     expect(error).toMatchObject({ code: -32002 });
   });
 
+  it("interrupts Claude Code, and answers session/close once its process has exited", async () => {
+    await v2Client().connect(async (agent) => {
+      const { response, claude } = await openSession(agent);
+      const exit = Promise.withResolvers<void>();
+      sdk.exitGate = exit.promise;
+      let closed = false;
+      const close = agent
+        .request(v2.methods.agent.session.close, { sessionId: response.sessionId })
+        .then(() => (closed = true));
+      await vi.waitFor(() => expect(claude.close).toHaveBeenCalled());
+      expect(claude.interrupt).toHaveBeenCalledOnce();
+      // This request came after the close, so without the wait the close would be answered by now.
+      await agent.request(v2.methods.agent.session.list, {});
+      expect(closed).toBe(false);
+
+      exit.resolve();
+      await close;
+    });
+  });
+
   it("closes a session that session/delete found still starting", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {
@@ -4138,6 +4159,8 @@ describe("ACP v2 core", () => {
 
           const rewinding = rewind(agent, sessionId);
           await vi.waitFor(() => expect(claude.close).toHaveBeenCalled());
+          // Only the old process exits late. The end of the connection closes the new one.
+          sdk.exitGate = undefined;
           await vi.advanceTimersByTimeAsync(9_000);
           expect(client.sessionUpdates.map((update) => update.sessionUpdate)).not.toContain(
             "session_rewound",
@@ -5300,9 +5323,12 @@ describe("ACP v2 core", () => {
         claude.send(cycleStart());
         if (announced) claude.send(child.launch());
         claude.send(child.started());
-        await writeSubagentTranscript(response.sessionId, agentId, [transcriptCall("msg_1", 10)]);
+        await appendSubagentTranscript(response.sessionId, agentId, [transcriptUser("u2", "Go")]);
         claude.send(child.ended());
         claude.send(result());
+        // Claude Code writes the last call after it reports the end.
+        await sleep(100);
+        await appendSubagentTranscript(response.sessionId, agentId, [transcriptCall("msg_1", 10)]);
         await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
         return response.sessionId;
       });

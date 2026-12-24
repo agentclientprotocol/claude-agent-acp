@@ -4545,9 +4545,9 @@ export class ClaudeAcpAgent {
 
     /** Reports the model calls of a subagent whose run ended, before that end:
      *  on the root session for a subagent without a child session. */
-    const reportSubagentCalls = async (taskId: string) => {
+    const reportSubagentCalls = async (taskId: string, status: string) => {
       if (!tokenUsage || !session.liveBackgroundTasks.get(taskId)?.isSubagent) return;
-      const updates = await tokenUsage.subagentCalls(taskId);
+      const updates = await tokenUsage.subagentCalls(taskId, status);
       const sessionId = this.announcedChildSession(session, taskId) ?? params.sessionId;
       for (const update of updates) await sendUpdate({ sessionId, update });
     };
@@ -6060,7 +6060,7 @@ export class ClaudeAcpAgent {
                 // resumed it, and the end of an earlier delegation ends
                 // nothing: the child and its live task belong to the new run.
                 if (subagents.isStaleEnd(message.task_id, message.tool_use_id)) break;
-                await reportSubagentCalls(message.task_id);
+                await reportSubagentCalls(message.task_id, message.status);
                 // The task settled — no further tool calls can originate
                 // from it, so its registry entry can be dropped.
                 await subagents.finishTask(
@@ -6120,7 +6120,7 @@ export class ClaudeAcpAgent {
                   message.patch.status === "failed" ||
                   message.patch.status === "killed"
                 ) {
-                  await reportSubagentCalls(message.task_id);
+                  await reportSubagentCalls(message.task_id, message.patch.status);
                   await subagents.finishTask(
                     message.task_id,
                     message.patch.status,
