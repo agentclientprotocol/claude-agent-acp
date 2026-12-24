@@ -403,7 +403,14 @@ import {
   progressToolCallId,
   type ToolCallUpdate,
 } from "../tool-calls/renderer.js";
-import { messageLoopYielder, Pushable, raceTimeoutAndAbort, unreachable } from "../utils.js";
+import {
+  messageLoopYielder,
+  POST_TOOL_USE_DELIVERY_TIMEOUT_MS,
+  Pushable,
+  raceTimeoutAndAbort,
+  unreachable,
+  waitBriefly,
+} from "../utils.js";
 import { UnansweredServerToolCalls } from "../tool-calls/server-tool-calls.js";
 import { isExitPlanInterruptionResult, observeExitPlanToolResults } from "../exit-plan.js";
 import { AGENT_CONFIG_ID, DEFAULT_AGENT_ID } from "../session-config-ids.js";
@@ -11272,7 +11279,13 @@ export class ClaudeAcpAgent {
                 // first of the two is recorded.
                 onEnterPlanMode: async () => {
                   const entered = this.sessions[sessionId];
-                  if (entered) await this.sessionModes.modeReported(sessionId, entered, "plan");
+                  if (entered) {
+                    await waitBriefly(
+                      this.sessionModes.modeReported(sessionId, entered, "plan"),
+                      POST_TOOL_USE_DELIVERY_TIMEOUT_MS,
+                      (error) => this.logger.error("Failed to report EnterPlanMode change:", error),
+                    );
+                  }
                 },
               }),
             ],

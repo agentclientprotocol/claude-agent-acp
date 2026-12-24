@@ -85,6 +85,79 @@ describe("PostToolUse callback ownership", () => {
     expect(first).not.toHaveBeenCalled();
     expect(second).toHaveBeenCalledOnce();
   });
+
+  it("does not stall PostToolUse when client.sessionUpdate backpressures, and logs late errors", async () => {
+    vi.useFakeTimers();
+    try {
+      const toolUseCache: ToolUseCache = {};
+      let rejectUpdate!: (err: Error) => void;
+      const errors: unknown[] = [];
+      const stalledClient = {
+        sessionUpdate: vi.fn(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              rejectUpdate = reject;
+            }),
+        ),
+      } as unknown as AcpClient;
+
+      toAcpNotifications(
+        [
+          {
+            type: "tool_use",
+            id: "toolu_stalled",
+            name: "Edit",
+            input: { file_path: "/Users/test/project/file.ts", old_string: "a", new_string: "b" },
+          },
+        ],
+        "assistant",
+        "test-session",
+        toolUseCache,
+        stalledClient,
+        { log: () => {}, error: (...args: unknown[]) => errors.push(args) },
+      );
+
+      const hook = createPostToolUseHook();
+      let settled = false;
+      const hookPromise = hook(
+        {
+          hook_event_name: "PostToolUse",
+          tool_name: "Edit",
+          tool_input: {
+            file_path: "/Users/test/project/file.ts",
+            old_string: "a",
+            new_string: "b",
+          },
+          tool_response: {
+            filePath: "/Users/test/project/file.ts",
+            oldString: "a",
+            newString: "b",
+            structuredPatch: [
+              { oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-a", "+b"] },
+            ],
+          },
+          tool_use_id: "toolu_stalled",
+          session_id: "test-session",
+          transcript_path: "/tmp/test",
+          cwd: "/tmp",
+        },
+        "toolu_stalled",
+        { signal: new AbortController().signal },
+      ).then((res) => {
+        settled = true;
+        return res;
+      });
+
+      await vi.advanceTimersByTimeAsync(150);
+      expect(settled).toBe(true);
+      await expect(hookPromise).resolves.toEqual({ continue: true });
+
+      rejectUpdate(new Error("pipe closed"));
+      await vi.waitFor(() => expect(errors).toHaveLength(1));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("tool output in tool call updates", () => {
