@@ -965,6 +965,36 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it("fails providers/set on 401 or 403 token rejection and keeps the active provider", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1" },
+      });
+      for (const status of [401, 403]) {
+        vi.mocked(fetch).mockResolvedValueOnce(new Response("invalid token", { status }));
+        await expect(
+          agent.request(v2.methods.agent.providers.set, {
+            providerId: "main",
+            apiType: "anthropic",
+            baseUrl: "https://gateway.example.com",
+          }),
+        ).rejects.toMatchObject({
+          code: -32603,
+          message: expect.stringContaining(
+            `Model listing GET /v1/models returned ${status}: the gateway rejected the token`,
+          ),
+        });
+      }
+      const listed = await agent.request(v2.methods.agent.providers.list, {});
+      expect(listed.providers[0].current).toEqual({
+        apiType: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+      });
+    });
+  });
+
   describe("a provider change of live sessions", () => {
     const setProvider = (agent: v2.ClientContext) =>
       agent.request(v2.methods.agent.providers.set, {

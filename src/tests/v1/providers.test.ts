@@ -804,6 +804,37 @@ describe("providers", () => {
       );
     });
 
+    it.each([401, 403])(
+      "fails providers/set on %s token rejection and keeps the current provider",
+      async (status) => {
+        const [agent, mockQuery] = await createAgentMock();
+        mockQueryWithModels(mockQuery);
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async () => new Response("bad token", { status })),
+        );
+        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+
+        await expect(
+          agent.unstable_setProvider({
+            providerId: "main",
+            apiType: "anthropic",
+            baseUrl: "https://gateway.example",
+          }),
+        ).rejects.toMatchObject({
+          code: -32603,
+          message: expect.stringContaining(
+            `Model listing GET /v1/models returned ${status}: the gateway rejected the token: bad token`,
+          ),
+        });
+
+        expect((await agent.unstable_listProviders({})).providers[0].current).toEqual({
+          apiType: "anthropic",
+          baseUrl: "https://api.anthropic.com",
+        });
+      },
+    );
+
     it("lists nothing without providers/set or for a vertex provider", async () => {
       const [agent, mockQuery] = await createAgentMock();
       mockQueryWithModels(mockQuery);
