@@ -60,6 +60,8 @@ import {
   startAroundRefusedMcpServers,
 } from "../mcp-servers.js";
 import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
+import { backgroundQuery } from "../background-session/query.js";
+import { BACKGROUND_SESSIONS, launch, remove } from "../background-session/supervisor.js";
 import {
   MCP_APPS_CAPABILITY,
   MCP_CALL_TOOL_METHOD,
@@ -661,7 +663,10 @@ class V2Agent implements AgentHandle, SessionConnection {
   }
 
   async newSession(params: v2.NewSessionRequest): Promise<v2.NewSessionResponse> {
-    const sessionId = randomUUID();
+    // The background service picks the id, so its session starts first.
+    const sessionId = BACKGROUND_SESSIONS
+      ? await launch(await validatedSetup(params))
+      : randomUUID();
     const initial = initialConfigRequests(sessionId, params.configOptions);
     const session = await this.startSession(sessionId, params, undefined);
     await session.setInitialConfigOptions(initial);
@@ -1086,6 +1091,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       await this.setupSettled(sessionId);
       const live = this.sessions.get(sessionId);
       if (live || this.stopped.has(sessionId)) await this.close(sessionId);
+      if (BACKGROUND_SESSIONS) await remove(sessionId);
       await this.sessionIndex.delete(sessionId, live?.cwd);
       return {};
     });
@@ -1627,7 +1633,10 @@ class V2Agent implements AgentHandle, SessionConnection {
     });
     let q: Query;
     try {
-      q = query({ prompt: input, options });
+      q =
+        BACKGROUND_SESSIONS && !optionsOnly
+          ? backgroundQuery({ prompt: input, options }, request, this.logger.error)
+          : query({ prompt: input, options });
     } catch (error) {
       // The SDK refuses options that it cannot send to Claude Code, e.g. a
       // client's hook matcher without `hooks`: "hooks.PreToolUse[0].hooks must

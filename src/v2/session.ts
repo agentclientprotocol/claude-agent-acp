@@ -1257,7 +1257,8 @@ export class V2Session implements RequestTarget {
             // A message typed in another client of the session.
             const remote = this.adapterCommands.remoteMessage(message);
             if (remote !== undefined) this.output.userMessage(remote, message.uuid);
-            this.promptStarted(message.uuid);
+            // A background session stores the prompt under an id of its own.
+            this.promptStarted(message.uuid, (message as { storedAs?: string }).storedAs);
           }
           return;
         }
@@ -1407,12 +1408,12 @@ export class V2Session implements RequestTarget {
    * either order. A prompt that a cancel abandoned starts
    * nothing (see {@link StoppedWork}).
    */
-  private promptStarted(uuid: string): void {
+  private promptStarted(uuid: string, storedAs = uuid): void {
     if (this.stopped.promptStarted(uuid, this.foreground)) return;
     // Claude Code takes its prompts in order: the work that a cancel stopped
     // has ended, also when the cancel came while it ran nothing.
     this.tasks.foregroundCancelEnded();
-    this.inserted(uuid);
+    this.inserted(uuid, storedAs);
     this.openTurn(uuid);
   }
 
@@ -1425,21 +1426,21 @@ export class V2Session implements RequestTarget {
    * once, and a fork finds it once Claude Code stored the message. A slash
    * command gets none.
    */
-  private inserted(uuid: string): void {
+  private inserted(uuid: string, storedAs = uuid): void {
     const prompt = this.takePrompt(uuid);
     if (!prompt) return;
     this.fileChanges?.promptStarted(uuid);
-    this.send({ sessionUpdate: "user_message", messageId: uuid, content: prompt.prompt });
+    this.send({ sessionUpdate: "user_message", messageId: storedAs, content: prompt.prompt });
     // Claude Code stores a prompt that gets a cursor: it is the newest entry now.
     if (promptGetsCursor(prompt.prompt)) {
       if (this.hasHistory) {
-        const cursor = forkCursorUpdate(uuid);
+        const cursor = forkCursorUpdate(storedAs);
         this.send(this.connection.rewind ? withRewindCapability(cursor) : cursor);
       }
-      this.lastEntry = uuid;
+      this.lastEntry = storedAs;
     }
     this.hasHistory = true;
-    prompt.resolve({ messageId: uuid });
+    prompt.resolve({ messageId: storedAs });
   }
 
   /**

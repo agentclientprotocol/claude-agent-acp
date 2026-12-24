@@ -82,12 +82,15 @@ export async function mcpReadResource(query: Query, request: McpReadResourceRequ
 /** The page's own `tools/call`. Its result goes to the page and not to Claude. */
 export async function mcpCallTool(query: Query, request: McpCallToolRequest) {
   const { server, tool, arguments: args = {} } = request;
-  // The SDK's control request, which has no typed method for `mcp_call`.
-  const control = query as unknown as {
+  const { mcpCall, request: control } = query as unknown as {
+    /** Of a background session (see `background-session/query.ts`). */
+    mcpCall?(server: string, tool: string, args: object): Promise<Record<string, unknown>>;
+    /** The SDK's control request, which has no typed method for `mcp_call`. */
     request(body: object): Promise<{ response: Record<string, unknown> }>;
   };
   return failing(async () => {
-    const { response } = await control.request({
+    if (mcpCall) return mcpCall(server, tool, args);
+    const { response } = await control.call(query, {
       subtype: "mcp_call",
       tool: `mcp__${server.replace(/[^a-zA-Z0-9_-]/g, "_")}__${tool}`,
       arguments: args,

@@ -10,6 +10,8 @@ import {
   parseMcpReadResource,
   parseMcpTools,
 } from "../mcp-apps.js";
+import { backgroundQuery } from "../background-session/query.js";
+import { BACKGROUND_SESSIONS, launch, remove } from "../background-session/supervisor.js";
 import {
   agent as acpAgent,
   AgentApp,
@@ -712,6 +714,8 @@ type Turn = {
    *  consumer can match the replayed user message to this turn. It is also the
    *  id of the user message the turn reports as inserted. */
   promptUuid: string;
+  /** The id that a background session stores the prompt under, which is its own. */
+  storedAs?: string;
   /** Where the turn reports how its prompt is answered (see {@link TurnEvents}). */
   events: TurnEvents;
   /** Set once `events.inserted` has been reported: both a `started` frame
@@ -4220,12 +4224,12 @@ export class ClaudeAcpAgent {
       if (turn.getsCursor && anchor) {
         this.announceCursor(
           params.sessionId,
-          anchoredForkCursorUpdate(turn.promptUuid, anchor),
+          anchoredForkCursorUpdate(turn.storedAs ?? turn.promptUuid, anchor),
           this.lastEntities.last(params.sessionId),
         );
       }
       // Claude Code stores a prompt that gets a cursor: it is the newest entry now.
-      if (turn.getsCursor) session.lastEntryUuid = turn.promptUuid;
+      if (turn.getsCursor) session.lastEntryUuid = turn.storedAs ?? turn.promptUuid;
     };
 
     /** Ensure there is an active turn before a user-turn result that carries no
@@ -7205,6 +7209,7 @@ export class ClaudeAcpAgent {
               const sentByAdapter = session.sentUserUuids?.delete(message.uuid) ?? false;
               const queued = findUnsettledTurn(message.uuid);
               if (queued) {
+                queued.storedAs = (message as { storedAs?: string }).storedAs;
                 // Only (re)activate if this isn't already the active turn — a
                 // turn promoted early (e.g. by a result that preceded its echo)
                 // must not have its accumulated usage reset by its own echo.
@@ -8573,7 +8578,10 @@ export class ClaudeAcpAgent {
   /** Per client: see {@link sessionIndex.V1SessionIndex.deleteSession}. */
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     return this.sessionReads.transition(params.sessionId, "close", () =>
-      this.inLifecycleQueue(params.sessionId, () => this.sessionIndex.deleteSession(params)),
+      this.inLifecycleQueue(params.sessionId, async () => {
+        if (BACKGROUND_SESSIONS) await remove(params.sessionId);
+        return this.sessionIndex.deleteSession(params);
+      }),
     );
   }
 
@@ -10960,7 +10968,8 @@ export class ClaudeAcpAgent {
       // of a fresh session.
       sessionId = creationOpts.reuseSessionId;
     } else {
-      sessionId = randomUUID();
+      // The background service picks the id, so its session starts first.
+      sessionId = BACKGROUND_SESSIONS ? await launch(params) : randomUUID();
     }
     const timing = new SessionTiming(this.logger, "create", sessionId, createStartedAt);
     timing.phase("validate-cwd");
@@ -11412,10 +11421,10 @@ export class ClaudeAcpAgent {
 
     let q: Query;
     try {
-      q = query({
-        prompt: input,
-        options,
-      });
+      q =
+        BACKGROUND_SESSIONS && !creationOpts.optionsOnly
+          ? backgroundQuery({ prompt: input, options }, params, this.logger.error)
+          : query({ prompt: input, options });
     } catch (error) {
       // The SDK refuses options that it cannot send to Claude Code, e.g. a
       // client's hook matcher without `hooks`: "hooks.PreToolUse[0].hooks must
