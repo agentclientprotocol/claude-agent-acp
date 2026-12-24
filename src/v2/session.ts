@@ -1257,6 +1257,7 @@ export class V2Session implements RequestTarget {
             // A message typed in another client of the session.
             const remote = this.adapterCommands.remoteMessage(message);
             if (remote !== undefined) this.output.userMessage(remote, message.uuid);
+            else this.output.crossSessionMessage(message, message.uuid);
             this.promptStarted(message.uuid);
           }
           return;

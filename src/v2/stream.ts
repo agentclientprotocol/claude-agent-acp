@@ -24,6 +24,7 @@ import type {
   SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
+  crossSessionMessageUpdate,
   isReplayHiddenMetaMessage,
   isSyntheticLoginMessage,
   stripLocalCommandMetadata,
@@ -470,7 +471,9 @@ export class SessionOutput {
     const outputFiles = taskOutputFiles(messages);
     try {
       for (const [index, message] of messages.entries()) {
-        if (message.parent_tool_use_id !== null || isReplayHiddenMetaMessage(message)) continue;
+        if (message.parent_tool_use_id !== null) continue;
+        if (message.uuid && this.crossSessionMessage(message, message.uuid)) continue;
+        if (isReplayHiddenMetaMessage(message)) continue;
         // Claude Code's sign-in message, which the live session did not show either.
         if (message.type === "assistant" && isSyntheticLoginMessage(message.message)) continue;
         // A compaction's summary message replays as the completed compaction.
@@ -530,6 +533,13 @@ export class SessionOutput {
   /** Agent text that is not a model message, such as a local command's result. */
   agentMessage(text: string, messageId: string): void {
     this.content(text, "assistant", null, { messageId });
+  }
+
+  /** Shows a message from another Claude Code session; whether it was one. */
+  crossSessionMessage(message: unknown, messageId: string): boolean {
+    const update = crossSessionMessageUpdate(this.sessionId, message, messageId);
+    if (update) this.emit([update]);
+    return update !== undefined;
   }
 
   /**

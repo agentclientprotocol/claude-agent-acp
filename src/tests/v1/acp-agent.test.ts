@@ -42,6 +42,7 @@ import {
 } from "../../sdk-to-acp.js";
 import { promptToClaude } from "../../prompt-to-claude.js";
 import {
+  crossSessionMessageUpdate,
   isReplayHiddenMetaMessage,
   isSyntheticLoginMessage,
   stripLocalCommandMetadata,
@@ -60,6 +61,9 @@ import {
 import { TokenUsageReports } from "../../token-usage.js";
 import { Pushable } from "../../utils.js";
 import {
+  CROSS_SESSION_ORIGIN,
+  crossSessionMessageShown,
+  transcriptCrossSessionMessage,
   cliSettingsReport,
   heldRequest,
   initializeClient,
@@ -3442,6 +3446,42 @@ describe("meta messages from other agents, sessions and channels", () => {
     expect(isReplayHiddenMetaMessage({ ...peerMessage, origin: { kind: "human" } })).toBe(false);
     expect(isReplayHiddenMetaMessage({ ...peerMessage, type: "assistant" })).toBe(false);
     expect(isReplayHiddenMetaMessage(undefined)).toBe(false);
+  });
+
+  it("crossSessionMessageUpdate shows only a message another session sent, with a body", () => {
+    const shown = (origin: object) =>
+      crossSessionMessageUpdate("s1", transcriptCrossSessionMessage("m1", origin), "m1")?.update;
+
+    expect(shown(CROSS_SESSION_ORIGIN)).toEqual(crossSessionMessageShown("m1"));
+    expect(shown({ ...CROSS_SESSION_ORIGIN, name: undefined })).toMatchObject({
+      content: {
+        text: "Message from uds:/run/user/1000/cc-socks/4242.sock:\n\nThe migration finished.",
+      },
+    });
+    // Before Claude Code 2.1.205: no body, and the text is the envelope.
+    expect(shown({ ...CROSS_SESSION_ORIGIN, body: undefined })).toBeUndefined();
+    // A subagent's hand-back, which the client sees as the subagent's result.
+    expect(shown({ ...CROSS_SESSION_ORIGIN, senderTaskId: "t1" })).toBeUndefined();
+    expect(shown({ kind: "channel", server: "slack" })).toBeUndefined();
+  });
+
+  it("loadSession replay shows a message from another session", async () => {
+    const updates: SessionNotification[] = [];
+    const client = {
+      sessionUpdate: async (u: SessionNotification) => {
+        updates.push(u);
+      },
+    } as unknown as AcpClient;
+    const agent = new ClaudeAcpAgent(client, { log: () => {}, error: () => {} });
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([
+      transcriptCrossSessionMessage("peer-1"),
+    ] as unknown as Awaited<ReturnType<typeof getSessionMessages>>);
+
+    await (
+      agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+    ).replaySessionHistory("s1");
+
+    expect(updates.map(({ update }) => update)).toEqual([crossSessionMessageShown("peer-1")]);
   });
 
   it("loadSession replay skips them but keeps the user's own prompt", async () => {

@@ -50,6 +50,8 @@ import { customTitleSidecarPath } from "../../session-index/transcript-scan.js";
 import { LIST_CHANGES_METHOD, type ListChanges } from "../../session-index/list-subscriptions.js";
 import type { BatchGetSessionsResponse } from "../../session-index/service.js";
 import {
+  crossSessionMessageShown,
+  transcriptCrossSessionMessage,
   catalogRows,
   claudeCodeMcpRequest,
   cliSettingsReport,
@@ -15531,6 +15533,41 @@ describe("ACP v2 Remote Control", () => {
         messageId: "remote-message",
         content: { type: "text", text: "typed on my phone" },
       },
+    ]);
+  });
+
+  it("shows a message from another Claude Code session, live and on resume", async () => {
+    scriptTurns(async function* (options) {
+      yield result(options);
+      yield {
+        ...transcriptCrossSessionMessage("peer"),
+        session_id: options.sessionId,
+        isReplay: true,
+      };
+      yield assistantText(options, "Noted.", "msg_peer");
+      yield result(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+      await vi.waitFor(() => expect(client.updates("agent_message_chunk")).toHaveLength(1));
+      await agent.request(v2.methods.agent.session.close, { sessionId });
+      vi.mocked(getSessionMessages).mockResolvedValueOnce([
+        transcriptCrossSessionMessage("peer"),
+      ] as unknown as Awaited<ReturnType<typeof getSessionMessages>>);
+      await agent.request(v2.methods.agent.session.resume, {
+        sessionId,
+        cwd,
+        replayFrom: { type: "start" },
+      });
+      await client.authUpdate(1);
+    });
+
+    expect(client.updates("user_message_chunk")).toEqual([
+      crossSessionMessageShown("peer"),
+      crossSessionMessageShown("peer"),
     ]);
   });
 });

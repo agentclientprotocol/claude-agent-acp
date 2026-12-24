@@ -518,6 +518,7 @@ import { subagentHookOptions } from "../subagent-configuration.js";
 import type { AcpClient } from "../acp-client.js";
 import type { Logger } from "../logger.js";
 import {
+  crossSessionMessageUpdate,
   isReplayHiddenMetaMessage,
   isSyntheticLoginMessage,
   LOCAL_ONLY_COMMANDS,
@@ -7309,6 +7310,12 @@ export class ClaudeAcpAgent {
                     this.announceCursor(params.sessionId, forkCursorUpdate(message.uuid), before);
                   }
                 }
+                const crossSessionMessage = crossSessionMessageUpdate(
+                  params.sessionId,
+                  message,
+                  messageIdForGrouping(message),
+                );
+                if (crossSessionMessage) await sendUpdate(crossSessionMessage);
                 // Otherwise an unrelated replay (e.g. the echo of an already-settled turn).
                 break;
               }
@@ -8995,9 +9002,17 @@ export class ClaudeAcpAgent {
       const pause = messageLoopYielder.maybeYield();
       if (pause) await pause;
       detached?.signal.throwIfAborted();
-      if (pending?.stopped || isReplayHiddenMetaMessage(message)) {
+      if (pending?.stopped) return;
+      const crossSessionMessage = crossSessionMessageUpdate(
+        sessionId,
+        message,
+        messageIdForGrouping(message),
+      );
+      if (crossSessionMessage) {
+        await publish(crossSessionMessage);
         return;
       }
+      if (isReplayHiddenMetaMessage(message)) return;
       // In the RFD form a child's history comes from its own transcript, so a
       // subagent message that the session transcript stores inline is skipped.
       if (rfdReplay && !child && parentToolUseIdOf(message)) return;
