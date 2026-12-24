@@ -231,3 +231,26 @@ export function isReplayHiddenMetaMessage(message: unknown): boolean {
     REPLAY_HIDDEN_META_ORIGIN_KINDS.has(origin.kind)
   );
 }
+
+/**
+ * Runtime `system` message subtypes emitted by Claude Code / the SDK that are
+ * absent from the published `SDKMessage` union and carry no ACP update yet.
+ * Ignoring them prevents `unreachable()` from logging `"Unexpected case"` on
+ * every turn; clients that opt into `emitRawSDKMessages` still receive them.
+ */
+const IGNORED_CLI_SYSTEM_SUBTYPES = new Set([
+  "post_turn_summary",
+  "task_summary",
+  "permission_check_status",
+  "bridge_state",
+  "session_metadata",
+]);
+
+/** Whether `message` is a known CLI `system` frame that needs no ACP handling. */
+export function isIgnoredCliSystemMessage(message: unknown): boolean {
+  if (!message || typeof message !== "object") return false;
+  const { type, subtype } = message as { type?: unknown; subtype?: unknown };
+  return (
+    type === "system" && typeof subtype === "string" && IGNORED_CLI_SYSTEM_SUBTYPES.has(subtype)
+  );
+}

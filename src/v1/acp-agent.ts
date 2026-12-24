@@ -518,6 +518,7 @@ import { subagentHookOptions } from "../subagent-configuration.js";
 import type { AcpClient } from "../acp-client.js";
 import type { Logger } from "../logger.js";
 import {
+  isIgnoredCliSystemMessage,
   isReplayHiddenMetaMessage,
   isSyntheticLoginMessage,
   LOCAL_ONLY_COMMANDS,
@@ -6301,7 +6302,7 @@ export class ClaudeAcpAgent {
               default: {
                 const title = titleChangedTo(message);
                 if (title !== undefined) await session.titles.onCliTitleChanged(title);
-                else unreachable(message, this.logger);
+                else if (!isIgnoredCliSystemMessage(message)) unreachable(message, this.logger);
                 break;
               }
             }

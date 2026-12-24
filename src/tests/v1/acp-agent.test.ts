@@ -12482,6 +12482,81 @@ describe("stop reason propagation", () => {
     expect(errors.filter((e) => e.includes("unknown command_lifecycle state"))).toEqual([]);
   });
 
+  it.each([
+    "post_turn_summary",
+    "task_summary",
+    "permission_check_status",
+    "bridge_state",
+    "session_metadata",
+  ])("ignores CLI system frame %s without logging an unexpected-case error", async (subtype) => {
+    const errors: string[] = [];
+    const mockClient = { sessionUpdate: async () => {} } as unknown as AcpClient;
+    const agent = new ClaudeAcpAgent(mockClient, {
+      log: () => {},
+      error: (msg: unknown) => errors.push(String(msg)),
+    });
+
+    injectGeneratorSession(agent, (input) => {
+      async function* messageGenerator() {
+        const iter = input[Symbol.asyncIterator]();
+        const { value: userMessage } = await iter.next();
+        yield userEcho(userMessage);
+        yield {
+          type: "system",
+          subtype,
+          uuid: randomUUID(),
+          session_id: "test-session",
+        };
+        yield createResultMessage({ subtype: "success", stop_reason: "end_turn", is_error: false });
+        yield { type: "system", subtype: "session_state_changed", state: "idle" };
+      }
+      return messageGenerator();
+    });
+
+    const response = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "test" }],
+    });
+
+    expect(response.stopReason).toBe("end_turn");
+    expect(errors.filter((e) => e.includes("Unexpected case"))).toEqual([]);
+  });
+
+  it("still logs an unexpected-case error for unknown system subtypes", async () => {
+    const errors: string[] = [];
+    const mockClient = { sessionUpdate: async () => {} } as unknown as AcpClient;
+    const agent = new ClaudeAcpAgent(mockClient, {
+      log: () => {},
+      error: (msg: unknown) => errors.push(String(msg)),
+    });
+
+    injectGeneratorSession(agent, (input) => {
+      async function* messageGenerator() {
+        const iter = input[Symbol.asyncIterator]();
+        const { value: userMessage } = await iter.next();
+        yield userEcho(userMessage);
+        yield {
+          type: "system",
+          subtype: "truly_unknown_system_frame",
+          uuid: randomUUID(),
+          session_id: "test-session",
+        };
+        yield createResultMessage({ subtype: "success", stop_reason: "end_turn", is_error: false });
+        yield { type: "system", subtype: "session_state_changed", state: "idle" };
+      }
+      return messageGenerator();
+    });
+
+    await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "test" }],
+    });
+
+    expect(
+      errors.some((e) => e.includes("Unexpected case") && e.includes("truly_unknown_system_frame")),
+    ).toBe(true);
+  });
+
   it("publishes active_goal as provider-neutral session state without changing turn settlement", async () => {
     const updates: any[] = [];
     const mockClient = {
