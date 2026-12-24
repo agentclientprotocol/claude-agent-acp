@@ -74,7 +74,7 @@ import {
   resumedModelFromTranscript,
 } from "../resumed-session.js";
 import { mergeEffortSettings } from "../session-effort.js";
-import { configuredSettings, resolveThinkingConfig } from "../session-env.js";
+import { configuredSettings, resolveThinkingConfig, withTodoToolsEnv } from "../session-env.js";
 import { resolveInitialPermissionMode, startModeUnderPolicy } from "../session-mode.js";
 import {
   SESSION_READ_METHOD,
@@ -1572,7 +1572,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         ],
         ...reportHooks(session),
       }),
-      env: {
+      env: withTodoToolsEnv({
         ...process.env,
         ...client?.env,
         // The gateway login or the provider (see `auth.ts`).
@@ -1580,7 +1580,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         // `session_state_changed`, which is the session's state.
         CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
         ...STARTUP_FAILURE_RESULTS_ENV,
-      },
+      }),
       ...(resume !== undefined ? { resume } : { sessionId }),
       ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
       ...(optionsOnly &&

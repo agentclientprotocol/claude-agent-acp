@@ -1451,6 +1451,23 @@ describe("ACP v2 core", () => {
     // Each prompt is echoed, and the session's state is reported.
     expect(claude.options.extraArgs).toMatchObject({ "replay-user-messages": "" });
     expect(claude.options.env?.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS).toBe("1");
+    expect(claude.options.env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe("1");
+  });
+
+  it("lets process.env or client env override CLAUDE_CODE_ENABLE_TODO_TOOLS", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+        capabilities: {},
+      });
+      await agent.request(v2.methods.agent.session.new, {
+        cwd,
+        _meta: { claudeCode: { options: { env: { CLAUDE_CODE_ENABLE_TODO_TOOLS: "0" } } } },
+      });
+    });
+    expect(sdk.processes[0].options.env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe("0");
   });
 
   it.each<{ name: string; option: string; own?: unknown; byDefault?: unknown }>([
