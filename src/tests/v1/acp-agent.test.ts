@@ -19091,6 +19091,25 @@ describe("assembled assistant text fallback", () => {
     expect(messageChunkTexts(updates)).toEqual(["hello ", "world"]);
   });
 
+  it("sends streamed text once when a reply arrives as one assistant message per block", async () => {
+    const { agent, updates } = createMockAgentWithCapture();
+    // The CLI can send a reply as separate assistant messages that share one id,
+    // one content block each (thinking, then text), after all blocks streamed.
+    injectSession(agent, [
+      messageStart("msg-multi-block"),
+      thinkingDelta("Let me think."),
+      textDelta("The answer."),
+      assistantMessage("msg-multi-block", [{ type: "thinking", thinking: "Let me think." }]),
+      assistantMessage("msg-multi-block", [{ type: "text", text: "The answer." }]),
+      result(),
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    expect(messageChunkTexts(updates)).toEqual(["The answer."]);
+  });
+
   it.each([
     {
       sends: "nothing of a block that a MessageDisplay hook rewrote after it streamed",

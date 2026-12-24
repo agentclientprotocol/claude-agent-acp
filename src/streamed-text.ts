@@ -96,6 +96,10 @@ export function releasedDelta(streamedBlocks: StreamedBlock[], delta: BetaRawCon
  *
  * Held thinking has not gone out, so its block is forwarded whole. Tool-use
  * and other blocks pass through untouched.
+ *
+ * The streamed blocks this message matched are removed from `streamedBlocks`,
+ * so a reply that arrives as several consolidated messages, one content block
+ * each, keeps the entries for the blocks later messages still carry.
  */
 export function unstreamedRemainder<Block extends { type: string }>(
   message: { id: string; content: Block[] },
@@ -127,6 +131,16 @@ export function unstreamedRemainder<Block extends { type: string }>(
       continue;
     }
     kept.push(item);
+  }
+
+  // Keep the entries this message did not match: a reply can arrive as one
+  // consolidated message per content block (same message id), and the later
+  // messages still need their entries to be recognized as streamed.
+  if (streamPos > 0) {
+    const consumed = new Set(delivered.slice(0, streamPos));
+    for (let i = streamedBlocks.length - 1; i >= 0; i--) {
+      if (consumed.has(streamedBlocks[i])) streamedBlocks.splice(i, 1);
+    }
   }
   return kept;
 }
