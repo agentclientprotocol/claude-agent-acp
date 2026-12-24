@@ -27676,6 +27676,97 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       ]);
     });
 
+    // Background agents keep the state `running`, so no transition starts the
+    // turn that reports on one of them, and the model can take long to answer.
+    it.each([
+      ["its output", [assistantText("the first build passed")], {}, "completed"],
+      [
+        "a failed request",
+        [assistantText("API Error: 400 bad request")],
+        { is_error: true },
+        "failed",
+      ],
+      [
+        "an interrupt before any output",
+        [],
+        { subtype: "error_during_execution", is_error: true, stop_reason: null },
+        "failed",
+      ],
+    ])(
+      "starts the turn at its model request and ends it after %s",
+      async (_name, output, result, state) => {
+        const { agent, asyncTaskUpdates } = await airAgent();
+        const wake = Promise.withResolvers<void>();
+        const answer = Promise.withResolvers<void>();
+        const states = () => asyncTaskUpdates().map((u) => u.state ?? u.sessionUpdate);
+        injectGeneratorSession(agent, (input) => {
+          async function* messageGenerator() {
+            const iter = input[Symbol.asyncIterator]();
+            yield userEcho((await iter.next()).value);
+            yield running();
+            // The prompt's own request starts no task.
+            yield requesting();
+            yield resultMessage();
+            await wake.promise;
+            yield shellNotification();
+            yield requesting();
+            await answer.promise;
+            yield* output;
+            yield resultMessage({ origin: { kind: "task-notification" }, ...result });
+          }
+          return messageGenerator();
+        });
+
+        await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+        expect(states()).toEqual([]);
+        wake.resolve();
+        await waitFor(() => states().length > 0);
+        expect(states()).toEqual(["async_task_spawned"]);
+
+        answer.resolve();
+        await agent.sessions["test-session"]?.consumer;
+
+        expect(states()).toEqual(["async_task_spawned", state]);
+      },
+    );
+
+    // The cancel's window is still open when the follow-up's request starts.
+    it("starts the turn at the model request of a follow-up after a cancel", async () => {
+      const { agent, asyncTaskUpdates } = await airAgent();
+      const cancelled = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<void>();
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          const { value: prompt } = await iter.next();
+          yield markersInit;
+          yield userEcho(prompt);
+          yield running();
+          yield requesting(prompt.uuid);
+          await cancelled.promise;
+          yield resultMessage({ subtype: "error_during_execution", is_error: true });
+          yield shellNotification();
+          yield requesting();
+          await answer.promise;
+          yield resultMessage({ origin: { kind: "task-notification" } });
+        }
+        return messageGenerator();
+      });
+
+      const prompt = agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "go" }],
+      });
+      await waitFor(() => !!agent.sessions["test-session"]?.activeTurn);
+      await agent.cancel({ sessionId: "test-session" });
+      cancelled.resolve();
+      await expect(prompt).resolves.toMatchObject({ stopReason: "cancelled" });
+      await waitFor(() => asyncTaskUpdates().length > 0);
+
+      answer.resolve();
+      await agent.sessions["test-session"]?.consumer;
+    });
+
     // Issue #1453: a previous cycle's trailing idle completed the next turn task.
     it.each(["result", "idle"] as const)(
       "keeps the next turn task open across an owed idle until its own %s",

@@ -5378,7 +5378,8 @@ export class ClaudeAcpAgent {
 
         // From CLI 2.1.270 the state stays `running` while background agents
         // run, so a turn that their notification starts has no `running`
-        // transition. Its first output with no prompt open starts its task.
+        // transition. Its model request starts its task (see the `status`
+        // case), or its first output with no prompt open.
         if (
           asyncTasks.enabled &&
           !asyncTasks.autonomousTurnOpen &&
@@ -5511,7 +5512,15 @@ export class ClaudeAcpAgent {
                   // The stopped work's tail has drained, as at activation.
                   compaction.resume();
                 }
-                if (message.status === "requesting") session.modelRequestSinceResult = true;
+                if (message.status === "requesting") {
+                  session.modelRequestSinceResult = true;
+                  // A request with no prompt open is a turn of Claude Code's
+                  // own, such as the report on a background task. Its first
+                  // output can take a long time, so its task starts here. Every
+                  // such request is followed by a result, also a failed or
+                  // interrupted one.
+                  if (noTurnOwnsCycle()) await asyncTasks.autonomousTurnStarted();
+                }
                 if (message.status === "compacting") {
                   await compaction.start(message.uuid);
                 } else if (message.compact_result === "success") {
