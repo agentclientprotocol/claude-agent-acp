@@ -195,7 +195,11 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         interrupt: () => sdk.interrupt(),
         stopTask: (taskId: string) => sdk.stopTask(taskId),
         getTaskOutput: (taskId: string) => sdk.getTaskOutput(taskId),
-        close: () => sdk.close(),
+        close: () => {
+          sdk.close();
+          // As the SDK: it reports the exit of the process that it spawned.
+          (options as { onProcessExit?: (code: number) => void }).onProcessExit?.(0);
+        },
         getSettings: () => sdk.getSettings(),
         accountInfo: () => sdk.accountInfo(),
         setMcpServers: (servers: Record<string, unknown>) => sdk.setMcpServers(servers),

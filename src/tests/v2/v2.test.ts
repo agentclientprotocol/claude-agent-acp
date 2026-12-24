@@ -2582,6 +2582,26 @@ describe("ACP v2 core", () => {
     expect(error).toMatchObject({ code: -32002 });
   });
 
+  it("interrupts Claude Code, and answers session/close once its process has exited", async () => {
+    await v2Client().connect(async (agent) => {
+      const { response, claude } = await openSession(agent);
+      const exit = Promise.withResolvers<void>();
+      sdk.exitGate = exit.promise;
+      let closed = false;
+      const close = agent
+        .request(v2.methods.agent.session.close, { sessionId: response.sessionId })
+        .then(() => (closed = true));
+      await vi.waitFor(() => expect(claude.close).toHaveBeenCalled());
+      expect(claude.interrupt).toHaveBeenCalledOnce();
+      // This request came after the close, so without the wait the close would be answered by now.
+      await agent.request(v2.methods.agent.session.list, {});
+      expect(closed).toBe(false);
+
+      exit.resolve();
+      await close;
+    });
+  });
+
   it("closes a session that session/delete found still starting", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {
@@ -4138,6 +4158,8 @@ describe("ACP v2 core", () => {
 
           const rewinding = rewind(agent, sessionId);
           await vi.waitFor(() => expect(claude.close).toHaveBeenCalled());
+          // Only the old process exits late. The end of the connection closes the new one.
+          sdk.exitGate = undefined;
           await vi.advanceTimersByTimeAsync(9_000);
           expect(client.sessionUpdates.map((update) => update.sessionUpdate)).not.toContain(
             "session_rewound",
