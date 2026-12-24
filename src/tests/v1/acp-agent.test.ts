@@ -25,6 +25,7 @@ import {
 import type { AcpSessionNotification } from "../../acp-subagents.js";
 import { NativeSubagentRuntime } from "../../native-subagents.js";
 import { nodeToWebWritable, nodeToWebReadable } from "../../utils.js";
+import { ClientCapabilities as ToolCallCapabilities } from "../../tool-calls/client-capabilities.js";
 import { createPostToolUseHook, markdownEscape, toDisplayPath } from "../../tools.js";
 import { toolUpdateFromDiffToolResponse } from "../../diff.js";
 import { ToolCallFieldTracker } from "../../tool-calls/field-tracker.js";
@@ -24550,6 +24551,7 @@ describe("output after a cancel", () => {
 // the Bash result, as before.
 describe("terminal of a command in the background", () => {
   const TERMINAL_CLIENT: ClientCapabilities = { _meta: { terminal_output: true } };
+  const CHUNK_CLIENT: ClientCapabilities = { _meta: { terminal_output_delta: true } };
   let dir: string;
   let outputFile: string;
   let launchText: string;
@@ -24582,9 +24584,37 @@ describe("terminal of a command in the background", () => {
     content: [{ type: "tool_result", tool_use_id: "toolu_bg", content }],
   });
 
-  /** A turn that sends `make test` to the background with the Bash result
-   *  `resultText`; the command's task ends once `ended` resolves. */
-  function backgroundCommand(resultText: string, ended: Promise<void>) {
+  /** A Monitor call. Its result names no output file, only the notification of its end does. */
+  const monitorUse = {
+    type: "tool_use",
+    id: "toolu_bg",
+    name: "Monitor",
+    input: { command: "make test", description: "test failures", timeout_ms: 300000 },
+  };
+  const monitorText = "Monitor started (task bg1, expires in 5m unless the source ends first).";
+  const monitorEnd = () =>
+    "<task-notification>\n<task-id>bg1</task-id>\n<tool-use-id>toolu_bg</tool-use-id>\n" +
+    `<output-file>${outputFile}</output-file>\n<status>failed</status>\n` +
+    '<summary>Monitor "test failures" script failed (exit 3)</summary>\n</task-notification>';
+
+  /** A turn that sends `make test` to the background with the tool call `use`
+   *  and its result `resultText`; the command's task ends once `ended`
+   *  resolves, or before the result (`endsFirst`). */
+  function backgroundCommand(
+    use: typeof bashUse | typeof monitorUse,
+    resultText: string,
+    endsFirst: boolean,
+    ended: Promise<void>,
+  ) {
+    const end = [
+      taskEvent("task_updated", { patch: { status: "completed" } }),
+      taskEvent("task_notification", {
+        tool_use_id: "toolu_bg",
+        status: "completed",
+        output_file: outputFile,
+        summary: 'Background command "make test" completed',
+      }),
+    ];
     return (input: Pushable<any>) =>
       (async function* () {
         const iter = input[Symbol.asyncIterator]();
@@ -24604,7 +24634,7 @@ describe("terminal of a command in the background", () => {
             id: "msg_bg",
             role: "assistant",
             model: "claude-sonnet-4-20250514",
-            content: [bashUse],
+            content: [use],
             usage: {
               input_tokens: 0,
               output_tokens: 0,
@@ -24613,16 +24643,20 @@ describe("terminal of a command in the background", () => {
             },
           },
         };
+        if (endsFirst) yield* end;
         yield {
           type: "user",
           message: bashResult(resultText),
-          tool_use_result: {
-            stdout: "",
-            stderr: "",
-            interrupted: false,
-            isImage: false,
-            backgroundTaskId: "bg1",
-          },
+          tool_use_result:
+            use === monitorUse
+              ? { taskId: "bg1", timeoutMs: 300000, persistent: false }
+              : {
+                  stdout: "",
+                  stderr: "",
+                  interrupted: false,
+                  isImage: false,
+                  backgroundTaskId: "bg1",
+                },
           parent_tool_use_id: null,
           uuid: randomUUID(),
           session_id: "test-session",
@@ -24630,13 +24664,7 @@ describe("terminal of a command in the background", () => {
         yield successfulResultMessage();
         yield idle;
         await ended;
-        yield taskEvent("task_updated", { patch: { status: "completed" } });
-        yield taskEvent("task_notification", {
-          tool_use_id: "toolu_bg",
-          status: "completed",
-          output_file: outputFile,
-          summary: 'Background command "make test" completed',
-        });
+        if (!endsFirst) yield* end;
       })();
   }
 
@@ -24663,16 +24691,32 @@ describe("terminal of a command in the background", () => {
   }
 
   /** Runs the turn, and returns the terminal's trace before and after the prompt's answer.
-   *  Claude Code writes `closingLine` just after the end of the command's task. */
+   *  Claude Code reads `written` as the output so far, which the client is `shown` before the
+   *  command ends, and writes `closingLine` just after the end of the command's task. */
   async function run(
     capabilities: ClientCapabilities,
-    { resultText = launchText, closingLine = "", queryDies = false } = {},
+    {
+      use = bashUse as typeof bashUse | typeof monitorUse,
+      resultText = launchText,
+      written = "",
+      shown = [] as string[],
+      closingLine = "",
+      endsFirst = false,
+      queryDies = false,
+    } = {},
   ) {
     const { agent, updates } = await connect(capabilities);
     const ended = Promise.withResolvers<void>();
-    injectGeneratorSession(agent, backgroundCommand(resultText, ended.promise));
+    injectGeneratorSession(agent, backgroundCommand(use, resultText, endsFirst, ended.promise));
+    const getTaskOutput = vi.fn(async () => ({
+      output: written,
+      total_bytes: Buffer.byteLength(written),
+      truncated: false,
+    }));
+    Object.assign(agent.sessions["test-session"]!.query, { getTaskOutput });
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test it" }] });
     const beforeAnswer = terminalTrace(updates.splice(0));
+    await vi.waitFor(() => expect(terminalTrace(updates)).toEqual(shown), { timeout: 2000 });
     const consumer = agent.sessions["test-session"]!.consumer;
     if (queryDies) ended.reject(new Error("Claude Code process terminated by signal SIGTERM"));
     else ended.resolve();
@@ -24681,10 +24725,13 @@ describe("terminal of a command in the background", () => {
     return { beforeAnswer, afterAnswer: terminalTrace(updates) };
   }
 
-  /** Replays a Bash call with `input` from the history, and returns the terminal's trace. */
+  /** Replays the call `use` with its result from the history, then the user messages `later`,
+   *  and returns the terminal's trace. */
   async function replay(
     { agent, updates }: Awaited<ReturnType<typeof connect>>,
-    input: Record<string, unknown> = bashUse.input,
+    use: { name: string; input: Record<string, unknown> } = bashUse,
+    resultText = launchText,
+    later: string[] = [],
   ) {
     updates.length = 0;
     const entry = (type: string, uuid: string, message: unknown) => ({
@@ -24699,9 +24746,10 @@ describe("terminal of a command in the background", () => {
       entry("assistant", "a1", {
         id: "msg_bg",
         role: "assistant",
-        content: [{ ...bashUse, input }],
+        content: [{ ...bashUse, ...use }],
       }),
-      entry("user", "u1", bashResult(launchText)),
+      entry("user", "u1", bashResult(resultText)),
+      ...later.map((content, index) => entry("user", `u${index + 2}`, { role: "user", content })),
     ] as Awaited<ReturnType<typeof getSessionMessages>>);
     await (
       agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
@@ -24720,7 +24768,7 @@ describe("terminal of a command in the background", () => {
     ],
     [
       "in place of the Bash result's text for a client that appends chunks",
-      { _meta: { terminal_output_delta: true } },
+      CHUNK_CLIENT,
       "",
       "one\ntwo\n[exited with code 3]\n",
     ],
@@ -24747,6 +24795,14 @@ describe("terminal of a command in the background", () => {
       beforeAnswer: [launchText],
       afterAnswer: [{ exit: null }],
     });
+  });
+
+  it("shows the output with a Monitor's result when its command ended before it", async () => {
+    await writeFile(outputFile, "one\n");
+
+    expect(
+      await run(TERMINAL_CLIENT, { use: monitorUse, resultText: monitorText, endsFirst: true }),
+    ).toEqual({ beforeAnswer: ["one\n", { exit: null }], afterAnswer: [] });
   });
 
   it("ends an AIR client's terminal at the Bash result, as before", async () => {
@@ -24776,16 +24832,85 @@ describe("terminal of a command in the background", () => {
     await writeFile(outputFile, "one\n");
     const client = await connect(TERMINAL_CLIENT);
 
-    expect(await replay(client, { command: "cat log" })).toEqual([launchText, { exit: 0 }]);
+    expect(await replay(client, { ...bashUse, input: { command: "cat log" } })).toEqual([
+      launchText,
+      { exit: 0 },
+    ]);
   });
 
-  it("keeps the terminal of a command that still runs open in a replay", async () => {
+  it("keeps the terminal of a command that still runs open in a replay, and shows its output again until the query ends", async () => {
     await writeFile(outputFile, "one\n");
-    const client = await connect(TERMINAL_CLIENT);
-    const session = (client.agent.sessions["test-session"] = mockSessionState());
-    session.background.terminalStarted("bg1", { toolCallId: "toolu_bg" });
+    const client = await connect(CHUNK_CLIENT);
+    const session = (client.agent.sessions["test-session"] = mockSessionState({
+      liveBackgroundTasks: new Map([["bg1", { isSubagent: false }]]),
+    }));
+    const getTaskOutput = vi.fn(async () => ({
+      output: "one\n",
+      total_bytes: 4,
+      truncated: false,
+    }));
+    const send = async (update: unknown) => void client.updates.push(update as SessionNotification);
+    session.background.terminalStarted(
+      "bg1",
+      { toolCallId: "toolu_bg" },
+      {
+        owner: { ...session, query: { getTaskOutput } },
+        capabilities: ToolCallCapabilities.from(CHUNK_CLIENT),
+        send,
+        logger: { log: () => {}, error: () => {} },
+      },
+    );
+    const showsOutput = (trace: unknown[]) =>
+      vi.waitFor(() => expect(terminalTrace(client.updates)).toEqual(trace), { timeout: 2000 });
+    await showsOutput(["one\n"]);
 
     expect(await replay(client)).toEqual([launchText]);
+    await showsOutput([launchText, "one\n"]);
+
+    await session.background.queryEnded(send);
+    getTaskOutput.mockClear();
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(getTaskOutput).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["once it ended", TERMINAL_CLIENT, [], "\none\ntwo\n[exited with code 3]\n"],
+    [
+      "as it runs for a client that appends chunks, then as a whole",
+      CHUNK_CLIENT,
+      ["one\n"],
+      "one\ntwo\n[exited with code 3]\n",
+    ],
+  ])("shows the output of a Monitor's command %s", async (_, capabilities, shown, output) => {
+    await writeFile(outputFile, "one\ntwo\n");
+
+    expect(
+      await run(capabilities, {
+        use: monitorUse,
+        resultText: monitorText,
+        written: "one\n",
+        shown,
+        closingLine: "[exited with code 3]\n",
+      }),
+    ).toEqual({
+      beforeAnswer: ["Monitor started: test failures"],
+      afterAnswer: [...shown, output, { exit: null }],
+    });
+  });
+
+  it("replays the output of a Monitor's command from the file that its end names", async () => {
+    const client = await connect(TERMINAL_CLIENT);
+    await writeFile(outputFile, "one\n");
+    expect(await replay(client, monitorUse, monitorText, [monitorEnd()])).toEqual([
+      "one\n",
+      { exit: null },
+    ]);
+
+    await rm(outputFile);
+    expect(await replay(client, monitorUse, monitorText, [monitorEnd()])).toEqual([
+      "Monitor started: test failures",
+      { exit: null },
+    ]);
   });
 });
 

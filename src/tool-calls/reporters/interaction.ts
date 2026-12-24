@@ -1,6 +1,9 @@
 import type {
   AskUserQuestionInput,
+  CronCreateInput,
+  CronDeleteInput,
   ReportFindingsInput,
+  ScheduleWakeupInput,
   TaskCreateInput,
   TaskUpdateInput,
   TodoWriteInput,
@@ -246,10 +249,27 @@ export function mcpToolName(name: string): { server: string; tool: string } | un
 }
 
 /**
- * An agent control tool (SendMessage, TaskStop, ListAgents, Monitor). AIR
- * shows the result in its own frame and parses the JSON result of SendMessage
- * and TaskStop. So AIR gets the error text as plain text, without a fence.
- * A client that is not AIR gets the fenced error text.
+ * A tool that schedules a prompt (ScheduleWakeup, CronCreate) or removes a
+ * schedule (CronDelete). Its title says what the input asks for.
+ */
+export class ScheduleReporter extends GenericReporter {
+  toolUse(input: unknown): ToolUseFacts {
+    const facts = super.toolUse(input);
+    const { delaySeconds, reason, stop, cron, prompt, id } = (input ?? {}) as Partial<
+      ScheduleWakeupInput & CronCreateInput & CronDeleteInput
+    >;
+    if (stop) return { ...facts, title: "Stop the scheduled wakeups" };
+    if (delaySeconds) return { ...facts, title: `Wake up in ${delaySeconds}s: ${reason}` };
+    if (cron) return { ...facts, title: `Schedule "${cron}": ${prompt}` };
+    return id ? { ...facts, title: `Delete schedule ${id}` } : facts;
+  }
+}
+
+/**
+ * An agent control tool (SendMessage, TaskStop, ListAgents; for AIR also
+ * Monitor). AIR shows the result in its own frame and parses the JSON result
+ * of SendMessage and TaskStop. So AIR gets the error text as plain text,
+ * without a fence. A client that is not AIR gets the fenced error text.
  */
 export class AgentControlReporter extends GenericReporter {
   errorResult({ result, capabilities }: ToolResultContext): ToolResultFacts | undefined {

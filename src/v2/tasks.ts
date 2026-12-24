@@ -36,18 +36,21 @@
  *   ones that it waits on: their requests block it (`requires_action`), and
  *   a cancel of it withdraws them. A subagent in the background is listed in
  *   its parent's `background` while it works.
- * - A command that went to the background is its display terminal, kept
- *   running from its Bash result until its task ends, with its output read
- *   from the file Claude Code writes it to.
- * - A task that a tool call started, such as a `Monitor` or `Workflow` call,
- *   is that tool call, kept `in_progress` (or `paused`) until the task ends.
- *   A workflow's `task_progress` shows on its call (`workflowCard`).
+ * - A command that went to the background, or that a `Monitor` call watches,
+ *   is its display terminal, kept running from its tool result until its task
+ *   ends, with its output read from the file Claude Code writes it to. A
+ *   Monitor's file is known only at its end: until then `get_task_output`
+ *   reads the output.
+ * - A task without a process that a tool call started, such as a `Workflow`
+ *   call or a `Monitor` call that watches a WebSocket, is that tool call, kept
+ *   `in_progress` (or `paused`) until the task ends. A workflow's
+ *   `task_progress` shows on its call (`workflowCard`).
  * - Any other background task, such as one that a hook started, gets a tool
  *   call that the adapter starts for it (`task_<taskId>`), as v2 lists
- *   background work only by an entity the client knows. A Monitor or Workflow
- *   call, or a call whose `task_started` came before its result, stays its
- *   task's entity also when the task joins the live set after the result (see
- *   `toolResults` and `levelChanged`).
+ *   background work only by an entity the client knows. A Workflow call, or a
+ *   call whose `task_started` came before its result, stays its task's entity
+ *   also when the task joins the live set after the result (see `toolResults`
+ *   and `levelChanged`).
  *
  * Claude Code's interrupt spares background tasks (`perTaskStopAffordance`),
  * so `session/cancel` leaves listed work running, as v2 asks. A session
@@ -270,15 +273,11 @@ type StartedTask = { toolUseId?: string; parentTaskId?: string; taskType?: strin
 const TASK_TOOLS = new Set(["Monitor", "Workflow"]);
 
 /**
- * Whether the call of `toolUseName` is the entity of `task` in the list, rather
- * than the display terminal of a command. Claude Code reports a Monitor's task
- * as `local_bash`, like a shell command's: a command is its terminal, while the
- * call of a tool that starts a task is that task.
+ * Whether the call that started a task of the type `taskType` is its entity in
+ * the list: a subagent is its session, and a command its display terminal.
  */
-function keepsTaskCall(toolUseName: string, taskType: string | undefined): boolean {
-  if (taskType === "local_agent") return false;
-  if (taskType === "local_bash" && !TASK_TOOLS.has(toolUseName)) return false;
-  return true;
+function keepsTaskCall(taskType: string | undefined): boolean {
+  return taskType !== "local_agent" && taskType !== "local_bash";
 }
 
 /** The most messages that wait for the announcement of one child. */
@@ -332,7 +331,7 @@ export class SessionTasks {
     {
       toolCallId: string;
       output: SessionOutput;
-      tail?: BackgroundOutputTail;
+      tail?: BackgroundOutputTail | TaskOutputPoll;
       ending?: boolean;
       /** Whether Claude Code's live background task set held its task. */
       leveled?: boolean;
@@ -369,6 +368,8 @@ export class SessionTasks {
    * kept in progress for a task no later level can name.
    */
   private readonly endedTasks = new Set<string>();
+  /** The output files of the background tasks that ended, by tool call id. */
+  private readonly outputFiles = new Map<string, string>();
   /** What a subagent's hooks reported before the child was announced, by agent id. */
   private readonly startedHooks = new Map<string, { cwd?: string; agentType?: string }>();
   /** The children's configurations (see `child-config.ts`). */
@@ -576,8 +577,7 @@ export class SessionTasks {
       // When task_started gave the task's type, a call that is not its task's
       // entity ends with its result. Otherwise `levelChanged` ends it once a
       // level gives the type.
-      if (!keepsTaskCall(toolUse.name, task?.taskType ?? this.started.get(taskId)?.taskType))
-        continue;
+      if (!keepsTaskCall(task?.taskType ?? this.started.get(taskId)?.taskType)) continue;
       if (!task) {
         // A task that already ended ends its call with the result: no later
         // level can name it. Any other task can join the level after this
@@ -612,6 +612,7 @@ export class SessionTasks {
           runningToolCalls,
         ) as AcpSessionNotification,
       (toolCallId) => toolCallId === runningTerminal,
+      this.outputFiles,
     );
     // A workflow can report progress before its launch call returns: it
     // goes on the call after the result's own updates.
@@ -1208,6 +1209,9 @@ export class SessionTasks {
       this.host.foregroundRequestsChanged();
       this.publish();
     }
+    // A command's terminal ends with the `task_notification` that follows, as
+    // only that names the output file of a Monitor.
+    if (this.terminals.has(taskId)) return;
     switch (patch.status) {
       case "completed":
       case "failed":
@@ -1249,6 +1253,10 @@ export class SessionTasks {
       this.childByToolUse.get(toolUseId) === child
     ) {
       return;
+    }
+    if (toolUseId !== undefined) this.outputFiles.set(toolUseId, message.output_file);
+    if (!(this.terminals.get(message.task_id)?.tail instanceof BackgroundOutputTail)) {
+      this.followOutput(message.task_id, message.output_file);
     }
     this.endReported(message.task_id, message.status);
   }
@@ -1404,9 +1412,7 @@ export class SessionTasks {
       const task = this.level.get(taskId);
       if (!task) continue;
       call.unleveled = false;
-      if (call.toolUse === undefined || !keepsTaskCall(call.toolUse.name, task.taskType)) {
-        this.endToolCall(taskId, "completed");
-      }
+      if (!keepsTaskCall(task.taskType)) this.endToolCall(taskId, "completed");
     }
     for (const taskId of [...this.terminals.keys(), ...this.toolCalls.keys()]) {
       // A kept call waits for a later level that names its task.
@@ -2415,14 +2421,21 @@ export class SessionTasks {
     this.foreground.clear();
   }
 
+  /**
+   * Reads the output of the background command `taskId` into its terminal
+   * until its task ends, from its file once Claude Code named that.
+   */
   private followOutput(taskId: string, outputFilePath: string | undefined): void {
     const terminal = this.terminals.get(taskId);
-    if (!terminal || !outputFilePath || !this.host.reportsBackground) return;
-    terminal.tail = new BackgroundOutputTail(outputFilePath, async (output) =>
+    if (!terminal || !this.host.reportsBackground) return;
+    const publish = async (output: BackgroundOutput) =>
       terminal.output.emitV1([
         terminalOutput(terminal.output.sessionId, terminal.toolCallId, output),
-      ]),
-    );
+      ]);
+    const read = this.host.taskOutput();
+    terminal.tail?.stop();
+    if (outputFilePath) terminal.tail = new BackgroundOutputTail(outputFilePath, publish);
+    else if (read) terminal.tail = new TaskOutputPoll(() => read(taskId), publish, true);
   }
 
   private exitTerminal(taskId: string): void {

@@ -4,6 +4,7 @@
  * the session index (`session-index/background-tasks.ts`) read them here, so
  * both read the same fields.
  */
+import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 
 export const TASK_NOTIFICATION_TAG = "task-notification";
 
@@ -72,4 +73,19 @@ export function taskNotificationsOf(content: unknown): PersistedTaskNotification
     }
   }
   return notifications;
+}
+
+/**
+ * The output files that the task notifications in the history `messages` name,
+ * by the tool call that started the task. The result of a Monitor names no
+ * output file, so only these give it.
+ */
+export function taskOutputFiles(messages: SessionMessage[]): Map<string, string> {
+  return new Map(
+    messages
+      .flatMap(({ message }) => taskNotificationsOf((message as { content?: unknown })?.content))
+      .flatMap(({ tool_use_id, output_file }) =>
+        tool_use_id && output_file ? [[tool_use_id, output_file] as const] : [],
+      ),
+  );
 }

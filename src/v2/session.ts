@@ -178,9 +178,8 @@ type McpServers = Parameters<Query["setMcpServers"]>[0];
 type CommandLifecycleFrame = { type: "command_lifecycle"; command_uuid: string; state: string };
 
 /**
- * How long a rewind waits for the Claude Code process of the query that it
- * replaced to exit. The SDK kills a process that still runs 7 seconds after
- * its query closed.
+ * How long a close waits for the Claude Code process of its query to exit.
+ * The SDK kills a process that still runs 7 seconds after its query closed.
  */
 const PROCESS_EXIT_TIMEOUT_MS = 10_000;
 
@@ -828,11 +827,12 @@ export class V2Session implements RequestTarget {
     const done = interrupt.call(this.query, { cancelQueued: true }).then(
       () => undefined,
       (error: unknown) => {
+        // A close ends the query without waiting for the interrupt's answer.
+        if (this.closed) return;
         this.connection.logger.error(`Session ${this.sessionId}: the interrupt failed`, error);
         // The SDK can reject the interrupt on transport close before the reader
         // sees the query end. Only a CLI refusal means the work was not cancelled.
         if (
-          this.closed ||
           !(error instanceof Error) ||
           !("errorClass" in error) ||
           error.errorClass !== "control_request_failed"
@@ -881,11 +881,9 @@ export class V2Session implements RequestTarget {
   }
 
   /**
-   * Sets the initial values of a setup request's `configOptions` (see
-   * `SessionConfig.setInitial`), and has the reports follow the model they
-   * leave. It sends nothing, on a session that a `session/resume` found
-   * active too: the setup response carries the options to the connection
-   * that asked, and a session is active on one connection only.
+   * Applies `configOptions` and updates the model used for reports.
+   * The setup response carries the new values. If an active session's
+   * resume fails, the agent reports changes in a `config_option_update`.
    */
   async setInitialConfigOptions(
     entries: readonly v2.SetSessionConfigOptionRequest[],
@@ -921,14 +919,20 @@ export class V2Session implements RequestTarget {
 
   /**
    * Cancels as `session/cancel` does, ends the open turn with its cancelled
-   * idle, then ends the query, which stops the background work too. Nothing
-   * of the session goes out after it resolves. It does not wait for Claude
-   * Code to end the work: the query's end stops it, and the
-   * tool calls that the work leaves open end `cancelled` before its idle.
+   * idle, then ends the query, which stops the background work too. The tool
+   * calls that the work leaves open end `cancelled` before its idle. Nothing
+   * of the session goes out after it resolves.
+   *
+   * It resolves once the Claude Code process has exited. The process can write
+   * the last messages to the transcript as late as its exit, and a resume
+   * before that would not find them. The wait takes at most
+   * {@link PROCESS_EXIT_TIMEOUT_MS}, as the SDK does not report every exit.
    */
   close(): Promise<void> {
     this.closing ??= (async () => {
-      if (!this.closed) this.stopForeground();
+      // Without the interrupt, a running turn goes on until the SDK ends the
+      // process, 2 seconds after the query closed.
+      void this.cancel();
       // v2 asks to withdraw every request of the session before the close
       // response, also its background subagents' and the MCP OAuth runs'.
       this.tasks.withdrawAll();
@@ -944,6 +948,10 @@ export class V2Session implements RequestTarget {
       this.endReports();
       this.input.end();
       this.query?.close();
+      await Promise.race([
+        this.processExit,
+        new Promise((resolve) => setTimeout(resolve, PROCESS_EXIT_TIMEOUT_MS).unref()),
+      ]);
     })();
     return this.closing;
   }
@@ -954,12 +962,7 @@ export class V2Session implements RequestTarget {
    * terminals exit and its listed tool calls end before the list drops them,
    * as when a query ends. A subagent that still works ends `error`. Then it
    * closes as {@link close} does. With `rewound`, the client's
-   * `session/rewind` replaced the query: such a subagent ends `cancelled`,
-   * and the result waits for the Claude Code process to exit, so that no
-   * background command of it runs after the rewind's response. It waits for
-   * at most {@link PROCESS_EXIT_TIMEOUT_MS}: the SDK's typings do not have
-   * the hook that reports the exit, and the SDK does not call it for the
-   * process of a client's `spawnClaudeCodeProcess`.
+   * `session/rewind` replaced the query: such a subagent ends `cancelled`.
    */
   async retire(rewound = false): Promise<void> {
     if (!this.closed && !this.closing) {
@@ -973,11 +976,6 @@ export class V2Session implements RequestTarget {
       );
     }
     await this.close();
-    if (!rewound) return;
-    await Promise.race([
-      this.processExit,
-      new Promise((resolve) => setTimeout(resolve, PROCESS_EXIT_TIMEOUT_MS).unref()),
-    ]);
   }
 
   // --- Permission requests -----------------------------------------------

@@ -407,7 +407,11 @@ import { messageLoopYielder, Pushable, raceTimeoutAndAbort, unreachable } from "
 import { UnansweredServerToolCalls } from "../tool-calls/server-tool-calls.js";
 import { isExitPlanInterruptionResult, observeExitPlanToolResults } from "../exit-plan.js";
 import { AGENT_CONFIG_ID, DEFAULT_AGENT_ID } from "../session-config-ids.js";
-import { type PersistedTaskNotification, taskNotificationsOf } from "../task-notifications.js";
+import {
+  type PersistedTaskNotification,
+  taskNotificationsOf,
+  taskOutputFiles,
+} from "../task-notifications.js";
 import { formatUsageResponse, isUsageCommandText, parseUsageResponse } from "../usage-markdown.js";
 
 import { parseMcpCommand, runMcpCommand } from "../mcp-command.js";
@@ -4488,9 +4492,16 @@ export class ClaudeAcpAgent {
       }
     };
 
-    /** Ends the terminal of a command that ran in the background, once its
-     *  task ends (see `Session.background`). */
-    const endBackgroundTask = (taskId: string) => session.background.taskEnded(taskId, sendUpdate);
+    /** The output files of the background tasks that ended, by tool call id. */
+    const outputFiles = new Map<string, string>();
+
+    /** How the terminals of running commands get their output (see `Session.background`). */
+    const liveOutput = {
+      owner: session,
+      capabilities: this.toolCallCapabilities,
+      send: sendUpdate,
+      logger: this.logger,
+    };
 
     // A client without the capability gets `usage` on the prompt response instead.
     const tokenUsage =
@@ -5993,12 +6004,7 @@ export class ClaudeAcpAgent {
                   tool_use_id: message.tool_use_id,
                 });
                 // A foreground command's terminal shows its output as it runs.
-                session.background.followForeground(message, {
-                  owner: session,
-                  capabilities: this.toolCallCapabilities,
-                  send: sendUpdate,
-                  logger: this.logger,
-                });
+                session.background.followForeground(message, liveOutput);
                 break;
               case "task_notification":
                 if (isLateTaskRun(session, message.task_id, message.run_id)) {
@@ -6038,8 +6044,13 @@ export class ClaudeAcpAgent {
                   streamedBlocksByParent.delete(message.tool_use_id);
                   droppedStreams.delete(message.tool_use_id);
                   serverToolCalls.forget(message.tool_use_id);
+                  outputFiles.set(message.tool_use_id, message.output_file);
                 }
-                await endBackgroundTask(message.task_id);
+                await session.background.taskEnded(
+                  message.task_id,
+                  sendUpdate,
+                  message.output_file,
+                );
                 if (message.status === "stopped") {
                   await closeStoppedSubagentToolCalls(message.tool_use_id);
                 }
@@ -6089,7 +6100,6 @@ export class ClaudeAcpAgent {
                     droppedStreams.delete(parentToolUseId);
                     serverToolCalls.forget(parentToolUseId);
                   }
-                  await endBackgroundTask(message.task_id);
                   if (message.patch.status === "killed") {
                     await closeStoppedSubagentToolCalls(parentToolUseId);
                   }
@@ -7585,11 +7595,15 @@ export class ClaudeAcpAgent {
                 session.liveBackgroundTasks.has(backgroundBashTask.taskId)
               ) {
                 runningTerminal = backgroundBashTask.toolCallId;
-                session.background.terminalStarted(backgroundBashTask.taskId, {
-                  ...backgroundBashTask,
-                  parentToolUseId: message.parent_tool_use_id ?? undefined,
-                  replacesOutput: this.toolCallCapabilities.terminalOutputDelta,
-                });
+                session.background.terminalStarted(
+                  backgroundBashTask.taskId,
+                  {
+                    ...backgroundBashTask,
+                    parentToolUseId: message.parent_tool_use_id ?? undefined,
+                    replacesOutput: this.toolCallCapabilities.terminalOutputDelta,
+                  },
+                  liveOutput,
+                );
               }
               await asyncTasks.toolResults(content);
               backgroundedToolCalls = backgroundedBashToolCallIds(
@@ -7648,6 +7662,7 @@ export class ClaudeAcpAgent {
                     ? (message as { tool_result_meta?: unknown }).tool_result_meta
                     : undefined,
                 commandRuns: (toolCallId) => toolCallId === runningTerminal,
+                outputFiles,
               },
             )) {
               // sendUpdate records delivery. Subagent text/thinking is
@@ -8656,6 +8671,7 @@ export class ClaudeAcpAgent {
     const messages = detached
       ? current
       : await readHistoryAcrossCompactions(sessionId, current, this.logger);
+    const outputFiles = taskOutputFiles(messages);
     // A cursor whose resume point a compaction left out cannot be rewound to.
     const currentUuids = new Set(current.map((message) => message.uuid));
     const historyLoadedAt = performance.now();
@@ -9144,6 +9160,7 @@ export class ClaudeAcpAgent {
           parentToolUseId,
           // A load of the active session can find a command still running.
           commandRuns: (toolCallId) => this.sessions[sessionId]?.background.runs(toolCallId),
+          outputFiles,
         },
       )) {
         const toolName = (
@@ -9255,6 +9272,7 @@ export class ClaudeAcpAgent {
     // tracks no entities to place it after.
     if (!detached && !pending?.stopped) this.announceEndCursor(sessionId, lastEntryOf(messages));
     detached?.endHistory();
+    if (!detached) this.sessions[sessionId]?.background.replayed();
     if (rfdReplay && !pending?.stopped) {
       detached?.subagentStatus?.report(rfdReplay.statusEntries(detached.subagentStatus, sessionId));
       // A status read reports the ends in its status update, outside the cursor.

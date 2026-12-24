@@ -118,6 +118,15 @@ describe("BackgroundOutputTail", () => {
     expect(published).toEqual([{ text: "", replaces: true }]);
   });
 
+  it("waits on finish for the file of a command that printed nothing", async () => {
+    follow();
+    const finished = tail!.finish();
+    await writeFile(file, "\n[exited with code 7]\n");
+    await finished;
+
+    expect(published).toEqual([{ text: "\n[exited with code 7]\n", replaces: true }]);
+  });
+
   it("publishes nothing on finish when the file never appeared", async () => {
     follow();
     await tail!.finish();
