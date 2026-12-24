@@ -1,14 +1,17 @@
 import {
+  clientTakesMcpApps,
+  exceptMcpTools,
   MCP_APPS_CAPABILITY,
-  MCP_CALL_TOOL_METHOD,
-  MCP_READ_RESOURCE_METHOD,
-  MCP_TOOLS_METHOD,
-  mcpCallTool,
-  mcpReadResource,
-  mcpTools,
-  parseMcpCallTool,
-  parseMcpReadResource,
-  parseMcpTools,
+  MCP_RESOURCES_READ_METHOD,
+  MCP_TOOLS_CALL_METHOD,
+  MCP_TOOLS_LIST_METHOD,
+  mcpAppUpdates,
+  mcpResourcesRead,
+  mcpToolsCall,
+  mcpToolsList,
+  parseMcpResourcesRead,
+  parseMcpToolsCall,
+  parseMcpToolsList,
 } from "../mcp-apps.js";
 import {
   agent as acpAgent,
@@ -79,6 +82,7 @@ import {
   FastModeState,
   getSessionMessages,
   HookCallback,
+  HookCallbackMatcher,
   listSessions,
   ModelInfo,
   OnElicitation,
@@ -1997,6 +2001,7 @@ export class ClaudeAcpAgent {
           // never a status payload. The state itself travels on
           // `_auth/status_update`; there is nothing for a client to ask for.
           authStatus: authStatusCapability(),
+          ...MCP_APPS_CAPABILITY,
         },
         promptCapabilities: {
           image: true,
@@ -2037,7 +2042,6 @@ export class ClaudeAcpAgent {
       // Only AIR gets the AIR capabilities and the goal capability, under
       // `jetbrains.air`.
       _meta: {
-        ...MCP_APPS_CAPABILITY,
         // The status and child reads need native subagent sessions.
         sessionRead: subagentForm(this.clientCapabilities)
           ? SESSION_READ_SUBAGENTS_CAPABILITY
@@ -7659,6 +7663,10 @@ export class ClaudeAcpAgent {
               }
             }
 
+            const apps =
+              message.type === "user" && clientTakesMcpApps(this.clientCapabilities)
+                ? mcpAppUpdates(session.query, message, session.toolUseCache, this.logger)
+                : undefined;
             for (const notification of toAcpNotifications(
               content,
               message.message.role,
@@ -7698,6 +7706,8 @@ export class ClaudeAcpAgent {
                 ),
               );
             }
+            for (const update of (await apps) ?? [])
+              await sendUpdate({ sessionId: params.sessionId, update });
             break;
           }
           case "tool_progress": {
@@ -8567,6 +8577,7 @@ export class ClaudeAcpAgent {
   queryOf(sessionId: string): Query {
     const session = this.sessions[sessionId];
     if (!session) throw RequestError.resourceNotFound(sessionId);
+    if (session.queryClosed) throw RequestError.invalidRequest(undefined, SESSION_ENDED_MESSAGE);
     return session.query;
   }
 
@@ -11158,6 +11169,9 @@ export class ClaudeAcpAgent {
     const subagentConfigHook = subagentForm(this.clientCapabilities)
       ? this.subagentConfigurationHook(sessionId)
       : undefined;
+    const ownPostToolUse = clientTakesMcpApps(this.clientCapabilities)
+      ? exceptMcpTools
+      : (hook: HookCallbackMatcher) => hook;
     // None for a session without `acp` MCP servers: it has no MCP request to
     // name a session for, so Claude Code waits on no hook of these.
     // The bridge hears of no server that the query starts without.
@@ -11284,7 +11298,7 @@ export class ClaudeAcpAgent {
           : {}),
         PostToolUse: [
           ...(userProvidedOptions?.hooks?.PostToolUse || []),
-          {
+          ownPostToolUse({
             hooks: [
               ...(subagentConfigHook ? [subagentConfigHook] : []),
               createPostToolUseHook({
@@ -11296,7 +11310,7 @@ export class ClaudeAcpAgent {
                 },
               }),
             ],
-          },
+          }),
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
         ],
         // Mirror model switches the adapter didn't drive into the ACP picker
@@ -12479,14 +12493,14 @@ export function v1AgentApp(
       ofRootSession("prompt", (ctx) => runPromptWithCancellation(agent, ctx.params, ctx.signal)),
     )
     .onNotification(methods.agent.session.cancel, (ctx) => agent.cancel(ctx.params))
-    .onRequest(MCP_TOOLS_METHOD, { parse: parseMcpTools }, async (ctx) =>
-      mcpTools(agent.queryOf(ctx.params.sessionId)),
+    .onRequest(MCP_TOOLS_LIST_METHOD, { parse: parseMcpToolsList }, async (ctx) =>
+      mcpToolsList(agent.queryOf(ctx.params.sessionId), ctx.params),
     )
-    .onRequest(MCP_READ_RESOURCE_METHOD, { parse: parseMcpReadResource }, async (ctx) =>
-      mcpReadResource(agent.queryOf(ctx.params.sessionId), ctx.params),
+    .onRequest(MCP_RESOURCES_READ_METHOD, { parse: parseMcpResourcesRead }, async (ctx) =>
+      mcpResourcesRead(agent.queryOf(ctx.params.sessionId), ctx.params),
     )
-    .onRequest(MCP_CALL_TOOL_METHOD, { parse: parseMcpCallTool }, async (ctx) =>
-      mcpCallTool(agent.queryOf(ctx.params.sessionId), ctx.params),
+    .onRequest(MCP_TOOLS_CALL_METHOD, { parse: parseMcpToolsCall }, async (ctx) =>
+      mcpToolsCall(agent.queryOf(ctx.params.sessionId), ctx.params),
     )
     .onRequest<SteerRequest, SteerResponse>(STEER_METHOD, { parse: parseSteerRequest }, (ctx) =>
       agent.steer(ctx.params),

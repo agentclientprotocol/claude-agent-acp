@@ -64,6 +64,7 @@ import {
   turnEnded,
   type OwnSessionState,
 } from "../session-index/activity.js";
+import { mcpAppUpdates } from "../mcp-apps.js";
 import type { McpCommand } from "../mcp-command.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { Pushable } from "../utils.js";
@@ -133,6 +134,8 @@ export interface SessionConnection {
   readonly promptSuggestions: PromptSuggestionForms;
   /** Whether the client declared `session.rewind`: its cursors then carry `rewind`. */
   readonly rewind: boolean;
+  /** Whether the client takes the page of an MCP tool (see `mcp-apps.ts`). */
+  readonly mcpApps: boolean;
   createElicitation(
     request: CreateElicitationRequest,
     signal: AbortSignal,
@@ -1174,9 +1177,24 @@ export class V2Session implements RequestTarget {
    * (see `SessionTasks.restoreResumed`).
    */
   private toolResultMessage(message: SDKUserMessage): void | Promise<void> {
+    const apps =
+      this.connection.mcpApps && this.query
+        ? mcpAppUpdates(this.query, message, this.output.toolUses(), this.connection.logger)
+        : undefined;
     const restoring = this.tasks.restoreResumed(this.output, message);
-    if (restoring) return restoring.then(() => this.toolResults(message));
+    if (restoring)
+      return restoring.then(() => {
+        this.toolResults(message);
+        return this.appResults(apps);
+      });
     this.toolResults(message);
+    if (apps) return this.appResults(apps);
+  }
+
+  /** The pages of the MCP tools whose results went out. */
+  private async appResults(apps: ReturnType<typeof mcpAppUpdates>): Promise<void> {
+    const updates = (await apps) ?? [];
+    this.output.emitV1(updates.map((update) => ({ sessionId: this.sessionId, update })));
   }
 
   private toolResults(message: SDKUserMessage): void {

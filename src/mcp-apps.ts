@@ -2,33 +2,54 @@
  * MCP Apps (SEP-1865) of a session's MCP servers, for a client that renders the
  * page that a tool declares (see `docs/mcp-apps.md`). Claude Code holds the
  * connection to each server, so the client asks here for what the page needs:
- * which tools have one, the page itself, and the calls that the page makes.
+ * the page itself, the calls that the page makes, and which tools it may call.
  */
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import type { McpServerStatus, Query } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  HookCallbackMatcher,
+  McpServerStatus,
+  Query,
+  SDKUserMessage,
+} from "@anthropic-ai/claude-agent-sdk";
+import type { Logger } from "./logger.js";
+import { unregisterHookCallback } from "./tools.js";
+import { raceTimeoutAndAbort } from "./utils.js";
 
-export const MCP_TOOLS_METHOD = "_session/mcp/tools";
-export const MCP_READ_RESOURCE_METHOD = "_session/mcp/read_resource";
-export const MCP_CALL_TOOL_METHOD = "_session/mcp/call_tool";
+export const MCP_RESOURCES_READ_METHOD = "_session/mcp/resources/read";
+export const MCP_TOOLS_CALL_METHOD = "_session/mcp/tools/call";
+export const MCP_TOOLS_LIST_METHOD = "_session/mcp/tools/list";
 
-/** Under the initialize response's `_meta`: the three methods are served. */
-export const MCP_APPS_CAPABILITY = { mcpApps: {} } as const;
+/** Under the `_meta` of the agent's capabilities: the methods that it serves. */
+export const MCP_APPS_CAPABILITY = {
+  mcpApps: {
+    version: 1,
+    resourcesRead: MCP_RESOURCES_READ_METHOD,
+    toolsCall: MCP_TOOLS_CALL_METHOD,
+    toolsList: MCP_TOOLS_LIST_METHOD,
+  },
+} as const;
 
-export type McpToolsRequest = { sessionId: string };
-/** `_meta` holds the tool's MCP Apps members: `ui`, or the older `ui/resourceUri`. */
-export type McpToolsResponse = {
-  servers: { name: string; tools: { name: string; _meta?: Record<string, unknown> }[] }[];
-};
-export type McpReadResourceRequest = { sessionId: string; server: string; uri: string };
-export type McpCallToolRequest = {
+export type McpToolsListRequest = { sessionId: string; server: string };
+export type McpResourcesReadRequest = { sessionId: string; server: string; uri: string };
+export type McpToolsCallRequest = {
   sessionId: string;
   server: string;
-  tool: string;
+  name: string;
   arguments?: Record<string, unknown>;
+  /** Decide the call as Claude's own call to the tool is decided. */
+  checkPermissions?: boolean;
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Whether the client takes `_meta.mcpApp` on a tool call. */
+export function clientTakesMcpApps(
+  capabilities: { _meta?: Record<string, unknown> | null } | null | undefined,
+): boolean {
+  const declared = capabilities?._meta?.mcpApps;
+  return isRecord(declared) && typeof declared.version === "number" && declared.version >= 1;
+}
 
 function parse<T>(...strings: (keyof T & string)[]) {
   return (value: unknown): T => {
@@ -38,50 +59,79 @@ function parse<T>(...strings: (keyof T & string)[]) {
         throw RequestError.invalidParams(undefined, `${name} must be a non-empty string`);
     if (value.arguments !== undefined && !isRecord(value.arguments))
       throw RequestError.invalidParams(undefined, "arguments must be an object");
+    if (value.checkPermissions !== undefined && typeof value.checkPermissions !== "boolean")
+      throw RequestError.invalidParams(undefined, "checkPermissions must be a boolean");
     return value as T;
   };
 }
-export const parseMcpTools = parse<McpToolsRequest>("sessionId");
-export const parseMcpReadResource = parse<McpReadResourceRequest>("sessionId", "server", "uri");
-export const parseMcpCallTool = parse<McpCallToolRequest>("sessionId", "server", "tool");
+export const parseMcpToolsList = parse<McpToolsListRequest>("sessionId", "server");
+export const parseMcpResourcesRead = parse<McpResourcesReadRequest>("sessionId", "server", "uri");
+export const parseMcpToolsCall = parse<McpToolsCallRequest>("sessionId", "server", "name");
 
-type ToolStatus = NonNullable<McpServerStatus["tools"]>[number] & {
-  _meta?: Record<string, unknown>;
-};
+/** Claude Code's name for a server's tool. */
+const claudeToolName = (server: string, tool: string) =>
+  `mcp__${server.replace(/[^a-zA-Z0-9_-]/g, "_")}__${tool}`;
 
-/** How long the list waits for servers that still connect, as after a resume. */
-const CONNECT_WAIT_MS = 5_000;
+/** How long to wait for the server's connection, as after a resume, or for its status. */
+const STATUS_WAIT_MS = 5_000;
 
-/**
- * Every tool of each server that has one with a page. A tool without `_meta`
- * is listed too: a page may call it, unless its `ui.visibility` says otherwise.
- */
-export async function mcpTools(query: Query): Promise<McpToolsResponse> {
-  const until = Date.now() + CONNECT_WAIT_MS;
-  let status = await query.mcpServerStatus();
-  while (status.some((server) => server.status === "pending") && Date.now() < until) {
+/** The tools of one server, with what the client needs to decide on a page's call. */
+export async function mcpToolsList(query: Query, { server }: McpToolsListRequest) {
+  const until = Date.now() + STATUS_WAIT_MS;
+  const read = async () => (await query.mcpServerStatus()).find(({ name }) => name === server);
+  let found = await read();
+  while (found?.status === "pending" && Date.now() < until) {
     await new Promise((resolve) => setTimeout(resolve, 200));
-    status = await query.mcpServerStatus();
+    found = await read();
   }
-  const servers = status.map(({ name, tools = [] }) => ({
+  if (found?.status !== "connected")
+    throw RequestError.invalidParams({ server }, `No connected MCP server named ${server}`);
+  const tools = (found.tools ?? []).map(({ name, description, annotations, _meta }) => ({
     name,
-    tools: (tools as ToolStatus[]).map(({ name: tool, _meta }) =>
-      _meta ? { name: tool, _meta } : { name: tool },
-    ),
+    description,
+    annotations: {
+      readOnlyHint: annotations?.readOnly,
+      destructiveHint: annotations?.destructive,
+      openWorldHint: annotations?.openWorld,
+    },
+    ...(isRecord(_meta?.ui) ? { ui: _meta.ui } : {}),
   }));
-  return { servers: servers.filter(({ tools }) => tools.some((tool) => tool._meta)) };
+  return { tools };
 }
 
 /** The page: untrusted third-party HTML, which the client renders sandboxed. */
-export async function mcpReadResource(query: Query, request: McpReadResourceRequest) {
-  if (!request.uri.startsWith("ui://"))
-    throw RequestError.invalidParams({ uri: request.uri }, "Only a ui:// resource can be read");
-  return failing(() => query.readMcpResource(request.server, request.uri));
+export async function mcpResourcesRead(query: Query, { server, uri }: McpResourcesReadRequest) {
+  if (!uri.startsWith("ui://"))
+    throw RequestError.invalidParams({ uri }, "Only a ui:// resource can be read");
+  return failing(() => query.readMcpResource(server, uri));
 }
 
+/**
+ * `hook` for every tool but the MCP ones. Claude Code takes `structuredContent`,
+ * `_meta` and `isError` from the result of a checked call when a PostToolUse
+ * hook runs for its tool, even one that changes nothing.
+ */
+export const exceptMcpTools = (hook: HookCallbackMatcher): HookCallbackMatcher => ({
+  ...hook,
+  matcher: "^(?!mcp__).*$",
+});
+
 /** The page's own `tools/call`. Its result goes to the page and not to Claude. */
-export async function mcpCallTool(query: Query, request: McpCallToolRequest) {
-  const { server, tool, arguments: args = {} } = request;
+export async function mcpToolsCall(query: Query, request: McpToolsCallRequest) {
+  const { server, name, arguments: args = {}, checkPermissions = false } = request;
+  // Claude Code ignores a member that it does not know, and would run the tool unchecked.
+  const { capabilities } = (await failing(() => query.initializationResult())) as {
+    capabilities?: string[];
+  };
+  const needed = [
+    "mcp_call_result_not_for_model_v1",
+    ...(checkPermissions ? ["mcp_call_check_permissions_v1"] : []),
+  ];
+  if (!needed.every((capability) => capabilities?.includes(capability)))
+    throw RequestError.invalidRequest(
+      undefined,
+      `This Claude Code cannot ${checkPermissions ? "check" : "make"} a page's tool call. Update it.`,
+    );
   // The SDK's control request, which has no typed method for `mcp_call`.
   const control = query as unknown as {
     request(body: object): Promise<{ response: Record<string, unknown> }>;
@@ -89,10 +139,11 @@ export async function mcpCallTool(query: Query, request: McpCallToolRequest) {
   return failing(async () => {
     const { response } = await control.request({
       subtype: "mcp_call",
-      tool: `mcp__${server.replace(/[^a-zA-Z0-9_-]/g, "_")}__${tool}`,
+      tool: claudeToolName(server, name),
       arguments: args,
       result_not_for_model: true,
       soft_error_result: true,
+      ...(checkPermissions ? { check_permissions: true } : {}),
     });
     return response;
   });
@@ -107,4 +158,94 @@ async function failing<T>(run: () => Promise<T>): Promise<T> {
       error instanceof Error ? error.message : String(error),
     );
   }
+}
+
+/** A longer result, as JSON, is left out: the client can have a limit on a frame. */
+const MAX_TOOL_RESULT_CHARS = 1_000_000;
+
+type McpAppUpdate = {
+  sessionUpdate: "tool_call_update";
+  toolCallId: string;
+  _meta: Record<string, unknown>;
+};
+
+/**
+ * Finds the pages of the tools whose results `message` holds, as updates that
+ * go out after the results. Call it before the results go out, because they
+ * drop their `toolUses`. Undefined when the message has no MCP result of the
+ * main agent. A failed status read is logged, and gives no update.
+ */
+export function mcpAppUpdates(
+  query: Query,
+  message: SDKUserMessage,
+  toolUses: Readonly<Record<string, { name: string }>>,
+  logger: Logger,
+): Promise<McpAppUpdate[]> | undefined {
+  const { content } = message.message;
+  if (!Array.isArray(content)) return undefined;
+  const results = content.flatMap((block) => {
+    const toolName = block.type === "tool_result" ? toolUses[block.tool_use_id]?.name : undefined;
+    return block.type === "tool_result" && toolName?.startsWith("mcp__")
+      ? [{ block, toolName }]
+      : [];
+  });
+  // No PostToolUse hook comes for them (see `exceptMcpTools`).
+  for (const { block } of results) unregisterHookCallback(block.tool_use_id);
+  if (!results.length || message.parent_tool_use_id !== null) return undefined;
+  const updatesOf = (servers: McpServerStatus[]) =>
+    results.flatMap(({ block, toolName }): McpAppUpdate[] => {
+      const app = appOf(servers, toolName);
+      if (!app) return [];
+      // `tool_use_result` describes the one result of its message.
+      const structured = results.length === content.length ? message.tool_use_result : undefined;
+      const toolResult = callToolResult(block, structured);
+      const fits = JSON.stringify(toolResult).length <= MAX_TOOL_RESULT_CHARS;
+      const mcpApp = { version: 1, ...app, ...(fits ? { toolResult } : {}) };
+      return [
+        { sessionUpdate: "tool_call_update", toolCallId: block.tool_use_id, _meta: { mcpApp } },
+      ];
+    });
+  const never = new AbortController().signal;
+  return raceTimeoutAndAbort(query.mcpServerStatus(), STATUS_WAIT_MS, never).then(
+    (status) => {
+      if (status.type === "done") return updatesOf(status.value);
+      logger.error("The MCP server status did not come: a tool's page is not reported");
+      return [];
+    },
+    (error) => {
+      logger.error("The MCP server status failed: a tool's page is not reported", error);
+      return [];
+    },
+  );
+}
+
+/** The page of a tool. None when two servers make the same name, as `a` and `a__b` can. */
+function appOf(servers: McpServerStatus[], toolName: string) {
+  const [match, other] = servers.flatMap(({ name: server, tools = [] }) =>
+    tools
+      .filter(({ name }) => claudeToolName(server, name) === toolName)
+      .map(({ name: tool, _meta }) => ({ server, tool, _meta })),
+  );
+  if (!match || other) return undefined;
+  const { server, tool, _meta } = match;
+  const uri = (isRecord(_meta?.ui) ? _meta.ui.resourceUri : undefined) ?? _meta?.["ui/resourceUri"];
+  return typeof uri === "string" ? { server, tool, resourceUri: uri } : undefined;
+}
+
+type ResultBlock = { content?: unknown; is_error?: boolean };
+
+/** The MCP result that Claude Code turned into `block` and the message's `tool_use_result`. */
+function callToolResult({ content: shown, is_error }: ResultBlock, structured: unknown) {
+  const { structuredContent, _meta } = isRecord(structured) ? structured : {};
+  const content = typeof shown === "string" ? [{ type: "text", text: shown }] : (shown ?? []);
+  return {
+    content: (content as Record<string, unknown>[]).map((item) =>
+      item.type === "image" && isRecord(item.source)
+        ? { type: "image", data: item.source.data, mimeType: item.source.media_type }
+        : item,
+    ),
+    ...(structuredContent !== undefined ? { structuredContent } : {}),
+    ...(isRecord(_meta) ? { _meta } : {}),
+    ...(is_error ? { isError: true } : {}),
+  };
 }

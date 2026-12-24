@@ -333,7 +333,6 @@ describe("sessionIndex negotiation", () => {
       clientCapabilities: {},
     });
     expect(nonAir._meta).toEqual({
-      mcpApps: {},
       sessionRead: { supported: true },
       steering: { supported: true },
     });
