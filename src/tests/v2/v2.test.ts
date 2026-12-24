@@ -5337,6 +5337,21 @@ describe("ACP v2 core", () => {
       const usage = updates.findIndex((update) => update.sessionUpdate === "token_usage");
       expect(updates[usage]).toEqual(transcriptCallUsage(10));
       expect(updates.at(-1)).toMatchObject({ sessionUpdate: "state_update", state: "idle" });
+      if (announced) {
+        expect(updates.at(-1)).toMatchObject({
+          sessionUpdate: "state_update",
+          state: "idle",
+          _meta: {
+            claudeCode: {
+              subagentUsage: {
+                toolUseId: "toolu_launch",
+                agentId,
+                models: [expect.objectContaining({ model: "claude-haiku-5-5", outputTokens: 10 })],
+              },
+            },
+          },
+        });
+      }
     });
 
     it("lists a background subagent while it works, after the turn's idle", async () => {

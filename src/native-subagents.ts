@@ -11,6 +11,7 @@ import { AIR_SUBAGENT_KEY, airExtensionMeta } from "./air-extension.js";
 import { orderedConfigOptions } from "./session-config-options.js";
 import { MODEL_CONFIG_ID } from "./session-model.js";
 import { isFinalToolCallStatus } from "./tool-calls/renderer.js";
+import type { SubagentUsageReport } from "./token-usage.js";
 import { childTaskState, type TaskState } from "./tools.js";
 
 /** The work state of a child, as the RFD's `subagent_update.state` carries it. */
@@ -151,6 +152,8 @@ export type TaskEnd = {
   unobservable?: boolean;
   /** Whether the task ran in the foreground of its parent's work when it ended. */
   foreground?: boolean;
+  /** Cumulative token usage of this subagent run across its API calls. */
+  subagentUsage?: SubagentUsageReport;
 };
 
 type TaskStarted = {
@@ -1140,6 +1143,7 @@ export class NativeSubagentRuntime {
     if (held) {
       // A second report of an end that waits can give the text of its failure.
       if (end?.error && !held.end?.error) held.end = { ...held.end, error: end.error };
+      if (end?.subagentUsage) held.end = { ...held.end, subagentUsage: end.subagentUsage };
       return;
     }
     if (
@@ -1164,11 +1168,11 @@ export class NativeSubagentRuntime {
           // The child's `cancel` goes with it: a forgotten child cannot be stopped.
           await this.reportState(child, { state: "unknown" }, { capabilities: null });
         } else if (this.form === "rfd") {
-          await this.reportState(child, rfdEndState(state, end));
+          await this.reportState(child, rfdEndState(state, end), undefined, end?.subagentUsage);
           child.missingError = state === "failed" && !end?.error && !end?.unexplained;
           if (child.parentToolUseId) (child.endedRuns ??= new Set()).add(child.parentToolUseId);
         } else {
-          await finishNativeSubagent(this.session, taskId, state, this.publish);
+          await finishNativeSubagent(this.session, taskId, state, this.publish, end?.subagentUsage);
           // AIR's draft takes no configuration of an ended child.
           this.configBySession.delete(child.sessionId);
         }
@@ -1610,6 +1614,7 @@ export class NativeSubagentRuntime {
     child: NativeSubagent,
     state: WorkState,
     capabilities?: { capabilities: null },
+    subagentUsage?: SubagentUsageReport,
   ): Promise<void> {
     child.workState = state.state;
     child.missingError = false;
@@ -1620,6 +1625,7 @@ export class NativeSubagentRuntime {
         sessionId: child.sessionId,
         ...capabilities,
         state,
+        ...(subagentUsage ? { _meta: { claudeCode: { subagentUsage } } } : {}),
       },
     });
   }
@@ -2195,6 +2201,7 @@ export async function finishNativeSubagent(
   taskId: string,
   state: SubagentState,
   publish: Publish,
+  subagentUsage?: SubagentUsageReport,
 ): Promise<void> {
   const child = session.nativeSubagentsByTaskId?.get(taskId);
   if (!child || child.terminalState !== undefined) return;
@@ -2207,6 +2214,7 @@ export async function finishNativeSubagent(
         sessionUpdate: "subagent_state_update",
         subagentSessionId: child.sessionId,
         state,
+        ...(subagentUsage ? { _meta: { claudeCode: { subagentUsage } } } : {}),
       },
     });
     child.terminalState = state;
