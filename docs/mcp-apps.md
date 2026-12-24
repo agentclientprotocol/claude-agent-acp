@@ -14,7 +14,7 @@ A client that declared the capability gets a `tool_call_update` with `_meta.mcpA
 
 ## Methods
 
-Each request names an open session.
+Each request names an open session. `server` is the server's name, or the form of it that Claude Code puts in a tool's name (`mcp__<server>__<tool>`).
 
 | Method                        | Parameters                                                       | Result                                                                                                                                                  |
 | ----------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |

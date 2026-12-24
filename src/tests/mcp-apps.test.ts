@@ -22,9 +22,10 @@ describe("requests of a page", () => {
     const draw = { name: "draw", annotations: { readOnly: true }, _meta: PAGE };
     const mcpServerStatus = vi
       .fn()
-      .mockResolvedValueOnce([{ name: "charts", status: "pending" }])
-      .mockResolvedValue([{ name: "charts", status: "connected", tools: [draw] }]);
-    const charts = { sessionId: "s", server: "charts" };
+      .mockResolvedValueOnce([{ name: "my charts", status: "pending" }])
+      .mockResolvedValue([{ name: "my charts", status: "connected", tools: [draw] }]);
+    // The server's name as its tools' names have it.
+    const charts = { sessionId: "s", server: "my_charts" };
     expect(await mcpToolsList(query({ mcpServerStatus }), charts)).toEqual({
       tools: [{ name: "draw", annotations: { readOnlyHint: true }, ui: PAGE.ui }],
     });
@@ -35,14 +36,16 @@ describe("requests of a page", () => {
 
   it("reads only a page, and reports the server's failure", async () => {
     const readMcpResource = vi.fn().mockRejectedValue(new Error("Server not connected"));
-    const request = { sessionId: "s", server: "charts" };
+    const source = query({ readMcpResource, mcpServerStatus: async () => [CHARTS] });
+    const request = { sessionId: "s", server: "my_charts" };
     await expect(
-      mcpResourcesRead(query({ readMcpResource }), { ...request, uri: "file:///etc/passwd" }),
+      mcpResourcesRead(source, { ...request, uri: "file:///etc/passwd" }),
     ).rejects.toMatchObject({ code: -32602 });
     expect(readMcpResource).not.toHaveBeenCalled();
     await expect(
-      mcpResourcesRead(query({ readMcpResource }), { ...request, uri: "ui://chart/page.html" }),
+      mcpResourcesRead(source, { ...request, uri: "ui://chart/page.html" }),
     ).rejects.toMatchObject({ code: -32603, message: expect.stringContaining("not connected") });
+    expect(readMcpResource).toHaveBeenCalledWith("my charts", "ui://chart/page.html");
   });
 
   it("keeps a page's call from Claude, and checks its permission only where it can", async () => {

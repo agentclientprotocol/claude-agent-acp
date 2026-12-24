@@ -68,9 +68,19 @@ export const parseMcpToolsList = parse<McpToolsListRequest>("sessionId", "server
 export const parseMcpResourcesRead = parse<McpResourcesReadRequest>("sessionId", "server", "uri");
 export const parseMcpToolsCall = parse<McpToolsCallRequest>("sessionId", "server", "name");
 
-/** Claude Code's name for a server's tool. */
-const claudeToolName = (server: string, tool: string) =>
-  `mcp__${server.replace(/[^a-zA-Z0-9_-]/g, "_")}__${tool}`;
+/** Claude Code's name for a server's tool, `mcp__<server>__<tool>`. */
+const inToolName = (server: string) => server.replace(/[^a-zA-Z0-9_-]/g, "_");
+const claudeToolName = (server: string, tool: string) => `mcp__${inToolName(server)}__${tool}`;
+
+/**
+ * The server with this name, or with this name in its tools' names: a client
+ * can know a server from a tool call before `_meta.mcpApp` names it.
+ */
+async function serverNamed(query: Query, name: string) {
+  const servers = await query.mcpServerStatus();
+  const alike = servers.filter((server) => inToolName(server.name) === name);
+  return servers.find((s) => s.name === name) ?? (alike.length === 1 ? alike[0] : undefined);
+}
 
 /** How long to wait for the server's connection, as after a resume, or for its status. */
 const STATUS_WAIT_MS = 5_000;
@@ -78,11 +88,10 @@ const STATUS_WAIT_MS = 5_000;
 /** The tools of one server, with what the client needs to decide on a page's call. */
 export async function mcpToolsList(query: Query, { server }: McpToolsListRequest) {
   const until = Date.now() + STATUS_WAIT_MS;
-  const read = async () => (await query.mcpServerStatus()).find(({ name }) => name === server);
-  let found = await read();
+  let found = await serverNamed(query, server);
   while (found?.status === "pending" && Date.now() < until) {
     await new Promise((resolve) => setTimeout(resolve, 200));
-    found = await read();
+    found = await serverNamed(query, server);
   }
   if (found?.status !== "connected")
     throw RequestError.invalidParams({ server }, `No connected MCP server named ${server}`);
@@ -103,7 +112,9 @@ export async function mcpToolsList(query: Query, { server }: McpToolsListRequest
 export async function mcpResourcesRead(query: Query, { server, uri }: McpResourcesReadRequest) {
   if (!uri.startsWith("ui://"))
     throw RequestError.invalidParams({ uri }, "Only a ui:// resource can be read");
-  return failing(() => query.readMcpResource(server, uri));
+  return failing(async () =>
+    query.readMcpResource((await serverNamed(query, server))?.name ?? server, uri),
+  );
 }
 
 /**
