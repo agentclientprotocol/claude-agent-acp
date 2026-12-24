@@ -60,6 +60,18 @@ import {
   startAroundRefusedMcpServers,
 } from "../mcp-servers.js";
 import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
+import {
+  MCP_APPS_CAPABILITY,
+  MCP_CALL_TOOL_METHOD,
+  MCP_READ_RESOURCE_METHOD,
+  MCP_TOOLS_METHOD,
+  mcpCallTool,
+  mcpReadResource,
+  mcpTools,
+  parseMcpCallTool,
+  parseMcpReadResource,
+  parseMcpTools,
+} from "../mcp-apps.js";
 import { followQueryPolicy } from "../query-settings.js";
 import {
   clientTakesPromptSuggestions,
@@ -235,6 +247,15 @@ export function v2AgentApp(
         SESSION_UNARCHIVE_METHOD,
         { parse: parseSessionIdRequest },
         ({ params }) => agent.sessionIndex.unarchive(params),
+      )
+      .onRequest(MCP_TOOLS_METHOD, { parse: parseMcpTools }, async ({ params }) =>
+        mcpTools(agent.queryOf(params.sessionId)),
+      )
+      .onRequest(MCP_READ_RESOURCE_METHOD, { parse: parseMcpReadResource }, async ({ params }) =>
+        mcpReadResource(agent.queryOf(params.sessionId), params),
+      )
+      .onRequest(MCP_CALL_TOOL_METHOD, { parse: parseMcpCallTool }, async ({ params }) =>
+        mcpCallTool(agent.queryOf(params.sessionId), params),
       )
       .onRequest(v2.methods.agent.session.close, ({ params }) => agent.closeSession(params))
       .onRequest(v2.methods.agent.session.status, ({ params }) => agent.sessionStatus(params))
@@ -534,7 +555,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
     const airMeta = airInitializeMeta(this.air, ...this.sessionIndex.capabilities());
     return {
-      _meta: { ...airMeta, sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY },
+      _meta: { ...airMeta, ...MCP_APPS_CAPABILITY, sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY },
       protocolVersion: v2.PROTOCOL_VERSION,
       info: { name: packageJson.name, title: "Claude Agent", version: packageJson.version },
       capabilities: {
@@ -1048,6 +1069,13 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.mcp.sessionClosed(sessionId);
     this.sessionIndex.onTeardown(sessionId);
     return {};
+  }
+
+  /** The query of an active session. */
+  queryOf(sessionId: string): Query {
+    const query = this.sessions.get(sessionId)?.liveQuery;
+    if (!query) throw RequestError.resourceNotFound(sessionId);
+    return query;
   }
 
   /** Deleting a session that does not exist succeeds, as v2 asks. */

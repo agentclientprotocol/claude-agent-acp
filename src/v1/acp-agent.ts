@@ -1,4 +1,16 @@
 import {
+  MCP_APPS_CAPABILITY,
+  MCP_CALL_TOOL_METHOD,
+  MCP_READ_RESOURCE_METHOD,
+  MCP_TOOLS_METHOD,
+  mcpCallTool,
+  mcpReadResource,
+  mcpTools,
+  parseMcpCallTool,
+  parseMcpReadResource,
+  parseMcpTools,
+} from "../mcp-apps.js";
+import {
   agent as acpAgent,
   AgentApp,
   AuthenticateRequest,
@@ -2025,6 +2037,7 @@ export class ClaudeAcpAgent {
       // Only AIR gets the AIR capabilities and the goal capability, under
       // `jetbrains.air`.
       _meta: {
+        ...MCP_APPS_CAPABILITY,
         // The status and child reads need native subagent sessions.
         sessionRead: subagentForm(this.clientCapabilities)
           ? SESSION_READ_SUBAGENTS_CAPABILITY
@@ -8550,6 +8563,13 @@ export class ClaudeAcpAgent {
     return this.sessionIndex.setTitle(params);
   }
 
+  /** The query of an active session. */
+  queryOf(sessionId: string): Query {
+    const session = this.sessions[sessionId];
+    if (!session) throw RequestError.resourceNotFound(sessionId);
+    return session.query;
+  }
+
   /** Per client: see {@link sessionIndex.V1SessionIndex.deleteSession}. */
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     return this.sessionReads.transition(params.sessionId, "close", () =>
@@ -12459,6 +12479,15 @@ export function v1AgentApp(
       ofRootSession("prompt", (ctx) => runPromptWithCancellation(agent, ctx.params, ctx.signal)),
     )
     .onNotification(methods.agent.session.cancel, (ctx) => agent.cancel(ctx.params))
+    .onRequest(MCP_TOOLS_METHOD, { parse: parseMcpTools }, async (ctx) =>
+      mcpTools(agent.queryOf(ctx.params.sessionId)),
+    )
+    .onRequest(MCP_READ_RESOURCE_METHOD, { parse: parseMcpReadResource }, async (ctx) =>
+      mcpReadResource(agent.queryOf(ctx.params.sessionId), ctx.params),
+    )
+    .onRequest(MCP_CALL_TOOL_METHOD, { parse: parseMcpCallTool }, async (ctx) =>
+      mcpCallTool(agent.queryOf(ctx.params.sessionId), ctx.params),
+    )
     .onRequest<SteerRequest, SteerResponse>(STEER_METHOD, { parse: parseSteerRequest }, (ctx) =>
       agent.steer(ctx.params),
     )
