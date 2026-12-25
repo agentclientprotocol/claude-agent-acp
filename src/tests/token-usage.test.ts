@@ -171,7 +171,17 @@ describe("TokenUsageReports", () => {
             cache_creation: { ephemeral_5m_input_tokens: 41, ephemeral_1h_input_tokens: 0 },
             output_tokens_details: { thinking_tokens: 0 },
             iterations: [
+              // Part of the counts above, unlike the advisor's.
+              ...["message", "fallback_message"].map((type) => ({
+                type,
+                model: "claude-sonnet-5-5",
+                input_tokens: 6,
+                output_tokens: 151,
+                cache_read_input_tokens: 1500,
+                cache_creation_input_tokens: 20,
+              })),
               {
+                type: "advisor_message",
                 model: "claude-opus-5-5",
                 input_tokens: 5,
                 output_tokens: 20,

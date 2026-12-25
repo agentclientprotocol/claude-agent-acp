@@ -267,11 +267,13 @@ export class TokenUsageReports {
       addUsageToAccumulator(acc, entry);
     };
     add(message.model, usage);
+    // Only the advisor's calls are missing from the counts of `usage` itself. A
+    // `message` or `fallback_message` entry repeats a part of them.
     if (Array.isArray(usage.iterations)) {
       for (const iteration of usage.iterations) {
         if (!iteration || typeof iteration !== "object") continue;
-        const entry = iteration as UsageWithDetails & { model?: unknown };
-        if (typeof entry.model === "string" && entry.model.length > 0) {
+        const entry = iteration as UsageWithDetails & { type?: unknown; model?: unknown };
+        if (entry.type === "advisor_message" && typeof entry.model === "string") {
           add(entry.model, entry);
         }
       }
