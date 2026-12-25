@@ -1460,6 +1460,13 @@ export type Session = {
    *  yields none, and a pre-counted debt that never drains would mask one
    *  future issue-#825 detection. */
   lastSessionState?: "idle" | "running" | "requires_action";
+  /** Steer UUIDs injected into an active autonomous cycle whose replay echoes
+   *  have not been consumed yet (parallel to `Turn.steeredEchoes`). */
+  autonomousSteeredEchoes?: Set<string>;
+  /** The UUIDs of all steers injected into autonomous cycles. Kept after the
+   *  cycle ends: Claude Code can take a steer in only then, and the result that
+   *  names it must still not count as a queued prompt's. */
+  autonomousSteeredUuids?: Set<string>;
   /** How many trailing `session_state_changed: idle` messages are already
    *  accounted for: every result is followed by one (user-turn results that
    *  terminate a turn — settle, reject, or orphan skip — and autonomous
@@ -3575,13 +3582,18 @@ export class ClaudeAcpAgent {
       if (command) this.adapterCommandsOf(sessionId, session).assertCanStart(command);
     }
 
-    // "A turn is running" = the queue holds an unsettled turn. This covers both
-    // the activated turn and one just submitted but not yet echoed/activated,
-    // which is exactly the window in which steering is meaningful. This check
-    // and the active-path push below stay in one synchronous section so the
-    // turn cannot settle in the gap between deciding to inject and enqueueing.
+    // "A turn is running" = the queue holds an unsettled turn, or Claude Code
+    // is running an autonomous cycle of its own (e.g. a task-notification
+    // follow-up). Keep this check and the push below in one synchronous
+    // section so the cycle cannot settle between deciding to inject and
+    // enqueueing.
     const turnInFlight = (session.turnQueue ?? []).find((turn) => !turn.settled);
-    if (!turnInFlight) {
+    const autonomousCycleInFlight =
+      !turnInFlight &&
+      !session.cancelled &&
+      (this.runsAutonomousCycle(sessionId) ||
+        session.asyncTaskRuntime?.autonomousTurnOpen === true);
+    if (!turnInFlight && !autonomousCycleInFlight) {
       const failed = (error: unknown) =>
         this.logger.error(`Session ${sessionId}: steered new turn failed: ${error}`);
       const promptRequest: PromptRequest = {
@@ -3638,16 +3650,21 @@ export class ClaudeAcpAgent {
     // time the consumer next runs, and an unmarked result would settle the turn
     // (see Turn.steeredEchoes).
     session.idleCompaction?.disarm("steer");
-    (turnInFlight.steeredEchoes ??= new Set()).add(steeredUuid);
-    (turnInFlight.steeredUuids ??= new Set()).add(steeredUuid);
-    // A turn already held for background subagents has a recorded outcome the
-    // steer supersedes: move it into the steer lane so one lane owns settlement.
-    // The idle handler re-applies the hold through the subagent gate.
-    if (turnInFlight.deferredSettle !== undefined) {
-      turnInFlight.steeredSettle = turnInFlight.deferredSettle;
-      turnInFlight.deferredSettle = undefined;
-      // The held turn's work had ended at its result; the steer resumes it.
-      this.startForeground(sessionId, turnInFlight);
+    if (turnInFlight) {
+      (turnInFlight.steeredEchoes ??= new Set()).add(steeredUuid);
+      (turnInFlight.steeredUuids ??= new Set()).add(steeredUuid);
+      // A turn already held for background subagents has a recorded outcome the
+      // steer supersedes: move it into the steer lane so one lane owns settlement.
+      // The idle handler re-applies the hold through the subagent gate.
+      if (turnInFlight.deferredSettle !== undefined) {
+        turnInFlight.steeredSettle = turnInFlight.deferredSettle;
+        turnInFlight.deferredSettle = undefined;
+        // The held turn's work had ended at its result; the steer resumes it.
+        this.startForeground(sessionId, turnInFlight);
+      }
+    } else {
+      (session.autonomousSteeredEchoes ??= new Set()).add(steeredUuid);
+      (session.autonomousSteeredUuids ??= new Set()).add(steeredUuid);
     }
     (session.sentUserUuids ??= new Set()).add(steeredUuid);
     session.input.push(userMessage);
@@ -6326,7 +6343,18 @@ export class ClaudeAcpAgent {
             // aborted result, which has no origin after a scheduler fire.
             const answersPrompt = answersPendingPrompt(message);
             const startedByClaudeCode = asyncTasks.startedByClaudeCode(message, answersPrompt);
-            const isAutonomousResult = startedByClaudeCode && !answersPrompt;
+            const resultUserUuids =
+              message.user_message_uuids ??
+              (message.user_message_uuid !== undefined ? [message.user_message_uuid] : []);
+            // The answer to a steer of an autonomous cycle belongs to that
+            // cycle, also when it has a `human` origin (the steer interrupted
+            // the cycle, or ran after it). In the user lane it would settle a
+            // prompt that waits behind the steer.
+            const answersAutonomousSteer = resultUserUuids.some((uuid) =>
+              session.autonomousSteeredUuids?.has(uuid),
+            );
+            const isAutonomousResult =
+              (startedByClaudeCode || answersAutonomousSteer) && !answersPrompt;
             // A result with no turn to claim it also ends the cycle that
             // Claude Code started on its own, whatever its origin says. A
             // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
@@ -6337,10 +6365,17 @@ export class ClaudeAcpAgent {
             // and the #825 detector, which needs an unsettled turn, work as
             // before.
             const endsOwnCycle = isAutonomousResult || noTurnOwnsCycle();
+            for (const uuid of resultUserUuids) session.autonomousSteeredEchoes?.delete(uuid);
+            const autonomousSteerPending =
+              !session.cancelled &&
+              endsOwnCycle &&
+              (session.autonomousSteeredEchoes?.size ?? 0) > 0 &&
+              !answersAutonomousSteer;
             // A placeholder result (`num_turns: 0`, see below) comes before
             // the followup that answers it, so the autonomous turn goes on. If
-            // no followup comes, the idle ends it.
-            if (endsOwnCycle && asyncTasks.autonomousTurnOpen) {
+            // no followup comes, the idle ends it. An interrupted autonomous
+            // cycle whose steer has not echoed yet also keeps the cycle open.
+            if (endsOwnCycle && asyncTasks.autonomousTurnOpen && !autonomousSteerPending) {
               if (message.num_turns > 0 || message.is_error) {
                 await asyncTasks.autonomousTurnEnded(
                   isFailedResult(message) ? "failed" : "completed",
@@ -6478,7 +6513,9 @@ export class ClaudeAcpAgent {
               // does a cancelled steered turn's result, which settles it at the
               // `session.cancelled` guard below.
               const owesTrailingIdle =
-                isAutonomousResult || !isSteering(session.activeTurn) || session.cancelled;
+                ((isAutonomousResult || !isSteering(session.activeTurn)) &&
+                  !autonomousSteerPending) ||
+                session.cancelled;
               if (owesTrailingIdle) {
                 session.owedTrailingIdles++;
               }
@@ -6578,7 +6615,7 @@ export class ClaudeAcpAgent {
               // placeholder result (`num_turns: 0`, see the autonomous lane
               // below) comes before the shared followup runs, so it ends
               // nothing.
-              if (!(isAutonomousResult && message.num_turns === 0)) {
+              if (!(isAutonomousResult && message.num_turns === 0) && !autonomousSteerPending) {
                 await closeCycleToolCalls();
                 this.endAutonomousCycle(params.sessionId);
               }
@@ -7276,6 +7313,7 @@ export class ClaudeAcpAgent {
                 ) {
                   session.activeTurn.steeredAwaitingResult = true;
                 }
+                session.autonomousSteeredEchoes?.delete(message.uuid);
                 // A message typed in another client of the session (Remote
                 // Control from claude.ai or the mobile app). The prompts and
                 // steers of this adapter's client are stamped human too, so
@@ -8042,6 +8080,7 @@ export class ClaudeAcpAgent {
       session.cancelledPrompts.add(turn.promptUuid);
       for (const uuid of turn.steeredUuids ?? []) session.cancelledPrompts.add(uuid);
     }
+    for (const uuid of session.autonomousSteeredUuids ?? []) session.cancelledPrompts.add(uuid);
     for (const turn of session.turnQueue ?? []) turn.localCommandAbort?.abort();
     session.pendingExitPlanModeInterruption = undefined;
     // The stream already ended (see closeQueryStream): every in-flight turn was
@@ -8097,6 +8136,14 @@ export class ClaudeAcpAgent {
         this.trackOrphanCommand(session, uuid, "pending");
         abandoned.push(uuid);
       }
+    }
+    if (session.autonomousSteeredEchoes) {
+      for (const uuid of session.autonomousSteeredEchoes) {
+        this.trackOrphanCommand(session, uuid, "pending");
+        abandoned.push(uuid);
+      }
+      session.autonomousSteeredEchoes = undefined;
+      session.autonomousSteeredUuids = undefined;
     }
     // Capture the orphan-accounting lane before anything can await: the
     // consumer latches msgLifecycleV1 when it drains the first system/init,
@@ -9574,6 +9621,8 @@ export class ClaudeAcpAgent {
   /** End the session's model cycle that Claude Code started on its own, if one
    *  runs. */
   private endAutonomousCycle(sessionId: string): void {
+    const session = this.sessions[sessionId];
+    if (session) session.autonomousSteeredEchoes = undefined;
     this.endForeground(sessionId, AUTONOMOUS_CYCLE);
   }
 
