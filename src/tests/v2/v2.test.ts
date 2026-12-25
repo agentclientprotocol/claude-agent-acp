@@ -965,33 +965,31 @@ describe("ACP v2 core", () => {
     });
   });
 
-  it("fails providers/set on 401 or 403 token rejection and keeps the active provider", async () => {
-    const client = v2Client();
-    await client.connect(async (agent) => {
+  it.each([
+    [401, "https://api.anthropic.com"],
+    [403, "https://gateway.example.com"],
+  ])("after a %s model listing, providers/set leaves %s active", async (status, baseUrl) => {
+    await v2Client().connect(async (agent) => {
       await agent.request(v2.methods.agent.initialize, {
         protocolVersion: v2.PROTOCOL_VERSION,
         info: { name: "v2-test-client", version: "1" },
       });
-      for (const status of [401, 403]) {
-        vi.mocked(fetch).mockResolvedValueOnce(new Response("invalid token", { status }));
-        await expect(
-          agent.request(v2.methods.agent.providers.set, {
-            providerId: "main",
-            apiType: "anthropic",
-            baseUrl: "https://gateway.example.com",
-          }),
-        ).rejects.toMatchObject({
+      vi.mocked(fetch).mockResolvedValueOnce(new Response("denied", { status }));
+      const set = agent.request(v2.methods.agent.providers.set, {
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gateway.example.com",
+      });
+      if (status === 401) {
+        await expect(set).rejects.toMatchObject({
           code: -32603,
-          message: expect.stringContaining(
-            `Model listing GET /v1/models returned ${status}: the gateway rejected the token`,
-          ),
+          message: expect.stringContaining("returned 401: the gateway rejected the token"),
         });
+      } else {
+        await set;
       }
       const listed = await agent.request(v2.methods.agent.providers.list, {});
-      expect(listed.providers[0].current).toEqual({
-        apiType: "anthropic",
-        baseUrl: "https://api.anthropic.com",
-      });
+      expect(listed.providers[0].current).toEqual({ apiType: "anthropic", baseUrl });
     });
   });
 

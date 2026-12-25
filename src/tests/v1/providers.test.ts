@@ -804,36 +804,37 @@ describe("providers", () => {
       );
     });
 
-    it.each([401, 403])(
-      "fails providers/set on %s token rejection and keeps the current provider",
-      async (status) => {
-        const [agent, mockQuery] = await createAgentMock();
-        mockQueryWithModels(mockQuery);
-        vi.stubGlobal(
-          "fetch",
-          vi.fn(async () => new Response("bad token", { status })),
-        );
-        await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+    it.each([
+      [401, "rejects the switch", "https://api.anthropic.com"],
+      [403, "switches without narrowing", "https://gateway.example"],
+    ])("on a %s model listing, providers/set %s", async (status, _outcome, baseUrl) => {
+      const [agent, mockQuery] = await createAgentMock();
+      mockQueryWithModels(mockQuery);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("denied", { status })),
+      );
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
 
-        await expect(
-          agent.unstable_setProvider({
-            providerId: "main",
-            apiType: "anthropic",
-            baseUrl: "https://gateway.example",
-          }),
-        ).rejects.toMatchObject({
+      const set = agent.unstable_setProvider({
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gateway.example",
+      });
+      if (status === 401) {
+        await expect(set).rejects.toMatchObject({
           code: -32603,
-          message: expect.stringContaining(
-            `Model listing GET /v1/models returned ${status}: the gateway rejected the token: bad token`,
-          ),
+          message: expect.stringContaining("returned 401: the gateway rejected the token: denied"),
         });
+      } else {
+        await set;
+      }
 
-        expect((await agent.unstable_listProviders({})).providers[0].current).toEqual({
-          apiType: "anthropic",
-          baseUrl: "https://api.anthropic.com",
-        });
-      },
-    );
+      expect((await agent.unstable_listProviders({})).providers[0].current).toEqual({
+        apiType: "anthropic",
+        baseUrl,
+      });
+    });
 
     it("lists nothing without providers/set or for a vertex provider", async () => {
       const [agent, mockQuery] = await createAgentMock();
