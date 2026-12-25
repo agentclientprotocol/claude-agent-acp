@@ -113,6 +113,16 @@ calls of a subagent are reported when its run ends, on its own session, or on th
 client without subagent sessions. Claude Code's internal calls, such as compactions and title
 generation, count only in `cumulativeUsage`.
 
+The end of a subagent's run also carries what the subagent used, in
+`_meta.claudeCode.subagentUsage`: its `agentId`, the `toolUseId` of the call that ran it, and a
+`models` list with the token counts per model, the advisor's included. It is on the `subagent_update`
+that reports the end (and on v2 on the child's `state_update` too), on `subagent_state_update` for
+AIR, and on a `tool_call_update` of the Agent or Task call for a client without subagent sessions.
+As in `token_usage`, `inputTokens` includes the cached tokens. The counts run on when a SendMessage
+resumes the subagent, so a later report replaces the earlier one, and they start when the session is
+loaded. `cumulativeUsage` and `_meta.quota.model_usage` already count these tokens: do not add them
+on top.
+
 A client can [read and follow a stored session](docs/session-read.md) through `_session/read` while a terminal continues writing it.
 
 The adapter announces two kinds of session cursor (`cursor_update`), both for `session/fork`, which

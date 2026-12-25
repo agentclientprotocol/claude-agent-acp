@@ -60,6 +60,7 @@ import {
 import { TokenUsageReports } from "../../token-usage.js";
 import { Pushable } from "../../utils.js";
 import {
+  appendSubagentTranscript,
   cliSettingsReport,
   heldRequest,
   initializeClient,
@@ -17560,6 +17561,63 @@ describe("usage_update computation", () => {
       expect(traffic).toEqual(["test-session: 20", ...subagentTraffic]);
     },
   );
+
+  it.each([
+    ["tool_call_update on root without subagents capability", {}],
+    ["subagent_update with native subagents", { subagents: {} }],
+  ])("attaches cumulative subagentUsage metadata on %s", async (_name, capabilities) => {
+    const configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-subagent-meta-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    try {
+      const afterStart = new Date(Date.now() + 10_000).toISOString();
+      await appendSubagentTranscript("test-session", "agent-meta", [
+        transcriptCall("msg_sub_1", 10, { timestamp: afterStart }),
+        transcriptCall("msg_sub_2", 15, { timestamp: afterStart }),
+      ]);
+      const { agent, updates } = createMockAgentWithCapture();
+      await initializeClient(agent, capabilities);
+      const launch = { type: "tool_use", id: "toolu_agent_meta", name: "Agent", input: {} };
+      const task = { type: "system", task_id: "agent-meta", session_id: "test-session" };
+      injectSession(agent, [
+        {
+          ...createAssistantMessage({ model: "claude-haiku-5-5" }),
+          message: { ...transcriptCall("msg_root", 20).message, content: [launch] },
+        },
+        { ...task, subtype: "task_started", tool_use_id: launch.id, subagent_type: "Explore" },
+        { ...task, subtype: "task_updated", patch: { status: "completed" } },
+        {
+          ...task,
+          subtype: "task_notification",
+          status: "completed",
+          tool_use_id: launch.id,
+          summary: "Done",
+          output_file: "/tmp/out",
+        },
+        createResultMessageWithModel({ modelUsage: {} }),
+        { type: "system", subtype: "session_state_changed", state: "idle" },
+      ]);
+
+      await agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "test" }],
+      });
+
+      const usageUpdates = updates.filter(
+        ({ update }) =>
+          (update as { _meta?: { claudeCode?: { subagentUsage?: unknown } } })._meta?.claudeCode
+            ?.subagentUsage !== undefined,
+      );
+      expect(usageUpdates).toHaveLength(1);
+      expect(usageUpdates[0].update._meta.claudeCode.subagentUsage).toMatchObject({
+        toolUseId: "toolu_agent_meta",
+        agentId: "agent-meta",
+        models: [{ model: "claude-haiku-5-5", outputTokens: 25 }],
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(configDir, { recursive: true, force: true });
+    }
+  });
 
   it("used sums all token types as post-turn context occupancy proxy", async () => {
     const { agent, updates } = createMockAgentWithCapture();

@@ -131,6 +131,110 @@ describe("TokenUsageReports", () => {
       transcriptCallUsage(10),
     ]);
   });
+
+  it("aggregates cumulative per-model subagent usage once per run and updates on resume", async () => {
+    const reports = new TokenUsageReports(sessionId, logger);
+    await appendSubagentTranscript(sessionId, "agent-sum", [
+      {
+        type: "assistant",
+        uuid: "u-a1",
+        timestamp: new Date().toISOString(),
+        message: {
+          id: "msg_1",
+          role: "assistant",
+          model: "claude-sonnet-5-5",
+          content: [{ type: "text", text: "Step 1" }],
+          usage: {
+            input_tokens: 11,
+            output_tokens: 301,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 3001,
+            cache_creation: { ephemeral_5m_input_tokens: 3001, ephemeral_1h_input_tokens: 0 },
+            output_tokens_details: { thinking_tokens: 10 },
+          },
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "u-a2",
+        timestamp: new Date().toISOString(),
+        message: {
+          id: "msg_2",
+          role: "assistant",
+          model: "claude-sonnet-5-5",
+          content: [{ type: "text", text: "Step 2" }],
+          usage: {
+            input_tokens: 12,
+            output_tokens: 302,
+            cache_read_input_tokens: 3001,
+            cache_creation_input_tokens: 41,
+            cache_creation: { ephemeral_5m_input_tokens: 41, ephemeral_1h_input_tokens: 0 },
+            output_tokens_details: { thinking_tokens: 0 },
+            iterations: [
+              // Part of the counts above, unlike the advisor's.
+              ...["message", "fallback_message"].map((type) => ({
+                type,
+                model: "claude-sonnet-5-5",
+                input_tokens: 6,
+                output_tokens: 151,
+                cache_read_input_tokens: 1500,
+                cache_creation_input_tokens: 20,
+              })),
+              {
+                type: "advisor_message",
+                model: "claude-opus-5-5",
+                input_tokens: 5,
+                output_tokens: 20,
+                cache_read_input_tokens: 10,
+                cache_creation_input_tokens: 0,
+              },
+            ],
+          },
+        },
+      },
+    ]);
+
+    await reports.subagentCalls("agent-sum", "completed");
+    expect(reports.takeSubagentUsage("agent-sum", "toolu_agent")).toEqual({
+      toolUseId: "toolu_agent",
+      agentId: "agent-sum",
+      models: [
+        {
+          model: "claude-sonnet-5-5",
+          inputTokens: 6066,
+          outputTokens: 603,
+          thoughtTokens: 10,
+          cachedReadTokens: 3001,
+          cachedWriteTokens: 3042,
+          cachedWrite5mTokens: 3042,
+          cachedWrite1hTokens: 0,
+          totalTokens: 6669,
+        },
+        {
+          model: "claude-opus-5-5",
+          inputTokens: 15,
+          outputTokens: 20,
+          cachedReadTokens: 10,
+          cachedWriteTokens: 0,
+          totalTokens: 35,
+        },
+      ],
+    });
+    // Duplicate end (task_updated + task_notification) emits nothing more.
+    await reports.subagentCalls("agent-sum", "completed");
+    expect(reports.takeSubagentUsage("agent-sum", "toolu_agent")).toBeUndefined();
+
+    // Resumed subagent adds a new call and emits the updated cumulative total.
+    await appendSubagentTranscript(sessionId, "agent-sum", [transcriptCall("msg_3", 50)]);
+    await reports.subagentCalls("agent-sum", "completed");
+    expect(reports.takeSubagentUsage("agent-sum", "toolu_resume")).toMatchObject({
+      toolUseId: "toolu_resume",
+      agentId: "agent-sum",
+      models: expect.arrayContaining([
+        expect.objectContaining({ model: "claude-haiku-5-5", outputTokens: 50 }),
+      ]),
+    });
+  });
 });
 
 it("cumulativeUsage adds up the models of a result", () => {

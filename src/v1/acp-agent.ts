@@ -385,7 +385,7 @@ import {
   type ModelTokenTally,
   type UsageSnapshot,
 } from "../session-usage.js";
-import { cumulativeUsage, TokenUsageReports } from "../token-usage.js";
+import { cumulativeUsage, TokenUsageReports, type SubagentUsageReport } from "../token-usage.js";
 import { previewPatchContent } from "../diff.js";
 import {
   backgroundedBashToolCall,
@@ -4504,19 +4504,49 @@ export class ClaudeAcpAgent {
       logger: this.logger,
     };
 
-    // A client without the capability gets `usage` on the prompt response instead.
-    const tokenUsage =
-      this.clientCapabilities?.session?.tokenUsage != null
-        ? new TokenUsageReports(params.sessionId, this.logger)
-        : undefined;
+    // A client without the capability gets `usage` on the prompt response instead,
+    // while `TokenUsageReports` still reads subagent transcripts for `_meta.claudeCode.subagentUsage`.
+    const reportsTokenUsage = this.clientCapabilities?.session?.tokenUsage != null;
+    const tokenUsage = new TokenUsageReports(params.sessionId, this.logger);
 
+    /** Sends `_meta.claudeCode.subagentUsage` on the launching root tool call
+     *  for clients without a native child session for `taskId`. */
+    const emitRootSubagentUsage = async (
+      taskId: string,
+      subagentUsage: SubagentUsageReport | undefined,
+    ) => {
+      if (
+        !subagentUsage?.toolUseId ||
+        this.announcedChildSession(session, taskId) ||
+        (!session.emittedToolCalls?.has(subagentUsage.toolUseId) &&
+          session.toolUseCache[subagentUsage.toolUseId] === undefined)
+      ) {
+        return;
+      }
+      await sendUpdate({
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: subagentUsage.toolUseId,
+          _meta: { claudeCode: { subagentUsage } },
+        },
+      });
+    };
     /** Reports the model calls of a subagent whose run ended, before that end:
      *  on the root session for a subagent without a child session. */
-    const reportSubagentCalls = async (taskId: string, status: string) => {
-      if (!tokenUsage || !session.liveBackgroundTasks.get(taskId)?.isSubagent) return;
+    const reportSubagentCalls = async (
+      taskId: string,
+      status: string,
+      toolUseId?: string | null,
+    ): Promise<SubagentUsageReport | undefined> => {
+      if (!session.liveBackgroundTasks.get(taskId)?.isSubagent) return undefined;
       const updates = await tokenUsage.subagentCalls(taskId, status);
       const sessionId = this.announcedChildSession(session, taskId) ?? params.sessionId;
-      for (const update of updates) await sendUpdate({ sessionId, update });
+      if (reportsTokenUsage) {
+        for (const update of updates) await sendUpdate({ sessionId, update });
+      }
+      const parentToolUseId = toolUseId ?? session.liveBackgroundTasks.get(taskId)?.parentToolUseId;
+      return tokenUsage.takeSubagentUsage(taskId, parentToolUseId);
     };
 
     /** Settles a task. */
@@ -5398,8 +5428,10 @@ export class ClaudeAcpAgent {
         const reported = subagents.messageCame(message, sendUpdate);
         if (reported) await reported;
 
-        const modelCall = tokenUsage?.modelCall(message);
-        if (modelCall) await sendUpdate({ sessionId: params.sessionId, update: modelCall });
+        if (reportsTokenUsage) {
+          const modelCall = tokenUsage.modelCall(message);
+          if (modelCall) await sendUpdate({ sessionId: params.sessionId, update: modelCall });
+        }
 
         switch (message.type) {
           case "system":
@@ -6007,7 +6039,7 @@ export class ClaudeAcpAgent {
                 // A foreground command's terminal shows its output as it runs.
                 session.background.followForeground(message, liveOutput);
                 break;
-              case "task_notification":
+              case "task_notification": {
                 if (isLateTaskRun(session, message.task_id, message.run_id)) {
                   this.logger.log(
                     `Ignoring task_notification for task ${message.task_id} from earlier run ${message.run_id}`,
@@ -6018,7 +6050,11 @@ export class ClaudeAcpAgent {
                 // resumed it, and the end of an earlier delegation ends
                 // nothing: the child and its live task belong to the new run.
                 if (subagents.isStaleEnd(message.task_id, message.tool_use_id)) break;
-                await reportSubagentCalls(message.task_id, message.status);
+                const subagentUsage = await reportSubagentCalls(
+                  message.task_id,
+                  message.status,
+                  message.tool_use_id,
+                );
                 // The task settled — no further tool calls can originate
                 // from it, so its registry entry can be dropped.
                 await subagents.finishTask(
@@ -6030,8 +6066,10 @@ export class ClaudeAcpAgent {
                     reason: message.reason,
                     foreground:
                       session.liveBackgroundTasks.get(message.task_id)?.backgrounded === false,
+                    subagentUsage,
                   },
                 );
+                await emitRootSubagentUsage(message.task_id, subagentUsage);
                 await asyncTasks.taskNotification({
                   task_id: message.task_id,
                   status: message.status,
@@ -6059,6 +6097,7 @@ export class ClaudeAcpAgent {
                 }
                 settleLiveTask(message.task_id);
                 break;
+              }
               case "task_updated":
                 if (isLateTaskRun(session, message.task_id, message.run_id)) {
                   this.logger.log(
@@ -6083,7 +6122,10 @@ export class ClaudeAcpAgent {
                   message.patch.status === "failed" ||
                   message.patch.status === "killed"
                 ) {
-                  await reportSubagentCalls(message.task_id, message.patch.status);
+                  const subagentUsage = await reportSubagentCalls(
+                    message.task_id,
+                    message.patch.status,
+                  );
                   await subagents.finishTask(
                     message.task_id,
                     message.patch.status,
@@ -6093,8 +6135,10 @@ export class ClaudeAcpAgent {
                       error: message.patch.status === "failed" ? message.patch.error : undefined,
                       foreground:
                         session.liveBackgroundTasks.get(message.task_id)?.backgrounded === false,
+                      subagentUsage,
                     },
                   );
+                  await emitRootSubagentUsage(message.task_id, subagentUsage);
                   const parentToolUseId = session.liveBackgroundTasks.get(
                     message.task_id,
                   )?.parentToolUseId;
