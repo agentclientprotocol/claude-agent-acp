@@ -218,11 +218,45 @@ describe("readResumedTail", () => {
 
   it("prefers a persisted permission mode over the transcript tail", async () => {
     const sessionId = "e580e2ee-81dc-4874-bc5b-c470b5c9daf0";
-    await transcript(sessionId, [prompt("old", { permissionMode: "bypassPermissions" })]);
+    await transcript(sessionId, [
+      prompt("old", { uuid: "u1", permissionMode: "bypassPermissions" }),
+    ]);
     await writePersistedSessionMode(sessionId, "plan");
 
     expect((await readResumedTail(sessionId)).permissionMode).toBe("plan");
     expect(await readPersistedSessionMode(sessionId)).toBe("plan");
+  });
+
+  it("ignores a stale persisted mode once a newer prompt is recorded", async () => {
+    const sessionId = "e580e2ee-81dc-4874-bc5b-c470b5c9daf2";
+    await transcript(sessionId, [prompt("first", { uuid: "u1", permissionMode: "default" })]);
+    await writePersistedSessionMode(sessionId, "plan");
+
+    await transcript(sessionId, [
+      prompt("first", { uuid: "u1", permissionMode: "default" }),
+      prompt("second", { uuid: "u2", permissionMode: "acceptEdits" }),
+    ]);
+
+    expect((await readResumedTail(sessionId)).permissionMode).toBe("acceptEdits");
+  });
+
+  it("keeps a mode persisted after plan_mode_exit until a newer prompt arrives", async () => {
+    const sessionId = "e580e2ee-81dc-4874-bc5b-c470b5c9daf3";
+    const initial = [
+      prompt("first", { uuid: "u1", permissionMode: "plan" }),
+      { type: "attachment", attachment: { type: "plan_mode_exit" } },
+    ];
+    await transcript(sessionId, initial);
+    await writePersistedSessionMode(sessionId, "acceptEdits");
+
+    expect((await readResumedTail(sessionId)).permissionMode).toBe("acceptEdits");
+
+    await transcript(sessionId, [
+      ...initial,
+      prompt("second", { uuid: "u2", permissionMode: "default" }),
+    ]);
+
+    expect((await readResumedTail(sessionId)).permissionMode).toBe("default");
   });
 
   it("falls back to transcript mode when persisted metadata is malformed", async () => {

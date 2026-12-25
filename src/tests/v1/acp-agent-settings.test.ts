@@ -573,15 +573,14 @@ describe("ClaudeAcpAgent settings", () => {
       await agent.setSessionMode({ sessionId, modeId: "default" });
       await agent.dispose();
 
-      const {
-        agent: reloaded,
-        projectDir: reloadCwd,
-        getCapturedOptions,
-      } = await setup([user("bypassPermissions")]);
+      const { getCapturedOptions } = mockQuery();
+      const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
+      const reloaded = new ClaudeAcpAgent(createMockClient());
+      (reloaded as any).logger = { log: () => {}, error: () => {} };
       try {
         const response = await reloaded.loadSession({
           sessionId,
-          cwd: reloadCwd,
+          cwd: projectDir,
           mcpServers: [],
           _meta: { disableBuiltInTools: true },
         });
@@ -607,6 +606,92 @@ describe("ClaudeAcpAgent settings", () => {
         });
         expect(getCapturedOptions().permissionMode).toBe("default");
         expect(response.modes?.currentModeId).toBe("default");
+      } finally {
+        await agent.dispose();
+      }
+    });
+
+    it("does not restore bypassPermissions or an earlier persisted mode after switching to bypass", async () => {
+      const { agent, projectDir } = await setup([user("acceptEdits")]);
+      const open = Promise.withResolvers<void>();
+      let capturedOptions: any;
+      querySpy.mockImplementationOnce(({ options }: any) => {
+        capturedOptions = options;
+        return makeMockQuery({
+          initializationResult: async () => ({
+            models: [
+              {
+                value: "claude-sonnet-4-6",
+                displayName: "Claude Sonnet 4.5",
+                description: "Default",
+                supportsAutoMode: true,
+              },
+            ],
+          }),
+          close: () => open.resolve(),
+          next: () => open.promise.then(() => ({ done: true as const, value: undefined })),
+          [Symbol.asyncIterator]: async function* () {
+            await open.promise;
+          },
+        }) as any;
+      });
+      try {
+        await agent.resumeSession({ sessionId, cwd: projectDir, mcpServers: [] });
+        await agent.setSessionMode({ sessionId, modeId: "default" });
+        await agent.setSessionMode({ sessionId, modeId: "bypassPermissions" });
+        await agent.closeSession({ sessionId });
+
+        const { getCapturedOptions } = mockQuery();
+        const response = await agent.resumeSession({
+          sessionId,
+          cwd: projectDir,
+          mcpServers: [],
+          _meta: { disableBuiltInTools: true },
+        });
+        expect(capturedOptions.permissionMode).toBe("acceptEdits");
+        expect(getCapturedOptions().permissionMode).toBe("plan");
+        expect(response.modes?.currentModeId).toBe("plan");
+      } finally {
+        open.resolve();
+        await agent.dispose();
+      }
+    });
+
+    it("persists an auto-mode downgrade triggered by switching to a model without auto support", async () => {
+      const { agent, projectDir, getCapturedOptions } = await setup(
+        [user("auto")],
+        [
+          {
+            value: "claude-opus-5",
+            displayName: "Opus 5",
+            description: "Supports auto",
+            supportsAutoMode: true,
+          },
+          {
+            value: "claude-haiku-5",
+            displayName: "Haiku 5",
+            description: "No auto",
+            supportsAutoMode: false,
+          },
+        ],
+      );
+      try {
+        await agent.resumeSession({ sessionId, cwd: projectDir, mcpServers: [] });
+        await agent.setSessionConfigOption({
+          sessionId,
+          configId: "model",
+          value: "claude-haiku-5",
+        });
+        await agent.closeSession({ sessionId });
+
+        const response = await agent.resumeSession({
+          sessionId,
+          cwd: projectDir,
+          mcpServers: [],
+          _meta: { disableBuiltInTools: true },
+        });
+        expect(getCapturedOptions().permissionMode).toBe("acceptEdits");
+        expect(response.modes?.currentModeId).toBe("acceptEdits");
       } finally {
         await agent.dispose();
       }

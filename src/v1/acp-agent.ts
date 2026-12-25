@@ -1906,6 +1906,7 @@ export class ClaudeAcpAgent {
       updateConfigOption: (sessionId, configId, value) =>
         this.updateConfigOption(sessionId, configId, value),
       sessionUpdate: (params: SessionNotification) => this.client.sessionUpdate(params),
+      // Capabilities arrive at initialize, after this constructor runs.
       supportsNotices: () => clientSupportsNotices(this.clientCapabilities),
       persistMode: (sessionId, mode) => writePersistedSessionMode(sessionId, mode),
       logError: (...args: unknown[]) => this.logger.error(...args),
@@ -10476,6 +10477,12 @@ export class ClaudeAcpAgent {
       session.models = { ...session.models, currentModelId: value };
 
       const modeDowngraded = await this.sessionModes.reconcileForModel(session, newModelInfo);
+      if (modeDowngraded) {
+        await this.sessionModes.persistEffectiveMode(
+          sessionId,
+          session.modes.currentModeId as PermissionMode,
+        );
+      }
 
       // `model_not_allowed` described the model we just left, so it must not
       // follow us onto the new one; the remaining reasons are account- or

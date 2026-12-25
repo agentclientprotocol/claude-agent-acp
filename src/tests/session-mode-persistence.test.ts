@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import * as resumedSession from "../resumed-session.js";
 import {
   readPersistedSessionMode,
   writePersistedSessionMode,
@@ -22,10 +23,11 @@ describe("session mode persistence", () => {
     await mkdir(project, { recursive: true });
     transcript = path.join(project, `${sessionId}.jsonl`);
     sidecar = path.join(project, sessionId, "session-mode.json");
-    await writeFile(transcript, '{"type":"user"}\n');
+    await writeFile(transcript, '{"type":"user","uuid":"u1","permissionMode":"default"}\n');
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
     await rm(configDir, { recursive: true, force: true });
@@ -35,7 +37,9 @@ describe("session mode persistence", () => {
     await writePersistedSessionMode(sessionId, "plan");
 
     expect(await readPersistedSessionMode(sessionId)).toBe("plan");
-    expect(await readFile(sidecar, "utf8")).toBe('{"permissionMode":"plan"}');
+    expect(await readFile(sidecar, "utf8")).toBe(
+      '{"permissionMode":"plan","afterPromptUuid":"u1"}',
+    );
     if (process.platform !== "win32") {
       expect((await stat(path.dirname(sidecar))).mode & 0o777).toBe(0o700);
       expect((await stat(sidecar)).mode & 0o777).toBe(0o600);
@@ -45,8 +49,10 @@ describe("session mode persistence", () => {
   it.each([
     ["missing sidecar", undefined],
     ["malformed JSON", "{"],
-    ["unknown mode", '{"permissionMode":"warp"}'],
-    ["wrong record shape", '{"mode":"plan"}'],
+    ["unknown mode", '{"permissionMode":"warp","afterPromptUuid":"u1"}'],
+    ["wrong record shape", '{"mode":"plan","afterPromptUuid":"u1"}'],
+    ["unanchored legacy record", '{"permissionMode":"plan"}'],
+    ["invalid anchor type", '{"permissionMode":"plan","afterPromptUuid":123}'],
   ])("treats %s as absent", async (_name, contents) => {
     if (contents !== undefined) {
       await mkdir(path.dirname(sidecar), { recursive: true });
@@ -58,6 +64,17 @@ describe("session mode persistence", () => {
     if (contents === "{") expect(logger.error).toHaveBeenCalled();
   });
 
+  it("ignores a persisted mode anchored to an earlier prompt", async () => {
+    await writePersistedSessionMode(sessionId, "plan");
+
+    expect(
+      await readPersistedSessionMode(sessionId, undefined, { transcript, afterPromptUuid: "u1" }),
+    ).toBe("plan");
+    expect(
+      await readPersistedSessionMode(sessionId, undefined, { transcript, afterPromptUuid: "u2" }),
+    ).toBeUndefined();
+  });
+
   it("replaces an earlier mode atomically", async () => {
     await writePersistedSessionMode(sessionId, "plan");
     await writePersistedSessionMode(sessionId, "acceptEdits");
@@ -66,12 +83,45 @@ describe("session mode persistence", () => {
     expect(await readdir(path.dirname(sidecar))).toEqual(["session-mode.json"]);
   });
 
+  it("serializes concurrent writes so the later mode wins", async () => {
+    const firstEntered = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const originalAnchor = resumedSession.readLastModePromptUuid;
+    const anchorSpy = vi
+      .spyOn(resumedSession, "readLastModePromptUuid")
+      .mockImplementationOnce(async (filePath) => {
+        firstEntered.resolve();
+        await releaseFirst.promise;
+        return originalAnchor(filePath);
+      });
+
+    const first = writePersistedSessionMode(sessionId, "default");
+    await firstEntered.promise;
+    const second = writePersistedSessionMode(sessionId, "plan");
+    await Promise.resolve();
+    expect(anchorSpy).toHaveBeenCalledTimes(1);
+
+    releaseFirst.resolve();
+    await Promise.all([first, second]);
+
+    expect(anchorSpy).toHaveBeenCalledTimes(2);
+    expect(await readPersistedSessionMode(sessionId)).toBe("plan");
+  });
+
+  it("continues writing after an earlier write fails", async () => {
+    vi.spyOn(resumedSession, "readLastModePromptUuid").mockRejectedValueOnce(new Error("boom"));
+
+    await expect(writePersistedSessionMode(sessionId, "default")).rejects.toThrow("boom");
+    await expect(writePersistedSessionMode(sessionId, "plan")).resolves.toBeUndefined();
+    expect(await readPersistedSessionMode(sessionId)).toBe("plan");
+  });
+
   it("skips invalid ids and sessions without a transcript", async () => {
     await expect(writePersistedSessionMode("../outside", "plan")).resolves.toBeUndefined();
     await expect(
       writePersistedSessionMode("e580e2ee-81dc-4874-bc5b-c470b5c9daf1", "plan"),
     ).resolves.toBeUndefined();
     await expect(readPersistedSessionMode("../outside")).resolves.toBeUndefined();
-    expect(await stat(transcript)).toBeDefined();
+    expect(await readdir(path.dirname(transcript))).toEqual([`${sessionId}.jsonl`]);
   });
 });

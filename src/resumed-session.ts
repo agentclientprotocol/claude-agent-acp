@@ -286,8 +286,11 @@ export async function readResumedTail(
   try {
     const filePath = await findTranscript(sessionId);
     if (filePath) {
-      const tail = await lastTailRecords(filePath, withModel);
-      const persistedPermissionMode = await readPersistedSessionMode(sessionId, logger);
+      const { tail, promptUuid } = await lastTailRecords(filePath, withModel);
+      const persistedPermissionMode = await readPersistedSessionMode(sessionId, logger, {
+        transcript: filePath,
+        afterPromptUuid: promptUuid,
+      });
       if (persistedPermissionMode !== undefined) {
         tail.permissionMode = persistedPermissionMode;
       }
@@ -394,9 +397,17 @@ export async function readTranscriptEntriesOf(
   }
 }
 
+/** The UUID of the last main-thread mode or human-prompt record, or null when absent. */
+export async function readLastModePromptUuid(filePath: string): Promise<string | null> {
+  return (await lastTailRecords(filePath, false)).promptUuid;
+}
+
 /** The model of the last real assistant record and the last permission mode
  * of the main thread in a JSONL transcript. */
-async function lastTailRecords(filePath: string, withModel: boolean): Promise<ResumedTail> {
+async function lastTailRecords(
+  filePath: string,
+  withModel: boolean,
+): Promise<{ tail: ResumedTail; promptUuid: string | null }> {
   const handle = await open(filePath, "r");
   const scan = new TailScan(withModel);
   try {
@@ -408,7 +419,9 @@ async function lastTailRecords(filePath: string, withModel: boolean): Promise<Re
       let chunk = Buffer.alloc(end - start);
       await handle.read(chunk, 0, chunk.length, start);
       for (let at = chunk.lastIndexOf(0x0a); at >= 0; at = chunk.lastIndexOf(0x0a)) {
-        if (scan.visit(Buffer.concat([chunk.subarray(at + 1), ...pending]))) return scan.tail;
+        if (scan.visit(Buffer.concat([chunk.subarray(at + 1), ...pending]))) {
+          return { tail: scan.tail, promptUuid: scan.promptUuid };
+        }
         pending = [];
         chunk = chunk.subarray(0, at);
       }
@@ -416,7 +429,7 @@ async function lastTailRecords(filePath: string, withModel: boolean): Promise<Re
       end = start;
     }
     scan.visit(Buffer.concat(pending));
-    return scan.tail;
+    return { tail: scan.tail, promptUuid: scan.promptUuid };
   } finally {
     await handle.close();
   }
@@ -424,6 +437,7 @@ async function lastTailRecords(filePath: string, withModel: boolean): Promise<Re
 
 type TranscriptRecord = {
   type?: unknown;
+  uuid?: unknown;
   isSidechain?: unknown;
   message?: { model?: unknown };
   permissionMode?: unknown;
@@ -449,6 +463,7 @@ type TranscriptRecord = {
  */
 class TailScan {
   readonly tail: ResumedTail = {};
+  promptUuid: string | null = null;
   private modeDone = false;
   private planExited = false;
 
@@ -480,6 +495,7 @@ class TailScan {
     ) {
       const mode = modeEntry.permissionMode.trim();
       this.modeDone = true;
+      this.promptUuid = typeof modeEntry.uuid === "string" ? modeEntry.uuid : null;
       if (!(this.planExited && mode === "plan")) this.tail.permissionMode = mode;
       return;
     }
@@ -488,7 +504,10 @@ class TailScan {
       return;
     }
     const human = record('"human"');
-    if (human?.type === "user" && human.origin?.kind === "human") this.modeDone = true;
+    if (human?.type === "user" && human.origin?.kind === "human") {
+      this.modeDone = true;
+      this.promptUuid = typeof human.uuid === "string" ? human.uuid : null;
+    }
   }
 }
 

@@ -3551,6 +3551,43 @@ describe("ACP v2 core", () => {
       expect(values(resumed.configOptions).mode).toBe("plan");
     });
 
+    it("persists an auto-mode downgrade triggered by switching to a model without auto support", async () => {
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+        transcriptUser("u1", "hello", { permissionMode: "auto" }),
+      ]);
+      sdk.models = [
+        {
+          value: "claude-opus-5",
+          displayName: "Opus 5",
+          description: "Supports auto",
+          supportsAutoMode: true,
+        },
+        {
+          value: "claude-haiku-5",
+          displayName: "Haiku 5",
+          description: "No auto",
+          supportsAutoMode: false,
+        },
+      ];
+
+      const resumed = await v2Client().connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: STORED,
+          configId: "model",
+          type: "id",
+          value: "claude-haiku-5",
+        });
+        await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+        return agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+      });
+
+      expect(sdk.processes.at(-1)?.options.permissionMode).toBe("acceptEdits");
+      expect(values(resumed.configOptions).mode).toBe("acceptEdits");
+    });
+
     it("sets the configOptions of a session/resume on the session, an active one too", async () => {
       const client = v2Client();
       const { started, active } = await client.connect(async (agent) => {

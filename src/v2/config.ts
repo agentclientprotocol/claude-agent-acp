@@ -222,6 +222,7 @@ export class SessionConfig {
       sessionEndedMessage: "The session ended",
       updateConfigOption: async () => {},
       sessionUpdate: async (notification) => notify(notification),
+      // Every v2 client takes `notice` updates.
       supportsNotices: () => true,
       persistMode: (sessionId, mode) => writePersistedSessionMode(sessionId, mode),
       logError: (...args) => logger.error(...args),
@@ -740,6 +741,12 @@ export class SessionConfig {
     const info = this.modelInfos.find((model) => model.value === value);
     this.session.models = { ...this.session.models, currentModelId: value };
     const modeDowngraded = await this.rules.reconcileForModel(this.session, info);
+    if (modeDowngraded) {
+      await this.rules.persistEffectiveMode(
+        this.sessionId,
+        this.session.modes.currentModeId as PermissionMode,
+      );
+    }
     // `model_not_allowed` described the model the session left. The other
     // reasons are account- or environment-scoped and stay true.
     if (this.fastModeDisabledReason === "model_not_allowed") {
