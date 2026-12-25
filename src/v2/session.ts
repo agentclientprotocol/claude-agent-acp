@@ -497,7 +497,7 @@ export class V2Session implements RequestTarget {
   async sendCommands(source?: "init"): Promise<void> {
     const commands = this.commands;
     const availableCommands = await (source === "init" ? commands.afterInit() : commands.setup());
-    if (!availableCommands || commands !== this.commands) return;
+    if (!availableCommands || !this.commands.isCurrent(availableCommands)) return;
     this.send({ sessionUpdate: "available_commands_update", availableCommands });
   }
 

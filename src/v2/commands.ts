@@ -39,20 +39,29 @@ export class SessionCommands {
 
   /** A setup response establishes the client's list. A session/options read does not. */
   async setup(): Promise<v2.AvailableCommand[]> {
-    const commands = await this.list();
-    this.advertised = commands;
-    return commands;
+    // Render and record in the same step. An init in between would see the old list.
+    const previous = this.advertised;
+    const commands = await this.query.supportedCommands();
+    if (this.advertised && previous !== this.advertised) return this.advertised;
+    this.advertised = this.render(commands);
+    return this.advertised;
   }
 
   async afterInit(): Promise<v2.AvailableCommand[] | undefined> {
     const previous = this.advertised;
     const terminal = this.terminalCommands;
-    const commands = await this.list();
+    const commands = await this.query.supportedCommands();
     // A later init or commands_changed can supersede this read.
     if (terminal !== this.terminalCommands || previous !== this.advertised) return;
-    if (isDeepStrictEqual(previous, commands)) return;
-    this.advertised = commands;
-    return commands;
+    const visible = this.render(commands);
+    if (isDeepStrictEqual(previous, visible)) return;
+    this.advertised = visible;
+    return visible;
+  }
+
+  /** A commands_changed can arrive before the caller resumes to send the update. */
+  isCurrent(commands: v2.AvailableCommand[]): boolean {
+    return commands === this.advertised;
   }
 
   /** The `available_commands_update` of Claude Code's `commands_changed` list. */

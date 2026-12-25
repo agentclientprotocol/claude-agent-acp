@@ -19,6 +19,8 @@ import {
   getSessionInfo,
   getSessionMessages,
   type Options,
+  type Query,
+  type SDKSystemMessage,
   type Settings,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -29,6 +31,7 @@ import { writeRewindPoint } from "../../session-rewind.js";
 import { SettingsManager } from "../../settings.js";
 import { sleep } from "../../utils.js";
 import type { AgentHandle } from "../../v2/agent.js";
+import { SessionCommands } from "../../v2/commands.js";
 import { v2ElicitationRequest } from "../../v2/elicitation.js";
 import { StoppedWork } from "../../v2/stopped-work.js";
 import { V2Session } from "../../v2/session.js";
@@ -38,6 +41,7 @@ import {
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
+  makeMockQuery,
   thinkingSignature,
   transcriptAssistant,
   transcriptCall,
@@ -1431,6 +1435,20 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it("keeps an init restriction as the setup command read finishes", async () => {
+    const query = makeMockQuery({
+      supportedCommands: async () => [{ name: "review", description: "Review", argumentHint: "" }],
+    });
+    const commands = new SessionCommands(query as unknown as Query);
+    const setup = commands.setup();
+    // The SDK has answered supportedCommands, but the caller has not received the response.
+    await Promise.resolve();
+    commands.init({ terminal_slash_commands: ["review"] } as SDKSystemMessage);
+    const update = commands.afterInit();
+    const visible = (await update) ?? (await setup);
+    expect(visible.map((command) => command.name)).not.toContain("review");
+  });
+
   it("sends a command update only when init changes the visible list", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {
@@ -1457,6 +1475,31 @@ describe("ACP v2 core", () => {
       init([]);
       await vi.waitFor(() => expect(lists().at(-1)).toEqual(response.availableCommands));
       expect(lists()).toEqual([restricted, response.availableCommands]);
+    });
+  });
+
+  it("keeps a commands_changed list that follows init", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude } = await openSession(agent);
+      claude.send({
+        type: "system",
+        subtype: "init",
+        uuid: randomUUID(),
+        mcp_servers: [],
+        terminal_slash_commands: ["review"],
+      });
+      claude.send({
+        type: "system",
+        subtype: "commands_changed",
+        uuid: randomUUID(),
+        commands: [{ name: "new", description: "New command", argumentHint: "" }],
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const lists = client.sessionUpdates.flatMap((update) =>
+        update.sessionUpdate === "available_commands_update" ? [update.availableCommands] : [],
+      );
+      expect(lists.at(-1)).toContainEqual(expect.objectContaining({ name: "new" }));
     });
   });
 
