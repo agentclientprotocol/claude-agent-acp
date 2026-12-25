@@ -39,7 +39,7 @@ import {
   type TaskState,
   unregisterHookCallback,
 } from "./tools.js";
-import { unreachable } from "./utils.js";
+import { HOOK_DELIVERY_TIMEOUT_MS, unreachable, waitBriefly } from "./utils.js";
 
 /** Attributes a report to the Agent/Task tool call of the subagent that made it. */
 export function stampParentToolUseId(
@@ -436,7 +436,11 @@ export function toAcpNotifications(
                   ) {
                     return;
                   }
-                  await client.sessionUpdate({ sessionId, update });
+                  await waitBriefly(
+                    client.sessionUpdate({ sessionId, update }),
+                    HOOK_DELIVERY_TIMEOUT_MS,
+                    (error) => logger.error("Failed to send PostToolUse update:", error),
+                  );
                 },
                 onRelease: () => options?.toolCallFields?.finishHook(hookToolCallId),
               },

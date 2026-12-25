@@ -403,7 +403,14 @@ import {
   progressToolCallId,
   type ToolCallUpdate,
 } from "../tool-calls/renderer.js";
-import { messageLoopYielder, Pushable, raceTimeoutAndAbort, unreachable } from "../utils.js";
+import {
+  messageLoopYielder,
+  HOOK_DELIVERY_TIMEOUT_MS,
+  Pushable,
+  raceTimeoutAndAbort,
+  unreachable,
+  waitBriefly,
+} from "../utils.js";
 import { UnansweredServerToolCalls } from "../tool-calls/server-tool-calls.js";
 import { isExitPlanInterruptionResult, observeExitPlanToolResults } from "../exit-plan.js";
 import { AGENT_CONFIG_ID, DEFAULT_AGENT_ID } from "../session-config-ids.js";
@@ -9851,25 +9858,30 @@ export class ClaudeAcpAgent {
     return async (input) => {
       const session = this.sessions[sessionId];
       if (!session || !input.agent_id) return { continue: true };
-      // A hook's `cwd` is the child's working directory, e.g. its worktree.
-      // Reported before the hook returns, so before the work that follows it.
-      await session.nativeSubagentRuntime
-        ?.reportCwd(input.agent_id, input.cwd)
-        .catch((error) =>
-          this.logger.error(`Session ${sessionId}: failed to report subagent cwd: ${error}`),
-        );
+      const runtime = session.nativeSubagentRuntime;
+      if (!runtime) return { continue: true };
       const options = subagentHookOptions(input, {
         availableModes: session.modes.availableModes,
         models: this.subagentModels(sessionId),
         agents: session.agents,
       });
-      await session.nativeSubagentRuntime
-        ?.reportConfiguration(input.agent_id, options)
-        .catch((error) =>
+      // A hook's `cwd` is the child's working directory, e.g. its worktree.
+      // Both are sent before the hook returns, so before the work that follows
+      // it, unless the client does not read (see `waitBriefly`).
+      await waitBriefly(
+        runtime.reportCwd(input.agent_id, input.cwd),
+        HOOK_DELIVERY_TIMEOUT_MS,
+        (error) =>
+          this.logger.error(`Session ${sessionId}: failed to report subagent cwd: ${error}`),
+      );
+      await waitBriefly(
+        runtime.reportConfiguration(input.agent_id, options),
+        HOOK_DELIVERY_TIMEOUT_MS,
+        (error) =>
           this.logger.error(
             `Session ${sessionId}: failed to report subagent configuration: ${error}`,
           ),
-        );
+      );
       return { continue: true };
     };
   }
@@ -11061,7 +11073,10 @@ export class ClaudeAcpAgent {
     const taskState: TaskState = creationOpts.replayState?.taskState ?? new Map();
     const taskHook = createTaskHook({
       taskState,
-      onChange: () => this.publishTaskPlan(sessionId, taskState),
+      onChange: () =>
+        waitBriefly(this.publishTaskPlan(sessionId, taskState), HOOK_DELIVERY_TIMEOUT_MS, (error) =>
+          this.logger.error("Failed to send the plan of a task hook:", error),
+        ),
       childSession: (agentID) => {
         const session = this.sessions[sessionId];
         return session ? this.announcedChildSession(session, agentID) : undefined;
@@ -11272,7 +11287,13 @@ export class ClaudeAcpAgent {
                 // first of the two is recorded.
                 onEnterPlanMode: async () => {
                   const entered = this.sessions[sessionId];
-                  if (entered) await this.sessionModes.modeReported(sessionId, entered, "plan");
+                  if (entered) {
+                    await waitBriefly(
+                      this.sessionModes.modeReported(sessionId, entered, "plan"),
+                      HOOK_DELIVERY_TIMEOUT_MS,
+                      (error) => this.logger.error("Failed to report EnterPlanMode change:", error),
+                    );
+                  }
                 },
               }),
             ],

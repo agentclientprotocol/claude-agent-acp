@@ -178,3 +178,41 @@ export async function raceTimeoutAndAbort<T>(
     if (onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
+
+/**
+ * How long a hook of Claude Code waits for its `session/update` write to drain.
+ * Fast clients resolve in <1 ms (keeping update order); a client that stopped
+ * reading stdout between turns keeps the notification queued on the stream
+ * instead of stalling the CLI hook for 600 s.
+ */
+export const HOOK_DELIVERY_TIMEOUT_MS = 100;
+
+/**
+ * Waits up to `timeoutMs` for `promise` to settle, passing any rejection
+ * (before or after the timeout) to `onError` so a detached send never leaks
+ * an unhandled rejection or stalls the caller.
+ */
+export async function waitBriefly(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+  onError: (error: unknown) => void,
+): Promise<void> {
+  const guarded = promise.then(
+    () => {},
+    (error) => {
+      onError(error);
+    },
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      guarded,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}

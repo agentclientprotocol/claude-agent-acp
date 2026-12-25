@@ -853,6 +853,28 @@ describe("createSession options merging", () => {
     expect(capturedOptions!.skills).toEqual(["docx"]);
   });
 
+  it.each(["TaskCreated", "TaskCompleted"] as const)(
+    "answers a %s hook while the client reads no updates",
+    async (event) => {
+      const { sessionId } = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+      const run = (hook_event_name: "TaskCreated" | "TaskCompleted") =>
+        capturedOptions!
+          .hooks![hook_event_name]!.at(-1)!
+          .hooks[0](
+            { hook_event_name, task_id: "1", task_subject: "Write tests" } as any,
+            undefined,
+            { signal: new AbortController().signal },
+          );
+      if (event === "TaskCompleted") await run("TaskCreated");
+      const client = (agent as unknown as { client: AcpClient }).client;
+      const send = vi.spyOn(client, "sessionUpdate").mockReturnValue(new Promise(() => {}));
+
+      await expect(run(event)).resolves.toEqual({ continue: true });
+
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ sessionId }));
+    },
+  );
+
   describe("subagent transcript forwarding", () => {
     it("keeps the legacy default when neither the client nor caller opts in", async () => {
       await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
