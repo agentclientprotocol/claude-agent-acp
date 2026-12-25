@@ -180,12 +180,12 @@ export async function raceTimeoutAndAbort<T>(
 }
 
 /**
- * How long a `PostToolUse` hook waits for its `session/update` write to drain.
+ * How long a hook of Claude Code waits for its `session/update` write to drain.
  * Fast clients resolve in <1 ms (keeping update order); a client that stopped
  * reading stdout between turns keeps the notification queued on the stream
  * instead of stalling the CLI hook for 600 s.
  */
-export const POST_TOOL_USE_DELIVERY_TIMEOUT_MS = 100;
+export const HOOK_DELIVERY_TIMEOUT_MS = 100;
 
 /**
  * Waits up to `timeoutMs` for `promise` to settle, passing any rejection
