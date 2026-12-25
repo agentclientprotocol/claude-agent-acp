@@ -8,8 +8,12 @@ on:
   workflow_call:
     inputs:
       manual_ref:
-        description: Branch, tag or commit to build on a manual run. A push builds its own commit.
+        description: Branch, tag or commit to build on a manual run.
         type: string
+      push_sha:
+        description: On a push, the tagged commit for a release or the pushed commit for a preview.
+        type: string
+        required: true
       artifact:
         description: Name of the workflow artifact that receives `dist/`.
         type: string
@@ -52,10 +56,21 @@ jobs:
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Select the commit to build
+        id: source
+        env:
+          SHA: ${{ github.event_name == 'push' && inputs.push_sha || steps.manual.outputs.sha }}
+        run: |
+          # An empty ref would make checkout build the triggering commit.
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The build requires a full commit SHA."
+            exit 1
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         with:
-          ref: ${{ steps.manual.outputs.sha || github.sha }}
+          ref: ${{ steps.source.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:

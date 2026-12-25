@@ -57,6 +57,8 @@ jobs:
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      # A later push can merge the release PR before this run creates the tag.
+      sha: ${{ steps.release.outputs.sha }}
 
   # Stable: compiles `dist/` for publish-npm. npm-build.yml says why the build
   # is a job of its own.
@@ -71,6 +73,7 @@ jobs:
     uses: ./.github/workflows/npm-build.yml
     with:
       manual_ref: ${{ inputs.ref }}
+      push_sha: ${{ needs.release-please.outputs.sha }}
       artifact: npm-dist
 
   publish-npm:
@@ -186,7 +189,7 @@ jobs:
     uses: ./.github/workflows/binaries.yml
     with:
       upload: true
-      release_sha: ${{ needs.find-release.outputs.sha }}
+      release_sha: ${{ needs.release-please.outputs.sha || needs.find-release.outputs.sha }}
 
   # Attaches every archive that built, even when another platform's build
   # failed, so those platforms can download it while the failure is fixed. It
@@ -293,6 +296,7 @@ jobs:
     uses: ./.github/workflows/npm-build.yml
     with:
       manual_ref: ${{ inputs.ref }}
+      push_sha: ${{ github.sha }}
       artifact: npm-dist-preview
 
   # Same shape as publish-npm. Tagging is a separate job, so nothing here needs

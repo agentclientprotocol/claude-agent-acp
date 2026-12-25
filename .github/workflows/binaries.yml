@@ -14,7 +14,7 @@ on:
         type: boolean
         default: false
       release_sha:
-        description: Commit SHA verified against the release tag for a manual rebuild.
+        description: Tagged commit SHA from release-please or find-release.
         type: string
 
 permissions:
@@ -65,14 +65,14 @@ jobs:
         shell: bash
 
     steps:
-      - name: Select the release commit for a manual rebuild
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload }}
+      - name: Select the release commit
+        if: ${{ inputs.upload }}
         id: release
         env:
           RELEASE_SHA: ${{ inputs.release_sha }}
         run: |
           if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::A manual binary rebuild requires the full commit SHA from find-release."
+            echo "::error::A release build requires the full commit SHA from release-please or find-release."
             exit 1
           fi
           echo "sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
