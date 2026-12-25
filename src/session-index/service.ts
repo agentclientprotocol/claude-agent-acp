@@ -396,7 +396,8 @@ async function isTranscriptOf(transcript: string, paths: readonly string[]): Pro
   }
 }
 
-function isSdkNotFound(error: unknown): boolean {
+/** Whether the SDK failed because no transcript of the session is stored. */
+export function isSdkNotFound(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "SESSION_NOT_FOUND";
 }
 

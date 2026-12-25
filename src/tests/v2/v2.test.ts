@@ -3266,6 +3266,19 @@ describe("ACP v2 core", () => {
       expect(wrongCwd).toMatchObject({ code: -32602 });
     });
 
+    it("closes an active session on session/archive", async () => {
+      const error = await v2Client().connect(async (agent) => {
+        const { response } = await openSession(agent);
+        // Never prompted, it has no transcript to archive.
+        return agent
+          .request(v2.methods.agent.session.archive, { sessionId: response.sessionId })
+          .catch((error: unknown) => error);
+      });
+
+      expect(error).toMatchObject({ code: -32002 });
+      expect(sdk.processes[0].close).toHaveBeenCalledTimes(1);
+    });
+
     it("answers session/options of a stored session from a query that resumes it", async () => {
       const client = v2Client();
       const status = await client.connect(async (agent) => {

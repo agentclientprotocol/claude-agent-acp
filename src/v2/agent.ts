@@ -81,6 +81,7 @@ import {
   SESSION_READ_SUBAGENTS_CAPABILITY,
   SessionReads,
 } from "../session-read.js";
+import { assertArchivedFilter, mapByArchive, setArchived } from "../session-archive.js";
 import { mapSdkSessionList } from "../session-list.js";
 import {
   cutAtRewindPoint,
@@ -118,7 +119,7 @@ import { SettingsManager } from "../settings.js";
 import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "../startup-failure.js";
 import { createPostToolUseHook } from "../tools.js";
 import { Pushable } from "../utils.js";
-import { V2_SESSION_CAPABILITIES } from "./initialize.js";
+import { sessionCapabilities } from "./initialize.js";
 import {
   initialConfigRequests,
   v1ForkSessionRequest,
@@ -240,6 +241,8 @@ export function v2AgentApp(
       .onRequest(v2.methods.agent.session.status, ({ params }) => agent.sessionStatus(params))
       .onRequest(v2.methods.agent.session.options, ({ params }) => agent.sessionOptions(params))
       .onRequest(v2.methods.agent.session.delete, ({ params }) => agent.deleteSession(params))
+      .onRequest(v2.methods.agent.session.archive, ({ params }) => agent.archiveSession(params))
+      .onRequest(v2.methods.agent.session.unarchive, ({ params }) => agent.unarchiveSession(params))
       .onRequest(v2.methods.agent.session.setTitle, ({ params }) => agent.setTitle(params))
       .onRequest(v2.methods.agent.session.setConfigOption, ({ params }) =>
         agent.setConfigOption(params),
@@ -538,7 +541,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       protocolVersion: v2.PROTOCOL_VERSION,
       info: { name: packageJson.name, title: "Claude Agent", version: packageJson.version },
       capabilities: {
-        session: V2_SESSION_CAPABILITIES,
+        session: sessionCapabilities(this.air.client),
         // `providers/list`, `set`, and `disable`, served for every client.
         providers: {},
         auth,
@@ -919,6 +922,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     }
     const indexed = this.sessionIndex.list(params);
     if (indexed) return indexed;
+    assertArchivedFilter(params.archived);
     const offset = listOffset(params.cursor);
     // One more than a page tells whether a next page exists.
     const stored = await listSessions({
@@ -927,7 +931,10 @@ class V2Agent implements AgentHandle, SessionConnection {
       limit: SESSION_LIST_PAGE_SIZE + 1,
       offset,
     });
-    const sessions = await mapSdkSessionList(stored.slice(0, SESSION_LIST_PAGE_SIZE), params.cwd);
+    const page = stored.slice(0, SESSION_LIST_PAGE_SIZE);
+    const sessions = this.air.client
+      ? await mapSdkSessionList(page, params.cwd)
+      : await mapByArchive(page, params.cwd, params.archived);
     return stored.length > SESSION_LIST_PAGE_SIZE
       ? { sessions, nextCursor: `offset:${offset + SESSION_LIST_PAGE_SIZE}` }
       : { sessions };
@@ -1061,6 +1068,28 @@ class V2Agent implements AgentHandle, SessionConnection {
       await this.sessionIndex.delete(sessionId, live?.cwd);
       return {};
     });
+  }
+
+  /** `session/archive`: closes the session, as ACP asks, then marks it. */
+  async archiveSession({
+    sessionId,
+  }: v2.ArchiveSessionRequest): Promise<v2.ArchiveSessionResponse> {
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "archive");
+    return this.sessionReads.transition(sessionId, "close", async () => {
+      await this.setupSettled(sessionId);
+      if (this.sessions.has(sessionId) || this.stopped.has(sessionId)) await this.close(sessionId);
+      await setArchived(sessionId, true);
+      return {};
+    });
+  }
+
+  /** `session/unarchive`. It does not resume the session. */
+  async unarchiveSession({
+    sessionId,
+  }: v2.UnarchiveSessionRequest): Promise<v2.UnarchiveSessionResponse> {
+    if (this.children.has(sessionId)) throw restrictedChild(sessionId, "unarchive");
+    await setArchived(sessionId, false);
+    return {};
   }
 
   /**

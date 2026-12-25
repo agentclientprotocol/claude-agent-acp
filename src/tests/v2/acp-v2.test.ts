@@ -494,6 +494,7 @@ describe("ACP protocol routing", () => {
       status: {},
       options: {},
       title: {},
+      archive: {},
     });
     expect(response.capabilities?.providers).toEqual({});
     expect(response.capabilities?._meta ?? {}).not.toHaveProperty("claudeCode.promptQueueing");
@@ -2147,6 +2148,7 @@ describe("ACP v2 sessions", () => {
             cwd: "/workspace/project",
             title: "Fix the build",
             updatedAt: "2026-10-01T00:00:00.000Z",
+            archived: false,
           },
         ],
       });
