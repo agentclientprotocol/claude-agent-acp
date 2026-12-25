@@ -1202,19 +1202,15 @@ export class NativeSubagentRuntime {
    * did not end as far as the adapter knows, so each is `unknown`, as the
    * RFD requires when a child can no longer be observed, and loses its
    * `cancel` capability. A child that is idle keeps its state.
-   *
-   * `stopped`: the caller closed the query to stop the children, as a
-   * `session/rewind` does, so each is cancelled.
    */
   async finishAll(
     state: SubagentState,
     deliver: Publish,
-    { mayStillRun = false, stopped = false }: { mayStillRun?: boolean; stopped?: boolean } = {},
+    { mayStillRun = false }: { mayStillRun?: boolean } = {},
   ): Promise<void> {
     const errors: unknown[] = [];
-    if (stopped) state = "cancelled";
     const end: TaskEnd | undefined =
-      this.form !== "rfd" || stopped
+      this.form !== "rfd"
         ? undefined
         : mayStillRun
           ? { unobservable: true }

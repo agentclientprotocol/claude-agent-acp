@@ -3,11 +3,14 @@
  * terminals from the terminal extension and is not AIR (AIR shows a command
  * through its async tasks):
  *
- * - A command that went to the background: its terminal runs from its Bash
- *   tool result until its task ends, and gets the command's output then.
+ * - A command that went to the background, or that a Monitor watches: its
+ *   terminal runs from its tool result until its task ends, and gets the
+ *   command's output then.
  * - A command that runs in the foreground: its terminal gets the command's
- *   output as it runs, for a client that appends chunks
- *   (`terminal_output_delta`).
+ *   output with its tool result.
+ *
+ * A client that appends chunks (`terminal_output_delta`) also gets the output
+ * of both as the command runs.
  */
 import type { AcpSessionNotification } from "../acp-subagents.js";
 import {
@@ -32,16 +35,16 @@ export interface BackgroundTerminal {
 
 /** The terminal of a command that went to the background. */
 interface RunningTerminal extends BackgroundTerminal {
-  /** The file that Claude Code writes the command's output to. */
+  /** The file that Claude Code writes the command's output to. A Monitor's result names none. */
   outputFilePath?: string;
-  /** The text of the Bash result, which the terminal shows until the command ends. */
+  /** The text of the tool result, which the terminal of a Bash command shows until output replaces it. */
   resultText?: string;
   /** Whether the client replaces the terminal's output on `terminal_output`. */
   replacesOutput?: boolean;
 }
 
-/** The session's part of what {@link SessionBackgroundWork.followForeground} reads. */
-export interface ForegroundCommandOwner {
+/** The session's part of what {@link SessionBackgroundWork} reads. */
+export interface CommandOwner {
   /** The session's query, which reads a task's output when it has `getTaskOutput`. */
   query: object;
   liveBackgroundTasks: ReadonlyMap<string, { parentToolUseId?: string }>;
@@ -49,78 +52,91 @@ export interface ForegroundCommandOwner {
   emittedToolCalls: ReadonlySet<string>;
 }
 
+/** How {@link SessionBackgroundWork} sends the output of a running command. */
+interface LiveOutput {
+  owner: CommandOwner;
+  capabilities: ClientCapabilities;
+  /** Sends an update of the terminal's tool call, routed as the call's other updates. */
+  send: Send;
+  logger: Logger;
+}
+
 /** The terminals of the commands that one root session, and its subagents, run. */
 export class SessionBackgroundWork {
   /** The terminals of the commands that went to the background, by task id. */
   private readonly terminals = new Map<string, RunningTerminal>();
   /**
-   * The output polls of the commands that run in the foreground, by tool call
-   * id, each with its task. A poll stays here after its task ended, stopped,
-   * until the command's tool result asks whether its terminal got output.
+   * The output polls of the running commands, by tool call id, each with its
+   * task. The poll of a command in the foreground stays here after its task
+   * ended, stopped, until the command's tool result asks whether its terminal
+   * got output.
    */
-  private readonly foreground = new Map<string, { taskId: string; poll: TaskOutputPoll }>();
+  private readonly polls = new Map<string, { taskId: string; poll: TaskOutputPoll }>();
 
   constructor(private readonly sessionId: string) {}
 
   /**
-   * Keeps the display terminal of the command `taskId` running after its Bash
-   * result, until its task ends.
+   * Keeps the display terminal of the command `taskId` running after its tool
+   * result, until its task ends. The first output replaces the result's text.
+   * That text goes out right after this call, well before the first read.
    */
-  terminalStarted(taskId: string, terminal: RunningTerminal): void {
+  terminalStarted(taskId: string, terminal: RunningTerminal, live: LiveOutput): void {
     this.terminals.set(taskId, terminal);
+    this.follow(taskId, terminal, live, true);
   }
 
-  /** Whether the command of the Bash call `toolCallId` runs in the background. */
+  /** Whether the command of the call `toolCallId` runs in the background. */
   runs(toolCallId: string): boolean {
     return [...this.terminals.values()].some((terminal) => terminal.toolCallId === toolCallId);
   }
 
+  /** The history was replayed, without the output so far of the commands that run: it goes out again. */
+  replayed(): void {
+    for (const { poll } of this.polls.values()) poll.restart();
+  }
+
   /**
-   * The task `started` began. When it runs a command in the foreground whose
-   * terminal the client shows (see {@link foregroundBashTerminal}), reads the
-   * command's output into that terminal as it runs (see
-   * {@link TaskOutputPoll}), until its tool result ({@link finishForeground})
-   * or the end of its task ({@link taskEnded}).
+   * Reads the output of the command `taskId` into its terminal as it runs (see
+   * {@link TaskOutputPoll}), until its task ends ({@link taskEnded}).
    *
    * Only for a client that appends chunks (`terminal_output_delta`) and is not
-   * AIR. A client that declared only `terminal_output`, and AIR, get the
-   * output with the tool result. A query without `getTaskOutput` reads none.
-   *
-   * `send` sends an update of the terminal's tool call, routed as the call's
-   * other updates. A chunk that cannot be sent is logged: the tool result
-   * carries the whole output.
+   * AIR. Every other client gets the output once the command ended. A query
+   * without `getTaskOutput` reads none. A chunk that cannot be sent is logged:
+   * the whole output follows at the end.
+   */
+  private follow(
+    taskId: string,
+    terminal: BackgroundTerminal,
+    { owner: { query }, capabilities, send, logger }: LiveOutput,
+    replaces = false,
+  ): void {
+    if (!capabilities.terminalOutputDelta || capabilities.air.client) return;
+    if (!supportsTaskOutput(query)) return;
+    const poll = new TaskOutputPoll(
+      () => query.getTaskOutput(taskId),
+      (output) =>
+        send(terminalOutputUpdate(this.sessionId, terminal, output)).catch((error) => {
+          logger.error("Failed to send command output:", error);
+        }),
+      replaces,
+    );
+    this.polls.set(terminal.toolCallId, { taskId, poll });
+  }
+
+  /**
+   * The task `started` began. When it runs a command in the foreground whose
+   * terminal the client shows (see {@link foregroundBashTerminal}), follows
+   * the command's output (see {@link follow}) until its tool result
+   * ({@link finishForeground}) or the end of its task.
    */
   followForeground(
     started: { task_id: string } & Parameters<typeof foregroundBashTerminal>[1],
-    {
-      owner,
-      capabilities,
-      send,
-      logger,
-    }: {
-      owner: ForegroundCommandOwner;
-      capabilities: ClientCapabilities;
-      send: Send;
-      logger: Logger;
-    },
+    live: LiveOutput,
   ): void {
-    if (!capabilities.terminalOutputDelta || capabilities.air.client) return;
-    const query = owner.query;
-    const terminal = foregroundBashTerminal(owner, started);
-    if (!terminal || !supportsTaskOutput(query) || this.foreground.has(terminal.toolCallId)) {
-      return;
+    const terminal = foregroundBashTerminal(live.owner, started);
+    if (terminal && !this.polls.has(terminal.toolCallId)) {
+      this.follow(started.task_id, terminal, live);
     }
-    const taskId = started.task_id;
-    this.foreground.set(terminal.toolCallId, {
-      taskId,
-      poll: new TaskOutputPoll(
-        () => query.getTaskOutput(taskId),
-        (output) =>
-          send(terminalOutputUpdate(this.sessionId, terminal, output)).catch((error) => {
-            logger.error("Failed to send command output:", error);
-          }),
-      ),
-    });
   }
 
   /**
@@ -138,18 +154,18 @@ export class SessionBackgroundWork {
     const shown: string[] = [];
     for (const block of Array.isArray(content) ? content : []) {
       const toolCallId: unknown = block?.type === "tool_result" ? block.tool_use_id : undefined;
-      const followed = typeof toolCallId === "string" ? this.foreground.get(toolCallId) : undefined;
+      const followed = typeof toolCallId === "string" ? this.polls.get(toolCallId) : undefined;
       if (!followed || typeof toolCallId !== "string") continue;
-      this.foreground.delete(toolCallId);
+      this.polls.delete(toolCallId);
       if (await followed.poll.finish()) shown.push(toolCallId);
     }
     return streamedTerminals(shown, backgrounded, toolResultMeta);
   }
 
-  /** Stops every foreground output poll: the session's query closed. */
+  /** Stops every output poll: the session's query closed. */
   queryClosed(): void {
-    for (const { poll } of this.foreground.values()) poll.stop();
-    this.foreground.clear();
+    for (const { poll } of this.polls.values()) poll.stop();
+    this.polls.clear();
   }
 
   /**
@@ -159,16 +175,20 @@ export class SessionBackgroundWork {
    * that went to the background gets what the command wrote, unless the output
    * file is gone. Then it exits, with no exit code: Claude Code reports none
    * for a command.
+   *
+   * `outputFilePath` is the file that the task's `task_notification` names. A
+   * Monitor's result names none. Claude Code sends that event at each end of a
+   * command, after the `task_updated` of one in the background.
    */
-  async taskEnded(taskId: string, send: Send): Promise<void> {
-    for (const followed of this.foreground.values()) {
+  async taskEnded(taskId: string, send: Send, outputFilePath?: string): Promise<void> {
+    for (const followed of this.polls.values()) {
       if (followed.taskId === taskId) followed.poll.stop();
     }
     const terminal = this.terminals.get(taskId);
     if (!terminal) return;
     this.terminals.delete(taskId);
-    const output =
-      terminal.outputFilePath && (await readEndedBackgroundOutput(terminal.outputFilePath));
+    const path = terminal.outputFilePath ?? outputFilePath;
+    const output = path && (await readEndedBackgroundOutput(path));
     if (output !== undefined) {
       // A client without `terminal_output_delta` can append a `terminal_output`
       // to the Bash result's text, as Zed does, or replace that text with it.
@@ -198,7 +218,7 @@ type Send = (notification: AcpSessionNotification) => Promise<void>;
  * was not sent, or one of a subagent whose Agent call is not known.
  */
 export function foregroundBashTerminal(
-  owner: Omit<ForegroundCommandOwner, "query">,
+  owner: Omit<CommandOwner, "query">,
   started: {
     task_type?: string;
     is_backgrounded?: boolean;

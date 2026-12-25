@@ -10,6 +10,7 @@ import type { RequestPermissionResponse, ToolCallUpdate } from "@agentclientprot
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { CanUseTool, PermissionMode, PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { previewPatchContent } from "../diff.js";
+import { bypassRemovalDenial } from "../permissions/bypass-removal-denial.js";
 import { normalizeDurablePermissionChangeSet } from "../permissions/normalization.js";
 import { buildClaudePermissionOptions } from "../permissions/options.js";
 import {
@@ -33,6 +34,8 @@ export interface PermissionHost {
    * `permissionToolCallMeta`).
    */
   readonly airClient: boolean;
+  /** The session's permission mode. */
+  currentMode(): string;
   /** The ids of the modes that the session offers. */
   availableModes(): string[];
   /**
@@ -87,10 +90,10 @@ export function denyingStoppedWork(
 }
 
 export function canUseTool(host: PermissionHost): CanUseTool {
-  return async (
-    toolName,
-    toolInput,
-    {
+  return async (toolName, toolInput, askOptions) => {
+    const removalDenial = bypassRemovalDenial(host.currentMode(), askOptions);
+    if (removalDenial) return removalDenial;
+    const {
       signal,
       suggestions,
       toolUseID,
@@ -104,8 +107,7 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       suppressAlwaysAllowRule,
       agentID,
       mcpServer,
-    },
-  ) => {
+    } = askOptions;
     // No persistent "always allow" when the user's own ask rule forced the
     // prompt, or when Claude Code says the rule it would write grants more
     // than this ask.

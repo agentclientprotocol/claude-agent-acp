@@ -1274,7 +1274,7 @@ describe("AsyncTaskRuntime", () => {
       sessionUpdate: "async_task_spawned",
       taskType: "monitor",
       showInTranscript: false,
-      canStop: false,
+      canStop: true,
     };
 
     /**
@@ -1283,9 +1283,9 @@ describe("AsyncTaskRuntime", () => {
      * 2. The task reports progress, then its notification completes it.
      * 3. The client asks to stop the task.
      * Expected:
-     * - The spawn is a monitor with no transcript card and no Stop.
+     * - The spawn is a monitor with no transcript card.
      * - Progress and the completed state follow.
-     * - `canStop` and `claimStop` are false.
+     * - `canStop` and `claimStop` are true while the monitor runs.
      */
     it("publishes a task that a Monitor tool call started as a monitor", async () => {
       const { runtime, published } = monitorRuntime();
@@ -1317,8 +1317,8 @@ describe("AsyncTaskRuntime", () => {
         "async_task_state_update",
       ]);
       expect(published[2]?.update).toMatchObject({ state: "completed" });
-      expect(stoppable).toBe(false);
-      expect(claimed).toBe(false);
+      expect(stoppable).toBe(true);
+      expect(claimed).toBe(true);
     });
 
     /**
@@ -1327,7 +1327,7 @@ describe("AsyncTaskRuntime", () => {
      * 2. A later progress carries the Monitor tool call id.
      * Expected:
      * - The task is spawned as a monitor once the id arrives, not before.
-     * - It is not stoppable.
+     * - It is stoppable.
      */
     it("spawns a held task as a monitor when its tool call id names a Monitor", async () => {
       const { runtime, published } = monitorRuntime();
@@ -1347,7 +1347,7 @@ describe("AsyncTaskRuntime", () => {
 
       expect(spawnedBeforeId).toBe(0);
       expect(published[0]?.update).toMatchObject({ ...MONITOR_SPAWN, toolCallId: "monitor-tool" });
-      expect(runtime.canStop("monitor")).toBe(false);
+      expect(runtime.canStop("monitor")).toBe(true);
     });
 
     /**
@@ -1378,7 +1378,7 @@ describe("AsyncTaskRuntime", () => {
      * 2. The SDK reports another `local_monitor` task only in the task level.
      * 3. The turn ends (`releaseHeld`), which spawns the level-only task without a tool call.
      * Expected:
-     * - Both tasks are spawned as monitors and neither is stoppable.
+     * - Both tasks are spawned as monitors and both are stoppable.
      */
     it("spawns a local_monitor task as a monitor", async () => {
       const { runtime, published } = monitorRuntime();
@@ -1398,8 +1398,8 @@ describe("AsyncTaskRuntime", () => {
       expect(spawns).toHaveLength(2);
       expect(spawns[0]).toMatchObject({ ...MONITOR_SPAWN, asyncTaskId: "started" });
       expect(spawns[1]).toMatchObject({ ...MONITOR_SPAWN, asyncTaskId: "level" });
-      expect(runtime.canStop("started")).toBe(false);
-      expect(runtime.canStop("level")).toBe(false);
+      expect(runtime.canStop("started")).toBe(true);
+      expect(runtime.canStop("level")).toBe(true);
     });
 
     /**

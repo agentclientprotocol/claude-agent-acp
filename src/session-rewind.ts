@@ -1,9 +1,10 @@
 /**
- * `session/rewind` (the session rewind RFD, see `docs/session-rewind.md`) and
- * AIR's `_session/rewind`: remove a user message and everything after it from
- * the context of the same Claude session, the one the client holds. A fork
- * would answer the same intent with a second session, so the edited message
- * would no longer run in the conversation that the user is looking at.
+ * ACP v2's `session/rewind` (the session rewind RFD, see
+ * `docs/session-rewind.md`) and AIR's `_session/rewind` on ACP v1: remove a
+ * user message and everything after it from the context of the same Claude
+ * session, the one the client holds. A fork would answer the same intent with a
+ * second session, so the edited message would no longer run in the
+ * conversation that the user is looking at.
  *
  * `_session/rewind` refuses while Claude works or background work runs, and
  * answers a refusal as a result. `session/rewind` stops that work first, and

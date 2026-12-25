@@ -38,8 +38,6 @@ import {
   RequestPermissionResponse,
   ResumeSessionRequest,
   ResumeSessionResponse,
-  RewindSessionRequest,
-  RewindSessionResponse,
   SessionConfigOption,
   SessionModeState,
   SessionNotification,
@@ -254,7 +252,6 @@ import {
   loadRewindableHistory,
   parseSessionRewindRequest,
   prepareRewoundResume,
-  rewindRefusedError,
   rewindSession,
   SESSION_REWIND_METHOD,
   type SessionRewindRequest,
@@ -288,6 +285,7 @@ import {
   type ResumedSessionSnapshot,
 } from "../resumed-session.js";
 import { SessionTiming } from "../session-timing.js";
+import { bypassRemovalDenial } from "../permissions/bypass-removal-denial.js";
 import { ALLOW_BYPASS, AUTO_MODE_ASKS, autoModeDisabled } from "../permissions/modes.js";
 import { normalizeDurablePermissionChangeSet } from "../permissions/normalization.js";
 import { buildClaudePermissionOptions } from "../permissions/options.js";
@@ -378,6 +376,7 @@ import {
   normalizeModelUsage,
   quotaMeta,
   resumedFirstResultModelUsage,
+  snapshotAfterDelta,
   snapshotFromUsage,
   tallyTotal,
   totalTokens,
@@ -386,6 +385,7 @@ import {
   type ModelTokenTally,
   type UsageSnapshot,
 } from "../session-usage.js";
+import { cumulativeUsage, TokenUsageReports } from "../token-usage.js";
 import { previewPatchContent } from "../diff.js";
 import {
   backgroundedBashToolCall,
@@ -407,7 +407,11 @@ import { messageLoopYielder, Pushable, raceTimeoutAndAbort, unreachable } from "
 import { UnansweredServerToolCalls } from "../tool-calls/server-tool-calls.js";
 import { isExitPlanInterruptionResult, observeExitPlanToolResults } from "../exit-plan.js";
 import { AGENT_CONFIG_ID, DEFAULT_AGENT_ID } from "../session-config-ids.js";
-import { type PersistedTaskNotification, taskNotificationsOf } from "../task-notifications.js";
+import {
+  type PersistedTaskNotification,
+  taskNotificationsOf,
+  taskOutputFiles,
+} from "../task-notifications.js";
 import { formatUsageResponse, isUsageCommandText, parseUsageResponse } from "../usage-markdown.js";
 
 import { parseMcpCommand, runMcpCommand } from "../mcp-command.js";
@@ -937,9 +941,6 @@ export type Session = {
    *  {@link Session.cancelledPrompts} (see the `status` case of the
    *  consumer), such as its follow-up after a background command finished. */
   cancelled: boolean;
-  /** Set when `session/rewind` closes the query: the subagents that still run
-   *  end as cancelled (see `finishLifecycle`). */
-  closedByRewind?: boolean;
   /** The prompts whose work the cancel stopped: the turns it settled as
    *  cancelled, and their steers. Recorded when the cancel arrives, before the
    *  orphan accounting, which can undercount a prompt that Claude Code had
@@ -1303,7 +1304,8 @@ export type Session = {
    *  a future terminal path can't prune one and not the other:
    *
    *  `parentToolUseId` — the tool_use id of the Agent/Task call that spawned
-   *  the task. For subagent tasks the SDK keys its registry by agent id, so
+   *  the task (of a resumed subagent, the SendMessage call until its first
+   *  message comes). For subagent tasks the SDK keys its registry by agent id, so
    *  `task_started.task_id` IS the `agentID` that `canUseTool` later
    *  receives. Lets the permission flow attribute a subagent's
    *  eagerly-emitted `tool_call` (and the permission request itself) to its
@@ -2263,53 +2265,22 @@ export class ClaudeAcpAgent {
   }
 
   /**
-   * `session/rewind` (see `docs/session-rewind.md`), for a client that
-   * declared `session.rewind`: cancels the session's work as `session/cancel`
-   * does, cuts the conversation before the cursor's message, sends
-   * `session_rewound`, and answers. The cut ends the background tasks and
-   * subagents. A rewind that left the conversation as it was fails with the
-   * error of `rewindRefusedError`.
+   * AIR's `_session/rewind` (see `session-rewind.ts`): refuses while Claude
+   * works or background work runs. Queued with the session's configuration
+   * changes, so a mode or model change sent meanwhile lands on the resumed
+   * query. A prompt sent meanwhile waits for it in `startTurn`: the rewind
+   * closes the query the prompt would otherwise run on.
    */
-  async rewindSession(params: RewindSessionRequest): Promise<RewindSessionResponse> {
-    if (!this.supportsRewind()) throw RequestError.methodNotFound(methods.agent.session.rewind);
-    const response = await this.startRewind(params, true);
-    if (!response.rewound) throw rewindRefusedError(params, response.reason);
-    return {};
-  }
-
-  /** AIR's `_session/rewind`: refuses while Claude works or background work runs. */
   airRewindSession(params: SessionRewindRequest): Promise<SessionRewindResponse> {
     // Only AIR knows the method, and only when it declared `sessionRewind`.
     if (!this.supportsAirRewind()) {
       return Promise.reject(RequestError.methodNotFound(SESSION_REWIND_METHOD));
     }
-    return this.startRewind(params, false);
-  }
-
-  /**
-   * Runs a rewind (see `session-rewind.ts`); `standard` is `session/rewind`.
-   * Queued with the session's configuration changes, so a mode or model change
-   * sent meanwhile lands on the resumed query. A prompt sent meanwhile waits
-   * for it in `startTurn`: the rewind closes the query the prompt would
-   * otherwise run on.
-   */
-  private startRewind(
-    params: SessionRewindRequest,
-    standard: boolean,
-  ): Promise<SessionRewindResponse> {
     const { sessionId } = params;
-    // In the same tick as the request: the cancel stops the prompts received
-    // before it, and not one that follows the rewind.
-    const cancelled = standard
-      ? this.cancelTurns({ sessionId }, { awaitInterrupt: true })
-      : undefined;
     const rewind = (async () => {
-      await cancelled;
       // Outside the queue: a provider update queues its own restart there.
       while (this.providerUpdate) await this.providerUpdate;
-      return this.serializeConfigurationChange(sessionId, () =>
-        this.rewindLiveSession(params, standard),
-      );
+      return this.serializeConfigurationChange(sessionId, () => this.rewindLiveSession(params));
     })();
     const settled = rewind.then(
       () => undefined,
@@ -2322,21 +2293,13 @@ export class ClaudeAcpAgent {
     return rewind;
   }
 
-  private async rewindLiveSession(
-    params: SessionRewindRequest,
-    standard: boolean,
-  ): Promise<SessionRewindResponse> {
+  private async rewindLiveSession(params: SessionRewindRequest): Promise<SessionRewindResponse> {
     const { sessionId } = params;
     const session = this.sessions[sessionId];
     if (!session) throw RequestError.sessionNotFound(sessionId);
     const creationParams = session.creationParams;
     if (!creationParams || session.queryClosed) {
       throw RequestError.internalError(undefined, SESSION_ENDED_MESSAGE);
-    }
-    if (standard) {
-      // The work that the rewind's cancel stopped ends first.
-      await this.whenClaudeIdle(sessionId, session);
-      await session.adapterCommands?.abortedEnd();
     }
     // The reader of the query that the rewind closes.
     const reader = session.consumer;
@@ -2346,42 +2309,28 @@ export class ClaudeAcpAgent {
       // after the query that the rewind closes was asked for it.
       claudeIsWorking: () =>
         this.claudeIsWorking(sessionId, session) || !!session.adapterCommands?.busy,
-      // A closed query also ends the background tasks and subagents:
-      // `session/rewind` stops them that way, and `_session/rewind` refuses.
       hasBackgroundWork: () =>
-        !standard && [...session.liveBackgroundTasks.values()].some((task) => !task.endedPerLevel),
+        [...session.liveBackgroundTasks.values()].some((task) => !task.endedPerLevel),
       loadHistory: () => loadRewindableHistory(sessionId, this.logger),
       // The task list and the published failures outlive the dropped turns (and
       // a failed cut): their entries carry ids of their own, which the transcript
       // does not attribute to a turn. The ACP message ids are not carried: they
       // may name a dropped message, and a fork then reads the stored history.
       replaceQuery: async (resumeAt) => {
-        session.closedByRewind = standard;
         try {
-          await this.replaceSessionQuery(
-            sessionId,
-            session,
-            creationParams,
-            // `session/rewind` removes everything after the cursor, also what
-            // `resumeDropsTurn` makes Claude Code refuse to discard, such as
-            // a cycle that followed a finished background task.
-            standard && resumeAt ? { resumeSessionAt: resumeAt.resumeSessionAt } : resumeAt,
-            {
-              cwd: session.cwd,
-              taskState: session.taskState,
-              subagentChecklists: session.subagentChecklists,
-              forwardSubagentText: session.forwardSubagentText,
-              sessionFailureState: session.sessionFailureState,
-              messageIdToUuid: new Map(),
-            },
-          );
+          await this.replaceSessionQuery(sessionId, session, creationParams, resumeAt, {
+            cwd: session.cwd,
+            taskState: session.taskState,
+            subagentChecklists: session.subagentChecklists,
+            forwardSubagentText: session.forwardSubagentText,
+            sessionFailureState: session.sessionFailureState,
+            messageIdToUuid: new Map(),
+          });
         } finally {
           // The closed query's reader ends when its process exits, or after 2
           // seconds when the process hangs. As it exits, that process names the
           // dropped branch in the transcript, and a next rewind would resume
-          // there (see `prepareRewoundResume`). The reader also reports the end
-          // of the work that ended with the query (see `finishLifecycle`),
-          // before `session_rewound`.
+          // there (see `prepareRewoundResume`).
           await reader?.catch(() => {});
         }
         const recreated = this.sessions[sessionId];
@@ -2389,23 +2338,7 @@ export class ClaudeAcpAgent {
       },
       // The client drops the entities after the cut, which the anchor may name.
       // The edited message's cursor lies where the dropped one did.
-      rewound: async (cursorId) => {
-        const keptCursors = this.lastEntities.rewind(sessionId, cursorId);
-        // `_session/rewind` sends neither: its client may not know a
-        // `cursor_update` without capabilities.
-        if (!standard) return;
-        await this.client.sessionUpdate({
-          sessionId,
-          update: { sessionUpdate: "session_rewound", cursorId },
-        });
-        // The client keeps these cursors, and the session no longer serves them.
-        for (const kept of keptCursors) {
-          await this.client.sessionUpdate({
-            sessionId,
-            update: { sessionUpdate: "cursor_update", cursorId: kept, capabilities: null },
-          });
-        }
-      },
+      rewound: (cursorId) => this.lastEntities.rewind(sessionId, cursorId),
       abandon: async (error) => {
         if (error instanceof RequestError && error.code === AUTH_REQUIRED_CODE) {
           // As after a sign-out: keep the husk, so the prompt after a sign-in
@@ -2827,7 +2760,7 @@ export class ClaudeAcpAgent {
    * the request with invalid params (-32602) before anything is queued:
    * `promptToClaude` would drop it.
    */
-  async prompt(params: PromptRequest, origin: TurnOrigin = "client"): Promise<PromptResponse> {
+  async prompt(params: PromptRequest, origin: TurnOrigin = "client"): Promise<TurnOutcome> {
     for (const block of params.prompt) {
       if (!SUPPORTED_PROMPT_CONTENT_TYPES.includes(block.type)) {
         throw RequestError.invalidParams(
@@ -2841,7 +2774,11 @@ export class ClaudeAcpAgent {
       events = { inserted() {}, ended: resolve, failed: reject };
     });
     await this.startTurn(params, events, origin);
-    return outcome;
+    const ended = await outcome;
+    // A client that takes `token_usage` updates got the turn's tokens in them.
+    return this.clientCapabilities?.session?.tokenUsage != null
+      ? { ...ended, usage: undefined }
+      : ended;
   }
 
   /**
@@ -3109,12 +3046,6 @@ export class ClaudeAcpAgent {
     );
   }
 
-  /** Whether the client declared `session.rewind`, with the cursors that `session/rewind` takes. */
-  private supportsRewind(): boolean {
-    const session = this.clientCapabilities?.session;
-    return session?.cursors != null && session.rewind != null;
-  }
-
   /**
    * Sends a `cursor_update` to a client that declared `session.cursors`, and to
    * no other: its `SessionUpdate` union is closed. A failed send is logged only,
@@ -3122,9 +3053,9 @@ export class ClaudeAcpAgent {
    *
    * `before` is the entity that this client holds right before the cursor.
    *
-   * It carries `rewind` for a client that can rewind (`session/rewind` or
-   * `_session/rewind`), and only where the rewind can act: not for a cursor
-   * that is `beforeCompaction` (`rewindable` false).
+   * It carries `rewind` for a client that can rewind (`_session/rewind`), and
+   * only where the rewind can act: not for a cursor that is `beforeCompaction`
+   * (`rewindable` false).
    */
   private announceCursor(
     sessionId: string,
@@ -3134,7 +3065,7 @@ export class ClaudeAcpAgent {
   ): void {
     if (this.clientCapabilities?.session?.cursors == null) return;
     this.lastEntities.recordCursor(sessionId, update.cursorId, before);
-    const rewindable = inChain && (this.supportsRewind() || this.supportsAirRewind());
+    const rewindable = inChain && this.supportsAirRewind();
     this.client
       .sessionUpdate({
         sessionId,
@@ -4033,7 +3964,7 @@ export class ClaudeAcpAgent {
       }
       await Promise.all([
         subagents
-          .finishAll(nativeState, sendUpdate, { mayStillRun, stopped: session.closedByRewind })
+          .finishAll(nativeState, sendUpdate, { mayStillRun })
           .catch((error) =>
             this.logger.error(
               `Session ${params.sessionId}: failed to publish terminal subagent state ${context}`,
@@ -4562,9 +4493,31 @@ export class ClaudeAcpAgent {
       }
     };
 
-    /** Ends the terminal of a command that ran in the background, once its
-     *  task ends (see `Session.background`). */
-    const endBackgroundTask = (taskId: string) => session.background.taskEnded(taskId, sendUpdate);
+    /** The output files of the background tasks that ended, by tool call id. */
+    const outputFiles = new Map<string, string>();
+
+    /** How the terminals of running commands get their output (see `Session.background`). */
+    const liveOutput = {
+      owner: session,
+      capabilities: this.toolCallCapabilities,
+      send: sendUpdate,
+      logger: this.logger,
+    };
+
+    // A client without the capability gets `usage` on the prompt response instead.
+    const tokenUsage =
+      this.clientCapabilities?.session?.tokenUsage != null
+        ? new TokenUsageReports(params.sessionId, this.logger)
+        : undefined;
+
+    /** Reports the model calls of a subagent whose run ended, before that end:
+     *  on the root session for a subagent without a child session. */
+    const reportSubagentCalls = async (taskId: string, status: string) => {
+      if (!tokenUsage || !session.liveBackgroundTasks.get(taskId)?.isSubagent) return;
+      const updates = await tokenUsage.subagentCalls(taskId, status);
+      const sessionId = this.announcedChildSession(session, taskId) ?? params.sessionId;
+      for (const update of updates) await sendUpdate({ sessionId, update });
+    };
 
     /** Settles a task. */
     const settleLiveTask = (taskId: string) => {
@@ -5445,6 +5398,9 @@ export class ClaudeAcpAgent {
         const reported = subagents.messageCame(message, sendUpdate);
         if (reported) await reported;
 
+        const modelCall = tokenUsage?.modelCall(message);
+        if (modelCall) await sendUpdate({ sessionId: params.sessionId, update: modelCall });
+
         switch (message.type) {
           case "system":
             switch (message.subtype) {
@@ -5676,9 +5632,9 @@ export class ClaudeAcpAgent {
                   // ends at its result. An idle that no earlier result owes
                   // means that result will not come (the stream dropped
                   // mid-cycle, as for a turn in issue #825), so the cycle ends
-                  // here. An owed idle belongs to an earlier result: it can lag
-                  // past the cycle's first output.
-                  if (session.owedTrailingIdles === 0) {
+                  // here. An idle that an earlier cycle's result owes can lag
+                  // past the cycle's first output, so it does not end the cycle.
+                  if (asyncTasks.idleEndsAutonomousTurn(session.owedTrailingIdles)) {
                     if (asyncTasks.autonomousTurnOpen) {
                       await asyncTasks.autonomousTurnEnded("completed");
                     }
@@ -6049,12 +6005,7 @@ export class ClaudeAcpAgent {
                   tool_use_id: message.tool_use_id,
                 });
                 // A foreground command's terminal shows its output as it runs.
-                session.background.followForeground(message, {
-                  owner: session,
-                  capabilities: this.toolCallCapabilities,
-                  send: sendUpdate,
-                  logger: this.logger,
-                });
+                session.background.followForeground(message, liveOutput);
                 break;
               case "task_notification":
                 if (isLateTaskRun(session, message.task_id, message.run_id)) {
@@ -6067,6 +6018,7 @@ export class ClaudeAcpAgent {
                 // resumed it, and the end of an earlier delegation ends
                 // nothing: the child and its live task belong to the new run.
                 if (subagents.isStaleEnd(message.task_id, message.tool_use_id)) break;
+                await reportSubagentCalls(message.task_id, message.status);
                 // The task settled — no further tool calls can originate
                 // from it, so its registry entry can be dropped.
                 await subagents.finishTask(
@@ -6093,10 +6045,17 @@ export class ClaudeAcpAgent {
                   streamedBlocksByParent.delete(message.tool_use_id);
                   droppedStreams.delete(message.tool_use_id);
                   serverToolCalls.forget(message.tool_use_id);
+                  outputFiles.set(message.tool_use_id, message.output_file);
                 }
-                await endBackgroundTask(message.task_id);
+                await session.background.taskEnded(
+                  message.task_id,
+                  sendUpdate,
+                  message.output_file,
+                );
                 if (message.status === "stopped") {
-                  await closeStoppedSubagentToolCalls(message.tool_use_id);
+                  await closeStoppedSubagentToolCalls(
+                    session.liveBackgroundTasks.get(message.task_id)?.parentToolUseId,
+                  );
                 }
                 settleLiveTask(message.task_id);
                 break;
@@ -6124,6 +6083,7 @@ export class ClaudeAcpAgent {
                   message.patch.status === "failed" ||
                   message.patch.status === "killed"
                 ) {
+                  await reportSubagentCalls(message.task_id, message.patch.status);
                   await subagents.finishTask(
                     message.task_id,
                     message.patch.status,
@@ -6143,7 +6103,6 @@ export class ClaudeAcpAgent {
                     droppedStreams.delete(parentToolUseId);
                     serverToolCalls.forget(parentToolUseId);
                   }
-                  await endBackgroundTask(message.task_id);
                   if (message.patch.status === "killed") {
                     await closeStoppedSubagentToolCalls(parentToolUseId);
                   }
@@ -6379,15 +6338,16 @@ export class ClaudeAcpAgent {
             // before.
             const endsOwnCycle = isAutonomousResult || noTurnOwnsCycle();
             // A placeholder result (`num_turns: 0`, see below) comes before
-            // the followup that answers it, so the autonomous turn goes on.
-            if (
-              endsOwnCycle &&
-              asyncTasks.autonomousTurnOpen &&
-              (message.num_turns > 0 || message.is_error)
-            ) {
-              await asyncTasks.autonomousTurnEnded(
-                isFailedResult(message) ? "failed" : "completed",
-              );
+            // the followup that answers it, so the autonomous turn goes on. If
+            // no followup comes, the idle ends it.
+            if (endsOwnCycle && asyncTasks.autonomousTurnOpen) {
+              if (message.num_turns > 0 || message.is_error) {
+                await asyncTasks.autonomousTurnEnded(
+                  isFailedResult(message) ? "failed" : "completed",
+                );
+              } else {
+                asyncTasks.autonomousTurnPlaceholder();
+              }
             }
             const pendingExitPlanModeInterruption = session.pendingExitPlanModeInterruption;
             try {
@@ -6603,6 +6563,7 @@ export class ClaudeAcpAgent {
                       amount: message.total_cost_usd,
                       currency: "USD",
                     },
+                    cumulativeUsage: cumulativeUsage(message.modelUsage),
                     ...(message.origin && {
                       _meta: { "_claude/origin": message.origin },
                     }),
@@ -7068,20 +7029,10 @@ export class ClaudeAcpAgent {
                   );
                 }
               } else {
-                const usage = message.event.usage;
-                const prev: Readonly<UsageSnapshot> = lastAssistantUsage ?? ZERO_USAGE;
-                // Per Anthropic API, message_delta usage fields are *cumulative*;
-                // nullable fields (input_tokens and the cache fields) fall back
-                // to the prior snapshot when the server omits them from this
-                // delta. Only output_tokens is guaranteed non-null.
-                lastAssistantUsage = {
-                  input_tokens: usage.input_tokens ?? prev.input_tokens,
-                  output_tokens: usage.output_tokens,
-                  cache_read_input_tokens:
-                    usage.cache_read_input_tokens ?? prev.cache_read_input_tokens,
-                  cache_creation_input_tokens:
-                    usage.cache_creation_input_tokens ?? prev.cache_creation_input_tokens,
-                };
+                lastAssistantUsage = snapshotAfterDelta(
+                  lastAssistantUsage ?? ZERO_USAGE,
+                  message.event.usage,
+                );
               }
 
               const nextUsage = totalTokens(lastAssistantUsage);
@@ -7189,6 +7140,12 @@ export class ClaudeAcpAgent {
           }
           case "user":
           case "assistant": {
+            // The `task_started` of a subagent that SendMessage resumed names that
+            // call, but its messages name the Agent call that first launched it.
+            if ("agent_id" in message && message.agent_id && message.parent_tool_use_id) {
+              const task = session.liveBackgroundTasks.get(message.agent_id);
+              if (task) task.parentToolUseId = message.parent_tool_use_id;
+            }
             if (message.type === "assistant") {
               await closeRetractedToolCalls(message);
               retractedToolCallsOf(session).sent(message);
@@ -7647,11 +7604,15 @@ export class ClaudeAcpAgent {
                 session.liveBackgroundTasks.has(backgroundBashTask.taskId)
               ) {
                 runningTerminal = backgroundBashTask.toolCallId;
-                session.background.terminalStarted(backgroundBashTask.taskId, {
-                  ...backgroundBashTask,
-                  parentToolUseId: message.parent_tool_use_id ?? undefined,
-                  replacesOutput: this.toolCallCapabilities.terminalOutputDelta,
-                });
+                session.background.terminalStarted(
+                  backgroundBashTask.taskId,
+                  {
+                    ...backgroundBashTask,
+                    parentToolUseId: message.parent_tool_use_id ?? undefined,
+                    replacesOutput: this.toolCallCapabilities.terminalOutputDelta,
+                  },
+                  liveOutput,
+                );
               }
               await asyncTasks.toolResults(content);
               backgroundedToolCalls = backgroundedBashToolCallIds(
@@ -7710,6 +7671,7 @@ export class ClaudeAcpAgent {
                     ? (message as { tool_result_meta?: unknown }).tool_result_meta
                     : undefined,
                 commandRuns: (toolCallId) => toolCallId === runningTerminal,
+                outputFiles,
               },
             )) {
               // sendUpdate records delivery. Subagent text/thinking is
@@ -8718,6 +8680,7 @@ export class ClaudeAcpAgent {
     const messages = detached
       ? current
       : await readHistoryAcrossCompactions(sessionId, current, this.logger);
+    const outputFiles = taskOutputFiles(messages);
     // A cursor whose resume point a compaction left out cannot be rewound to.
     const currentUuids = new Set(current.map((message) => message.uuid));
     const historyLoadedAt = performance.now();
@@ -9206,6 +9169,7 @@ export class ClaudeAcpAgent {
           parentToolUseId,
           // A load of the active session can find a command still running.
           commandRuns: (toolCallId) => this.sessions[sessionId]?.background.runs(toolCallId),
+          outputFiles,
         },
       )) {
         const toolName = (
@@ -9317,6 +9281,7 @@ export class ClaudeAcpAgent {
     // tracks no entities to place it after.
     if (!detached && !pending?.stopped) this.announceEndCursor(sessionId, lastEntryOf(messages));
     detached?.endHistory();
+    if (!detached) this.sessions[sessionId]?.background.replayed();
     if (rfdReplay && !pending?.stopped) {
       detached?.subagentStatus?.report(rfdReplay.statusEntries(detached.subagentStatus, sessionId));
       // A status read reports the ends in its status update, outside the cursor.
@@ -9910,10 +9875,8 @@ export class ClaudeAcpAgent {
   }
 
   canUseTool(sessionId: string): CanUseTool {
-    return async (
-      toolName,
-      toolInput,
-      {
+    return async (toolName, toolInput, options) => {
+      const {
         signal,
         suggestions,
         toolUseID,
@@ -9927,8 +9890,7 @@ export class ClaudeAcpAgent {
         defaultToNo,
         suppressAlwaysAllowRule,
         mcpServer,
-      },
-    ) => {
+      } = options;
       const session = this.sessions[sessionId];
       if (!session) {
         return {
@@ -9946,6 +9908,8 @@ export class ClaudeAcpAgent {
         );
         return { behavior: "deny", message: "The user cancelled this prompt." };
       }
+      const removalDenial = bypassRemovalDenial(session.modes.currentModeId, options);
+      if (removalDenial) return removalDenial;
 
       const { parentToolUseId, toolCallSessionId: permissionSessionId } = this.toolUseOwner(
         session,
@@ -10017,10 +9981,11 @@ export class ClaudeAcpAgent {
 
       // Do not auto-allow here based on the session's advertised mode. Claude
       // Code applies bypassPermissions before invoking canUseTool; a request
-      // that still reaches this callback is deliberately bypass-immune (for
+      // that still reaches this point is deliberately bypass-immune (for
       // example a safety check, a tool requiring user interaction, or an
       // explicit ask rule). Re-applying bypass in the host would erase that
-      // provider safety decision.
+      // provider safety decision. `bypassRemovalDenial` above already denied a
+      // dangerous `rm`.
 
       // No persistent "always allow" option when the user's own ask rule forced
       // the prompt, or when the CLI says the rule it would write grants more
@@ -12109,16 +12074,6 @@ function shouldEmitRawMessage(
   );
 }
 
-function sessionUsage(session: Session) {
-  return {
-    inputTokens: session.accumulatedUsage.inputTokens,
-    outputTokens: session.accumulatedUsage.outputTokens,
-    cachedReadTokens: session.accumulatedUsage.cachedReadTokens,
-    cachedWriteTokens: session.accumulatedUsage.cachedWriteTokens,
-    totalTokens: tallyTotal(session.accumulatedUsage),
-  };
-}
-
 /** The prompt response for a turn ending in `stopReason`: its usage and the
  *  `_meta.quota` breakdown, both read off the session accumulators in the same
  *  breath so a stored outcome (see Turn.deferredSettle / Turn.steeredSettle)
@@ -12131,8 +12086,11 @@ function turnOutcome(
 ): TurnOutcome {
   return {
     stopReason,
-    usage: sessionUsage(session),
-    _meta: { ...turnQuotaMeta(session), ...extraMeta },
+    usage: { ...session.accumulatedUsage, totalTokens: tallyTotal(session.accumulatedUsage) },
+    _meta: {
+      ...quotaMeta(session.accumulatedUsage, session.accumulatedModelUsage),
+      ...extraMeta,
+    },
   };
 }
 
@@ -12142,12 +12100,7 @@ function turnOutcome(
  *  usage and metadata that result recorded (issue #844). */
 function cancelledOutcome(session: Session, turn: Turn | null | undefined): TurnOutcome {
   const recorded = turn?.deferredSettle ?? turn?.settlingOutcome;
-  if (!recorded) return turnOutcome(session, "cancelled");
-  return {
-    stopReason: "cancelled",
-    usage: recorded.usage,
-    ...(recorded._meta ? { _meta: recorded._meta } : {}),
-  };
+  return recorded ? { ...recorded, stopReason: "cancelled" } : turnOutcome(session, "cancelled");
 }
 
 /** Whether the model request that `status` (a `status: requesting` frame)
@@ -12183,21 +12136,6 @@ function servesCancelledWork(session: Session, status: object): boolean {
         (cancelled.has(uuid) || unsettled.some((turn) => turn.promptUuid === uuid)),
     )
   );
-}
-
-/** `_meta.quota` for a prompt response: what the turn spent, shaped like
- *  codex-acp's (snake_case container keys, camelCase counters) so a client
- *  reads one shape from either agent.
- *
- *  The two halves have different scopes, and by design don't have to add up.
- *  `token_count` mirrors the response's own `usage`, which the SDK reports for
- *  the MAIN AGENT LOOP only. The `model_usage` rows come from
- *  `result.modelUsage`, which also counts Task subagents, sidechains and
- *  internal calls such as compaction — the accounting-grade figure per the SDK,
- *  so the rows can total more than `token_count`. They are the fuller picture,
- *  not a decomposition of it. */
-function turnQuotaMeta(session: Session) {
-  return quotaMeta(session.accumulatedUsage, session.accumulatedModelUsage);
 }
 
 /** Whether a request that awaits the user for the subagent `agentID` (absent
@@ -12515,11 +12453,6 @@ export function v1AgentApp(
       // Registered before `session/prompt`: the lock is taken in the same tick as the request,
       // so a prompt sent right after it waits in `startTurn`.
       ofRootSession("rewind", (ctx) => agent.airRewindSession(ctx.params)),
-    )
-    // Before `session/prompt`, as `_session/rewind` is.
-    .onRequest(
-      methods.agent.session.rewind,
-      ofRootSession("rewind", (ctx) => agent.rewindSession(ctx.params)),
     )
     .onRequest(
       methods.agent.session.prompt,

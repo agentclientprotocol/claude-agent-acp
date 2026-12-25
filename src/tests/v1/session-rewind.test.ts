@@ -61,8 +61,6 @@ const air = (...capabilities: string[]): ClientCapabilities => ({
   _meta: { jetbrains: { air: { version: 1, capabilities } } },
 });
 const REWIND_CLIENT = air(AIR_SESSION_REWIND_CAPABILITY);
-/** A client of `session/rewind`. */
-const STANDARD_CLIENT: ClientCapabilities = { session: { cursors: {}, rewind: {} } };
 
 function user(uuid: string, content: unknown) {
   return {
@@ -224,7 +222,6 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
 
     it.each([
       ["a client that declares sessionRewind", REWIND_CLIENT, { fork: {}, rewind: {} }],
-      ["a client that declares session.rewind", STANDARD_CLIENT, { fork: {}, rewind: {} }],
       ["an AIR client that does not", air(), { fork: {} }],
       ["a client that is not AIR", { session: { cursors: {} } }, { fork: {} }],
     ])("puts rewind on the cursors of %s", async (_, capabilities, expected) => {
@@ -418,19 +415,13 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
 
     // The closed process writes to the transcript as it exits, and a next
     // rewind must not start before that.
-    it.each([
-      ["_session/rewind", REWIND_CLIENT],
-      ["session/rewind", STANDARD_CLIENT],
-    ])("%s answers once the closed query has ended", async (method, capabilities) => {
-      const sessionId = await start(capabilities);
+    it("answers once the closed query has ended", async () => {
+      const sessionId = await start();
       await prompt(sessionId);
       const exit = deferred();
       exitGate = exit.promise;
       let answered = false;
-      const request = { sessionId, cursorId: "before:u3" };
-      const rewound = (
-        method === "session/rewind" ? agent.rewindSession(request) : agent.airRewindSession(request)
-      ).then(() => (answered = true));
+      const rewound = rewind(sessionId).then(() => (answered = true));
 
       await vi.waitFor(() => expect(agent.sessions[sessionId]!.query).toBe(queries[1]));
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -765,10 +756,9 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
     });
 
     it.each([
-      ["an AIR client that did not declare sessionRewind", air(), "_session/rewind"],
-      ["a client that is not AIR", { session: { cursors: {} } }, "_session/rewind"],
-      ["a client that did not declare session.rewind", REWIND_CLIENT, "session/rewind"],
-    ])("answers method not found to %s", async (_, clientCapabilities, method) => {
+      ["an AIR client that did not declare sessionRewind", air()],
+      ["a client that is not AIR", { session: { cursors: {} } }],
+    ])("answers method not found to %s", async (_, clientCapabilities) => {
       let created!: ClaudeAcpAgent;
       const connection = acpClient({ name: "rewind-test" }).connect(
         v1AgentApp({ log() {}, error() {} }, (made) => (created = made)),
@@ -776,7 +766,7 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
       try {
         await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities });
         await expect(
-          connection.agent.request(method, { sessionId: "s", cursorId: "before:u2" }),
+          connection.agent.request("_session/rewind", { sessionId: "s", cursorId: "before:u2" }),
         ).rejects.toMatchObject({ code: -32601 });
         expect((created as any).sessionRewinds.size).toBe(0);
       } finally {
@@ -809,119 +799,6 @@ describe("session rewind on v1", { timeout: 10_000 }, () => {
         connection.close();
         await created.dispose();
       }
-    });
-  });
-
-  describe("session/rewind", () => {
-    const standardRewind = (sessionId: string, cursorId = "before:u3") =>
-      agent.rewindSession({ sessionId, cursorId });
-    const rewound = (sessionId: string, cursorId = "before:u3") => ({
-      sessionId,
-      update: { sessionUpdate: "session_rewound", cursorId },
-    });
-
-    it("cuts at the cursor without resumeDropsTurn, and sends session_rewound before it answers", async () => {
-      const sessionId = await start(STANDARD_CLIENT);
-
-      expect(await standardRewind(sessionId)).toEqual({});
-
-      const options = queries.at(-1)!.request.options;
-      expect(options).toMatchObject({ resume: sessionId, resumeSessionAt: "a2" });
-      expect(options.resumeDropsTurn).toBeUndefined();
-      expect(updates.at(-1)).toEqual(rewound(sessionId));
-    });
-
-    it("cancels the running prompt first, and runs a prompt that follows it on the resumed query", async () => {
-      const sessionId = await start(STANDARD_CLIENT);
-      const gate = deferred();
-      turnGate = gate.promise;
-      // As Claude Code: the interrupt ends the turn.
-      queries[0]!.interrupt = async () => gate.resolve() as undefined;
-      const running = prompt(sessionId, "running");
-      await vi.waitFor(() => expect(queries[0]!.prompts).toHaveLength(1));
-
-      const rewinding = standardRewind(sessionId);
-      const following = prompt(sessionId, "edited");
-
-      expect(await running).toMatchObject({ stopReason: "cancelled" });
-      expect(await rewinding).toEqual({});
-      expect(await following).toMatchObject({ stopReason: "end_turn" });
-      expect(queries[1]!.prompts).toEqual([[{ type: "text", text: "edited" }]]);
-    });
-
-    it("ends the background work with the query: a command's terminal exits before session_rewound, and the subagents are stopped", async () => {
-      const sessionId = await start(STANDARD_CLIENT);
-      const session = agent.sessions[sessionId]!;
-      session.liveBackgroundTasks.set("task", { isSubagent: false } as any);
-      session.background.terminalStarted("task", { toolCallId: "bash-1" });
-      // The closed query's stream ends only after the new query started.
-      const streamEnd = deferred();
-      const next = queries[0]!.next;
-      queries[0]!.next = async () => {
-        const item = await next();
-        if (item.done) await streamEnd.promise;
-        return item;
-      };
-      // Starts the reader, which reports the query's end.
-      await prompt(sessionId);
-      const finishSubagents = vi.spyOn(session.nativeSubagentRuntime!, "finishAll");
-      updates.length = 0;
-
-      const rewinding = standardRewind(sessionId);
-      await vi.waitFor(() =>
-        expect(updates.map(({ update }) => update.sessionUpdate)).toContain("config_option_update"),
-      );
-      streamEnd.resolve();
-      expect(await rewinding).toEqual({});
-
-      const exited = updates.findIndex(
-        ({ update }) => update._meta?.terminal_exit?.terminal_id === "bash-1",
-      );
-      expect(exited).toBeGreaterThanOrEqual(0);
-      expect(exited).toBeLessThan(updates.findIndex(({ update }) => update.cursorId));
-      expect(finishSubagents.mock.lastCall![2]).toMatchObject({ stopped: true });
-    });
-
-    it("clears the cursors that the client keeps past the cut", async () => {
-      sdk.getSessionMessages.mockResolvedValue(HISTORY.slice(0, 4));
-      const sessionId = await start(STANDARD_CLIENT);
-      await (agent as any).replaySessionHistory(sessionId);
-      // Neither prompt reports an entity: both cursors lie after `a2`.
-      const from = updates.length;
-      await prompt(sessionId, "first");
-      await prompt(sessionId, "second");
-      const [first, second] = updates
-        .slice(from)
-        .map((notification) => notification.update)
-        .filter(isCursorBeforeMessage);
-      sdk.getSessionMessages.mockResolvedValue([
-        ...HISTORY.slice(0, 4),
-        user(first.cursorId.slice("before:".length), "first"),
-        user(second.cursorId.slice("before:".length), "second"),
-      ]);
-      updates.length = 0;
-
-      await standardRewind(sessionId, first.cursorId);
-
-      const after = updates.slice(updates.findIndex(({ update }) => update.cursorId));
-      expect(after[0]).toEqual(rewound(sessionId, first.cursorId));
-      expect(after.slice(1).map(({ update }) => update)).toContainEqual({
-        sessionUpdate: "cursor_update",
-        cursorId: second.cursorId,
-        capabilities: null,
-      });
-      for (const { update } of after.slice(1)) expect(update.capabilities).toBeNull();
-    });
-
-    it("fails with -32603 and keeps the conversation when the cut fails", async () => {
-      const sessionId = await start(STANDARD_CLIENT);
-      failInitialization = [new Error("spawn failed")];
-
-      await expect(standardRewind(sessionId)).rejects.toMatchObject({ code: -32603 });
-
-      expect(queries.at(-1)!.request.options.resumeSessionAt).toBeUndefined();
-      expect(updates.map(({ update }) => update.sessionUpdate)).not.toContain("session_rewound");
-      expect(await prompt(sessionId)).toMatchObject({ stopReason: "end_turn" });
     });
   });
 

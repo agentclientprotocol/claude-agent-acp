@@ -50,6 +50,8 @@
  *   `agentCapabilities.mcpCapabilities.acp`, which origin/main did not: the
  *   agent now takes MCP servers that the client serves over the ACP
  *   connection (`"type": "acp"`).
+ * - The `usage_update` of a result also has `cumulativeUsage`, which
+ *   origin/main did not send.
  * - A SandboxNetworkAccess tool call is settled by a `tool_call_update` with
  *   only its final `status` once its permission request is answered. The
  *   callback runs nothing, so origin/main never settled the call (see
@@ -182,6 +184,14 @@ function without(value: Json, key: string): Json {
 function updateOf(record: Recorded): Json | undefined {
   if (record.kind !== "sessionUpdate") return undefined;
   return (record.payload as { update: Json }).update;
+}
+
+/** `record` without the `cumulativeUsage` of a `usage_update`. */
+function withoutCumulativeUsage(record: Recorded): Recorded {
+  const update = updateOf(record);
+  if (!update || !("cumulativeUsage" in update)) return record;
+  const payload = record.payload as Json;
+  return { ...record, payload: { ...payload, update: without(update, "cumulativeUsage") } };
 }
 
 /** Changes only a baseline tool call's title, not its name or raw input. */
@@ -331,6 +341,7 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
   const current = withoutSandboxNetworkSettlements(
     traffic
       .map(withoutSessionReadCapability)
+      .map(withoutCumulativeUsage)
       .map((record) =>
         withoutTopLevelAgentCapability(
           withoutAgentCapability(
