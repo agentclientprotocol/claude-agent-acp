@@ -208,7 +208,12 @@ import {
   startAroundRefusedMcpServers,
   type UnservedMcpServer,
 } from "../mcp-servers.js";
-import { claudeCliPath, cliDelivery, cliProbeOptions } from "../claude-cli.js";
+import {
+  claudeCliPath,
+  cliDelivery,
+  cliProbeOptions,
+  explainAssistantError,
+} from "../claude-cli.js";
 import { ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { randomUUID } from "node:crypto";
 import { steeringPriority } from "../steering-priority.js";
@@ -5170,9 +5175,9 @@ export class ClaudeAcpAgent {
         // A message arrived: this next() is consumed; arm a fresh one next pass.
         pendingNext = null;
 
-        const { value: message, done } = raced.result as IteratorResult<SDKMessage, void>;
+        const { value: raw, done } = raced.result as IteratorResult<SDKMessage, void>;
 
-        if (done || !message) {
+        if (done || !raw) {
           if (pendingWorkerShutdown) {
             pendingWorkerShutdown = false;
             if (session.activeTurn) {
@@ -5237,15 +5242,14 @@ export class ClaudeAcpAgent {
           return;
         }
 
-        if (
-          session.emitRawSDKMessages &&
-          shouldEmitRawMessage(session.emitRawSDKMessages, message)
-        ) {
+        if (session.emitRawSDKMessages && shouldEmitRawMessage(session.emitRawSDKMessages, raw)) {
           await this.client.extNotification("_claude/sdkMessage", {
             sessionId: params.sessionId,
-            message: message as Record<string, unknown>,
+            message: raw as Record<string, unknown>,
           });
         }
+
+        const message = explainAssistantError(raw);
 
         // CLIs 2.1.206+ (capability msg_lifecycle_v1) report the fate of every
         // uuid-stamped queued command (queued/started/completed/cancelled/

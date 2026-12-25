@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
+import type { Options, SDKMessage, Settings } from "@anthropic-ai/claude-agent-sdk";
 import packageJson from "../package.json" with { type: "json" };
 
 const CLI_FILE_NAME = process.platform === "win32" ? "claude.exe" : "claude";
@@ -164,6 +164,32 @@ export function outdatedCliError(error: unknown): RequestError | undefined {
     { details: error.message },
     `The Claude Code that CLAUDE_CODE_EXECUTABLE names (${named}) is too old: it cannot take a session's MCP servers and settings over stdin. Update it to ${packageJson.minimumClaudeCodeVersion} or newer, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.`,
   );
+}
+
+// Only the diagnostic reported in #1178. A different API error can also
+// recommend updating Claude Code.
+const MODEL_VERSION_ERROR =
+  /^((?:API Error: 400 )?Claude Code \d+\.\d+\.\d+[\w.-]* does not support this model; version (\d+\.\d+\.\d+[\w.-]*) or newer is required\.) Run 'claude update', or update the Claude desktop app, then try again\.$/;
+
+/** Updating a standalone CLI cannot update the one shipped with the adapter. */
+export function explainModelVersionError(text: string): string {
+  if (process.env.CLAUDE_CODE_EXECUTABLE) return text;
+  return text.replace(
+    MODEL_VERSION_ERROR,
+    "$1 Update " + packageJson.name + " or set CLAUDE_CODE_EXECUTABLE to Claude Code $2 or newer.",
+  );
+}
+
+/** The same API error can appear as an assistant message before the result. */
+export function explainAssistantError(message: SDKMessage): SDKMessage {
+  if (message.type !== "assistant" || !message.error || message.parent_tool_use_id !== null)
+    return message;
+  const { content } = message.message;
+  const block = content[0];
+  if (content.length !== 1 || block?.type !== "text") return message;
+  const text = explainModelVersionError(block.text);
+  if (text === block.text) return message;
+  return { ...message, message: { ...message.message, content: [{ ...block, text }] } };
 }
 
 function bundledClaudeCliPath(directory: string): string {

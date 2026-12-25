@@ -33,6 +33,7 @@
  * {@link SessionOutput}).
  */
 import { randomUUID } from "node:crypto";
+import { explainAssistantError } from "../claude-cli.js";
 import { steeringPriority } from "../steering-priority.js";
 import {
   RequestError,
@@ -1152,7 +1153,7 @@ export class V2Session implements RequestTarget {
       for await (const message of query) {
         if (this.closed) break;
         try {
-          await this.handle(message);
+          await this.handle(explainAssistantError(message));
           this.reportState(this.cancelledWork);
         } catch (error) {
           this.connection.logger.error(

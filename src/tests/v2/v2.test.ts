@@ -4713,6 +4713,48 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it.each([
+    {
+      name: "rewrites model version-gate remediation for the bundled CLI",
+      cli: "",
+      expected: expect.stringContaining("Update @agentclientprotocol/claude-agent-acp"),
+    },
+    {
+      name: "preserves model version-gate remediation when CLAUDE_CODE_EXECUTABLE is set",
+      cli: "/opt/claude",
+      expected: expect.stringContaining("Run 'claude update'"),
+    },
+  ])("$name", async ({ cli, expected }) => {
+    const text =
+      "API Error: 400 Claude Code 2.1.185 does not support this model; version 2.1.280 or newer is required. Run 'claude update', or update the Claude desktop app, then try again.";
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", cli);
+    try {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { claude } = await openSession(agent);
+        claude.send(cycleStart());
+        claude.send({
+          ...assistant("msg_failed", [{ type: "text", text }]),
+          error: "invalid_request",
+        });
+        claude.send(result({ is_error: true, result: text, api_error_status: 400 }));
+        await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+      });
+
+      const chunks = client.sessionUpdates.filter(
+        (update) => update.sessionUpdate === "agent_message_chunk",
+      );
+      expect(JSON.stringify(chunks)).toEqual(expected);
+      expect(client.sessionUpdates.at(-1)).toMatchObject({
+        state: "idle",
+        stopReason: "error",
+        error: { code: -32603, message: expected },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("names the full window that resets last, with the turn's rate limit", async () => {
     const rateLimit = { status: "rejected", resetsAt: 1700000000, rateLimitType: "five_hour" };
     // What the usage read that the event starts answers, after the result arrived.

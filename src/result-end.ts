@@ -11,6 +11,7 @@ import type {
   SDKRateLimitInfo,
   SDKResultMessage,
 } from "@anthropic-ai/claude-agent-sdk";
+import { explainModelVersionError } from "./claude-cli.js";
 
 /**
  * The `data` of the error that fails a turn, for clients to dispatch on
@@ -89,7 +90,9 @@ export function resultEnd(result: SDKResultMessage): ResultEnd {
         return { error: result.result, loginRequired: true };
       }
       if (result.stop_reason === "max_tokens") return { stopReason: "max_tokens" };
-      if (isFailedResult(result)) return { error: result.result, loginRequired: false };
+      if (isFailedResult(result)) {
+        return { error: explainModelVersionError(result.result), loginRequired: false };
+      }
       return { stopReason: "end_turn" };
     case "error_during_execution":
       if (result.stop_reason === "max_tokens") return { stopReason: "max_tokens" };
@@ -103,7 +106,10 @@ export function resultEnd(result: SDKResultMessage): ResultEnd {
 }
 
 function failed(result: Exclude<SDKResultMessage, { subtype: "success" }>): ResultEnd {
-  return { error: result.errors.join(", ") || result.subtype, loginRequired: false };
+  return {
+    error: result.errors.map(explainModelVersionError).join(", ") || result.subtype,
+    loginRequired: false,
+  };
 }
 
 /** Result-message origin kinds that mark an AUTONOMOUS cycle — work the
