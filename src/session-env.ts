@@ -79,3 +79,16 @@ export async function configuredSettings(
       : (provided as Settings | undefined);
   return modelConfig ? { ...modelConfig, ...object } : object;
 }
+
+/**
+ * Default `CLAUDE_CODE_ENABLE_TODO_TOOLS` to `"1"` unless the host process or
+ * client already configured it, so `TodoWrite`/`Task*` tools remain available on
+ * current default models and keep emitting ACP `plan` updates.
+ */
+export function withTodoToolsEnv(
+  env: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  return env.CLAUDE_CODE_ENABLE_TODO_TOOLS === undefined
+    ? { ...env, CLAUDE_CODE_ENABLE_TODO_TOOLS: "1" }
+    : env;
+}

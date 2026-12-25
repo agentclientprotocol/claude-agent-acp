@@ -710,6 +710,26 @@ describe("createSession options merging", () => {
     expect(capturedOptions?.env?.HOME).toBe("/custom/home");
   });
 
+  it("enables CLAUDE_CODE_ENABLE_TODO_TOOLS by default unless overridden", async () => {
+    await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+    expect(capturedOptions?.env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe("1");
+
+    await agent.newSession({
+      cwd: process.cwd(),
+      mcpServers: [],
+      _meta: { claudeCode: { options: { env: { CLAUDE_CODE_ENABLE_TODO_TOOLS: "0" } } } },
+    });
+    expect(capturedOptions?.env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe("0");
+
+    vi.stubEnv("CLAUDE_CODE_ENABLE_TODO_TOOLS", "0");
+    try {
+      await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+      expect(capturedOptions?.env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe("0");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   describe("the predicted follow-up prompt", () => {
     const AIR = { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } };
     const ADVERTISED = { session: { promptSuggestions: {} } };
