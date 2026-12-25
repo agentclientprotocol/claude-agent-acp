@@ -261,6 +261,8 @@ function linkCompactBoundary(
 /** What a resume restores from the end of the local transcript. */
 export type ResumedTail = {
   model?: string;
+  /** The saved mode, subject to startup policy. */
+  persistedMode?: string;
   /** The last permission mode of the main thread. See {@link TailScan}. */
   permissionMode?: string;
 };
@@ -286,14 +288,12 @@ export async function readResumedTail(
   try {
     const filePath = await findTranscript(sessionId);
     if (filePath) {
-      const { tail, promptUuid } = await lastTailRecords(filePath, withModel);
-      const persistedPermissionMode = await readPersistedSessionMode(sessionId, logger, {
+      const { tail, anchor } = await lastTailRecords(filePath, withModel);
+      const persisted = await readPersistedSessionMode(sessionId, logger, {
         transcript: filePath,
-        afterPromptUuid: promptUuid,
+        anchor,
       });
-      if (persistedPermissionMode !== undefined) {
-        tail.permissionMode = persistedPermissionMode;
-      }
+      if (persisted !== undefined) tail.persistedMode = persisted;
       timing.phase(
         "read-transcript-tail",
         ` model=${tail.model ?? "unknown"} permissionMode=${tail.permissionMode ?? "unknown"}`,
@@ -397,9 +397,14 @@ export async function readTranscriptEntriesOf(
   }
 }
 
-/** The UUID of the last main-thread mode or human-prompt record, or null when absent. */
-export async function readLastModePromptUuid(filePath: string): Promise<string | null> {
-  return (await lastTailRecords(filePath, false)).promptUuid;
+/** A later prompt or a plan exit can supersede a mode saved between prompts. */
+export type ModeAnchor = {
+  afterPromptUuid: string | null;
+  afterPlanExit?: string | true;
+};
+
+export async function readModeAnchor(filePath: string): Promise<ModeAnchor> {
+  return (await lastTailRecords(filePath, false)).anchor;
 }
 
 /** The model of the last real assistant record and the last permission mode
@@ -407,7 +412,7 @@ export async function readLastModePromptUuid(filePath: string): Promise<string |
 async function lastTailRecords(
   filePath: string,
   withModel: boolean,
-): Promise<{ tail: ResumedTail; promptUuid: string | null }> {
+): Promise<{ tail: ResumedTail; anchor: ModeAnchor }> {
   const handle = await open(filePath, "r");
   const scan = new TailScan(withModel);
   try {
@@ -420,7 +425,7 @@ async function lastTailRecords(
       await handle.read(chunk, 0, chunk.length, start);
       for (let at = chunk.lastIndexOf(0x0a); at >= 0; at = chunk.lastIndexOf(0x0a)) {
         if (scan.visit(Buffer.concat([chunk.subarray(at + 1), ...pending]))) {
-          return { tail: scan.tail, promptUuid: scan.promptUuid };
+          return { tail: scan.tail, anchor: scan.anchor };
         }
         pending = [];
         chunk = chunk.subarray(0, at);
@@ -429,7 +434,7 @@ async function lastTailRecords(
       end = start;
     }
     scan.visit(Buffer.concat(pending));
-    return { tail: scan.tail, promptUuid: scan.promptUuid };
+    return { tail: scan.tail, anchor: scan.anchor };
   } finally {
     await handle.close();
   }
@@ -463,9 +468,8 @@ type TranscriptRecord = {
  */
 class TailScan {
   readonly tail: ResumedTail = {};
-  promptUuid: string | null = null;
+  readonly anchor: ModeAnchor = { afterPromptUuid: null };
   private modeDone = false;
-  private planExited = false;
 
   constructor(private readonly withModel: boolean) {}
 
@@ -495,18 +499,19 @@ class TailScan {
     ) {
       const mode = modeEntry.permissionMode.trim();
       this.modeDone = true;
-      this.promptUuid = typeof modeEntry.uuid === "string" ? modeEntry.uuid : null;
-      if (!(this.planExited && mode === "plan")) this.tail.permissionMode = mode;
+      this.anchor.afterPromptUuid = typeof modeEntry.uuid === "string" ? modeEntry.uuid : null;
+      if (!(this.anchor.afterPlanExit && mode === "plan")) this.tail.permissionMode = mode;
       return;
     }
-    if (record('"plan_mode_exit"')?.attachment?.type === "plan_mode_exit") {
-      this.planExited = true;
+    const exit = record('"plan_mode_exit"');
+    if (exit?.attachment?.type === "plan_mode_exit") {
+      this.anchor.afterPlanExit ??= typeof exit.uuid === "string" && exit.uuid ? exit.uuid : true;
       return;
     }
     const human = record('"human"');
     if (human?.type === "user" && human.origin?.kind === "human") {
       this.modeDone = true;
-      this.promptUuid = typeof human.uuid === "string" ? human.uuid : null;
+      this.anchor.afterPromptUuid = typeof human.uuid === "string" ? human.uuid : null;
     }
   }
 }

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import * as resumedSession from "../resumed-session.js";
@@ -68,10 +68,16 @@ describe("session mode persistence", () => {
     await writePersistedSessionMode(sessionId, "plan");
 
     expect(
-      await readPersistedSessionMode(sessionId, undefined, { transcript, afterPromptUuid: "u1" }),
+      await readPersistedSessionMode(sessionId, undefined, {
+        transcript,
+        anchor: { afterPromptUuid: "u1" },
+      }),
     ).toBe("plan");
     expect(
-      await readPersistedSessionMode(sessionId, undefined, { transcript, afterPromptUuid: "u2" }),
+      await readPersistedSessionMode(sessionId, undefined, {
+        transcript,
+        anchor: { afterPromptUuid: "u2" },
+      }),
     ).toBeUndefined();
   });
 
@@ -86,9 +92,9 @@ describe("session mode persistence", () => {
   it("serializes concurrent writes so the later mode wins", async () => {
     const firstEntered = Promise.withResolvers<void>();
     const releaseFirst = Promise.withResolvers<void>();
-    const originalAnchor = resumedSession.readLastModePromptUuid;
+    const originalAnchor = resumedSession.readModeAnchor;
     const anchorSpy = vi
-      .spyOn(resumedSession, "readLastModePromptUuid")
+      .spyOn(resumedSession, "readModeAnchor")
       .mockImplementationOnce(async (filePath) => {
         firstEntered.resolve();
         await releaseFirst.promise;
@@ -108,8 +114,32 @@ describe("session mode persistence", () => {
     expect(await readPersistedSessionMode(sessionId)).toBe("plan");
   });
 
+  it("discards a superseded mode when saving its replacement fails", async () => {
+    await writePersistedSessionMode(sessionId, "acceptEdits");
+    vi.spyOn(resumedSession, "readModeAnchor").mockRejectedValueOnce(new Error("boom"));
+    await expect(writePersistedSessionMode(sessionId, "plan")).rejects.toThrow("boom");
+    expect((await resumedSession.readResumedTail(sessionId)).permissionMode).toBe("default");
+    expect((await resumedSession.readResumedTail(sessionId)).persistedMode).toBeUndefined();
+    expect(await readPersistedSessionMode(sessionId)).toBeUndefined();
+  });
+
+  it("does not invalidate a concurrent replacement when a write fails", async () => {
+    await writePersistedSessionMode(sessionId, "plan");
+    vi.spyOn(resumedSession, "readModeAnchor").mockImplementationOnce(async () => {
+      const replacement = sidecar + ".replacement";
+      await writeFile(
+        replacement,
+        JSON.stringify({ permissionMode: "default", afterPromptUuid: "u1" }),
+      );
+      await rename(replacement, sidecar);
+      throw new Error("boom");
+    });
+    await expect(writePersistedSessionMode(sessionId, "acceptEdits")).rejects.toThrow("boom");
+    expect(await readPersistedSessionMode(sessionId)).toBe("default");
+  });
+
   it("continues writing after an earlier write fails", async () => {
-    vi.spyOn(resumedSession, "readLastModePromptUuid").mockRejectedValueOnce(new Error("boom"));
+    vi.spyOn(resumedSession, "readModeAnchor").mockRejectedValueOnce(new Error("boom"));
 
     await expect(writePersistedSessionMode(sessionId, "default")).rejects.toThrow("boom");
     await expect(writePersistedSessionMode(sessionId, "plan")).resolves.toBeUndefined();

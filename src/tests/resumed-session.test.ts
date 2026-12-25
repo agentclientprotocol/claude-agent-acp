@@ -10,10 +10,7 @@ import {
 } from "./helpers.js";
 import os from "node:os";
 import path from "node:path";
-import {
-  readPersistedSessionMode,
-  writePersistedSessionMode,
-} from "../session-mode-persistence.js";
+import { writePersistedSessionMode } from "../session-mode-persistence.js";
 import {
   findTranscript,
   readHistoryAcrossCompactions,
@@ -216,15 +213,17 @@ describe("readResumedTail", () => {
 
   const prompt = (text: string, extra: object = {}) => ({ ...userLine(text), ...extra });
 
-  it("prefers a persisted permission mode over the transcript tail", async () => {
+  it("retains the prompt mode until policy checks the persisted mode", async () => {
     const sessionId = "e580e2ee-81dc-4874-bc5b-c470b5c9daf0";
     await transcript(sessionId, [
       prompt("old", { uuid: "u1", permissionMode: "bypassPermissions" }),
     ]);
     await writePersistedSessionMode(sessionId, "plan");
 
-    expect((await readResumedTail(sessionId)).permissionMode).toBe("plan");
-    expect(await readPersistedSessionMode(sessionId)).toBe("plan");
+    expect(await readResumedTail(sessionId)).toMatchObject({
+      permissionMode: "bypassPermissions",
+      persistedMode: "plan",
+    });
   });
 
   it("ignores a stale persisted mode once a newer prompt is recorded", async () => {
@@ -237,7 +236,23 @@ describe("readResumedTail", () => {
       prompt("second", { uuid: "u2", permissionMode: "acceptEdits" }),
     ]);
 
-    expect((await readResumedTail(sessionId)).permissionMode).toBe("acceptEdits");
+    expect((await readResumedTail(sessionId)).persistedMode).toBeUndefined();
+  });
+
+  it("does not re-enter a persisted plan after a later plan_mode_exit", async () => {
+    const sessionId = "e580e2ee-81dc-4874-bc5b-c470b5c9daf4";
+    const first = prompt("plan", { uuid: "u1", permissionMode: "plan" });
+    await transcript(sessionId, [first]);
+    await writePersistedSessionMode(sessionId, "plan");
+    await transcript(sessionId, [
+      first,
+      { type: "attachment", uuid: "exit", attachment: { type: "plan_mode_exit" } },
+    ]);
+    const tail = await readResumedTail(sessionId);
+    expect(tail.permissionMode).toBeUndefined();
+    expect(tail.persistedMode).toBeUndefined();
+    await writePersistedSessionMode(sessionId, "plan");
+    expect((await readResumedTail(sessionId)).persistedMode).toBe("plan");
   });
 
   it("keeps a mode persisted after plan_mode_exit until a newer prompt arrives", async () => {
@@ -249,7 +264,7 @@ describe("readResumedTail", () => {
     await transcript(sessionId, initial);
     await writePersistedSessionMode(sessionId, "acceptEdits");
 
-    expect((await readResumedTail(sessionId)).permissionMode).toBe("acceptEdits");
+    expect((await readResumedTail(sessionId)).persistedMode).toBe("acceptEdits");
 
     await transcript(sessionId, [
       ...initial,

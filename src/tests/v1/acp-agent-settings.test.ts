@@ -611,6 +611,25 @@ describe("ClaudeAcpAgent settings", () => {
       }
     });
 
+    it("resumes the last prompt mode when settings disable persisted auto", async () => {
+      const { agent, projectDir, getCapturedOptions } = await setup([user("plan")]);
+      try {
+        const { writePersistedSessionMode } = await import("../../session-mode-persistence.js");
+        await writePersistedSessionMode(sessionId, "auto");
+        await fs.promises.writeFile(
+          path.join(tempDir, "settings.json"),
+          JSON.stringify({
+            permissions: { defaultMode: "acceptEdits", disableAutoMode: "disable" },
+          }),
+        );
+        const response = await agent.resumeSession({ sessionId, cwd: projectDir, mcpServers: [] });
+        expect(getCapturedOptions().permissionMode).toBe("plan");
+        expect(response.modes?.currentModeId).toBe("plan");
+      } finally {
+        await agent.dispose();
+      }
+    });
+
     it("does not restore bypassPermissions or an earlier persisted mode after switching to bypass", async () => {
       const { agent, projectDir } = await setup([user("acceptEdits")]);
       const open = Promise.withResolvers<void>();
@@ -630,8 +649,8 @@ describe("ClaudeAcpAgent settings", () => {
           }),
           close: () => open.resolve(),
           next: () => open.promise.then(() => ({ done: true as const, value: undefined })),
-          [Symbol.asyncIterator]: async function* () {
-            await open.promise;
+          [Symbol.asyncIterator]() {
+            return this;
           },
         }) as any;
       });

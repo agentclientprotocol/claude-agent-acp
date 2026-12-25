@@ -410,6 +410,12 @@ describe("resolveInitialPermissionMode", () => {
     );
   });
 
+  it("falls back to the prompt when policy removes the persisted mode", () => {
+    const sources = { resumed: "plan", persisted: "auto", defaultMode: "acceptEdits" };
+    expect(initialMode(sources, logger(), true, true)).toBe("auto");
+    expect(initialMode(sources, logger(), true, false)).toBe("plan");
+  });
+
   it("uses defaultMode when nothing else is given", () => {
     expect(initialMode({ defaultMode: "plan" }, logger(), true)).toBe("plan");
   });

@@ -98,7 +98,7 @@ export type StartMode = ModeAvailability & { mode: PermissionMode; builtInDefaul
  * The permission mode a new Claude query starts in.
  *
  * An explicit mode wins. A resume or a load continues in the persisted mode
- * when present, or the mode of the last user record of the transcript
+ * when available, or the mode of the last user record of the transcript
  * otherwise, but not in `bypassPermissions`: the user can have left it after
  * that prompt, which the transcript does not record, and reopening never
  * restores bypass mode. Claude Code's terminal does not resume in it either.
@@ -113,7 +113,12 @@ export type StartMode = ModeAvailability & { mode: PermissionMode; builtInDefaul
  * configuration, so those sessions start in `auto` here.
  */
 export function resolveInitialPermissionMode(
-  sources: { explicit?: PermissionMode; resumed?: string; defaultMode?: unknown },
+  sources: {
+    explicit?: PermissionMode;
+    resumed?: string;
+    persisted?: string;
+    defaultMode?: unknown;
+  },
   logger: { error: (...args: unknown[]) => void },
   availability: ModeAvailability,
 ): { mode: PermissionMode; builtInDefault: boolean } {
@@ -126,12 +131,19 @@ export function resolveInitialPermissionMode(
       builtInDefault: false,
     };
   }
-  if (sources.resumed !== undefined && sources.resumed !== "bypassPermissions") {
-    if (available(sources.resumed)) {
-      return { mode: sources.resumed as PermissionMode, builtInDefault: false };
+  // An unavailable sidecar leaves the prompt's mode in force. A switch to
+  // bypass supersedes that prompt but must itself fall back to settings.
+  const resumed =
+    sources.persisted !== undefined &&
+    (sources.persisted === "bypassPermissions" || available(sources.persisted))
+      ? sources.persisted
+      : sources.resumed;
+  if (resumed !== undefined && resumed !== "bypassPermissions") {
+    if (available(resumed)) {
+      return { mode: resumed as PermissionMode, builtInDefault: false };
     }
     logger.error(
-      `Ignoring permission mode "${sources.resumed}" of the resumed session: ` +
+      `Ignoring permission mode "${resumed}" of the resumed session: ` +
         `not available in this session.`,
     );
   }
@@ -140,7 +152,7 @@ export function resolveInitialPermissionMode(
   }
   const configuredMode = resolvePermissionMode(sources.defaultMode, logger, allowBypass);
   // A rejected resumed mode falls back only to a mode this session can offer.
-  if (sources.resumed !== undefined && !available(configuredMode)) {
+  if (resumed !== undefined && !available(configuredMode)) {
     return { mode: "default", builtInDefault: false };
   }
   return { mode: configuredMode, builtInDefault: false };
@@ -158,7 +170,7 @@ export function resolveInitialPermissionMode(
  */
 export function startModeUnderPolicy(
   started: StartMode,
-  sources: { explicit?: PermissionMode; resumed?: string },
+  sources: { explicit?: PermissionMode; resumed?: string; persisted?: string },
   settings: { atStart: Settings; withPolicy: Settings },
   logger: { error: (...args: unknown[]) => void },
 ): StartMode {

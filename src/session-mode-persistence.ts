@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import type { PermissionMode } from "@anthropic-ai/claude-agent-sdk";
-import { findTranscript, readLastModePromptUuid } from "./resumed-session.js";
+import { findTranscript, readModeAnchor, type ModeAnchor } from "./resumed-session.js";
 import { isSessionId } from "./paths.js";
 
 const SESSION_MODE_FILE = "session-mode.json";
@@ -22,14 +23,6 @@ export type SessionModePersistenceLogger = {
   error(...args: unknown[]): void;
 };
 
-export type ReadPersistedSessionModeOptions = {
-  /** Transcript path already located by the caller, to avoid rescanning `projects/`. */
-  transcript?: string;
-  /** Current last main-thread mode/prompt UUID. When provided, a sidecar anchored
-   *  to a different prompt is ignored so newer prompts supersede it. */
-  afterPromptUuid?: string | null;
-};
-
 /** The sidecar path for a transcript file and validated session id. */
 function sidecarPathFor(transcript: string, sessionId: string): string {
   return path.join(path.dirname(transcript), sessionId, SESSION_MODE_FILE);
@@ -39,7 +32,7 @@ function sidecarPathFor(transcript: string, sessionId: string): string {
 export async function readPersistedSessionMode(
   sessionId: string,
   logger?: SessionModePersistenceLogger,
-  options?: ReadPersistedSessionModeOptions,
+  options?: { transcript: string; anchor: ModeAnchor },
 ): Promise<PermissionMode | undefined> {
   try {
     if (!isSessionId(sessionId)) return undefined;
@@ -48,25 +41,20 @@ export async function readPersistedSessionMode(
     const file = sidecarPathFor(transcript, sessionId);
     let value: unknown;
     try {
-      value = JSON.parse(await readFile(file, "utf8"));
+      const contents = await readFile(file, "utf8");
+      if (!contents) return undefined;
+      value = JSON.parse(contents);
     } catch (error) {
       if ((error as { code?: unknown }).code === "ENOENT") return undefined;
       logger?.error(`Failed to read persisted mode of session ${sessionId}:`, error);
       return undefined;
     }
     if (!value || typeof value !== "object") return undefined;
-    const record = value as { permissionMode?: unknown; afterPromptUuid?: unknown };
+    const record = value as Partial<ModeAnchor> & { permissionMode?: unknown };
     if (!isPermissionMode(record.permissionMode)) return undefined;
-    if (
-      !("afterPromptUuid" in record) ||
-      (record.afterPromptUuid !== null && typeof record.afterPromptUuid !== "string")
-    ) {
-      return undefined;
-    }
-    if (
-      options?.afterPromptUuid !== undefined &&
-      record.afterPromptUuid !== options.afterPromptUuid
-    ) {
+    const anchor = options?.anchor ?? (await readModeAnchor(transcript));
+    if (record.afterPromptUuid !== anchor.afterPromptUuid) return undefined;
+    if (record.permissionMode === "plan" && record.afterPlanExit !== anchor.afterPlanExit) {
       return undefined;
     }
     return record.permissionMode;
@@ -83,10 +71,7 @@ export async function readPersistedSessionMode(
 export function writePersistedSessionMode(sessionId: string, mode: PermissionMode): Promise<void> {
   if (!isSessionId(sessionId) || !isPermissionMode(mode)) return Promise.resolve();
   const previous = writeQueues.get(sessionId) ?? Promise.resolve();
-  const run = previous.then(
-    () => writeSessionModeNow(sessionId, mode),
-    () => writeSessionModeNow(sessionId, mode),
-  );
+  const run = previous.then(() => writeSessionModeNow(sessionId, mode));
   const cleanup = () => {
     if (writeQueues.get(sessionId) === tail) writeQueues.delete(sessionId);
   };
@@ -98,21 +83,48 @@ export function writePersistedSessionMode(sessionId: string, mode: PermissionMod
 async function writeSessionModeNow(sessionId: string, mode: PermissionMode): Promise<void> {
   const transcript = await findTranscript(sessionId);
   if (!transcript) return;
-  const afterPromptUuid = await readLastModePromptUuid(transcript);
   const target = sidecarPathFor(transcript, sessionId);
-  await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-  const temporary = `${target}.tmp.${randomBytes(8).toString("hex")}`;
-  const handle = await open(temporary, "wx", 0o600);
+  const previous = await lstat(target, { bigint: true }).catch(() => undefined);
+  let temporary: string | undefined;
   try {
+    const anchor = await readModeAnchor(transcript);
+    await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+    const file = target + ".tmp." + randomBytes(8).toString("hex");
+    const handle = await open(file, "wx", 0o600);
+    temporary = file;
     try {
-      await handle.writeFile(JSON.stringify({ permissionMode: mode, afterPromptUuid }));
+      await handle.writeFile(JSON.stringify({ permissionMode: mode, ...anchor }));
     } finally {
       await handle.close();
     }
-    await rename(temporary, target);
+    await rename(file, target);
   } catch (error) {
-    await rm(temporary, { force: true });
+    if (previous?.isFile() && previous.nlink === 1n) {
+      await invalidatePreviousMode(target, previous).catch(() => {});
+    }
+    if (temporary) await rm(temporary, { force: true }).catch(() => {});
     throw error;
+  }
+}
+
+// The live mode already changed. On a failed save, invalidate the old choice
+// even if the prompt is unchanged. Use the open file so a concurrent rename
+// cannot make us clear another writer's replacement. Read-only storage may
+// also refuse this cleanup. The caller logs the original write failure.
+async function invalidatePreviousMode(target: string, previous: BigIntStats): Promise<void> {
+  const handle = await open(target, "r+");
+  try {
+    const current = await handle.stat({ bigint: true });
+    if (
+      current.dev === previous.dev &&
+      current.ino === previous.ino &&
+      current.ctimeNs === previous.ctimeNs &&
+      current.nlink === 1n
+    ) {
+      await handle.truncate(0);
+    }
+  } finally {
+    await handle.close();
   }
 }
 

@@ -10977,12 +10977,12 @@ export class ClaudeAcpAgent {
     // getContextUsage control request.
     // The same tail read gives the permission mode of the resumed session.
     let resumedModelHint = creationOpts.resumedModelHint;
-    let resumedPermissionMode: string | undefined;
+    let resumedModes: { resumed?: string; persisted?: string } = {};
     if (creationOpts.resume !== undefined) {
       const withModel = !Object.prototype.hasOwnProperty.call(creationOpts, "resumedModelHint");
       const tail = await readResumedTail(creationOpts.resume, this.logger, withModel);
       if (withModel) resumedModelHint = tail.model;
-      resumedPermissionMode = tail.permissionMode;
+      resumedModes = { resumed: tail.permissionMode, persisted: tail.persistedMode };
       timing.phase("resume-transcript");
     }
 
@@ -11030,7 +11030,7 @@ export class ClaudeAcpAgent {
       resolveInitialPermissionMode(
         {
           explicit: creationOpts.permissionMode,
-          resumed: resumedPermissionMode,
+          ...resumedModes,
           defaultMode: spawnSettings.permissions?.defaultMode,
         },
         this.logger,
@@ -11464,7 +11464,7 @@ export class ClaudeAcpAgent {
           mode: initialPermissionMode,
           builtInDefault: builtInPermissionMode,
         },
-        { explicit: creationOpts.permissionMode, resumed: resumedPermissionMode },
+        { explicit: creationOpts.permissionMode, ...resumedModes },
         { atStart: spawnSettings, withPolicy: settingsManager.getSettings() },
         this.logger,
       );

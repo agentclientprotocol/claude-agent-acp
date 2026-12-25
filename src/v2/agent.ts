@@ -1436,10 +1436,11 @@ class V2Agent implements AgentHandle, SessionConnection {
       client?.allowDangerouslySkipPermissions !== false;
     const allowAuto = !autoModeDisabled(settings.getSettings());
     const spawnSettings = settings.getSettings();
+    const resumedModes = { resumed: resumed?.permissionMode, persisted: resumed?.persistedMode };
     const { mode, builtInDefault } = resolveInitialPermissionMode(
       {
         explicit: permissionMode,
-        resumed: resumed?.permissionMode,
+        ...resumedModes,
         defaultMode: spawnSettings.permissions?.defaultMode,
       },
       this.logger,
@@ -1639,7 +1640,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const cliSettings = await followQueryPolicy(q, settings, this.logger);
     const startMode = startModeUnderPolicy(
       { allowBypass, allowAuto, mode, builtInDefault },
-      { explicit: permissionMode, resumed: resumed?.permissionMode },
+      { explicit: permissionMode, ...resumedModes },
       { atStart: spawnSettings, withPolicy: settings.getSettings() },
       this.logger,
     );
