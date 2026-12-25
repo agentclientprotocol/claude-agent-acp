@@ -1431,6 +1431,35 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it("sends a command update only when init changes the visible list", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude, response } = await openSession(agent);
+      const lists = () =>
+        client.sessionUpdates.flatMap((update) =>
+          update.sessionUpdate === "available_commands_update" ? [update.availableCommands] : [],
+        );
+      const init = (terminal: string[]) =>
+        claude.send({
+          type: "system",
+          subtype: "init",
+          uuid: randomUUID(),
+          mcp_servers: [],
+          terminal_slash_commands: terminal,
+        });
+      // The adapter supplies /mcp even when the CLI marks it terminal-only.
+      init(["doctor", "mcp"]);
+      // Let the first command read finish before another init can supersede it.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      init(["doctor", "mcp", "review"]);
+      const restricted = response.availableCommands!.filter((command) => command.name !== "review");
+      await vi.waitFor(() => expect(lists()).toContainEqual(restricted));
+      init([]);
+      await vi.waitFor(() => expect(lists().at(-1)).toEqual(response.availableCommands));
+      expect(lists()).toEqual([restricted, response.availableCommands]);
+    });
+  });
+
   it("answers session/new with the model and mode options and the commands", async () => {
     const client = v2Client();
     const { response, claude } = await client.connect((agent) => openSession(agent));

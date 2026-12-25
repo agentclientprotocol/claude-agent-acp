@@ -15496,6 +15496,61 @@ describe("MCP server startup failures", () => {
 });
 
 describe("terminal slash command filtering", () => {
+  it("does not repeat the setup commands when init arrives after cancellation", async () => {
+    const lists: string[][] = [];
+    const agent = new ClaudeAcpAgent({
+      async sessionUpdate({ update }: SessionNotification) {
+        if (update.sessionUpdate === "available_commands_update") {
+          lists.push(update.availableCommands.map((command) => command.name));
+        }
+      },
+    } as AcpClient);
+    const queued = Promise.withResolvers<void>();
+    const cancelled = Promise.withResolvers<void>();
+    const processed = Promise.withResolvers<void>();
+    const sessionId = "test-session";
+    injectGeneratorSession(agent, async function* (input) {
+      await input[Symbol.asyncIterator]().next();
+      queued.resolve();
+      await cancelled.promise;
+      yield {
+        type: "system",
+        subtype: "init",
+        session_id: sessionId,
+        terminal_slash_commands: ["color", "doctor", "focus", "reload-plugins"],
+      };
+      // A new /doctor is still terminal-only even though init sent nothing.
+      yield {
+        type: "system",
+        subtype: "commands_changed",
+        session_id: sessionId,
+        commands: [
+          { name: "doctor", description: "Diagnose", argumentHint: "" },
+          { name: "review", description: "Review", argumentHint: "" },
+        ],
+      };
+      processed.resolve();
+    });
+    Object.assign(agent.sessions[sessionId].query, {
+      supportedCommands: async () => [
+        { name: "doctor", description: "Diagnose your setup", argumentHint: "", builtin: true },
+        { name: "compact", description: "Compact", argumentHint: "", builtin: true },
+      ],
+    });
+    await agent.sendAvailableCommandsUpdate(sessionId);
+    const prompt = agent.prompt({ sessionId, prompt: [{ type: "text", text: "hi" }] });
+    await queued.promise;
+    await agent.cancel({ sessionId });
+    expect((await prompt).stopReason).toBe("cancelled");
+    cancelled.resolve();
+    await processed.promise;
+
+    expect(lists).toEqual([
+      ["compact", "mcp", "plugin"],
+      ["review", "mcp", "plugin"],
+    ]);
+  });
+
   it("latches init's terminal_slash_commands and re-advertises without them", async () => {
     const sessionUpdate = vi.fn(async () => {});
     const agent = new ClaudeAcpAgent({ sessionUpdate } as unknown as AcpClient, {

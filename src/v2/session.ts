@@ -494,8 +494,10 @@ export class V2Session implements RequestTarget {
   }
 
   /** Sends the session's commands in an update, read again from Claude Code. */
-  async sendCommands(): Promise<void> {
-    const availableCommands = await this.commands.list();
+  async sendCommands(source?: "init"): Promise<void> {
+    const commands = this.commands;
+    const availableCommands = await (source === "init" ? commands.afterInit() : commands.setup());
+    if (!availableCommands || commands !== this.commands) return;
     this.send({ sessionUpdate: "available_commands_update", availableCommands });
   }
 
@@ -1598,7 +1600,7 @@ export class V2Session implements RequestTarget {
 
   /** Sends the commands again, without failing the message that changed them. */
   private resendCommands(): void {
-    this.sendCommands().catch((error) => {
+    this.sendCommands("init").catch((error) => {
       this.connection.logger.error(`Session ${this.sessionId}: failed to send its commands`, error);
     });
   }
