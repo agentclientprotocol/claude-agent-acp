@@ -1,6 +1,6 @@
 /**
- * How a turn of an ACP v2 session ends: the stop reason, usage, error
- * and `_meta.quota` of its `idle`. Whether Claude Code's result failed the
+ * How a turn of an ACP v2 session ends: the stop reason, error and
+ * `_meta.quota` of its `idle`. Whether Claude Code's result failed the
  * turn, and its stop reason or error text, follow the rules that the v1 core
  * reads its results with too (`resultEnd`). The error is the one v1 answers a
  * failed prompt with: an authentication failure is `authRequired`
@@ -26,15 +26,13 @@ import {
   normalizeModelUsage,
   quotaMeta,
   resumedFirstResultModelUsage,
-  tallyTotal,
-  type AccumulatedUsage,
+  usageTally,
   type ModelTokenTally,
 } from "../session-usage.js";
 
 /** A result that ended a turn, with what the turn spent. */
 export type TurnEnd = {
   result: SDKResultMessage;
-  usage: v2.Usage;
   _meta: ReturnType<typeof quotaMeta>;
 };
 
@@ -51,20 +49,20 @@ export type IdleOutcome = Extract<
 >;
 
 /** What a prompt's turn that ended without a result spent. */
-const NOTHING_SPENT: AccumulatedUsage = {
-  inputTokens: 0,
-  outputTokens: 0,
-  cachedReadTokens: 0,
-  cachedWriteTokens: 0,
+const NOTHING_SPENT = {
+  _meta: quotaMeta(
+    { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 },
+    {},
+  ),
 };
 
 /**
- * The stop reason, usage and `_meta.quota` of an idle, from the result that
- * ended the turn, and what its assistant messages reported (`report`).
- * `prompted`: a prompt started the turn. Without a result, such as when an
- * interrupt stopped the work before its result, a prompt's turn reports zero
- * usage and a zero quota, and a cycle that Claude Code started on its own
- * reports neither. A failed turn reports its error instead.
+ * The stop reason and `_meta.quota` of an idle, from the result that ended the
+ * turn, and what its assistant messages reported (`report`). `prompted`: a
+ * prompt started the turn. Without a result, such as when an interrupt stopped
+ * the work before its result, a prompt's turn reports a zero quota, and a
+ * cycle that Claude Code started on its own reports none. A failed turn
+ * reports its error instead.
  */
 export function idleOutcome(
   end: TurnEnd | undefined,
@@ -72,11 +70,7 @@ export function idleOutcome(
   report?: TurnReport,
   prompted = false,
 ): IdleOutcome {
-  const spent = end
-    ? { usage: end.usage, _meta: end._meta }
-    : prompted
-      ? { usage: { ...NOTHING_SPENT, totalTokens: 0 }, _meta: quotaMeta(NOTHING_SPENT, {}) }
-      : {};
+  const spent = end ? { _meta: end._meta } : prompted ? NOTHING_SPENT : {};
   if (cancelled) return { stopReason: "cancelled", ...spent };
   // Claude Code's sign-in message fails the turn.
   if (report?.loginRequired) return failed(RequestError.authRequired());
@@ -239,12 +233,6 @@ export class ResultUsage {
 
   /** What `result` spent. Every result moves the reading on, also a placeholder. */
   record(result: SDKResultMessage): TurnEnd {
-    const tally: AccumulatedUsage = {
-      inputTokens: result.usage.input_tokens ?? 0,
-      outputTokens: result.usage.output_tokens ?? 0,
-      cachedReadTokens: result.usage.cache_read_input_tokens ?? 0,
-      cachedWriteTokens: result.usage.cache_creation_input_tokens ?? 0,
-    };
     const reading = normalizeModelUsage(result.modelUsage);
     const key =
       this.model === null
@@ -255,10 +243,6 @@ export class ResultUsage {
         ? resumedFirstResultModelUsage(result.usage, key)
         : modelUsageIncrement(reading, this.reading);
     this.reading = reading;
-    return {
-      result,
-      usage: { ...tally, totalTokens: tallyTotal(tally) },
-      _meta: quotaMeta(tally, rows),
-    };
+    return { result, _meta: quotaMeta(usageTally(result.usage), rows) };
   }
 }

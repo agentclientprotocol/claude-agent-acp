@@ -1,6 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
 import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
-import { spawnSync } from "child_process";
 import { randomUUID } from "crypto";
 import {
   appendFile,
@@ -29,7 +28,7 @@ const AIR_CLIENT = {
 } as ClientCapabilities;
 
 /** A client that records every notification, and the agent over it. */
-async function startAgent(clientCapabilities = AIR_CLIENT) {
+async function startAgent() {
   const updates: Update[] = [];
   const client = {
     sessionUpdate: async (notification: Update) => {
@@ -40,7 +39,7 @@ async function startAgent(clientCapabilities = AIR_CLIENT) {
     writeTextFile: async () => ({}),
   } as unknown as AcpClient;
   const agent = new ClaudeAcpAgent(client);
-  await agent.initialize({ protocolVersion: 1, clientCapabilities });
+  await agent.initialize({ protocolVersion: 1, clientCapabilities: AIR_CLIENT });
   return { agent, updates };
 }
 type Started = Awaited<ReturnType<typeof startAgent>>;
@@ -114,8 +113,8 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("session rewind against the 
     return cwd;
   }
 
-  async function begin(cwd: string, clientCapabilities?: ClientCapabilities) {
-    const started = await startAgent(clientCapabilities);
+  async function begin(cwd: string) {
+    const started = await startAgent();
     agents.push(started.agent);
     const { sessionId } = await started.agent.newSession({ cwd, mcpServers: [] });
     await started.agent.setSessionConfigOption({ sessionId, configId: "model", value: "haiku" });
@@ -305,53 +304,5 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("session rewind against the 
     const { reply } = await ask(loaded, recall);
     expect(reply).toContain("MANGO");
     expect(reply).not.toContain("COBALT");
-  }, 300000);
-
-  it("7: session/rewind cancels the running prompt, ends a background command, and cuts", async () => {
-    const s = await begin(await workDir(), { session: { cursors: {}, rewind: {} } });
-    await s.agent.setSessionConfigOption({
-      sessionId: s.sessionId,
-      configId: "mode",
-      value: "bypassPermissions",
-    });
-    // A command line of its own, to find the process by.
-    const command = `sleep ${30000 + Math.floor(Math.random() * 9999)}`;
-    const commandRuns = () => spawnSync("pgrep", ["-f", command]).status === 0;
-    try {
-      await ask(s, say("ZEBRA"));
-      transcripts.push(await findTranscript(s.sessionId));
-      const background = await ask(
-        s,
-        `Run exactly this Bash command with run_in_background set to true, with no other tool call, then reply with just: started\n${command}`,
-      );
-      expect(commandRuns()).toBe(true);
-      const mark = s.updates.length;
-      const running = s.agent.prompt({
-        sessionId: s.sessionId,
-        prompt: [
-          { type: "text", text: "Write the numbers from 1 to 600, one per line, nothing else." },
-        ],
-      });
-      while (!textOf(s.updates.slice(mark), "agent_message_chunk")) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-
-      const cursorId = background.cursor!.cursorId;
-      expect(await s.agent.rewindSession({ sessionId: s.sessionId, cursorId })).toEqual({});
-
-      expect(await running).toMatchObject({ stopReason: "cancelled" });
-      expect(
-        s.updates.map(({ update }) => update).filter((update) => update.cursorId),
-      ).toContainEqual({
-        sessionUpdate: "session_rewound",
-        cursorId,
-      });
-      expect(commandRuns()).toBe(false);
-      const { reply } = await ask(s, recall);
-      expect(reply).toContain("ZEBRA");
-      expect(reply).not.toContain("600");
-    } finally {
-      spawnSync("pkill", ["-f", command]);
-    }
   }, 300000);
 });

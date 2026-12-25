@@ -25,7 +25,7 @@ import { DEFAULT_CONTEXT_WINDOW } from "./session-usage.js";
  *  the consumer's result handler). We deliberately never populate it from
  *  `getContextUsage`: its `model` spelling and `rawMaxTokens` can differ from
  *  the `result.modelUsage` key and window (e.g. 967000 vs 1000000 for sonnet),
- *  so it only refines the live session (`refreshContextWindowInBackground`).
+ *  so it only refines the live session (`refreshContextUsage`).
  *  Cleared on `logout`: 1M-context entitlement can differ per account/tier, so
  *  windows learned under one login must not seed sessions under the next. */
 const contextWindowCache = new Map<string, number>();
@@ -136,8 +136,10 @@ export function clearContextWindowCache(): void {
 }
 
 /**
- * Reads the window of the query's current model with
- * `getContextUsage().rawMaxTokens`. Undefined when Claude Code reports none.
+ * Reads the tokens in the query's context (`totalTokens`), and the window of
+ * its current model (`rawMaxTokens`). A resumed query has both before its first
+ * prompt: `totalTokens` is then the input of the last request in the
+ * transcript, or an estimate after a compaction.
  *
  * Requests the `summary` detail instead of the default `full` breakdown,
  * which issues one `messages/count_tokens` call per category (~18 for a bare
@@ -151,9 +153,6 @@ export function clearContextWindowCache(): void {
  * differ from the `result.modelUsage` window (e.g. 967000 vs 1000000 for
  * sonnet), so it only refines the live session.
  */
-export async function readContextWindow(
-  query: Pick<Query, "getContextUsage">,
-): Promise<number | undefined> {
-  const usage = await query.getContextUsage({ detail: "summary" });
-  return usage.rawMaxTokens > 0 ? usage.rawMaxTokens : undefined;
+export async function readContextUsage(query: Pick<Query, "getContextUsage">) {
+  return query.getContextUsage({ detail: "summary" });
 }

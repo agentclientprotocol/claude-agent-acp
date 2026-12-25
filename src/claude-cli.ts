@@ -3,6 +3,7 @@ import { open } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
+import packageJson from "../package.json" with { type: "json" };
 
 const CLI_FILE_NAME = process.platform === "win32" ? "claude.exe" : "claude";
 
@@ -99,14 +100,38 @@ export function cliDelivery(
   };
 }
 
+/** The settings that name a command Claude Code runs for credentials or request headers. */
+const HELPER_SETTINGS = [
+  "apiKeyHelper",
+  "customHeadersHelper",
+  "proxyAuthHelper",
+  "awsCredentialExport",
+  "awsAuthRefresh",
+  "gcpAuthRefresh",
+  "otelHeadersHelper",
+] as const;
+
 /**
  * SDK overrides for `session/options` and model discovery. Apply them last.
  * Each probe keeps its own settings sources. Managed hooks still apply.
+ *
+ * They turn off the helper commands that the settings files of the probe's
+ * folder name (`.claude/settings.json`, `.claude/settings.local.json`): each
+ * key of {@link HELPER_SETTINGS} is set to its value in `settings`, else in
+ * `userSettings` (`SettingsManager.getUserSettings`), else to "", which turns
+ * the helper off. A helper of the managed settings still runs: they outrank
+ * the `settings` option.
  */
-export function cliProbeOptions(settings?: Settings, managedSettings?: Settings) {
+export function cliProbeOptions(
+  settings?: Settings,
+  managedSettings?: Settings,
+  userSettings?: Settings,
+) {
+  const helpers: Settings = {};
+  for (const key of HELPER_SETTINGS) helpers[key] = settings?.[key] ?? userSettings?.[key] ?? "";
   return {
     persistSession: false,
-    settings: { ...settings, disableAllHooks: true },
+    settings: { ...settings, ...helpers, disableAllHooks: true },
     // Where policy accepts parent settings, this applies even when the CLI
     // skips invalid inline settings.
     managedSettings: { ...managedSettings, allowManagedHooksOnly: true },
@@ -137,7 +162,7 @@ export function outdatedCliError(error: unknown): RequestError | undefined {
   if (!named || !(error instanceof Error) || !OUTDATED_CLI.test(error.message)) return undefined;
   return RequestError.internalError(
     { details: error.message },
-    `The Claude Code that CLAUDE_CODE_EXECUTABLE names (${named}) is too old: it cannot take a session's MCP servers and settings over stdin. Update it to 2.1.327 or newer, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.`,
+    `The Claude Code that CLAUDE_CODE_EXECUTABLE names (${named}) is too old: it cannot take a session's MCP servers and settings over stdin. Update it to ${packageJson.minimumClaudeCodeVersion} or newer, or unset CLAUDE_CODE_EXECUTABLE to use the Claude Code that comes with the adapter.`,
   );
 }
 

@@ -1,0 +1,35 @@
+# Checks that every standalone executable still builds and starts, on pull
+# requests that change a file listed below. A release PR always does: it bumps
+# the version in package.json. This is not part of ci.yml because GitHub often
+# has no macOS arm64 runner free. The job then fails after 15 minutes, and
+# pushes to `main`, whose CI runs one at a time, waited for it.
+#
+# To check any other change, run it by hand:
+#   gh workflow run check-binaries.yml --ref <branch>
+name: Check binaries
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - package.json
+      - package-lock.json
+      - scripts/build-binary.mjs
+      - scripts/smoke-binary.mjs
+      - src/binary-entry.ts
+      - src/claude-cli.ts
+      - .github/workflows/binaries.yml
+      - .github/workflows/check-binaries.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "check-binaries-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  binaries:
+    name: Binaries
+    uses: ./.github/workflows/binaries.yml

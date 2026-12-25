@@ -98,8 +98,11 @@ export type StartMode = ModeAvailability & { mode: PermissionMode; builtInDefaul
  * The permission mode a new Claude query starts in.
  *
  * An explicit mode wins. A resume or a load continues in the persisted mode
- * when present, then the mode of the last user record of the transcript. If
- * that mode is unknown or absent from the session's mode catalog, use an
+ * when present, or the mode of the last user record of the transcript
+ * otherwise, but not in `bypassPermissions`: the user can have left it after
+ * that prompt, which the transcript does not record, and reopening never
+ * restores bypass mode. Claude Code's terminal does not resume in it either.
+ * For bypass, and for a mode absent from the session's mode catalog, use an
  * available `defaultMode` from settings, or `default` when that setting is
  * unavailable too.
  *
@@ -115,7 +118,7 @@ export function resolveInitialPermissionMode(
   availability: ModeAvailability,
 ): { mode: PermissionMode; builtInDefault: boolean } {
   const { allowBypass } = availability;
-  const available = (mode: PermissionMode) =>
+  const available = (mode: string) =>
     buildAvailableModes(availability).some((entry) => entry.id === mode);
   if (sources.explicit !== undefined) {
     return {
@@ -123,15 +126,9 @@ export function resolveInitialPermissionMode(
       builtInDefault: false,
     };
   }
-  if (sources.resumed !== undefined) {
-    let rejected = false;
-    const mode = resolvePermissionMode(
-      sources.resumed,
-      { error: () => (rejected = true) },
-      allowBypass,
-    );
-    if (!rejected && available(mode)) {
-      return { mode, builtInDefault: false };
+  if (sources.resumed !== undefined && sources.resumed !== "bypassPermissions") {
+    if (available(sources.resumed)) {
+      return { mode: sources.resumed as PermissionMode, builtInDefault: false };
     }
     logger.error(
       `Ignoring permission mode "${sources.resumed}" of the resumed session: ` +
@@ -142,7 +139,7 @@ export function resolveInitialPermissionMode(
     return { mode: available("auto") ? "auto" : "default", builtInDefault: true };
   }
   const configuredMode = resolvePermissionMode(sources.defaultMode, logger, allowBypass);
-  // A rejected transcript mode falls back only to a mode this session can offer.
+  // A rejected resumed mode falls back only to a mode this session can offer.
   if (sources.resumed !== undefined && !available(configuredMode)) {
     return { mode: "default", builtInDefault: false };
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ModelInfo, Query } from "@anthropic-ai/claude-agent-sdk";
+import type { ModelInfo, Query, Settings } from "@anthropic-ai/claude-agent-sdk";
 import {
   bedrockRegionPrefix,
   GatewayListingError,
@@ -403,12 +403,13 @@ describe("getAvailableModels under a gateway listing", () => {
     isResumedSession: boolean,
     resumedModelHint?: string,
     narrowedByGateway = true,
+    settings: Settings = {},
   ) {
     return getAvailableModels(
       { setModel } as unknown as Query,
       LISTED,
       SDK_MODELS,
-      { getSettings: () => ({}) },
+      { getSettings: () => settings },
       { log: vi.fn(), error: vi.fn() },
       isResumedSession,
       "gateway-test",
@@ -424,6 +425,15 @@ describe("getAvailableModels under a gateway listing", () => {
 
     expect(state.currentModelId).toBe("sonnet");
     expect(setModel).toHaveBeenCalledWith("sonnet");
+  });
+
+  it("prefers the `model` setting when a resumed session has to switch", async () => {
+    const setModel = vi.fn();
+
+    const state = await available(setModel, true, "claude-opus-5", true, { model: "haiku" });
+
+    expect(state.currentModelId).toBe("haiku");
+    expect(setModel).toHaveBeenCalledWith("haiku");
   });
 
   it("switches a resumed session without a transcript off the dropped default", async () => {

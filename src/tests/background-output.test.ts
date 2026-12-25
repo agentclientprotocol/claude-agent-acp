@@ -8,6 +8,7 @@ import {
   BACKGROUND_OUTPUT_READ_BYTES,
   type BackgroundOutput,
   BackgroundOutputTail,
+  readBackgroundOutput,
   supportsTaskOutput,
   type TaskOutput,
   TaskOutputPoll,
@@ -67,15 +68,17 @@ describe("BackgroundOutputTail", () => {
     expect(published).toEqual([{ text: "✓", replaces: true }]);
   });
 
-  it("reads the rest of the file on finish, and nothing after", async () => {
+  it("reads the rest of the file on finish, with the closing line that comes later, and nothing after", async () => {
     await writeFile(file, "a");
     follow();
-    await appendFile(file, "b");
-    await tail!.finish();
+    const finished = tail!.finish();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await appendFile(file, "\n[exited with code 3]\n");
+    await finished;
     await appendFile(file, "c");
     await new Promise((resolve) => setTimeout(resolve, 700));
 
-    expect(published.map((output) => output.text).join("")).toBe("ab");
+    expect(published.map((output) => output.text).join("")).toBe("a\n[exited with code 3]\n");
   });
 
   it("sends at most the backlog, read by read, from the file's last bytes as a snapshot", async () => {
@@ -115,11 +118,27 @@ describe("BackgroundOutputTail", () => {
     expect(published).toEqual([{ text: "", replaces: true }]);
   });
 
+  it("waits on finish for the file of a command that printed nothing", async () => {
+    follow();
+    const finished = tail!.finish();
+    await writeFile(file, "\n[exited with code 7]\n");
+    await finished;
+
+    expect(published).toEqual([{ text: "\n[exited with code 7]\n", replaces: true }]);
+  });
+
   it("publishes nothing on finish when the file never appeared", async () => {
     follow();
     await tail!.finish();
 
     expect(published).toEqual([]);
+  });
+
+  it("reads the end of an ended command's output that is longer than one read", async () => {
+    const kept = "y".repeat(BACKGROUND_OUTPUT_READ_BYTES - 4) + "end\n";
+    await writeFile(file, `skipped\n${kept}`);
+
+    expect(readBackgroundOutput(file)).toBe(kept);
   });
 
   it("reads nothing after stop", async () => {

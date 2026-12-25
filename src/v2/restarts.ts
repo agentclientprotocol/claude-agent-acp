@@ -135,7 +135,7 @@ export class SessionRestarts {
    * change came.
    */
   track(sessionId: string, params: SetupParams, { staleRoute = false } = {}): void {
-    if (this.closingSessions.has(sessionId)) return;
+    if (this.isClosing(sessionId)) return;
     this.setups.set(sessionId, params);
     // A restart's start has no setup response. Only a restart starts a query,
     // so a model list refresh that runs does not count here.
@@ -162,12 +162,17 @@ export class SessionRestarts {
 
   /**
    * A resume of the active session brought other additional directories:
-   * the session restarts with `params` at a work boundary. The caller waits
-   * for the restart before reporting the new roots.
+   * restarts `session` with `params`. The caller waits for the restart before
+   * reporting the new roots. Rejects, and leaves `session` active with the
+   * directories it has, when the new query cannot start. Does nothing while
+   * another restart or a model list refresh runs: the caller then finds the
+   * directories unchanged.
    */
-  async rootsChanged(sessionId: string, params: SetupParams): Promise<void> {
-    this.track(sessionId, params);
-    await this.rerouteSession(sessionId);
+  async rootsChanged(sessionId: string, session: V2Session, params: SetupParams): Promise<void> {
+    if (this.running(sessionId)) return;
+    // A model list that comes during the resume waits for its response.
+    this.unanswered.add(sessionId);
+    await this.swap(sessionId, session, { keepOnFailure: true, params });
   }
 
   /**
@@ -364,6 +369,10 @@ export class SessionRestarts {
     await this.running(sessionId)?.catch(() => {});
   }
 
+  isClosing(sessionId: string): boolean {
+    return this.closingSessions.has(sessionId);
+  }
+
   /** `session/close` closed the session. */
   closed(sessionId: string): void {
     this.closingSessions.delete(sessionId);
@@ -447,15 +456,20 @@ export class SessionRestarts {
    * on the new one. With `keepOnFailure`, a failed start rejects and leaves
    * `previous` active. Otherwise the session is lost. With `endsAgents`, the
    * old query ends while subagents run on it, which ends them as cancelled,
-   * and the restart waits for its Claude Code process to exit.
+   * and the restart waits for its Claude Code process to exit. `params` is
+   * the setup request that the new query starts from, by default the one that
+   * the session has.
    */
   private swap(
     sessionId: string,
     previous: V2Session,
-    { keepOnFailure, endsAgents = false }: { keepOnFailure: boolean; endsAgents?: boolean },
+    {
+      keepOnFailure,
+      endsAgents = false,
+      params = this.setups.get(sessionId),
+    }: { keepOnFailure: boolean; endsAgents?: boolean; params?: SetupParams },
   ): Promise<void> {
     const run = (async () => {
-      const params = this.setups.get(sessionId);
       if (!params) return;
       this.host.logger.log(`Restarting the query of session ${sessionId}`);
       let session: V2Session;
@@ -481,7 +495,7 @@ export class SessionRestarts {
       this.retiring.delete(sessionId);
       session.indexRestartedFrom(previous);
       // A close during the restart closes the new session next.
-      if (this.closingSessions.has(sessionId)) return;
+      if (this.isClosing(sessionId)) return;
       await session.config.restoreFrom(previous.config);
       this.host.send({
         sessionId,

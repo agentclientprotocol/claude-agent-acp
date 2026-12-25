@@ -1660,20 +1660,6 @@ describe("NativeSubagentRuntime in the RFD form", () => {
     expect(published).toHaveLength(before);
   });
 
-  it("reports no reply for a background launch, which completes before its child works", async () => {
-    const { runtime, published } = await runningWorker({ run_in_background: true });
-    const before = published.length;
-
-    await expect(
-      runtime.route(
-        launchResult("launch-1", "completed", "Async agent launched successfully."),
-        async () => {},
-      ),
-    ).resolves.toBeNull();
-
-    expect(published).toHaveLength(before);
-  });
-
   it("recognizes the adapter's report that closes a hidden launch, which has no tool name", async () => {
     const { runtime, published } = await runningWorker();
     // The report that closes a call the cancel left open, for a v2 client.
@@ -1724,11 +1710,6 @@ describe("NativeSubagentRuntime in the RFD form", () => {
         update: { sessionUpdate: "tool_call", toolCallId, status },
       });
     }
-    // A background launch completes before its child starts, so it stays hidden.
-    await runtime.route(launch("launch-bg", { run_in_background: true }), async () => {});
-    await expect(
-      runtime.route(launchResult("launch-bg", "completed", "Async agent launched"), async () => {}),
-    ).resolves.toBeNull();
     expect(published).toEqual([]);
   });
 
@@ -2565,12 +2546,6 @@ describe("NativeSubagentRuntime in the RFD form", () => {
       error: "boom",
     });
     expect(states(failed.published)).toHaveLength(2);
-  });
-
-  it("ends the children that the caller stopped with the query as cancelled", async () => {
-    const { runtime, published } = await runningWorker();
-    await runtime.finishAll("failed", async () => {}, { stopped: true });
-    expect(states(published).at(-1)).toEqual({ state: "idle", stopReason: "cancelled" });
   });
 
   it("keeps a SendMessage result without a text from resuming a run that ended", async () => {

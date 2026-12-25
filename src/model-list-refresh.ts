@@ -31,7 +31,7 @@ export type ModelRefresh = {
   settings: ModelSelectionSettings;
   /** The settings of the client and the environment that the session started with. */
   configured: Settings | undefined;
-  /** The model of the transcript that the session resumed, if it resumed one. */
+  /** The model of the transcript that the session resumed, unless it is pinned (`modelToAlias`). */
   resumedModel?: string;
   sessionId: string;
   logger: Pick<Logger, "log" | "error" | "warn">;

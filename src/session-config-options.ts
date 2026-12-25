@@ -48,7 +48,7 @@ import {
 // The set is matched by name because `AgentInfo` does not say where an agent
 // comes from. `getContextUsage().agents` lists only the agents that are not
 // built in, but session setup does not wait for that request (see
-// `readContextWindow`).
+// `readContextUsage`).
 //
 // Claude Code does not list two of them in every session: `web-fetch` only
 // where its staged rollout or `CLAUDE_CODE_WEB_FETCH_AGENT=1` turns it on, and

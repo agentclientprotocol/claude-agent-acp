@@ -574,6 +574,15 @@ export const SCENARIOS: Scenario[] = [
           ctx,
           { id: parent, name: "Agent", input },
           {
+            started: system("task_started", {
+              task_id: "a2",
+              task_type: "local_agent",
+              description: "Background review",
+              subagent_type: "general-purpose",
+              prompt: "Review the diff",
+              tool_use_id: parent,
+              is_backgrounded: true,
+            }),
             content:
               "Async agent launched successfully.\nagentId: a2 (use SendMessage to continue)",
             structured: {
@@ -593,15 +602,6 @@ export const SCENARIOS: Scenario[] = [
             },
           },
         );
-        yield system("task_started", {
-          task_id: "a2",
-          task_type: "local_agent",
-          description: "Background review",
-          subagent_type: "general-purpose",
-          prompt: "Review the diff",
-          tool_use_id: parent,
-          is_backgrounded: true,
-        });
         // The subagent streams text; only the stream carries it here.
         yield* streamMessage("msg_async_sub", [{ type: "text", text: "Reviewing now." }], parent);
         yield assistant("msg_async_sub", [{ type: "text", text: "Reviewing now." }], parent);

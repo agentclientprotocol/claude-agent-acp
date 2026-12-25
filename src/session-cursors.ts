@@ -221,27 +221,17 @@ export class LastReportedEntity {
    * there on, so the entity recorded for the cursor is its last one (none for
    * a cursor that has no record: the next prompt then gets no cursor). The
    * records of the cursors at and after the cut go too.
-   *
-   * Returns the cursors announced after `cursorId` that the client keeps: each
-   * lies after the same entity as `cursorId`, which the rewind leaves, such as
-   * the cursor of a second prompt when the first one reported nothing. The
-   * session no longer serves them.
    */
-  rewind(sessionId: string, cursorId: string): string[] {
+  rewind(sessionId: string, cursorId: string): void {
     const records = this.beforeCursor.get(sessionId);
     const before = records?.get(cursorId);
     if (before) this.bySession.set(sessionId, before);
     else this.bySession.delete(sessionId);
-    if (!records?.has(cursorId)) return [];
-    const kept: string[] = [];
     let cut = false;
-    for (const [id, entity] of [...records]) {
-      // `sending` stores a new object for each entity, so the same object means no entity between.
-      if (cut && before !== undefined && entity === before) kept.push(id);
+    for (const id of records?.keys() ?? []) {
       cut ||= id === cursorId;
-      if (cut) records.delete(id);
+      if (cut) records?.delete(id);
     }
-    return kept;
   }
 
   /** The client no longer holds the session's entities: it closed, or a replay rebuilds them. */

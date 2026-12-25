@@ -1,9 +1,10 @@
 /**
- * `session/rewind` (the session rewind RFD, see `docs/session-rewind.md`) and
- * AIR's `_session/rewind`: remove a user message and everything after it from
- * the context of the same Claude session, the one the client holds. A fork
- * would answer the same intent with a second session, so the edited message
- * would no longer run in the conversation that the user is looking at.
+ * ACP v2's `session/rewind` (the session rewind RFD, see
+ * `docs/session-rewind.md`) and AIR's `_session/rewind` on ACP v1: remove a
+ * user message and everything after it from the context of the same Claude
+ * session, the one the client holds. A fork would answer the same intent with a
+ * second session, so the edited message would no longer run in the
+ * conversation that the user is looking at.
  *
  * `_session/rewind` refuses while Claude works or background work runs, and
  * answers a refusal as a result. `session/rewind` stops that work first, and
@@ -263,7 +264,7 @@ export async function rewindSession(
   } catch (error) {
     // Claude Code refuses a cut deterministically, so retrying fails again.
     host.logger.log(
-      `Rewind of session ${sessionId} ${isRewindRefusal(error) ? "was refused by Claude Code" : `failed: ${error}`}; the conversation stays as it was`,
+      `Rewind of session ${sessionId} failed: ${error}; the conversation stays as it was`,
     );
     // Before the recovery resume, which reads `rewind.json` and would stop at
     // the new point. If the file cannot be restored, only the earlier cut is used.
@@ -287,12 +288,6 @@ export async function rewindSession(
   }
   await host.rewound(cursorId);
   return { rewound: true };
-}
-
-/** Whether Claude Code refused the cut (see `resumeDropsTurn` of the SDK options). */
-export function isRewindRefusal(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.includes("Resume rejected by --resume-drops-turn:");
 }
 
 /** Whether a message opens a turn: a prompt of the user, not a tool result or injected context. */

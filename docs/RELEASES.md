@@ -40,7 +40,13 @@ If the workflow has already finished, `gh run list --workflow=publish.yml` shows
 the outcome instead.
 
 Merging main requires no review, so a green preflight and `Build` are the only
-gates. Once the workflow finishes, confirm both outputs landed:
+gates. The preflight does not read the release PR's `Binaries` checks
+([`check-binaries.yml`](../.github/workflows/check-binaries.yml)), so look at
+them before merging: a broken executable fails again in the release, which does
+not stop the npm publish. A macOS arm64 job that never got a runner says nothing
+about the code.
+
+Once the workflow finishes, confirm both outputs landed:
 
 ```sh
 gh release view "v<version>"

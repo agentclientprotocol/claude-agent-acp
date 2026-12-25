@@ -286,7 +286,8 @@ export function mockedQuery(args: { prompt: AsyncIterable<any>; options: QueryOp
     supportedAgents: async () => [],
     mcpServerStatus: async () => [],
     getContextUsage: async () => ({ totalTokens: 0, rawMaxTokens: 200000 }),
-    close: () => {},
+    // As the SDK: it reports the exit of the process that it spawned.
+    close: () => (options as { onProcessExit?: (code: number) => void }).onProcessExit?.(0),
     interrupt: async () => undefined,
     stopTask: async () => undefined,
   });
@@ -813,6 +814,9 @@ export function* streamMessage(
         },
         parent,
       );
+      // Reasoning takes time before its first text (see NARRATION_BLOCK_MS).
+      const firstTextAt = performance.now() + 1000;
+      performance.now = () => firstTextAt;
       for (const piece of halves(block.thinking)) {
         yield streamEvent(
           {
@@ -1001,6 +1005,8 @@ export async function* toolCall(
     parent?: Parent;
     /** The agent id that Claude Code passes to `canUseTool` inside a subagent. */
     agentID?: string;
+    /** The `task_started` of the task that the call starts, which comes before the result. */
+    started?: ReturnType<typeof system>;
   },
 ) {
   const parent = outcome.parent ?? null;
@@ -1015,6 +1021,7 @@ export async function* toolCall(
       outcome.agentID ? { agentID: outcome.agentID } : {},
     );
   }
+  if (outcome.started) yield outcome.started;
   yield toolResult(tool.id, outcome.content, {
     isError: outcome.isError,
     structured: outcome.structured,
