@@ -97,9 +97,9 @@ export const AIR_CUSTOM_ANSWER_FIELDS_KEY = "customAnswerFields";
 /** The `_meta.jetbrains.air` key of the update that ends a whole history replay. */
 export const AIR_LOAD_REPLAY_END_KEY = "loadReplayEnd";
 /**
- * The root `_meta` spelling of {@link AIR_CUSTOM_ANSWER_KEY} that released
- * AIR versions read. Remove it when the ACP registry no longer serves AIR
- * versions that read only this spelling.
+ * The root `_meta` spelling of {@link AIR_CUSTOM_ANSWER_KEY} sent on every
+ * `AskUserQuestion` companion field so both non-AIR clients and older AIR
+ * releases can pair each `"Other"` field with its select question.
  */
 export const LEGACY_AIR_CUSTOM_ANSWER_KEY = "_askUserQuestionCustomAnswer";
 

@@ -7147,18 +7147,16 @@ describe("ACP v2 core", () => {
             .requestedSchema.properties,
         ) as Array<{ _meta?: unknown }>;
         const markers = properties.flatMap((property) => (property._meta ? [property._meta] : []));
-        expect(markers).toEqual(
-          marked
-            ? [
-                {
-                  _askUserQuestionCustomAnswer: { questionId: "question_0", isCustomAnswer: true },
-                  ...airMeta({
-                    customAnswer: { questionId: "question_0", isCustomAnswer: true },
-                  }),
-                },
-              ]
-            : [],
-        );
+        expect(markers).toEqual([
+          {
+            _askUserQuestionCustomAnswer: { questionId: "question_0", isCustomAnswer: true },
+            ...(marked
+              ? airMeta({
+                  customAnswer: { questionId: "question_0", isCustomAnswer: true },
+                })
+              : {}),
+          },
+        ]);
       },
     );
 
