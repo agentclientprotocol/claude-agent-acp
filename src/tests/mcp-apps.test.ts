@@ -81,12 +81,21 @@ describe("requests of a page", () => {
     const source = { type: "base64", media_type: "image/png", data: "AA" };
     const mcpCall = vi.fn().mockResolvedValue({ content: [{ type: "image", source }] });
     const capabilities = ["mcp_call_result_not_for_model_v1", "mcp_call_check_permissions_v1"];
-    const session = query({ mcpCall, initializationResult: async () => ({ capabilities }) });
+    const tools = [{ name: "draw" }, { name: "redraw", _meta: { ui: { visibility: ["app"] } } }];
+    const session = query({
+      mcpCall,
+      initializationResult: async () => ({ capabilities }),
+      mcpServerStatus: async () => [{ name: "my charts", status: "connected", tools }],
+    });
     const call = { sessionId: "s", server: "my charts", name: "draw", checkPermissions: true };
     expect(await mcpToolsCall(session, call)).toEqual({
       content: [{ type: "image", data: "AA", mimeType: "image/png" }],
     });
-    expect(mcpCall).toHaveBeenCalledWith("my charts", "draw", {}, "mcp__my_charts__draw");
+    const check = { tool: "mcp__my_charts__draw", pagesOnly: false };
+    expect(mcpCall).toHaveBeenCalledWith("my charts", "draw", {}, check);
+    await mcpToolsCall(session, { ...call, name: "redraw" });
+    const pageCheck = { tool: "mcp__my_charts__redraw", pagesOnly: true };
+    expect(mcpCall).toHaveBeenLastCalledWith("my charts", "redraw", {}, pageCheck);
   });
 });
 

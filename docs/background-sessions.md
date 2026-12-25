@@ -9,7 +9,7 @@ With `CLAUDE_AGENT_ACP_BACKGROUND=1`, Claude Code's own background service (`cla
 The Agent SDK can only talk to a Claude Code process that it starts, so it cannot attach to a background session. The adapter starts each session with a small plugin, whose hooks and module speak to the adapter over a Unix socket. The socket and the plugin are in `$CLAUDE_CONFIG_DIR/acp-background`, which only the user can read. A session has one adapter at a time: a second one that resumes the session is refused.
 
 - `session/new` starts the session, `session/resume` attaches to it and starts it again if it stopped, `session/close` detaches, and `session/delete` stops and removes it.
-- A permission request waits while no adapter is attached.
+- A permission request waits while no adapter is attached. One for an `ask` rule of the user's settings is denied after 19 minutes.
 - An MCP server that the client serves over ACP reaches the session through a relay process. A request waits while no adapter is attached. A tool call that an adapter took and did not answer is not sent again.
 
 ## Requirements
@@ -19,10 +19,10 @@ The Agent SDK can only talk to a Claude Code process that it starts, so it canno
 
 ## Differences
 
-- A prompt sent while a turn runs starts after that turn.
 - An image in a prompt is stored as a file, and Claude reads it with a tool call. The history shows the path.
 - A prompt has the id that Claude Code gives it. A prompt sent again with the same `idempotencyKey` is recognized only until the adapter restarts.
 - A background command is not listed as background work of the session. A subagent is.
 - These fail with an error that names the mode: Fast mode, ultracode, a change of provider, turning an MCP server on or off, reconnecting it or signing in to it, reloading plugins, and Remote Control.
-- An MCP App page's call with `checkPermissions: true` asks the user where no rule decides, also in auto mode: the classifier is not asked.
+- An MCP App page's call with `checkPermissions: true` is decided as Claude's own call. For a tool that only pages have, the adapter asks the user where no rule decides, and settings hooks do not see the call.
+- A page's result over Claude Code's size limit for MCP output is a note that names the file it went to.
 - `_meta.claudeCode.options` takes only `model`, `agent`, `allowedTools`, `disallowedTools` and `additionalDirectories`. A session with another option is refused.

@@ -6,6 +6,7 @@
  */
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import type { McpServerStatus, Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { PageCheck } from "./background-session/query.js";
 import type { Logger } from "./logger.js";
 import { unregisterHookCallback } from "./tools.js";
 import { raceTimeoutAndAbort } from "./utils.js";
@@ -87,8 +88,7 @@ function uiOf(meta: Record<string, unknown> | undefined): Record<string, unknown
   return resourceUri === undefined ? undefined : { resourceUri };
 }
 
-/** The tools of one server, with what the client needs to decide on a page's call. */
-export async function mcpToolsList(query: Query, { server }: McpToolsListRequest) {
+async function toolsOf(query: Query, server: string) {
   const until = Date.now() + STATUS_WAIT_MS;
   let found = await serverNamed(query, server);
   while (found?.status === "pending" && Date.now() < until) {
@@ -97,7 +97,12 @@ export async function mcpToolsList(query: Query, { server }: McpToolsListRequest
   }
   if (found?.status !== "connected")
     throw RequestError.invalidParams({ server }, `No connected MCP server named ${server}`);
-  const tools = (found.tools ?? []).map(({ name, description, annotations, _meta }) => ({
+  return found.tools ?? [];
+}
+
+/** The tools of one server, with what the client needs to decide on a page's call. */
+export async function mcpToolsList(query: Query, { server }: McpToolsListRequest) {
+  const tools = (await toolsOf(query, server)).map(({ name, description, annotations, _meta }) => ({
     name,
     description,
     annotations: {
@@ -136,7 +141,7 @@ export async function mcpToolsCall(query: Query, request: McpToolsCallRequest) {
       server: string,
       tool: string,
       args: object,
-      checkedAs?: string,
+      check?: PageCheck,
     ): Promise<Record<string, unknown>>;
     /** The SDK's control request, which has no typed method for `mcp_call`. */
     request(body: object): Promise<{ response: Record<string, unknown> }>;
@@ -157,7 +162,13 @@ export async function mcpToolsCall(query: Query, request: McpToolsCallRequest) {
   return failing(async () => {
     const tool = claudeToolName(server, name);
     if (mcpCall) {
-      const result = await mcpCall(server, name, args, checkPermissions ? tool : undefined);
+      const pagesOnly = async () => {
+        const found = (await toolsOf(query, server)).find((t) => t.name === name);
+        const visibility = uiOf(found?._meta)?.visibility;
+        return Array.isArray(visibility) && !visibility.includes("model");
+      };
+      const check = checkPermissions ? { tool, pagesOnly: await pagesOnly() } : undefined;
+      const result = await mcpCall(server, name, args, check);
       return { ...result, content: mcpContent(result.content) };
     }
     const { response } = await control.call(query, {

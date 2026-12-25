@@ -36,6 +36,8 @@ type Ask = {
   /** Allowed anyway: asked only so the answer can switch the mode. */
   quiet: boolean;
   setMode?: PermissionMode;
+  /** Of the call of an MCP App's page, outside the turn. */
+  page?: boolean;
 };
 type Agent = {
   agentId: string;
@@ -186,6 +188,11 @@ export async function permitPageCall(
   if (answer.behavior !== "allow")
     throw new Error(`The tool did not run: ${"message" in answer ? answer.message : "denied"}`);
 }
+
+/** How to decide a page's call: as Claude's call to `tool`, if Claude has it. */
+export type PageCheck = { tool: string; pagesOnly: boolean };
+
+type PageResult = { content: { type: string; text?: string }[]; isError?: boolean };
 
 export function backgroundQuery(
   { prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: Options },
@@ -352,13 +359,14 @@ export function backgroundQuery(
     const gone = new AbortController();
     res.on("close", () => !res.writableEnded && gone.abort());
     const input = JSON.stringify(message.tool_input);
-    const find = () => asked.findLast((a) => a.tool === message.tool_name && a.input === input);
+    const find = (): Ask | undefined =>
+      message.ask ?? asked.findLast((a) => a.tool === message.tool_name && a.input === input);
     await reading;
     // The mod names the tool use on a connection of its own, about when the request comes.
     for (let tries = 0; tries < 20 && !find() && !bridge.leavingPlan; tries++)
       await new Promise((resolve) => setTimeout(resolve, 25));
     const ask = find();
-    if (ask) asked.splice(asked.indexOf(ask), 1);
+    if (ask && !message.ask) asked.splice(asked.indexOf(ask), 1);
     let decision: Decision | undefined;
     if (message.tool_name === "ExitPlanMode" && bridge.leavingPlan) {
       bridge.leavingPlan = false;
@@ -370,14 +378,14 @@ export function backgroundQuery(
         disallowed: options.disallowedTools,
       });
     if (!decision) {
-      state("requires_action");
+      if (!ask?.page) state("requires_action");
       decision = (await canUseTool!(message.tool_name, message.tool_input, {
         signal: gone.signal,
         suggestions: message.permission_suggestions,
         toolUseID: ask?.id ?? randomUUID(),
         ...(ask?.agentId ? { agentID: ask.agentId } : {}),
       } as Parameters<NonNullable<typeof canUseTool>>[2])) as Decision;
-      state("running");
+      if (!ask?.page) state("running");
     }
     if (decision.behavior === "allow") {
       const chosen = decision.updatedPermissions?.findLast((update) => update.type === "setMode");
@@ -394,8 +402,8 @@ export function backgroundQuery(
     return bridge.request("mode", { mode: name });
   };
 
-  const serve = (text: string, storedAs: string) => {
-    const index = waiting.findIndex((p) => p.text === text);
+  const serve = (storedAs: string, is: (text: string) => boolean) => {
+    const index = waiting.findIndex((p) => is(p.text));
     if (index < 0) return;
     const [{ uuid, message }] = waiting.splice(index, 1);
     served.push(uuid);
@@ -449,7 +457,9 @@ export function backgroundQuery(
         }
         return;
       case "prompt":
-        return serve(e.text, e.uuid);
+        return serve(e.uuid, (text) => text === e.text);
+      case "steered":
+        return serve(e.uuid, (text) => e.text.includes(text));
       case "turn":
         return state("running");
       case "step":
@@ -485,7 +495,7 @@ export function backgroundQuery(
       try {
         const text = await promptText(message.message.content, directory);
         waiting.push({ uuid, text, message });
-        await bridge.request("prompt", { text });
+        await bridge.request("prompt", { text, steer: message.priority === "next" });
       } catch (error) {
         if (closed) return;
         const index = waiting.findIndex((p) => p.uuid === uuid);
@@ -589,25 +599,30 @@ export function backgroundQuery(
     renameSession: (title: string, id: string = sessionId) =>
       renameSession(id, title, options.cwd ? { dir: options.cwd } : {}),
     stopTask: (taskId: string) => bridge.request("stopTask", { taskId }),
-    mcpCall: async (server: string, tool: string, args: object, checkedAs?: string) => {
-      if (checkedAs) {
-        const input = args as Record<string, unknown>;
-        await permitPageCall(await bridge.request("mcpCheck", { tool: checkedAs, args }), () => {
-          const alone = decideAlone(
-            { tool_name: checkedAs },
-            { mode, disallowed: options.disallowedTools },
-          );
-          if (alone) return alone;
-          const signal = new AbortController().signal;
-          const ask = { signal, toolUseID: randomUUID() };
-          return canUseTool!(
-            checkedAs,
-            input,
+    mcpCall: async (server: string, tool: string, args: object, check?: PageCheck) => {
+      const run = async (op: string, as?: string) =>
+        withStructuredContent(await bridge.request<PageResult>(op, { server, tool, args, as }));
+      if (!check) return run("mcpCall");
+      const { tool: as, pagesOnly } = check;
+      if (!pagesOnly) return run("checkedCall", as);
+      // Claude Code decides no call to a tool that Claude does not have.
+      const verdict = await bridge.request<Parameters<typeof permitPageCall>[0]>("mcpCheck", {
+        server,
+        as,
+      });
+      await permitPageCall(verdict, async () => {
+        const alone = decideAlone({ tool_name: as }, { mode, disallowed: options.disallowedTools });
+        const ask = { signal: new AbortController().signal, toolUseID: randomUUID() };
+        return (
+          alone ??
+          ((await canUseTool!(
+            as,
+            args as Record<string, unknown>,
             ask as Parameters<NonNullable<typeof canUseTool>>[2],
-          ) as Promise<Decision>;
-        });
-      }
-      return withStructuredContent(await bridge.request("mcpCall", { server, tool, args }));
+          )) as Decision)
+        );
+      });
+      return run("mcpCall");
     },
     // Claude Code took the prompt when the mod submitted it.
     cancelAsyncMessage: async () => false,
