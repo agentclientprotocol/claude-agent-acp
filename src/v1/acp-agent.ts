@@ -51,6 +51,10 @@ import {
   SessionStatusResponse,
   CloseSessionRequest,
   CloseSessionResponse,
+  ArchiveSessionRequest,
+  ArchiveSessionResponse,
+  UnarchiveSessionRequest,
+  UnarchiveSessionResponse,
   DeleteSessionRequest,
   SetSessionTitleRequest,
   SetSessionTitleResponse,
@@ -111,6 +115,12 @@ import {
   initialConfigOptions,
   SESSION_OPTIONS_CAPABILITY,
 } from "../initial-config-options.js";
+import {
+  assertArchivedFilter,
+  mapByArchive,
+  SESSION_ARCHIVE_CAPABILITY,
+  setArchived,
+} from "../session-archive.js";
 import { mapSdkSessionList } from "../session-list.js";
 import { SessionTitles, titleChangedTo } from "../session-titles.js";
 import {
@@ -1959,6 +1969,8 @@ export class ClaudeAcpAgent {
 
     const sessionCapabilities: SubagentAwareSessionCapabilities = {
       additionalDirectories: {},
+      // AIR archives through its own extension.
+      ...(this.toolCallCapabilities.air.client ? {} : { archive: SESSION_ARCHIVE_CAPABILITY }),
       close: {},
       delete: {},
       fork: {},
@@ -2499,6 +2511,7 @@ export class ClaudeAcpAgent {
     }
     const indexed = this.sessionIndex.list(params);
     if (indexed) return indexed;
+    assertArchivedFilter(params.archived);
     const offset = sessionListOffset(params.cursor);
     // One more session than the page tells whether a next page exists.
     // `includeWorktrees: false`: a `cwd` filter matches sessions of exactly
@@ -2510,7 +2523,9 @@ export class ClaudeAcpAgent {
       offset,
     });
     const page = this.sessionIndex.hideArchived(sdkSessions.slice(0, SESSION_LIST_PAGE_SIZE));
-    const visible = await mapSdkSessionList(page, params.cwd);
+    const visible = this.toolCallCapabilities.air.client
+      ? await mapSdkSessionList(page, params.cwd)
+      : await mapByArchive(page, params.cwd, params.archived);
     return sdkSessions.length > SESSION_LIST_PAGE_SIZE
       ? { sessions: visible, nextCursor: `offset:${offset + SESSION_LIST_PAGE_SIZE}` }
       : { sessions: visible };
@@ -8531,6 +8546,23 @@ export class ClaudeAcpAgent {
     });
   }
 
+  /** `session/archive`: closes the session, as ACP asks, then marks it. */
+  async archiveStoredSession({
+    sessionId,
+  }: ArchiveSessionRequest): Promise<ArchiveSessionResponse> {
+    if (Object.hasOwn(this.sessions, sessionId)) await this.closeSession({ sessionId });
+    await setArchived(sessionId, true);
+    return {};
+  }
+
+  /** `session/unarchive`. It does not resume the session. */
+  async unarchiveStoredSession({
+    sessionId,
+  }: UnarchiveSessionRequest): Promise<UnarchiveSessionResponse> {
+    await setArchived(sessionId, false);
+    return {};
+  }
+
   /**
    * `session/status`: `open` for a session that this connection holds. A held
    * session whose query ended (`queryClosed`) is `open` too: a `session/load`
@@ -12406,6 +12438,14 @@ export function v1AgentApp(
     .onRequest(
       methods.agent.session.delete,
       ofRootSession("delete", (ctx) => agent.deleteSession(ctx.params)),
+    )
+    .onRequest(
+      methods.agent.session.archive,
+      ofRootSession("archive", (ctx) => agent.archiveStoredSession(ctx.params)),
+    )
+    .onRequest(
+      methods.agent.session.unarchive,
+      ofRootSession("unarchive", (ctx) => agent.unarchiveStoredSession(ctx.params)),
     )
     .onRequest(
       methods.agent.session.setTitle,

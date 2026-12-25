@@ -16949,6 +16949,19 @@ describe("session/delete", () => {
     expect(deleteSession).toHaveBeenCalledWith(SESSION_1);
   });
 
+  it("tears down the active session on session/archive", async () => {
+    const agent = createMockAgent();
+    const session = injectSession(agent, SESSION_1);
+
+    // Never prompted, it has no transcript to archive.
+    await expect(agent.archiveStoredSession({ sessionId: SESSION_1 })).rejects.toMatchObject({
+      code: -32002,
+    });
+
+    expect(agent.sessions[SESSION_1]).toBeUndefined();
+    expect(session.query.interrupt).toHaveBeenCalled();
+  });
+
   it("deletes a session from disk that is not currently active", async () => {
     const agent = createMockAgent();
 
