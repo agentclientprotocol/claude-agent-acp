@@ -62,9 +62,10 @@ export type GatewayListing = {
 };
 
 /**
- * A gateway listing that failed: a network error, a status other than 2xx or
- * 4xx, a body that is not the expected listing, or the 10 s timeout. The
- * message names the request path and the reason, never a header value.
+ * A gateway listing that failed: a network error, a rejected token (401), a
+ * status other than 2xx or 4xx, a body that is not the expected listing, or the
+ * 10 s timeout. The message names the request path and the reason, never a
+ * header value.
  */
 export class GatewayListingError extends Error {
   override name = "GatewayListingError";
@@ -75,9 +76,9 @@ export class GatewayListingError extends Error {
  * `has_more` / `last_id` pagination. Each model has its id, its
  * `display_name` and its `x_air` field. The listing also keeps the `x_air`
  * field of the body. `modelListOf` (`model-list.ts`) reads them. Returns `undefined`
- * when the gateway answers 4xx: it has no listing, and nothing is narrowed.
- * Throws a {@link GatewayListingError} when the listing fails. Header values
- * are never logged.
+ * when the gateway answers 4xx other than 401: it has no listing for this
+ * token, and nothing is narrowed. Throws a {@link GatewayListingError} when the
+ * listing fails, also for a 401. Header values are never logged.
  */
 export async function listGatewayModels(
   baseUrl: string,
@@ -214,7 +215,8 @@ function listedModels(entries: unknown[]): ListedModel[] {
 
 /**
  * Reads `endpoint` page by page; `parse` returns `undefined` for a body it does
- * not understand. A 4xx answer on any page means the gateway has no listing:
+ * not understand. A 401 on any page fails the listing: the gateway rejected the
+ * token. Any other 4xx answer means the gateway has no listing for this token:
  * the result is `undefined`, and nothing is narrowed. `lastPage` is the parsed
  * body of the last page, and `headers` are its headers.
  */
@@ -249,9 +251,19 @@ async function listPages<T>(
     } catch (error) {
       throw failure(`failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    if (response.status === 401) {
+      const detail = body.trim().slice(0, MAX_LOGGED_BODY_CHARS);
+      throw failure(
+        `returned ${response.status}: the gateway rejected the token${detail ? `: ${detail}` : ""}`,
+      );
+    }
     if (response.status >= 400 && response.status < 500) {
+      // A 403 forbids the listing, not inference: on Bedrock,
+      // `ListFoundationModels` and `InvokeModel` are separate permissions.
+      const reason =
+        response.status === 403 ? "the token may not list models" : "the gateway has no listing";
       logger.log(
-        `[providers/set] Model listing GET ${path} returned ${response.status}: the gateway has no listing, models are not narrowed`,
+        `[providers/set] Model listing GET ${path} returned ${response.status}: ${reason}, models are not narrowed`,
       );
       return undefined;
     }

@@ -965,6 +965,34 @@ describe("ACP v2 core", () => {
     });
   });
 
+  it.each([
+    [401, "https://api.anthropic.com"],
+    [403, "https://gateway.example.com"],
+  ])("after a %s model listing, providers/set leaves %s active", async (status, baseUrl) => {
+    await v2Client().connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1" },
+      });
+      vi.mocked(fetch).mockResolvedValueOnce(new Response("denied", { status }));
+      const set = agent.request(v2.methods.agent.providers.set, {
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gateway.example.com",
+      });
+      if (status === 401) {
+        await expect(set).rejects.toMatchObject({
+          code: -32603,
+          message: expect.stringContaining("returned 401: the gateway rejected the token"),
+        });
+      } else {
+        await set;
+      }
+      const listed = await agent.request(v2.methods.agent.providers.list, {});
+      expect(listed.providers[0].current).toEqual({ apiType: "anthropic", baseUrl });
+    });
+  });
+
   describe("a provider change of live sessions", () => {
     const setProvider = (agent: v2.ClientContext) =>
       agent.request(v2.methods.agent.providers.set, {

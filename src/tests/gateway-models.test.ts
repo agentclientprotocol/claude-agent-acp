@@ -136,7 +136,7 @@ describe("listGatewayModels", () => {
 });
 
 describe("gateways without a listing", () => {
-  it.each([400, 401, 403, 404, 405, 429])("returns undefined for a %s answer", async (status) => {
+  it.each([400, 403, 404, 405, 429])("returns undefined for a %s answer", async (status) => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response("no", { status })),
@@ -144,6 +144,31 @@ describe("gateways without a listing", () => {
 
     await expect(listGatewayModels("https://gateway.example", {}, logger)).resolves.toBe(undefined);
     await expect(listBedrockModels("https://gateway.example", {}, logger)).resolves.toBe(undefined);
+  });
+
+  it("throws a GatewayListingError when a 401 rejects the token", async () => {
+    const testLogger = { log: vi.fn(), error: vi.fn() };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("invalid token", { status: 401 })),
+    );
+
+    await expect(
+      listGatewayModels("https://gateway.example", {}, testLogger),
+    ).rejects.toMatchObject({
+      name: "GatewayListingError",
+      message:
+        "Model listing GET /v1/models returned 401: the gateway rejected the token: invalid token",
+    });
+    await expect(
+      listBedrockModels("https://gateway.example", {}, testLogger),
+    ).rejects.toMatchObject({
+      name: "GatewayListingError",
+      message:
+        "Model listing GET /foundation-models returned 401: the gateway rejected the token: invalid token",
+    });
+    expect(testLogger.log).not.toHaveBeenCalled();
+    expect(testLogger.error).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -804,6 +804,38 @@ describe("providers", () => {
       );
     });
 
+    it.each([
+      [401, "rejects the switch", "https://api.anthropic.com"],
+      [403, "switches without narrowing", "https://gateway.example"],
+    ])("on a %s model listing, providers/set %s", async (status, _outcome, baseUrl) => {
+      const [agent, mockQuery] = await createAgentMock();
+      mockQueryWithModels(mockQuery);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("denied", { status })),
+      );
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+
+      const set = agent.unstable_setProvider({
+        providerId: "main",
+        apiType: "anthropic",
+        baseUrl: "https://gateway.example",
+      });
+      if (status === 401) {
+        await expect(set).rejects.toMatchObject({
+          code: -32603,
+          message: expect.stringContaining("returned 401: the gateway rejected the token: denied"),
+        });
+      } else {
+        await set;
+      }
+
+      expect((await agent.unstable_listProviders({})).providers[0].current).toEqual({
+        apiType: "anthropic",
+        baseUrl,
+      });
+    });
+
     it("lists nothing without providers/set or for a vertex provider", async () => {
       const [agent, mockQuery] = await createAgentMock();
       mockQueryWithModels(mockQuery);
