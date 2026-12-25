@@ -1463,8 +1463,9 @@ export type Session = {
   /** Steer UUIDs injected into an active autonomous cycle whose replay echoes
    *  have not been consumed yet (parallel to `Turn.steeredEchoes`). */
   autonomousSteeredEchoes?: Set<string>;
-  /** All steer UUIDs injected into the current autonomous cycle so a stamped
-   *  result can match them even after their echoes drain. */
+  /** The UUIDs of all steers injected into autonomous cycles. Kept after the
+   *  cycle ends: Claude Code can take a steer in only then, and the result that
+   *  names it must still not count as a queued prompt's. */
   autonomousSteeredUuids?: Set<string>;
   /** How many trailing `session_state_changed: idle` messages are already
    *  accounted for: every result is followed by one (user-turn results that
@@ -6342,7 +6343,18 @@ export class ClaudeAcpAgent {
             // aborted result, which has no origin after a scheduler fire.
             const answersPrompt = answersPendingPrompt(message);
             const startedByClaudeCode = asyncTasks.startedByClaudeCode(message, answersPrompt);
-            const isAutonomousResult = startedByClaudeCode && !answersPrompt;
+            const resultUserUuids =
+              message.user_message_uuids ??
+              (message.user_message_uuid !== undefined ? [message.user_message_uuid] : []);
+            // The answer to a steer of an autonomous cycle belongs to that
+            // cycle, also when it has a `human` origin (the steer interrupted
+            // the cycle, or ran after it). In the user lane it would settle a
+            // prompt that waits behind the steer.
+            const answersAutonomousSteer = resultUserUuids.some((uuid) =>
+              session.autonomousSteeredUuids?.has(uuid),
+            );
+            const isAutonomousResult =
+              (startedByClaudeCode || answersAutonomousSteer) && !answersPrompt;
             // A result with no turn to claim it also ends the cycle that
             // Claude Code started on its own, whatever its origin says. A
             // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
@@ -6353,16 +6365,7 @@ export class ClaudeAcpAgent {
             // and the #825 detector, which needs an unsettled turn, work as
             // before.
             const endsOwnCycle = isAutonomousResult || noTurnOwnsCycle();
-            const resultUserUuids =
-              message.user_message_uuids ??
-              (message.user_message_uuid !== undefined ? [message.user_message_uuid] : []);
-            let answersAutonomousSteer = false;
-            if (!session.cancelled && session.autonomousSteeredUuids?.size) {
-              for (const uuid of resultUserUuids) {
-                session.autonomousSteeredEchoes?.delete(uuid);
-                if (session.autonomousSteeredUuids.has(uuid)) answersAutonomousSteer = true;
-              }
-            }
+            for (const uuid of resultUserUuids) session.autonomousSteeredEchoes?.delete(uuid);
             const autonomousSteerPending =
               !session.cancelled &&
               endsOwnCycle &&
@@ -9619,10 +9622,7 @@ export class ClaudeAcpAgent {
    *  runs. */
   private endAutonomousCycle(sessionId: string): void {
     const session = this.sessions[sessionId];
-    if (session) {
-      session.autonomousSteeredEchoes = undefined;
-      session.autonomousSteeredUuids = undefined;
-    }
+    if (session) session.autonomousSteeredEchoes = undefined;
     this.endForeground(sessionId, AUTONOMOUS_CYCLE);
   }
 

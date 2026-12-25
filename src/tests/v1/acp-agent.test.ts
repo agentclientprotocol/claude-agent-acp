@@ -30225,6 +30225,80 @@ describe("turn steering (_session/steering)", () => {
     await agent.sessions["test-session"]?.consumer;
   });
 
+  it.each([
+    ["interrupts the cycle", { interrupt: true, idleBetween: false }],
+    ["runs after the cycle's result", { interrupt: false, idleBetween: false }],
+    ["runs after the cycle's idle", { interrupt: false, idleBetween: true }],
+  ])(
+    "does not settle a queued prompt with the answer to a steer that %s",
+    async (_name, { interrupt, idleBetween }) => {
+      const timeline: string[] = [];
+      const agent = new ClaudeAcpAgent(timelineClient(timeline), {
+        log: () => {},
+        error: () => {},
+      });
+      const cycleStarted = Promise.withResolvers<void>();
+      const running = { type: "system", subtype: "session_state_changed", state: "running" };
+      const answerTo = (message: any) => ({
+        ...createResultMessage(),
+        origin: { kind: "human" },
+        user_message_uuid: message.uuid,
+        user_message_uuids: [message.uuid],
+      });
+
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          const initial = await iter.next();
+          yield userEcho(initial.value);
+          yield createResultMessage();
+          yield idleMessage();
+
+          yield running;
+          yield createAssistantText("cycle");
+          cycleStarted.resolve();
+          const steered = await iter.next();
+          const queued = await iter.next();
+          yield {
+            ...(interrupt ? interruptedCycleResult() : createResultMessage()),
+            origin: { kind: "task-notification" },
+          };
+          if (idleBetween) {
+            yield idleMessage();
+            yield running;
+          }
+          yield userEcho(steered.value);
+          yield createAssistantText("steer answer");
+          yield answerTo(steered.value);
+          // Time for a wrongly settled prompt to resolve.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          yield userEcho(queued.value);
+          yield createAssistantText("prompt answer");
+          yield answerTo(queued.value);
+          yield idleMessage();
+        }
+        return messageGenerator();
+      });
+
+      const send = (text: string) => ({
+        sessionId: "test-session",
+        prompt: [{ type: "text" as const, text }],
+      });
+      await agent.prompt(send("initial"));
+      await cycleStarted.promise;
+      await waitFor(() => timeline.includes("cycle"));
+      await expect(agent.steer(send("steer"), { interrupt })).resolves.toEqual({
+        outcome: "injected",
+      });
+      const response = await agent.prompt(send("queued"));
+      timeline.push("prompt resolved");
+      await agent.sessions["test-session"]?.consumer;
+
+      expect(response.stopReason).toBe("end_turn");
+      expect(timeline).toEqual(["cycle", "steer answer", "prompt answer", "prompt resolved"]);
+    },
+  );
+
   it("records a pending autonomous-cycle steer as cancelled on session/cancel", async () => {
     const agent = createMockAgent();
     const autonomousStarted = Promise.withResolvers<void>();
