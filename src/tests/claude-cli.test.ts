@@ -200,7 +200,7 @@ describe("explainModelVersionError", () => {
     const { explainModelVersionError } = await load();
 
     expect(explainModelVersionError(upstream)).toBe(
-      "API Error: 400 Claude Code 2.1.185 does not support this model; version 2.1.280 or newer is required. Update @agentclientprotocol/claude-agent-acp or set CLAUDE_CODE_EXECUTABLE to Claude Code 2.1.280 or newer.",
+      "API Error: 400 Claude Code 2.1.185 does not support this model; version 2.1.280 or newer is required. Update @agentclientprotocol/claude-agent-acp or set CLAUDE_CODE_EXECUTABLE to the path of a newer, supported Claude Code executable.",
     );
   });
 
@@ -212,7 +212,7 @@ describe("explainModelVersionError", () => {
       .replace("2.1.280", "2.1.280-rc.2");
 
     expect(explainModelVersionError(prerelease)).toContain(
-      "CLAUDE_CODE_EXECUTABLE to Claude Code 2.1.280-rc.2 or newer",
+      "version 2.1.280-rc.2 or newer is required. Update @agentclientprotocol/claude-agent-acp",
     );
   });
 

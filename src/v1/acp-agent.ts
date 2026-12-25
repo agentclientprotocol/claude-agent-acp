@@ -5249,7 +5249,7 @@ export class ClaudeAcpAgent {
           });
         }
 
-        const message = explainAssistantError(raw);
+        const message = raw.type === "assistant" ? explainAssistantError(raw) : raw;
 
         // CLIs 2.1.206+ (capability msg_lifecycle_v1) report the fate of every
         // uuid-stamped queued command (queued/started/completed/cancelled/

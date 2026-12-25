@@ -4713,6 +4713,9 @@ describe("ACP v2 core", () => {
     });
   });
 
+  const versionError =
+    "API Error: 400 Claude Code 2.1.185 does not support this model; version 2.1.280 or newer is required. Run 'claude update', or update the Claude desktop app, then try again.";
+
   it.each([
     {
       name: "rewrites model version-gate remediation for the bundled CLI",
@@ -4725,8 +4728,7 @@ describe("ACP v2 core", () => {
       expected: expect.stringContaining("Run 'claude update'"),
     },
   ])("$name", async ({ cli, expected }) => {
-    const text =
-      "API Error: 400 Claude Code 2.1.185 does not support this model; version 2.1.280 or newer is required. Run 'claude update', or update the Claude desktop app, then try again.";
+    const text = versionError;
     vi.stubEnv("CLAUDE_CODE_EXECUTABLE", cli);
     try {
       const client = v2Client();
@@ -4753,6 +4755,46 @@ describe("ACP v2 core", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it.each([false, true])(
+    "reports a synthetic model version-gate error once (failed result: %s)",
+    async (failed) => {
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
+      try {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { claude } = await openSession(agent);
+          claude.send(cycleStart());
+          claude.send({ ...syntheticAssistant(versionError), error: "unknown" });
+          claude.send(result({ result: versionError, is_error: failed }));
+          await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+        });
+        const updates = client.sessionUpdates;
+        expect(updates.filter((u) => u.sessionUpdate === "agent_message_chunk")).toHaveLength(0);
+        const title = expect.stringContaining("Update @agentclientprotocol/claude-agent-acp");
+        expect(updates.filter((u) => u.sessionUpdate === "notice")).toEqual(
+          failed ? [] : [{ sessionUpdate: "notice", severity: "error", title }],
+        );
+        expect(updates.at(-1)).toMatchObject(
+          failed ? { stopReason: "error", error: { message: title } } : { stopReason: "end_turn" },
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it("keeps a successful assistant response that quotes the model version-gate error", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude } = await openSession(agent);
+      claude.send(cycleStart());
+      claude.send(assistant("quoted", [{ type: "text", text: versionError }]));
+      claude.send(result({ result: versionError }));
+      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+    });
+    expect(JSON.stringify(client.sessionUpdates)).toContain(versionError);
   });
 
   it("names the full window that resets last, with the turn's rate limit", async () => {

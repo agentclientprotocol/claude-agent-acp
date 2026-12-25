@@ -1153,7 +1153,7 @@ export class V2Session implements RequestTarget {
       for await (const message of query) {
         if (this.closed) break;
         try {
-          await this.handle(explainAssistantError(message));
+          await this.handle(message);
           this.reportState(this.cancelledWork);
         } catch (error) {
           this.connection.logger.error(
@@ -1242,7 +1242,7 @@ export class V2Session implements RequestTarget {
           this.wentOnPastApiError();
           this.reports.assistant(message);
         }
-        this.output.assistant(message);
+        this.output.assistant(explainAssistantError(message));
         return;
       case "user":
         // With `replay-user-messages`, Claude Code echoes each prompt it takes
