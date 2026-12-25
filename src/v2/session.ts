@@ -64,6 +64,7 @@ import {
   turnEnded,
   type OwnSessionState,
 } from "../session-index/activity.js";
+import { mcpAppUpdates } from "../mcp-apps.js";
 import type { McpCommand } from "../mcp-command.js";
 import type { ElicitationSupport } from "../elicitation.js";
 import { Pushable } from "../utils.js";
@@ -133,6 +134,8 @@ export interface SessionConnection {
   readonly promptSuggestions: PromptSuggestionForms;
   /** Whether the client declared `session.rewind`: its cursors then carry `rewind`. */
   readonly rewind: boolean;
+  /** Whether the client takes the page of an MCP tool (see `mcp-apps.ts`). */
+  readonly mcpApps: boolean;
   createElicitation(
     request: CreateElicitationRequest,
     signal: AbortSignal,
@@ -1174,9 +1177,24 @@ export class V2Session implements RequestTarget {
    * (see `SessionTasks.restoreResumed`).
    */
   private toolResultMessage(message: SDKUserMessage): void | Promise<void> {
+    const apps =
+      this.connection.mcpApps && this.query
+        ? mcpAppUpdates(this.query, message, this.output.toolUses(), this.connection.logger)
+        : undefined;
     const restoring = this.tasks.restoreResumed(this.output, message);
-    if (restoring) return restoring.then(() => this.toolResults(message));
-    this.toolResults(message);
+    const sent = restoring
+      ? restoring.then(() => this.toolResults(message))
+      : this.toolResults(message);
+    return apps ? this.appResults(sent, apps) : sent;
+  }
+
+  /** Reports the pages of MCP tools once their results are `sent`. */
+  private async appResults(
+    sent: void | Promise<void>,
+    apps: NonNullable<ReturnType<typeof mcpAppUpdates>>,
+  ): Promise<void> {
+    await sent;
+    this.output.emitV1((await apps).map((update) => ({ sessionId: this.sessionId, update })));
   }
 
   private toolResults(message: SDKUserMessage): void {
@@ -1257,7 +1275,8 @@ export class V2Session implements RequestTarget {
             // A message typed in another client of the session.
             const remote = this.adapterCommands.remoteMessage(message);
             if (remote !== undefined) this.output.userMessage(remote, message.uuid);
-            this.promptStarted(message.uuid);
+            // A background session stores the prompt under an id of its own.
+            this.promptStarted(message.uuid, (message as { storedAs?: string }).storedAs);
           }
           return;
         }
@@ -1407,12 +1426,12 @@ export class V2Session implements RequestTarget {
    * either order. A prompt that a cancel abandoned starts
    * nothing (see {@link StoppedWork}).
    */
-  private promptStarted(uuid: string): void {
+  private promptStarted(uuid: string, storedAs = uuid): void {
     if (this.stopped.promptStarted(uuid, this.foreground)) return;
     // Claude Code takes its prompts in order: the work that a cancel stopped
     // has ended, also when the cancel came while it ran nothing.
     this.tasks.foregroundCancelEnded();
-    this.inserted(uuid);
+    this.inserted(uuid, storedAs);
     this.openTurn(uuid);
   }
 
@@ -1425,21 +1444,21 @@ export class V2Session implements RequestTarget {
    * once, and a fork finds it once Claude Code stored the message. A slash
    * command gets none.
    */
-  private inserted(uuid: string): void {
+  private inserted(uuid: string, storedAs = uuid): void {
     const prompt = this.takePrompt(uuid);
     if (!prompt) return;
     this.fileChanges?.promptStarted(uuid);
-    this.send({ sessionUpdate: "user_message", messageId: uuid, content: prompt.prompt });
+    this.send({ sessionUpdate: "user_message", messageId: storedAs, content: prompt.prompt });
     // Claude Code stores a prompt that gets a cursor: it is the newest entry now.
     if (promptGetsCursor(prompt.prompt)) {
       if (this.hasHistory) {
-        const cursor = forkCursorUpdate(uuid);
+        const cursor = forkCursorUpdate(storedAs);
         this.send(this.connection.rewind ? withRewindCapability(cursor) : cursor);
       }
-      this.lastEntry = uuid;
+      this.lastEntry = storedAs;
     }
     this.hasHistory = true;
-    prompt.resolve({ messageId: uuid });
+    prompt.resolve({ messageId: storedAs });
   }
 
   /**
