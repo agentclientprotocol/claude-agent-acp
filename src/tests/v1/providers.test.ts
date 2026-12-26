@@ -1501,23 +1501,37 @@ describe("providers", () => {
         expect(restarted.options.resume).toBe(session.sessionId);
       });
 
-      it("sends no options for a session that was closed during the model switch", async () => {
-        const [agent, sessionUpdate] = await createAgentWithUpdates();
+      it("closes a session only after the model switch of its query ends", async () => {
+        const [agent] = await createAgentWithUpdates();
         mockQueryWithModels(mockQuery, BUILT_IN_MODELS);
         stubModelLists(["claude-sonnet-5"], ["claude-opus-5"]);
         await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
         await setModelList(agent, 1);
         const session = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        const [{ query }] = sessionQueries();
+        let endSwitch!: () => void;
+        const switched = new Promise<void>((resolve) => (endSwitch = resolve));
+        let close!: Promise<unknown>;
+        let closed = false;
         const reconcile = vi.spyOn((agent as any).sessionModes, "reconcileForModel");
         reconcile.mockImplementationOnce(async () => {
-          await agent.closeSession({ sessionId: session.sessionId });
+          close = agent.closeSession({ sessionId: session.sessionId }).then(() => (closed = true));
+          await switched;
           return false;
         });
 
-        await setModelList(agent, 2);
+        const set = setModelList(agent, 2);
+        await vi.waitFor(() => expect(reconcile).toHaveBeenCalled());
+        await vi.advanceTimersByTimeAsync(20);
 
-        expect(reconcile).toHaveBeenCalled();
-        expect(lastModelOption(sessionUpdate, session.sessionId)).toBeUndefined();
+        // The close waits in the session's lifecycle queue behind the switch.
+        expect(closed).toBe(false);
+        expect(query.close).not.toHaveBeenCalled();
+        endSwitch();
+        await set;
+        await close;
+        expect(agent.sessions[session.sessionId]).toBeUndefined();
+        expect(query.close).toHaveBeenCalled();
         expect(sessionQueries()).toHaveLength(1);
       });
 
