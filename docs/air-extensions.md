@@ -1365,7 +1365,7 @@ ACP v1 has no session state, so the adapter publishes such a turn as an async ta
 The task has the id `autonomous-turn-<uuid>`, the name `Claude is working`, `taskType: "turn"`, and `showInTranscript: false`.
 Its description is the summary of the last task notification, when there is one.
 The task starts at the SDK `running` state while no prompt is active or queued.
-When the state stays `running`, as it does while background agents run, it starts at the first root output with no prompt open.
+When the state stays `running`, as it does while background agents run, it starts when Claude Code begins a model request with no prompt open (`system`/`status` `requesting`), or else at the first root output.
 It ends `completed` at the result of the turn or at the SDK `idle` state, and `failed` at an error result.
 A placeholder result (`num_turns: 0`) does not end it, because the result of a model call usually follows.
 When none follows, as for the notification that a forked session gets, the SDK `idle` state ends it.
