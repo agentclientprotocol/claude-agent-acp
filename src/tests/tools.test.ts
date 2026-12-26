@@ -85,6 +85,48 @@ describe("PostToolUse callback ownership", () => {
     expect(first).not.toHaveBeenCalled();
     expect(second).toHaveBeenCalledOnce();
   });
+
+  it("isolates callbacks across concurrent sessions that share a toolUseID", async () => {
+    const first = vi.fn(async () => {});
+    const second = vi.fn(async () => {});
+    registerHookCallback("toolu_shared", { onPostToolUseHook: first }, "session-one");
+    registerHookCallback("toolu_shared", { onPostToolUseHook: second }, "session-two");
+
+    const hookOne = createPostToolUseHook({ ownerId: "session-one" });
+    const hookTwo = createPostToolUseHook({ ownerId: "session-two" });
+    const context = { signal: new AbortController().signal };
+
+    await hookOne(
+      {
+        hook_event_name: "PostToolUse",
+        tool_input: { command: "echo a" },
+        tool_response: { stdout: "from-session-one" },
+      } as any,
+      "toolu_shared",
+      context,
+    );
+    expect(first).toHaveBeenCalledWith(
+      "toolu_shared",
+      { command: "echo a" },
+      { stdout: "from-session-one" },
+    );
+    expect(second).not.toHaveBeenCalled();
+
+    await hookTwo(
+      {
+        hook_event_name: "PostToolUse",
+        tool_input: { command: "echo b" },
+        tool_response: { stdout: "from-session-two" },
+      } as any,
+      "toolu_shared",
+      context,
+    );
+    expect(second).toHaveBeenCalledWith(
+      "toolu_shared",
+      { command: "echo b" },
+      { stdout: "from-session-two" },
+    );
+  });
 });
 
 describe("tool output in tool call updates", () => {

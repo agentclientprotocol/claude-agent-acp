@@ -1673,7 +1673,11 @@ export class SessionTasks {
       this.host.translator,
       (update) => this.host.send({ sessionId: child.sessionId, update }),
       this.host.logger,
-      { subagent: true, taskState: childTaskState(this.rootOutput.taskState) },
+      {
+        subagent: true,
+        taskState: childTaskState(this.rootOutput.taskState),
+        hookOwnerId: this.rootOutput.sessionId,
+      },
     );
     output.route = (notification) => this.route(output, notification, child);
     child.output = output;
