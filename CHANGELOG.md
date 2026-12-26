@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.120.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.120.0...v0.120.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* build a release from its own commit ([#1957](https://github.com/agentclientprotocol/claude-agent-acp/issues/1957)) ([91d8fda](https://github.com/agentclientprotocol/claude-agent-acp/commit/91d8fdabf191ce3aae9abe31b4da53c5876c19cd))
+
 ## [0.120.0](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.119.2...v0.120.0) (2026-12-24)
 
 
