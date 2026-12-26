@@ -1,3 +1,4 @@
+import type { ChildProcess } from "node:child_process";
 import { HIDE_CLAUDE_AUTH_FLAG } from "./hide-claude-auth.js";
 
 /**
@@ -30,4 +31,18 @@ export function agentCommand(argv: readonly string[] = process.argv): {
  */
 export function cliArgs(argv: readonly string[] = process.argv): string[] {
   return argv.slice(2).filter((arg) => arg !== "--cli" && arg !== HIDE_CLAUDE_AUTH_FLAG);
+}
+
+/**
+ * Forwards `signal` to a delegated `--cli` child while it has not exited.
+ * Checks `exitCode` and `signalCode` instead of `child.killed`, which Node
+ * sets to `true` after the first `kill()` call even when the child catches
+ * the signal and stays alive.
+ */
+export function forwardCliSignal(
+  child: Pick<ChildProcess, "exitCode" | "signalCode" | "kill">,
+  signal: Exclude<ChildProcess["signalCode"], null>,
+): boolean {
+  if (child.exitCode !== null || child.signalCode !== null) return false;
+  return child.kill(signal);
 }
