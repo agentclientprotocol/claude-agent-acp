@@ -12,10 +12,11 @@
  * earlier scan (see `background-tasks.ts`).
  */
 
-import { createReadStream } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as readline from "node:readline";
+import type { SDKSessionInfo } from "@anthropic-ai/claude-agent-sdk";
 import { backgroundTasksOf, type BackgroundTasks } from "./background-tasks.js";
 import { firstPrompt, isUserPrompt, mediaPrompt, promptOf } from "./first-prompt.js";
 import { errorCode } from "./project-dirs.js";
@@ -610,6 +611,46 @@ export function isSidechainTranscript(head: string): boolean {
   const newline = head.indexOf("\n");
   const first = newline >= 0 ? head.slice(0, newline) : head;
   return first.includes('"isSidechain":true') || first.includes('"isSidechain": true');
+}
+
+/** A synced transcript can name the cwd of an older copy. Check the
+ *  open file against the SDK's byte count and integer millisecond mtime. */
+export async function isBackgroundTranscript(
+  filePath: string,
+  session: Pick<SDKSessionInfo, "lastModified" | "fileSize">,
+): Promise<boolean> {
+  // A FIFO must not block the open waiting for a writer before we can stat it.
+  const handle = await fs.open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stats = await handle.stat();
+    if (
+      !stats.isFile() ||
+      stats.mtime.getTime() !== session.lastModified ||
+      stats.size !== session.fileSize
+    ) {
+      return false;
+    }
+    const { head } = await readHeadTailOf(handle, Math.min(stats.size, CHUNK_SIZE));
+    return hasBackgroundMarker(head);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** The SDK skips sidechains only on the first line and does not report
+ *  team membership. A mode or snapshot record can precede either marker. */
+function hasBackgroundMarker(head: string): boolean {
+  for (const line of head.split("\n")) {
+    if (!line.includes('"teamName"') && !/"isSidechain"\s*:\s*true/.test(line)) continue;
+    const entry = parseLine(line);
+    if (
+      entry?.isSidechain === true ||
+      (typeof entry?.teamName === "string" && entry.teamName.trim())
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** The title of the last `custom-title` record of the tail, as the SDK reads
