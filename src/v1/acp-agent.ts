@@ -4115,18 +4115,22 @@ export class ClaudeAcpAgent {
       return turn.localCommandMarkdown;
     };
 
+    const resetAssistantFailure = () => {
+      lastAssistantError = undefined;
+      lastAssistantWasUsageLimit = false;
+      lastAssistantFailureTitle = undefined;
+    };
+
     const resetTurnScratch = () => {
       lastAssistantTotalUsage = null;
       lastAssistantUsage = null;
       lastAssistantModel = null;
-      lastAssistantError = undefined;
+      resetAssistantFailure();
       // Do NOT reset turnRateLimit here. With --replay-user-messages, Claude
       // Code emits `rate_limit_event` before the replayed `user` echo when a
       // turn hits a quota limit, so clearing it on activation drops `-32003`
       // and `resetsAt`. It is cleared when a turn ends instead (result
       // `finally`, `failActive`, and the cancelled-on-idle settle).
-      lastAssistantWasUsageLimit = false;
-      lastAssistantFailureTitle = undefined;
       lastRefusalExplanation = null;
       // Do NOT reset currentStreamMessageId or the streamed blocks here. Turn
       // activation can fire mid-message (the replayed user echo with
@@ -6337,6 +6341,24 @@ export class ClaudeAcpAgent {
             // and the #825 detector, which needs an unsettled turn, work as
             // before.
             const endsOwnCycle = isAutonomousResult || noTurnOwnsCycle();
+            // AIR skips the assistant error text. With no prompt to carry
+            // the failure, report the limit on the session before idle.
+            if (
+              isAutonomousResult &&
+              noTurnOwnsCycle() &&
+              isFailedResult(message) &&
+              (lastAssistantWasUsageLimit || lastAssistantError === "rate_limit")
+            ) {
+              await publishSessionFailure(
+                providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
+                {
+                  turnScoped: false,
+                  title: lastAssistantFailureTitle,
+                  resetsAt: turnQuotaResetsAt(),
+                },
+              );
+            }
+
             // A placeholder result (`num_turns: 0`, see below) comes before
             // the followup that answers it, so the autonomous turn goes on. If
             // no followup comes, the idle ends it.
@@ -6955,6 +6977,8 @@ export class ClaudeAcpAgent {
                 });
               }
             } finally {
+              // Autonomous cycles have no prompt activation to reset the previous error.
+              if (!isAutonomousResult || noTurnOwnsCycle()) resetAssistantFailure();
               if (!isAutonomousResult) {
                 session.emittedAssistantText = false;
                 turnRateLimit = undefined;

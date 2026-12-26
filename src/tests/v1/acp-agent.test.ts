@@ -14560,6 +14560,55 @@ describe("stop reason propagation", () => {
     },
   );
 
+  it("reports an autonomous usage limit to AIR after the prompt has ended", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await initializeClient(agent, airSessionFailureCapabilities);
+    const idle = { type: "system", subtype: "session_state_changed", state: "idle" };
+    const result = createResultMessage({
+      subtype: "success",
+      stop_reason: "end_turn",
+      is_error: false,
+    });
+    const origin = { kind: "task-notification" };
+    injectSession(agent, [
+      result,
+      idle,
+      { ...idle, state: "running" },
+      {
+        type: "rate_limit_event",
+        rate_limit_info: { status: "rejected", resetsAt: 4102444800, rateLimitType: "five_hour" },
+        uuid: randomUUID(),
+        session_id: "test-session",
+      },
+      createUsageLimitAssistantError(),
+      { ...result, uuid: randomUUID(), origin, is_error: true, result: "Usage limit" },
+      idle,
+      // The next autonomous error has no usage limit of its own.
+      { ...idle, state: "running" },
+      { ...result, uuid: randomUUID(), origin, is_error: true, result: "Tool failed" },
+      idle,
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+    await agent.sessions["test-session"]?.consumer;
+
+    expect(sessionFailuresFromUpdates(updates)).toEqual([
+      expect.objectContaining({
+        category: "limit",
+        title: expect.stringContaining("individual spend limit"),
+        resetsAt: "2100-01-01T00:00:00.000Z",
+      }),
+    ]);
+  });
+
   it("keeps a rate_limit_event that arrived before the replayed user echo, and clears it after the turn", async () => {
     const agent = createMockAgent();
     await initializeClient(agent, airSessionFailureCapabilities);
