@@ -16,7 +16,15 @@ import {
   usageTally,
   type AccumulatedUsage,
 } from "./session-usage.js";
-import { isMissing, readSubagentRecords } from "./subagent-history.js";
+import { readSubagentRecords } from "./subagent-history.js";
+import { tailOf } from "./subagent-status.js";
+import { sleep } from "./utils.js";
+
+/**
+ * How long to wait for the last call of a subagent's run in its transcript.
+ * Claude Code (2.1.327 to 2.1.357) writes it 5 to 90 ms after it reports the end.
+ */
+const TRANSCRIPT_WAIT_MS = 1000;
 
 type TokenUsageUpdate = Extract<SessionUpdate, { sessionUpdate: "token_usage" }>;
 type ApiMessage = Pick<SDKAssistantMessage["message"], "id" | "model" | "usage">;
@@ -105,13 +113,26 @@ export class TokenUsageReports {
    * reported, from its transcript, once Claude Code reports the end of its run.
    * Claude Code streams no events for a subagent, and the output count of its
    * `assistant` messages is the one from the start of the call. The transcript
-   * has the final counts by then, except for a call that a stop interrupted.
+   * has the final counts, except for a call that a stop interrupted. The last
+   * call of a completed run can come after the end, so this then reads the
+   * transcript again until it ends the turn, for at most {@link TRANSCRIPT_WAIT_MS}.
    * Empty for a subagent without a transcript.
    */
-  async subagentCalls(agentId: string): Promise<TokenUsageUpdate[]> {
+  async subagentCalls(agentId: string, status: string): Promise<TokenUsageUpdate[]> {
     const updates: TokenUsageUpdate[] = [];
+    const deadline = Date.now() + TRANSCRIPT_WAIT_MS;
     try {
-      for (const record of await readSubagentRecords(this.sessionId, agentId)) {
+      let records = await readSubagentRecords(this.sessionId, agentId);
+      while (
+        status === "completed" &&
+        records &&
+        !tailOf(records).turnEnded &&
+        Date.now() < deadline
+      ) {
+        await sleep(25);
+        records = await readSubagentRecords(this.sessionId, agentId);
+      }
+      for (const record of records ?? []) {
         if (record.type !== "assistant" || Date.parse(record.timestamp!) < this.createdAt) continue;
         // One record per content block, each with the counts of the whole call.
         const message = record.message as ApiMessage;
@@ -120,9 +141,7 @@ export class TokenUsageReports {
         updates.push(tokenUsageUpdate(message));
       }
     } catch (error) {
-      if (!isMissing(error)) {
-        this.logger.error(`Failed to read the token usage of subagent ${agentId}:`, error);
-      }
+      this.logger.error(`Failed to read the token usage of subagent ${agentId}:`, error);
     }
     return updates;
   }

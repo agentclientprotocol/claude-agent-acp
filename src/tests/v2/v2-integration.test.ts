@@ -84,7 +84,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
 
   /** The command lines of the processes that the adapter started. */
   const adapterCommandLines = () =>
-    spawnSync("ps", ["-axww", "-o", "ppid=,command="], { encoding: "utf8" })
+    spawnSync("ps", ["-axww", "-o", "ppid=,command="], { encoding: "utf8", maxBuffer: Infinity })
       .stdout.split("\n")
       .filter((line) => line.trim().startsWith(`${child.pid} `));
 

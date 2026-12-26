@@ -1304,7 +1304,8 @@ export type Session = {
    *  a future terminal path can't prune one and not the other:
    *
    *  `parentToolUseId` — the tool_use id of the Agent/Task call that spawned
-   *  the task. For subagent tasks the SDK keys its registry by agent id, so
+   *  the task (of a resumed subagent, the SendMessage call until its first
+   *  message comes). For subagent tasks the SDK keys its registry by agent id, so
    *  `task_started.task_id` IS the `agentID` that `canUseTool` later
    *  receives. Lets the permission flow attribute a subagent's
    *  eagerly-emitted `tool_call` (and the permission request itself) to its
@@ -4511,9 +4512,9 @@ export class ClaudeAcpAgent {
 
     /** Reports the model calls of a subagent whose run ended, before that end:
      *  on the root session for a subagent without a child session. */
-    const reportSubagentCalls = async (taskId: string) => {
+    const reportSubagentCalls = async (taskId: string, status: string) => {
       if (!tokenUsage || !session.liveBackgroundTasks.get(taskId)?.isSubagent) return;
-      const updates = await tokenUsage.subagentCalls(taskId);
+      const updates = await tokenUsage.subagentCalls(taskId, status);
       const sessionId = this.announcedChildSession(session, taskId) ?? params.sessionId;
       for (const update of updates) await sendUpdate({ sessionId, update });
     };
@@ -6017,7 +6018,7 @@ export class ClaudeAcpAgent {
                 // resumed it, and the end of an earlier delegation ends
                 // nothing: the child and its live task belong to the new run.
                 if (subagents.isStaleEnd(message.task_id, message.tool_use_id)) break;
-                await reportSubagentCalls(message.task_id);
+                await reportSubagentCalls(message.task_id, message.status);
                 // The task settled — no further tool calls can originate
                 // from it, so its registry entry can be dropped.
                 await subagents.finishTask(
@@ -6052,7 +6053,9 @@ export class ClaudeAcpAgent {
                   message.output_file,
                 );
                 if (message.status === "stopped") {
-                  await closeStoppedSubagentToolCalls(message.tool_use_id);
+                  await closeStoppedSubagentToolCalls(
+                    session.liveBackgroundTasks.get(message.task_id)?.parentToolUseId,
+                  );
                 }
                 settleLiveTask(message.task_id);
                 break;
@@ -6080,7 +6083,7 @@ export class ClaudeAcpAgent {
                   message.patch.status === "failed" ||
                   message.patch.status === "killed"
                 ) {
-                  await reportSubagentCalls(message.task_id);
+                  await reportSubagentCalls(message.task_id, message.patch.status);
                   await subagents.finishTask(
                     message.task_id,
                     message.patch.status,
@@ -7137,6 +7140,12 @@ export class ClaudeAcpAgent {
           }
           case "user":
           case "assistant": {
+            // The `task_started` of a subagent that SendMessage resumed names that
+            // call, but its messages name the Agent call that first launched it.
+            if ("agent_id" in message && message.agent_id && message.parent_tool_use_id) {
+              const task = session.liveBackgroundTasks.get(message.agent_id);
+              if (task) task.parentToolUseId = message.parent_tool_use_id;
+            }
             if (message.type === "assistant") {
               await closeRetractedToolCalls(message);
               retractedToolCallsOf(session).sent(message);

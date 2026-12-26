@@ -17525,9 +17525,9 @@ describe("usage_update computation", () => {
   ])(
     "sends token_usage instead of the response's usage, a subagent's on %s",
     async (_name, capabilities, subagentTraffic) => {
-      vi.spyOn(TokenUsageReports.prototype, "subagentCalls").mockResolvedValueOnce([
-        transcriptCallUsage(10),
-      ]);
+      const subagentCalls = vi
+        .spyOn(TokenUsageReports.prototype, "subagentCalls")
+        .mockResolvedValueOnce([transcriptCallUsage(10)]);
       const { agent, updates } = createMockAgentWithCapture();
       await initializeClient(agent, { session: { tokenUsage: {} }, ...capabilities });
       const launch = { type: "tool_use", id: "toolu_agent", name: "Agent", input: {} };
@@ -17549,6 +17549,7 @@ describe("usage_update computation", () => {
       });
 
       expect(response.usage).toBeUndefined();
+      expect(subagentCalls).toHaveBeenCalledExactlyOnceWith("agent-42", "completed");
       const traffic = updates.flatMap(({ sessionId, update }) =>
         update.sessionUpdate === "token_usage"
           ? [`${sessionId}: ${update.usage.outputTokens}`]
@@ -19499,6 +19500,8 @@ describe("assembled assistant text fallback", () => {
 
   describe("a thinking block", () => {
     const thinking = "I'll run the tests.\n\n";
+    // Narration goes out without the blank line that ends a thinking block.
+    const narration = "I'll run the tests.";
 
     function streamEvent(event: object) {
       return {
@@ -19513,10 +19516,10 @@ describe("assembled assistant text fallback", () => {
     // The frames of Claude Code 2.1.347 for one block: its consolidated
     // message follows its signature and precedes its content_block_stop.
     it.each([
-      ["narration", "in one burst", [thinking], []],
+      ["narration", "in one burst", [narration], []],
       ["thinking", "in one burst", [], [thinking]],
       ["thinking", "slowly", [], ["I'll run ", "the tests.\n\n"]],
-      ["narration", "slowly", [thinking], ["I'll run ", "the tests.\n\n"]],
+      ["narration", "slowly", [narration], ["I'll run ", "the tests.\n\n"]],
     ] as const)("of the %s kind streams %s", async (kind, pace, messages, thoughts) => {
       const { agent, updates } = createMockAgentWithCapture();
       const signature = thinkingSignature(kind);
@@ -19575,7 +19578,7 @@ describe("assembled assistant text fallback", () => {
         agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
       ).replaySessionHistory("s1");
 
-      expect(messageChunkTexts(updates)).toEqual([thinking]);
+      expect(messageChunkTexts(updates)).toEqual([narration]);
       expect(thoughtChunkTexts(updates)).toEqual([]);
     });
   });
