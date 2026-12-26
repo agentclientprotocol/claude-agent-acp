@@ -21,6 +21,7 @@ import {
   type Options,
   type Settings,
   type SDKUserMessage,
+  type SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { McpOverAcp } from "../../mcp-servers.js";
 import { acpProtocolRouter } from "../../serve.js";
@@ -1565,6 +1566,15 @@ describe("ACP v2 core", () => {
   });
 
   describe("a prompt with an idempotencyKey", () => {
+    const storedUserMessage = (sessionId: string, uuid: string): SessionMessage => ({
+      type: "user",
+      uuid,
+      session_id: sessionId,
+      parent_tool_use_id: null,
+      parent_agent_id: null,
+      message: { role: "user", content: "Hi" },
+    });
+
     const userMessages = (client: ReturnType<typeof v2Client>) =>
       client.sessionUpdates.filter((update) => update.sessionUpdate === "user_message");
 
@@ -1578,7 +1588,6 @@ describe("ACP v2 core", () => {
         claude.send(lifecycle(prompt, "started"));
         const { messageId } = await first;
         expect(messageId).toBe(prompt.uuid);
-        // The id is a hash of the key: no update shows the key.
         expect(messageId).not.toContain("key-1");
 
         // The prompts of a key are not compared: another one is a retry too.
@@ -1655,9 +1664,31 @@ describe("ACP v2 core", () => {
       expect(userMessages(client)).toHaveLength(1);
     });
 
+    it("retries an incomplete history read and recognizes a message from an older adapter", async () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      const keyed = { sessionId, idempotencyKey: "key-1", prompt: PROMPT };
+      // The old UUID for this session and key ended in a four-digit attempt counter.
+      const messageId = "5105bc8a-b2b5-80e9-8de9-ca9473a70000";
+      await v2Client().connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
+        // The full transcript is missing the summary that starts the current branch.
+        const summary = { ...storedUserMessage(sessionId, "summary"), isCompactSummary: true };
+        vi.mocked(getSessionMessages).mockResolvedValueOnce([summary]);
+        await expect(agent.request(v2.methods.agent.session.prompt, keyed)).rejects.toMatchObject({
+          code: -32603,
+        });
+        vi.mocked(getSessionMessages).mockResolvedValueOnce([
+          storedUserMessage(sessionId, messageId),
+        ]);
+        expect(await agent.request(v2.methods.agent.session.prompt, keyed)).toEqual({ messageId });
+        expect(sdk.processes[0].prompts).toHaveLength(0);
+      });
+    });
+
     it.each([
-      ["answers a retry with the messageId of a message that the stored history holds", true],
-      ["inserts a prompt whose key the stored history does not hold", false],
+      ["returns the saved messageId without inserting another prompt", true],
+      ["assigns a new messageId when the key was forgotten", false],
     ])("after a close and a resume, %s", async (_, stored) => {
       const client = v2Client();
       await client.connect(async (agent) => {
@@ -1670,27 +1701,24 @@ describe("ACP v2 core", () => {
         claude.send(result());
         await vi.waitFor(() => expect(client.states().at(-1)).toBe("idle"));
 
-        // The close drops the session's record: only a stored message keeps its key.
+        // Only saved messages keep their keys after the session closes.
         await agent.request(v2.methods.agent.session.close, { sessionId });
         await agent.request(v2.methods.agent.session.resume, { sessionId, cwd });
         const resumed = sdk.processes[1];
-        if (stored) {
-          vi.mocked(getSessionMessages).mockResolvedValueOnce([
-            {
-              type: "user",
-              uuid: messageId,
-              session_id: sessionId,
-              parent_tool_use_id: null,
-              parent_agent_id: null,
-              message: { role: "user", content: "Hi" },
-            },
-          ]);
-        }
+        vi.mocked(getSessionMessages).mockResolvedValueOnce(
+          stored ? [storedUserMessage(sessionId, messageId)] : [],
+        );
 
         const retry = agent.request(v2.methods.agent.session.prompt, keyed);
-        if (!stored) resumed.send(lifecycle(await resumed.prompt(0), "started"));
-        expect(await retry).toEqual({ messageId });
-        expect(resumed.prompts).toHaveLength(stored ? 0 : 1);
+        if (stored) {
+          expect(await retry).toEqual({ messageId });
+          expect(resumed.prompts).toHaveLength(0);
+        } else {
+          const prompt = await resumed.prompt(0);
+          resumed.send(lifecycle(prompt, "started"));
+          expect(await retry).toEqual({ messageId: prompt.uuid });
+          expect(prompt.uuid).not.toBe(messageId);
+        }
       });
 
       expect(userMessages(client)).toHaveLength(stored ? 1 : 2);

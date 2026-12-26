@@ -9,8 +9,8 @@
  * - A prompt is pushed to Claude Code at once, with a uuid. Its response is
  *   the prompt's insertion: the `command_lifecycle` frame `started` for that
  *   uuid, or the prompt's echo, whichever comes first. `cancelled`,
- *   `discarded` or `refused` fails the prompt. A prompt with an
- *   `idempotencyKey` is pushed once per key (see `prompt-keys.ts`).
+ *   `discarded` or `refused` fails the prompt. While the adapter remembers
+ *   an `idempotencyKey`, a retry shares the original prompt's response.
  * - The foreground work is Claude Code's turn: it starts with a prompt's
  *   `started` frame or echo, or with the main conversation's output (a
  *   cycle that Claude Code starts on its own, such as after a background
@@ -100,7 +100,7 @@ import {
   TurnReport,
   type TurnEnd,
 } from "./outcome.js";
-import type { KeyedAttempt, PromptKeys } from "./prompt-keys.js";
+import type { PromptAttempt, PromptKeys } from "./prompt-keys.js";
 import { StoppedWork } from "./stopped-work.js";
 import { SessionReports } from "./reports.js";
 import { SessionElicitations } from "./elicitation.js";
@@ -275,8 +275,10 @@ export class V2Session implements RequestTarget {
   private readonly fileChanges: TurnFileChanges | undefined;
   config!: SessionConfig;
   commands!: SessionCommands;
-  /** The `idempotencyKey`s of the session's prompts. Set by {@link start}. */
+  /** Shared across restarts of this session's Claude Code query. */
   private keys!: PromptKeys;
+  /** Loaded once per resumed query. The prompt queue serializes reads. */
+  private storedPromptIds?: ReadonlyMap<string, string>;
   /** An ExitPlanMode answered "No, keep planning", and whether its tool result came. */
   private exitPlanInterruption: { toolUseId: string; toolResultSeen: boolean } | undefined;
   /** The `/mcp` prompts not inserted yet, by uuid, and the open turn's (see `SessionCommands`). */
@@ -580,10 +582,8 @@ export class V2Session implements RequestTarget {
    * A prompt that the adapter serves itself (`/remote-control`, `/plugin`) is
    * not guarded; one that it does not serve is, before it goes to Claude Code.
    *
-   * A prompt with an `idempotencyKey` inserts at most one message for the
-   * key (see `prompt-keys.ts`): a retry of a prompt that is not answered yet
-   * gets that prompt's outcome, and a retry of an inserted one its
-   * `messageId`, and neither goes to Claude Code again.
+   * Retries with the same `idempotencyKey` share the first prompt's outcome.
+   * If it failed before insertion, a retry starts a new attempt.
    */
   prompt(
     params: v2.PromptRequest,
@@ -598,26 +598,17 @@ export class V2Session implements RequestTarget {
     const request: PromptRequest = v1PromptRequest(params);
     const key = params.idempotencyKey;
     if (key == null) return this.submit(params, request, guard, { uuid: randomUUID() }, signal);
-    return this.keys.once(key, (attempt) => this.submit(params, request, guard, attempt, signal));
+    return this.keys.submitOnce(key, (attempt) =>
+      this.submit(params, request, guard, attempt, signal),
+    );
   }
 
-  /**
-   * Sends the prompt to Claude Code as the message `attempt.uuid` (see
-   * {@link prompt}).
-   *
-   * `attempt.stored` looks the prompt's key up in the session's stored
-   * history, where a message of an earlier connection can be. The lookup runs
-   * in the prompt's turn among the session's prompts. A stored message
-   * answers the prompt with its `messageId`: nothing is inserted, titled or
-   * sent. A `session/cancel` during the lookup answers the prompt with
-   * -32800 like any prompt not inserted yet, also when the message is
-   * stored: the client's next retry then gets the `messageId`.
-   */
+  /** Check for a saved message in submission order before running a command or sending input. */
   private submit(
     params: v2.PromptRequest,
     request: PromptRequest,
     guard: ((query: Query) => Promise<void> | undefined) | undefined,
-    { uuid, stored }: KeyedAttempt,
+    { uuid, keyPrefix }: PromptAttempt,
     signal: AbortSignal,
   ): Promise<v2.PromptResponse> {
     // Whether the adapter may serve the prompt itself: `run` decides, and a prompt
@@ -642,15 +633,13 @@ export class V2Session implements RequestTarget {
       const localCommand = this.commands.localCommand(request.prompt);
       if (localCommand) this.localCommands.set(uuid, localCommand);
     };
-    // A prompt whose key the stored history may hold is new only once the lookup says so.
-    if (!stored) accept();
+    const { logger } = this.connection;
+    const checkHistory = this.resumedFromHistory && keyPrefix !== undefined;
+    if (!checkHistory) accept();
     return new Promise((resolve, reject) => {
       const withdraw = () => {
         void this.withdrawPrompt(uuid).catch((error: unknown) => {
-          this.connection.logger.error(
-            `Session ${this.sessionId}: could not withdraw prompt ${uuid}`,
-            error,
-          );
+          logger.error(`Session ${this.sessionId}: could not withdraw prompt ${uuid}`, error);
         });
       };
       const pending: PendingPrompt = {
@@ -681,11 +670,20 @@ export class V2Session implements RequestTarget {
         .then(() => this.interrupting)
         .then(async () => {
           if (answered()) return;
-          if (stored) {
-            const messageId = await stored();
+          if (checkHistory) {
+            try {
+              this.storedPromptIds ??= await this.keys.readStoredIds(this.cwd, logger);
+            } catch (error) {
+              logger.error(`Session ${this.sessionId}: cannot read prompt history`, error);
+              const reason =
+                "Could not read the session history. Retry with the same idempotency key.";
+              this.failPrompt(uuid, RequestError.internalError(undefined, reason));
+              return;
+            }
             if (answered()) return;
+            const messageId = this.storedPromptIds.get(keyPrefix);
             if (messageId !== undefined) {
-              this.pending.delete(uuid);
+              this.takePrompt(uuid);
               resolve({ messageId });
               this.checkBoundary();
               return;
