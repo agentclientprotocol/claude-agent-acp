@@ -746,7 +746,7 @@ describe("authorization", () => {
 
     describe("gateway authenticate validation", () => {
       it("accepts a call with no gateway payload and installs no override", async () => {
-        const [agent] = await createAgentMock();
+        const [agent, , extNotification] = await createAgentMock();
 
         // Historically a no-op: it stored a request that resolved to no
         // provider config. Clients that probe the method this way must keep
@@ -758,6 +758,8 @@ describe("authorization", () => {
           agent.authenticate({ methodId: "gateway", _meta: {} } as any),
         ).resolves.toBeUndefined();
         expect(agent.resolveProviderConfig()).toBeNull();
+        expect(authStatusUpdates(extNotification)).toEqual([]);
+        expect(agent.currentAuthStatus).toBeUndefined();
       });
 
       it("keeps the guard on when no gateway payload was installed", async () => {
