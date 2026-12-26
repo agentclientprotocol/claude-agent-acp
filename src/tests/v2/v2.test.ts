@@ -3657,7 +3657,6 @@ describe("ACP v2 core", () => {
   });
 
   it("replays a narration block as an agent_message", async () => {
-    const thinking = "I'll run the tests.\n\n";
     vi.mocked(getSessionMessages).mockResolvedValueOnce([
       {
         type: "assistant",
@@ -3668,7 +3667,13 @@ describe("ACP v2 core", () => {
         message: {
           id: "msg_a",
           role: "assistant",
-          content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+          content: [
+            {
+              type: "thinking",
+              thinking: "I'll run the tests.\n\n",
+              signature: thinkingSignature("narration"),
+            },
+          ],
         },
       },
     ]);
@@ -3691,7 +3696,7 @@ describe("ACP v2 core", () => {
       {
         sessionUpdate: "agent_message_chunk",
         messageId: "msg_a",
-        content: { type: "text", text: thinking },
+        content: { type: "text", text: "I'll run the tests." },
       },
     ]);
   });
