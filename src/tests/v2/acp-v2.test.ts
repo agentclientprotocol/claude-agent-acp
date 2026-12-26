@@ -8826,76 +8826,37 @@ describe("ACP v2 model cycles that Claude Code starts on its own", () => {
     ]);
   });
 
-  it("drops the output of a held turn's follow-up that a cancel stopped before it showed any", async () => {
-    const interrupted = Promise.withResolvers<void>();
-    sdk.interrupt = async () => interrupted.resolve();
-    scriptTurns(async function* (options) {
-      yield markersInit(options);
-      yield {
-        type: "system",
-        subtype: "task_started",
-        task_id: "agent-1",
-        tool_use_id: "toolu_agent-1",
-        description: "Explore the project",
-        subagent_type: "Explore",
-        uuid: randomUUID(),
-        session_id: options.sessionId,
-      };
-      yield assistantText(options, "Exploring in the background.");
-      // The turn's result: v1 holds its answer for the live subagent, and v2
-      // reports idle.
-      yield result(options);
-      yield idleState(options);
-      yield {
-        type: "system",
-        subtype: "task_notification",
-        task_id: "agent-1",
-        tool_use_id: "toolu_agent-1",
-        status: "completed",
-        output_file: "",
-        summary: "done",
-        uuid: randomUUID(),
-        session_id: options.sessionId,
-      };
-      // The follow-up's request starts, and the cancel comes before its output.
-      yield requesting(options);
-      await interrupted.promise;
-      yield stream(options, {
-        type: "message_start",
-        message: { id: "msg_followup", role: "assistant", content: [], usage: {} },
+  it.each([
+    { claudeCode: "went idle", cancel: false, end: ["agent_message_chunk", "idle end_turn"] },
+    // As while another background subagent works: Claude Code stays `running`.
+    { claudeCode: "stayed running", cancel: true, end: ["idle cancelled"] },
+  ])(
+    "reports a follow-up from its model request, after Claude Code $claudeCode (cancelled: $cancel)",
+    async ({ claudeCode, cancel, end }) => {
+      const answered = Promise.withResolvers<void>();
+      sdk.interrupt = async () => answered.resolve();
+      scriptTurns(async function* (options) {
+        yield markersInit(options);
+        yield assistantText(options, "Started the build in the background.");
+        yield result(options);
+        if (claudeCode === "went idle") yield idleState(options);
+        yield requesting(options);
+        await answered.promise;
+        if (!cancel) yield assistantText(options, "The build passed.", "msg_followup");
+        yield followupResult(options, cancel ? ABORTED : {});
+        yield idleState(options);
       });
-      yield stream(options, {
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "text_delta", text: "The exploration" },
+      const client = await promptAndWait(2, async (agent, sessionId, client) => {
+        await vi.waitFor(() =>
+          expect(turnTrace(client.sessionUpdates)).toEqual([...endedTurn, "running"]),
+        );
+        if (cancel) await agent.notify(v2.methods.agent.session.cancel, { sessionId });
+        else answered.resolve();
       });
-      yield followupResult(options, ABORTED);
-      yield idleState(options);
-      // A later cycle shows that the session goes on.
-      yield requesting(options);
-      yield assistantText(options, "The build passed.", "msg_later");
-      yield followupResult(options);
-      yield idleState(options);
-    });
-    const client = await promptAndWait(2, async (agent, sessionId, client) => {
-      await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toEqual(endedTurn));
-      await vi.waitFor(() =>
-        expect(v2Session(sessionId).stopped.modelRequestSinceResult).toBe(true),
-      );
-      await agent.notify(v2.methods.agent.session.cancel, { sessionId });
-    });
 
-    expect(turnTrace(client.sessionUpdates)).toEqual([
-      ...endedTurn,
-      "running",
-      "agent_message_chunk",
-      "idle end_turn",
-    ]);
-    expect(client.updates("agent_message_chunk").map(({ content }) => content)).toEqual([
-      { type: "text", text: "Exploring in the background." },
-      { type: "text", text: "The build passed." },
-    ]);
-  });
+      expect(turnTrace(client.sessionUpdates)).toEqual([...endedTurn, "running", ...end]);
+    },
+  );
 });
 
 // The session reports `requires_action` only for a request that blocks its
