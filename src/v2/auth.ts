@@ -183,11 +183,16 @@ export class V2Auth {
         `Unsupported authentication method: ${params.methodId}`,
       );
     }
-    this.gatewayLogin = validatedGatewayAuthRequest(params);
+    const request = validatedGatewayAuthRequest(params);
+    const config = gatewayRequestToProviderConfig(request);
+    if (!config) {
+      return {};
+    }
+    this.gatewayLogin = request;
     // The gateway holds the credentials from here on. A probe that started
     // before this login is stale.
     this.status.changed();
-    this.status.set(gatewayAuthStatus(gatewayRequestToProviderConfig(this.gatewayLogin)?.baseUrl));
+    this.status.set(gatewayAuthStatus(config.baseUrl));
     return {};
   }
 

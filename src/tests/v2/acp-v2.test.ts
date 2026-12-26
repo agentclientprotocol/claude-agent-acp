@@ -15043,6 +15043,21 @@ describe("ACP v2 auth", () => {
     });
   });
 
+  it("treats a payload-free gateway auth/login as a no-op without disabling CLI probes", async () => {
+    const { app, authUpdate } = v2Client();
+    await app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent, { auth: { _meta: { gateway: true } } });
+      expect((await authUpdate(1)).authStatus).toMatchObject({ kind: "account" });
+
+      const callsBefore = execFileSpy.mock.calls.length;
+      await agent.request(v2.methods.agent.auth.login, { methodId: "gateway" });
+
+      const status = await agent.request(v2.methods.agent.auth.status, {});
+      expect(status).toMatchObject({ state: "authenticated" });
+      await vi.waitFor(() => expect(execFileSpy.mock.calls.length).toBeGreaterThan(callsBefore));
+    });
+  });
+
   it("reports the user signed out when the read after auth/logout times out", async () => {
     const { app, authUpdate, acpAuthUpdates } = v2Client();
     await app.connectWith(connectRouter(), async (agent) => {
