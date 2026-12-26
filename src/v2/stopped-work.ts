@@ -2,19 +2,19 @@
  * The work of an ACP v2 session that a `session/cancel` stopped before
  * the client saw it, and the reach of the cancel's interrupt.
  *
- * Claude Code can start a model cycle on its own (a `status: requesting`
- * frame comes). When a cancel comes while the session is idle and such a
- * cycle has shown nothing yet, its run is dropped: its output, its states, and
- * its permission requests, which are denied.
+ * Claude Code can start a model cycle on its own, such as after a background
+ * task ends. A `status: requesting` frame comes first. When a cancel comes
+ * after that frame and before the cycle shows anything, the cycle is dropped:
+ * its output and states do not go out, and its permission requests are denied.
  *
  * The interrupt stops whatever Claude Code runs when it arrives, which can be
  * a cycle that the session reads only after the cancel. That cycle ends with
  * an aborted result, which reports `cancelled`. Only the next result can be
  * that cycle's after a cancel of an idle session, and the next two after a
  * cancel of open work (the open cycle can end before the interrupt arrives).
- * A prompt starting, or an idle that follows no result, ends that reach
- * sooner: a later aborted result, such as of an interrupt from Claude Code's
- * remote control, reports as it would without the cancel.
+ * The start of a prompt, or an idle that follows no result, ends that reach
+ * sooner. A later aborted result, such as of an interrupt from Claude Code's
+ * remote control, then reports as it would without the cancel.
  */
 import type { SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import { isAbortedResult } from "../result-end.js";
@@ -71,9 +71,9 @@ export class StoppedWork {
   }
 
   /**
-   * Claude Code cancelled the prompt `uuid`. After its `started` and before a
-   * result, the turn died, and its result can still come after this frame.
-   * That result ends nothing.
+   * Claude Code cancelled the prompt `uuid`. If the prompt had started and no
+   * result came since, its turn died. The result of that turn can still come,
+   * and ends nothing.
    */
   promptCancelled(uuid: string): void {
     if (this.startedSinceResult.delete(uuid)) this.deadTurnResult = true;

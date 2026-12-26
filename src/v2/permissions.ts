@@ -60,10 +60,9 @@ export interface PermissionHost {
   /** The subject's tool call, with the `_meta` that the client holds of it. */
   toolCallSubject<T extends ToolCallUpdate>(sessionId: string, toolCall: T): T;
   /**
-   * Whether a tool use of the agent `agentId` (undefined for the main
-   * conversation) is of work that a cancel stopped before the client saw it
-   * (see `StoppedWork`): it is denied without a request (see
-   * {@link denyingStoppedWork}).
+   * Whether a cancel stopped the work of the agent `agentId` (undefined for
+   * the main conversation) before the client saw it (see `StoppedWork`). Its
+   * tool uses are denied without a request (see {@link denyingStoppedWork}).
    */
   dropsToolUse(agentId: string | undefined): boolean;
 }

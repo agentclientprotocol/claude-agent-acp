@@ -23,11 +23,12 @@
  *   input. Another running foreground tool or subagent keeps it `running`.
  * - Subagents are child sessions, and background work is listed on every
  *   state (see {@link SessionTasks}).
- * - `session/cancel` sends Claude Code's interrupt with `cancelQueued`. Claude
- *   Code then sends `cancelled` for the prompts that it has not started, which
- *   answers them with -32800. One that it had started already is inserted, and
- *   its turn ends cancelled. With `perTaskStopAffordance`, the interrupt
- *   spares background tasks.
+ * - `session/cancel` answers the prompts that have not gone to Claude Code
+ *   with -32800, and interrupts Claude Code with `cancelQueued`. Claude Code
+ *   then reports each prompt that it has as `cancelled`, which answers it with
+ *   -32800, or as `started`, which inserts it. The turn of a prompt that
+ *   started this way ends `cancelled`. With `perTaskStopAffordance`, the
+ *   interrupt spares background tasks.
  *
  * Output goes out as it comes, whatever prompt it belongs to (see
  * {@link SessionOutput}).
@@ -155,8 +156,8 @@ type PendingPrompt = {
   prompt: v2.ContentBlock[];
   /** Whether the prompt went to Claude Code (see {@link V2Session.prompt}). */
   pushed: boolean;
-  /** Whether a cancel or close came after it was pushed and before Claude Code started it. */
-  cancelled: boolean;
+  /** Whether a cancel or close came while Claude Code had the prompt and had not started it. */
+  coveredByCancel: boolean;
   signal: AbortSignal;
   withdraw: () => void;
   resolve: (response: v2.PromptResponse) => void;
@@ -180,9 +181,9 @@ type McpServers = Parameters<Query["setMcpServers"]>[0];
 type CommandLifecycleFrame = { type: "command_lifecycle"; command_uuid: string; state: string };
 
 /**
- * How long a close waits for Claude Code to start or cancel the pending
- * prompts, and then for its process to exit. The SDK kills a process that
- * still runs 7 seconds after its query closed.
+ * How long a close waits at most, for Claude Code to start or cancel the
+ * prompts that it has and then for its process to exit. The SDK kills a process
+ * that still runs 7 seconds after its query closed.
  */
 const CLOSE_TIMEOUT_MS = 10_000;
 
@@ -192,8 +193,8 @@ export class V2Session implements RequestTarget {
   private lastTotalCostUsd?: number;
   /** The prompts not inserted yet, by uuid. */
   private readonly pending = new Map<string, PendingPrompt>();
-  /** Set by {@link close}: called when no prompt is pending any more. */
-  private allAnswered?: () => void;
+  /** Set by {@link close}: called once every pending prompt is answered. */
+  private onAllAnswered?: () => void;
   /** Priority prompts whose reply still belongs to the open foreground work. */
   private readonly steeredPrompts = new Set<string>();
   /** Whether a turn of Claude Code is open: the session's foreground work. */
@@ -581,7 +582,8 @@ export class V2Session implements RequestTarget {
    * `guard`, the subscription guard's check (see `subscription-guard.ts`),
    * runs in the prompt's turn among the session's prompts, so they keep their
    * order, and a cancel or close answers a prompt that waits for it with
-   * -32800 as any prompt not inserted yet. Its refusal answers the prompt.
+   * -32800, as any prompt that has not gone to Claude Code. Its refusal
+   * answers the prompt.
    * A prompt that the adapter serves itself (`/remote-control`, `/plugin`) is
    * not guarded; one that it does not serve is, before it goes to Claude Code.
    *
@@ -615,8 +617,8 @@ export class V2Session implements RequestTarget {
    * in the prompt's turn among the session's prompts. A stored message
    * answers the prompt with its `messageId`: nothing is inserted, titled or
    * sent. A `session/cancel` during the lookup answers the prompt with
-   * -32800 like any prompt not inserted yet, also when the message is
-   * stored: the client's next retry then gets the `messageId`.
+   * -32800, like any prompt that has not gone to Claude Code, also when the
+   * message is stored: the client's next retry then gets the `messageId`.
    */
   private submit(
     params: v2.PromptRequest,
@@ -661,7 +663,7 @@ export class V2Session implements RequestTarget {
       const pending: PendingPrompt = {
         prompt: params.prompt,
         pushed: false,
-        cancelled: false,
+        coveredByCancel: false,
         signal,
         withdraw,
         resolve,
@@ -817,9 +819,9 @@ export class V2Session implements RequestTarget {
    * Stops the foreground work. Its idle reports `cancelled`. Background work
    * goes on.
    *
-   * A prompt that waits here is answered with -32800 at once. For one that
-   * Claude Code has, its `command_lifecycle` frame decides: `cancelled`
-   * answers it with -32800, and `started` inserts it as usual.
+   * A prompt that has not gone to Claude Code is answered with -32800 at once.
+   * For a prompt that Claude Code has, the next `command_lifecycle` frame
+   * decides: `cancelled` answers it with -32800, and `started` inserts it.
    *
    * The interrupt goes out also while the session is idle:
    * Claude Code may run a cycle that this session has not read yet.
@@ -835,8 +837,9 @@ export class V2Session implements RequestTarget {
       cancelQueued: boolean;
     }) => Promise<unknown>;
     const send = () => interrupt.call(this.query, { cancelQueued: true });
-    // The SDK writes a control request at once, and a pushed prompt a little
-    // later. An interrupt that overtook a prompt would not stop it.
+    // The SDK writes an interrupt at once and a pushed prompt a little later,
+    // and an interrupt that overtakes a prompt does not stop it. With no prompt
+    // pending, the interrupt goes out synchronously: `close` ends the query next.
     const sent = this.pending.size > 0 ? this.input.drained().then(send) : send();
     const done = sent.then(
       () => undefined,
@@ -854,7 +857,7 @@ export class V2Session implements RequestTarget {
           return;
         this.cancelledWork = false;
         this.output.cancelled = false;
-        for (const prompt of this.pending.values()) prompt.cancelled = false;
+        for (const prompt of this.pending.values()) prompt.coveredByCancel = false;
         this.stopped.interruptFailed();
         this.tasks.foregroundCancelFailed();
         // The withdrawn requests reported no `running`: the work goes on.
@@ -878,7 +881,7 @@ export class V2Session implements RequestTarget {
   private stopForeground(): void {
     this.steeredPrompts.clear();
     for (const [uuid, prompt] of [...this.pending]) {
-      if (prompt.pushed) prompt.cancelled = true;
+      if (prompt.pushed) prompt.coveredByCancel = true;
       else this.failPrompt(uuid, RequestError.requestCancelled());
     }
     this.exitPlanInterruption = undefined;
@@ -937,19 +940,22 @@ export class V2Session implements RequestTarget {
    * calls that the work leaves open end `cancelled` before its idle. Nothing
    * of the session goes out after it resolves.
    *
-   * It resolves once the Claude Code process has exited. The process can write
-   * the last messages to the transcript as late as its exit, and a resume
-   * before that would not find them. The wait takes at most
-   * {@link CLOSE_TIMEOUT_MS}, as the SDK does not report every exit.
+   * It ends the query once Claude Code has started or cancelled every prompt
+   * that it has, and resolves once the Claude Code process has exited. The
+   * process can write the last messages to the transcript as late as its exit,
+   * and a resume before that would not find them. The waits take at most
+   * {@link CLOSE_TIMEOUT_MS} together, as the SDK does not report every exit.
    */
   close(): Promise<void> {
     this.closing ??= (async () => {
+      const timeout = new Promise<void>((resolve) => setTimeout(resolve, CLOSE_TIMEOUT_MS).unref());
       // Without the interrupt, a running turn goes on until the SDK ends the
       // process, 2 seconds after the query closed.
       void this.cancel();
-      // A prompt that Claude Code started is stored, so it needs its `messageId`, not -32800.
+      // Claude Code stores a prompt that it started, so -32800 would be wrong for it.
       if (this.pending.size > 0) {
-        await withTimeout(new Promise<void>((resolve) => (this.allAnswered = resolve)));
+        const allAnswered = new Promise<void>((resolve) => (this.onAllAnswered = resolve));
+        await Promise.race([allAnswered, timeout]);
       }
       // v2 asks to withdraw every request of the session before the close
       // response, also its background subagents' and the MCP OAuth runs'.
@@ -966,7 +972,7 @@ export class V2Session implements RequestTarget {
       this.endReports();
       this.input.end();
       this.query?.close();
-      await withTimeout(this.processExit);
+      await Promise.race([this.processExit, timeout]);
     })();
     return this.closing;
   }
@@ -1411,12 +1417,12 @@ export class V2Session implements RequestTarget {
   /**
    * Claude Code took in the prompt `uuid`: its `started` frame or its echo.
    * The prompt's `user_message` comes before the turn's `running`. v2 allows
-   * either order. The turn of a prompt that started after a cancel, before
-   * the interrupt arrived, ends cancelled.
+   * either order. A prompt can start after a cancel, before the interrupt
+   * arrives. Its turn then ends `cancelled`.
    */
   private promptStarted(uuid: string): void {
     this.stopped.promptStarted(uuid);
-    if (this.pending.get(uuid)?.cancelled) {
+    if (this.pending.get(uuid)?.coveredByCancel) {
       this.cancelledWork = true;
       this.output.cancelled = true;
     } else {
@@ -1857,7 +1863,7 @@ export class V2Session implements RequestTarget {
     const prompt = this.pending.get(uuid);
     if (!prompt) return undefined;
     this.pending.delete(uuid);
-    if (this.pending.size === 0) this.allAnswered?.();
+    if (this.pending.size === 0) this.onAllAnswered?.();
     prompt.signal.removeEventListener("abort", prompt.withdraw);
     return prompt;
   }
@@ -1890,12 +1896,4 @@ export class V2Session implements RequestTarget {
 function unlessWithdrawn<T>(signal: AbortSignal, send: () => Promise<T>): Promise<T> {
   if (signal.aborted) return Promise.reject(new Error("The request was withdrawn"));
   return send();
-}
-
-/** Waits for `step` of a close, for at most {@link CLOSE_TIMEOUT_MS}. */
-function withTimeout(step: Promise<void>): Promise<void> {
-  return Promise.race([
-    step,
-    new Promise<void>((resolve) => setTimeout(resolve, CLOSE_TIMEOUT_MS).unref()),
-  ]);
 }
