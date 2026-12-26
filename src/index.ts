@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { cliArgs } from "./agent-command.js";
+import { cliArgs, forwardCliSignal } from "./agent-command.js";
 import { claudeCliPath } from "./claude-cli.js";
 import { applyManagedPolicyEnv } from "./managed-policy.js";
 import { acpProtocolsFromEnv, serveAcp } from "./serve.js";
@@ -22,7 +22,7 @@ if (process.argv.includes("--cli")) {
       : (["SIGINT", "SIGTERM", "SIGHUP"] as const);
   for (const sig of signals) {
     process.on(sig, () => {
-      if (!child.killed) child.kill(sig);
+      forwardCliSignal(child, sig);
     });
   }
 
