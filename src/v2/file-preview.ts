@@ -21,13 +21,12 @@ export function fileChangePreviewHook(host: PreviewHost, logger: Logger): HookCa
   return {
     matcher: "Edit|Write",
     hooks: [
-      async (input, toolUseID, { signal }) => {
+      async (input, toolUseID) => {
         if (input.hook_event_name !== "PreToolUse" || !toolUseID) return { continue: true };
         try {
-          // Work that the client was told never ran shows nothing, as in `canUseTool`.
-          if (await host.dropsToolUse(toolUseID, input.agent_id, signal)) return { continue: true };
-          const target = await host.target(input.agent_id);
           // The work a cancel stopped shows nothing, as in `canUseTool`.
+          if (host.dropsToolUse(input.agent_id)) return { continue: true };
+          const target = await host.target(input.agent_id);
           if (target.cancelling()) return { continue: true };
           const toolInput = (input.tool_input ?? {}) as Record<string, unknown>;
           const content = await previewPatchContent(input.tool_name, toolInput, target.cwd, "v2");

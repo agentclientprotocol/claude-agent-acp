@@ -31,7 +31,6 @@ import { SettingsManager } from "../../settings.js";
 import { sleep } from "../../utils.js";
 import type { AgentHandle } from "../../v2/agent.js";
 import { v2ElicitationRequest } from "../../v2/elicitation.js";
-import { StoppedWork } from "../../v2/stopped-work.js";
 import { V2Session } from "../../v2/session.js";
 import { SessionTasks } from "../../v2/tasks.js";
 import {
@@ -133,6 +132,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
         queue.push(item);
         wake();
       };
+      const taken = new Set<unknown>();
       const fake: FakeClaudeCode = {
         options,
         prompts,
@@ -142,9 +142,17 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
           }
           return prompts[index];
         },
-        send: (message) => push({ value: message, done: false }),
+        send: (message) => {
+          taken.add(message.type === "command_lifecycle" ? message.command_uuid : message.uuid);
+          push({ value: message, done: false });
+        },
         end: (error) => push(error ?? { value: undefined, done: true }),
-        interrupt: vi.fn(async () => undefined),
+        // As Claude Code: it cancels the prompts that it did not start.
+        interrupt: vi.fn(async () => {
+          for (const prompt of prompts) {
+            if (!taken.has(prompt.uuid)) fake.send(lifecycle(prompt, "cancelled"));
+          }
+        }),
         cancelAsyncMessage: vi.fn(async (_uuid: string) => true),
         setPermissionMode: vi.fn(async () => {}),
         setModel: vi.fn(async () => {}),
@@ -1650,8 +1658,6 @@ describe("ACP v2 core", () => {
         await agent.notify(v2.methods.agent.session.cancel, { sessionId });
         expect(await first).toMatchObject({ code: -32800 });
         expect(await retry).toMatchObject({ code: -32800 });
-        await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
-        claude.send(lifecycle(cancelled, "cancelled"));
 
         const again = agent.request(v2.methods.agent.session.prompt, keyed);
         const prompt = await claude.prompt(1);
@@ -1867,14 +1873,11 @@ describe("ACP v2 core", () => {
       const queued = agent
         .request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT })
         .catch((error: unknown) => error);
-      const waiting = await claude.prompt(1);
+      await claude.prompt(1);
 
       await agent.notify(v2.methods.agent.session.cancel, { sessionId });
-      // The cancel answers the queued prompt at once.
       expect(await queued).toMatchObject({ code: -32800 });
-      await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalledWith({ cancelQueued: true }));
-      // Claude Code ends the queued prompt, then the interrupted work.
-      claude.send(lifecycle(waiting, "cancelled"));
+      expect(claude.interrupt).toHaveBeenCalledExactlyOnceWith({ cancelQueued: true });
       claude.send(result({ subtype: "error_during_execution", is_error: true }));
       claude.send(sessionState("idle"));
       await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
@@ -2733,11 +2736,9 @@ describe("ACP v2 core", () => {
       const first = agent
         .request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT })
         .catch((error: unknown) => error);
-      const queued = await claude.prompt(0);
+      await claude.prompt(0);
       await agent.notify(v2.methods.agent.session.cancel, { sessionId });
       expect(await first).toMatchObject({ code: -32800 });
-      await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
-      claude.send(lifecycle(queued, "cancelled"));
 
       const second = agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT });
       const prompt = await claude.prompt(1);
@@ -2750,51 +2751,41 @@ describe("ACP v2 core", () => {
     expect(client.sessionUpdates.at(-1)).toMatchObject({ state: "idle", stopReason: "end_turn" });
   });
 
-  it("drops the run of a prompt that a cancel answered after Claude Code took it in, and denies its tools", async () => {
-    const client = v2Client();
-    const decision = await client.connect(async (agent) => {
-      const { response, claude } = await openSession(agent);
-      const sessionId = response.sessionId;
-      const queued = agent
-        .request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT })
-        .catch((error: unknown) => error);
-      const prompt = await claude.prompt(0);
-      await agent.notify(v2.methods.agent.session.cancel, { sessionId });
-      expect(await queued).toMatchObject({ code: -32800 });
-      // Claude Code had taken the prompt in before the interrupt arrived.
-      claude.send(lifecycle(prompt, "started"));
-      claude.send(
-        assistant("msg_late", [
-          { type: "tool_use", id: "toolu_late", name: "Bash", input: { command: "make" } },
-        ]),
-      );
-      const decision = await claude.options.canUseTool!(
-        "Bash",
-        { command: "make" },
-        {
-          signal: new AbortController().signal,
-          toolUseID: "toolu_late",
-          requestId: "r1",
-          suggestions: [],
-        },
-      );
-      claude.send(result());
-      claude.send(sessionState("idle"));
-      // A later cycle shows that the session goes on.
-      claude.send(cycleStart());
-      claude.send(result());
-      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
-      return decision;
-    });
+  it.each(["cancel", "close"] as const)(
+    "inserts a prompt that Claude Code started before the interrupt of a session/%s arrived",
+    async (method) => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        const sessionId = response.sessionId;
+        const ask = () =>
+          agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT });
+        const [first, second] = [ask(), ask().catch((error: unknown) => error)];
+        const started = await claude.prompt(0);
+        const queued = await claude.prompt(1);
+        claude.interrupt.mockImplementationOnce(async () => {
+          claude.send(lifecycle(started, "started"));
+          claude.send(lifecycle(queued, "cancelled"));
+          claude.send(lifecycle(started, "cancelled"));
+        });
 
-    expect(decision).toEqual({ behavior: "deny", message: "The user cancelled this prompt." });
-    expect(client.permissionRequests).toEqual([]);
-    expect(
-      client.sessionUpdates.filter(
-        (update) => update.sessionUpdate === "user_message" || "toolCallId" in update,
-      ),
-    ).toEqual([]);
-  });
+        if (method === "close") {
+          await agent.request(v2.methods.agent.session.close, { sessionId });
+        } else {
+          await agent.notify(v2.methods.agent.session.cancel, { sessionId });
+        }
+
+        expect(await first).toEqual({ messageId: started.uuid });
+        expect(await second).toMatchObject({ code: -32800 });
+        await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+      });
+
+      expect(client.sessionUpdates.at(-1)).toMatchObject({
+        state: "idle",
+        stopReason: "cancelled",
+      });
+    },
+  );
 
   it.each([
     ["tool_use", "cancelled"],
@@ -3070,7 +3061,7 @@ describe("ACP v2 core", () => {
       await vi.waitFor(() => expect(client.states()).toEqual(["running"]));
       await agent.notify(v2.methods.agent.session.cancel, { sessionId });
       await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
-      // Never answered: the test ends before Claude Code starts it.
+      // Never started: the close at the test's end cancels it.
       agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT }).catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(claude.prompts).toHaveLength(0);
@@ -4509,53 +4500,29 @@ describe("ACP v2 core", () => {
     ).toEqual(["user_message", "compaction_update", "user_message"]);
   });
 
-  it.each([
-    [
-      "a prompt that Claude Code started after the cancel answered it",
-      ["result", "started", "cancelled", "late"],
-    ],
-    ["the turn that a cancelled frame closed", ["cancelled", "late"]],
-  ])("skips the late result of a dead turn: %s", async (_, events) => {
+  it("skips the late result of a dead turn that a cancelled frame closed", async () => {
     const client = v2Client();
     await client.connect(async (agent) => {
       const { response, claude } = await openSession(agent);
       const sessionId = response.sessionId;
-      const first = agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT });
-      const p1 = await claude.prompt(0);
-      claude.send(lifecycle(p1, "started"));
-      await first;
-      const second = agent
-        .request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT })
-        .catch((error: unknown) => error);
-      const p2 = await claude.prompt(1);
+      const prompted = agent.request(v2.methods.agent.session.prompt, {
+        sessionId,
+        prompt: PROMPT,
+      });
+      const prompt = await claude.prompt(0);
+      claude.send(lifecycle(prompt, "started"));
+      await prompted;
       await agent.notify(v2.methods.agent.session.cancel, { sessionId });
-      expect(await second).toMatchObject({ code: -32800 });
-      for (const event of events) {
-        if (event === "result") {
-          claude.send(
-            result({
-              subtype: "error_during_execution",
-              is_error: true,
-              terminal_reason: "aborted_streaming",
-            }),
-          );
-          claude.send(sessionState("idle"));
-        } else if (event === "started") {
-          claude.send(lifecycle(p2, "started"));
-        } else if (event === "cancelled") {
-          claude.send(lifecycle(events.includes("started") ? p2 : p1, "cancelled"));
-        } else {
-          // The dead turn's late result.
-          claude.send(
-            result({
-              subtype: "error_during_execution",
-              is_error: true,
-              terminal_reason: "aborted_streaming",
-            }),
-          );
-          claude.send(sessionState("idle"));
-        }
-      }
+      await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
+      claude.send(lifecycle(prompt, "cancelled"));
+      claude.send(
+        result({
+          subtype: "error_during_execution",
+          is_error: true,
+          terminal_reason: "aborted_streaming",
+        }),
+      );
+      claude.send(sessionState("idle"));
       // A later cycle shows that the session went on.
       claude.send(cycleStart());
       claude.send(result());
@@ -4571,44 +4538,6 @@ describe("ACP v2 core", () => {
       "cancelled",
       "end_turn",
     ]);
-  });
-
-  it("keeps dropping a prompt's run when another abandoned prompt's cancelled frame comes", async () => {
-    const client = v2Client();
-    await client.connect(async (agent) => {
-      const { response, claude } = await openSession(agent);
-      const sessionId = response.sessionId;
-      const ask = () =>
-        agent
-          .request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT })
-          .catch((error: unknown) => error);
-      const [b, c] = [ask(), ask()];
-      const [promptB, promptC] = [await claude.prompt(0), await claude.prompt(1)];
-      await agent.notify(v2.methods.agent.session.cancel, { sessionId });
-      expect(await b).toMatchObject({ code: -32800 });
-      expect(await c).toMatchObject({ code: -32800 });
-      // Claude Code had taken B in. The interrupt's `cancelQueued` ends C.
-      claude.send(lifecycle(promptB, "started"));
-      claude.send(lifecycle(promptC, "cancelled"));
-      for (const event of textDelta("msg_b", "B runs")) claude.send(event);
-      claude.send(
-        result({
-          subtype: "error_during_execution",
-          is_error: true,
-          terminal_reason: "aborted_streaming",
-        }),
-      );
-      claude.send(lifecycle(promptB, "completed"));
-      claude.send(sessionState("idle"));
-      claude.send(cycleStart());
-      claude.send(result());
-      await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
-    });
-
-    expect(
-      client.sessionUpdates.filter((update) => update.sessionUpdate === "agent_message_chunk"),
-    ).toEqual([]);
-    expect(client.sessionUpdates.at(-1)).toMatchObject({ state: "idle", stopReason: "end_turn" });
   });
 
   it.each([
@@ -5031,18 +4960,14 @@ describe("ACP v2 core", () => {
     ]);
   });
 
-  it("denies the AskUserQuestion of a prompt that a cancel answered, without asking", async () => {
+  it("denies the AskUserQuestion of a cycle that a cancel stopped before it showed anything, without asking", async () => {
     const client = v2Client();
     const decision = await client.connect(async (agent) => {
       const { response, claude } = await openSession(agent, { elicitation: { form: {} } });
-      const sessionId = response.sessionId;
-      const queued = agent
-        .request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT })
-        .catch((error: unknown) => error);
-      const prompt = await claude.prompt(0);
-      await agent.notify(v2.methods.agent.session.cancel, { sessionId });
-      expect(await queued).toMatchObject({ code: -32800 });
-      claude.send(lifecycle(prompt, "started"));
+      claude.send({ type: "system", subtype: "status", status: "requesting", uuid: randomUUID() });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await agent.notify(v2.methods.agent.session.cancel, { sessionId: response.sessionId });
+      await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
       claude.send(
         assistant("msg_late", [
           { type: "tool_use", id: "toolu_ask", name: "AskUserQuestion", input: {} },
@@ -7598,19 +7523,5 @@ describe("v2ElicitationRequest", () => {
       elicitationId: "e1",
     };
     expect(v2ElicitationRequest(request)).toBe(request);
-  });
-});
-
-describe("StoppedWork", () => {
-  it("forgets a tool use that canUseTool waited for in vain", async () => {
-    const stopped = new StoppedWork();
-    stopped.cancelled(["prompt"], false);
-    const abort = new AbortController();
-    const dropped = stopped.dropsToolUse("toolu_never_streamed", undefined, abort.signal);
-    abort.abort();
-    expect(await dropped).toBe(false);
-    expect(
-      (stopped as unknown as { toolUseWaiters: Map<string, unknown> }).toolUseWaiters.size,
-    ).toBe(0);
   });
 });
