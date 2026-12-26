@@ -4965,35 +4965,6 @@ describe("ACP v2 core", () => {
     ]);
   });
 
-  it("denies the AskUserQuestion of a cycle that a cancel stopped before it showed anything, without asking", async () => {
-    const client = v2Client();
-    const decision = await client.connect(async (agent) => {
-      const { response, claude } = await openSession(agent, { elicitation: { form: {} } });
-      claude.send({ type: "system", subtype: "status", status: "requesting", uuid: randomUUID() });
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      await agent.notify(v2.methods.agent.session.cancel, { sessionId: response.sessionId });
-      await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
-      claude.send(
-        assistant("msg_late", [
-          { type: "tool_use", id: "toolu_ask", name: "AskUserQuestion", input: {} },
-        ]),
-      );
-      return askPermission(claude, "AskUserQuestion", {
-        questions: [
-          {
-            question: "Which?",
-            header: "Which",
-            options: [{ label: "a" }, { label: "b" }],
-            multiSelect: false,
-          },
-        ],
-      });
-    });
-
-    expect(decision).toEqual({ behavior: "deny", message: "The user cancelled this prompt." });
-    expect(client.elicitations).toEqual([]);
-  });
-
   it("runs auto as acceptEdits, with a notice, for a model that does not support it", async () => {
     sdk.models = [
       {

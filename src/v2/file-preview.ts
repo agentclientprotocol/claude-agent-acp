@@ -14,18 +14,16 @@ import type { Logger } from "../logger.js";
 import { previewPatchContent } from "../diff.js";
 import type { PermissionHost } from "./permissions.js";
 
-/** The session of a tool use (the root's, or a subagent's), and the tool uses that a cancel drops. */
-export type PreviewHost = Pick<PermissionHost, "target" | "dropsToolUse">;
-
-export function fileChangePreviewHook(host: PreviewHost, logger: Logger): HookCallbackMatcher {
+export function fileChangePreviewHook(
+  host: Pick<PermissionHost, "target">,
+  logger: Logger,
+): HookCallbackMatcher {
   return {
     matcher: "Edit|Write",
     hooks: [
       async (input, toolUseID) => {
         if (input.hook_event_name !== "PreToolUse" || !toolUseID) return { continue: true };
         try {
-          // The work a cancel stopped shows nothing, as in `canUseTool`.
-          if (host.dropsToolUse(input.agent_id)) return { continue: true };
           const target = await host.target(input.agent_id);
           if (target.cancelling()) return { continue: true };
           const toolInput = (input.tool_input ?? {}) as Record<string, unknown>;

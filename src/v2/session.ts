@@ -12,10 +12,9 @@
  *   `discarded` or `refused` fails the prompt. While the adapter remembers
  *   an `idempotencyKey`, a retry shares the original prompt's response.
  * - The foreground work is Claude Code's turn: it starts with a prompt's
- *   `started` frame or echo, or with a cycle that Claude Code starts on its
- *   own, such as after a background task ends: at its model request when
- *   Claude Code reported no `idle` since the last result, else at the main
- *   conversation's output. It ends with the turn's `result`, whose stop reason
+ *   `started` frame or echo, or with the main conversation's model request
+ *   (a cycle that Claude Code starts on its own, such as after a background
+ *   task ends), and ends with the turn's `result`, whose stop reason
  *   and quota the idle carries (see `outcome.ts`). Claude Code's own
  *   `session_state_changed` stays `running` while background subagents work,
  *   which v2 lists as background work instead (`background`), so its `idle`
@@ -216,8 +215,8 @@ export class V2Session implements RequestTarget {
   private readonly requests = new Set<OpenRequest>();
   /** Whether `session/cancel` stops the open turn: its idle reports `cancelled`. */
   private cancelledWork = false;
-  /** What a cancel stopped before the client saw it, and the reach of its interrupt. */
-  readonly stopped = new StoppedWork();
+  /** The reach of the last cancel's interrupt, and the late result of a prompt that it stopped. */
+  private readonly stopped = new StoppedWork();
   /** The interrupt of the last `session/cancel`, while it runs. */
   private interrupting: Promise<void> | undefined;
   /** Pushes prompts in the order they came (see {@link prompt}). */
@@ -1020,10 +1019,6 @@ export class V2Session implements RequestTarget {
     return this.cancelledWork;
   }
 
-  dropsToolUse(agentId: string | undefined): boolean {
-    return agentId === undefined && this.stopped.dropping;
-  }
-
   /** The session of a permission request: this one, or a subagent's (see `canUseTool`). */
   target(agentId: string | undefined): Promise<RequestTarget> {
     return this.tasks.target(agentId, this);
@@ -1238,7 +1233,6 @@ export class V2Session implements RequestTarget {
         this.conversationReset();
         return;
       case "stream_event":
-        if (this.stopped.dropping) return;
         if (message.parent_tool_use_id === null) {
           this.outputStarts();
           this.wentOnPastApiError();
@@ -1248,7 +1242,6 @@ export class V2Session implements RequestTarget {
         return;
       case "assistant":
         if (message.parent_tool_use_id === null) this.usage.assistant(message.message.model);
-        if (this.stopped.dropping) return;
         if (message.parent_tool_use_id === null) {
           // Claude Code's sign-in message and its message for a failed API
           // request are not shown as Claude's text (see `TurnReport`).
@@ -1281,7 +1274,6 @@ export class V2Session implements RequestTarget {
           }
           return;
         }
-        if (this.stopped.dropping) return;
         return this.toolResultMessage(message);
       case "result":
         return this.result(message);
@@ -1301,20 +1293,13 @@ export class V2Session implements RequestTarget {
           case "status":
             // Claude Code's report of the mode after a change, also one of its own.
             if (message.permissionMode) this.modeChanged(message.permissionMode);
-            // Each model request starts with one.
-            if (message.status === "requesting") {
-              this.stopped.modelRequestSinceResult = true;
-              // With no `idle` since the last result, Claude Code stayed
-              // `running`, as it does while background subagents work: the
-              // client was told `idle` at that result, and this request's
-              // first output can take long to come.
-              if (this.idleOwed && !this.stopped.dropping) this.outputStarts();
-            }
+            // Each model request of the main conversation starts with one, so a
+            // cycle is reported while the model has not answered yet.
+            if (message.status === "requesting") this.outputStarts();
             this.report(message);
             return;
           case "local_command_output":
             // The output of a local command, such as `/cost`.
-            if (this.stopped.dropping) return;
             this.output.agentMessage(message.content, message.uuid);
             return;
           case "commands_changed":
@@ -1471,11 +1456,10 @@ export class V2Session implements RequestTarget {
   }
 
   /**
-   * Output of the main conversation, or a model request after a result that
-   * no `idle` followed, while no turn is open starts a cycle
-   * that Claude Code started on its own. Without lifecycle frames, a pushed
-   * prompt's output can come before its echo, so output while one waits is
-   * that prompt's, and its echo opens the turn.
+   * A model request or output of the main conversation while no turn is open
+   * belongs to a cycle that Claude Code started on its own. Without lifecycle
+   * frames, a pushed prompt's output can come before its echo, so output while
+   * one waits is that prompt's, and its echo opens the turn.
    */
   private outputStarts(): void {
     if (this.foreground) return;

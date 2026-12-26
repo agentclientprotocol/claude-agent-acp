@@ -132,7 +132,7 @@ import { subagentHooks } from "./child-config.js";
 import { modelSwitchHook, SessionConfig } from "./config.js";
 import { v2ElicitationRequest } from "./elicitation.js";
 import { fileChangePreviewHook } from "./file-preview.js";
-import { canUseTool, denyingStoppedWork } from "./permissions.js";
+import { canUseTool } from "./permissions.js";
 import { PromptKeys } from "./prompt-keys.js";
 import { ReplayHolds } from "./replay-hold.js";
 import { reportHooks } from "./reports.js";
@@ -1519,7 +1519,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       mcpServers,
       permissionMode: mode,
       allowDangerouslySkipPermissions: allowBypass,
-      canUseTool: denyingStoppedWork(session, session.elicitations.canUseTool(canUseTool(session))),
+      canUseTool: session.elicitations.canUseTool(canUseTool(session)),
       // MCP elicitations and the refusal fallback, for the modes the client
       // renders. Without forms, AskUserQuestion is disallowed (below).
       ...elicitationOptions,
