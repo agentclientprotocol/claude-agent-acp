@@ -369,13 +369,17 @@ export function toAcpNotifications(
       case "thinking_delta": {
         // Recent models default `thinking.display` to "omitted", which streams
         // signature-only thinking blocks whose text is empty.
-        if (chunk.thinking) {
+        const narration = isNarration(chunk);
+        // A thinking block ends with "\n\n", a text block doesn't. In the reply,
+        // a client would show it as extra space before the next tool call.
+        const text = narration ? chunk.thinking.trimEnd() : chunk.thinking;
+        if (text) {
           update = {
             // Narration is part of the reply, as in Claude Code's terminal UI.
-            sessionUpdate: isNarration(chunk) ? "agent_message_chunk" : "agent_thought_chunk",
+            sessionUpdate: narration ? "agent_message_chunk" : "agent_thought_chunk",
             content: {
               type: "text",
-              text: chunk.thinking,
+              text,
             },
           };
         }
