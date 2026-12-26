@@ -196,6 +196,10 @@ The preflight fails with `release-please is jammed`. While a merged release PR
 still carries `autorelease: pending`, release-please refuses to open any new
 release PR at all, so every later release stalls silently until this is cleared.
 
+Only the publish run of the release commit creates the release, and a later push
+does not retry it. If its `release-please` job failed, re-run that first
+(`gh run rerun <run-id> --failed`), and go on here only if that does not help.
+
 Take the release notes release-please already wrote into the changelog, create
 the missing release, then move the label the way release-please would have:
 
