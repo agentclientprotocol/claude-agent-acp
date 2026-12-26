@@ -30310,6 +30310,8 @@ describe("turn steering (_session/steering)", () => {
     async function runSteer(options: {
       steer?: string;
       capabilities?: string[];
+      /** A local command's output, which Claude Code sends before the echo. */
+      beforeEcho?: any[];
       answer?: any[];
       result: Record<string, unknown>;
       promptResult?: Record<string, unknown>;
@@ -30352,6 +30354,8 @@ describe("turn steering (_session/steering)", () => {
           const steered = await iter.next();
           const queued = await iter.next();
           yield { ...createResultMessage(), origin: { kind: "task-notification" } };
+          yield { type: "command_lifecycle", command_uuid: steered.value.uuid, state: "started" };
+          yield* options.beforeEcho ?? [];
           yield userEcho(steered.value);
           yield* options.answer ?? [];
           yield answerTo(steered.value, options.result);
@@ -30395,6 +30399,11 @@ describe("turn steering (_session/steering)", () => {
     });
 
     it.each<[string, Omit<Parameters<typeof runSteer>[0], "capabilities">, string[]]>([
+      [
+        "a local command's output, once",
+        { beforeEcho: [createAssistantText("cached answer")], result: resultOnly },
+        ["cached answer"],
+      ],
       ["an error that only its result has", { result: failedResult }, [boom]],
       [
         "an error after a part of its answer",
@@ -30487,12 +30496,12 @@ describe("turn steering (_session/steering)", () => {
       }),
     ).resolves.toEqual({ outcome: "injected" });
 
-    const pendingUuid = [...(agent.sessions["test-session"].autonomousSteeredUuids ?? [])][0];
+    const pendingUuid = [...(agent.sessions["test-session"].autonomousSteers?.uuids ?? [])][0];
     expect(pendingUuid).toBeDefined();
 
     await agent.cancel({ sessionId: "test-session" });
 
-    expect(agent.sessions["test-session"].autonomousSteeredEchoes).toBeUndefined();
+    expect(agent.sessions["test-session"].autonomousSteers?.pending).toBe(false);
     expect(agent.sessions["test-session"].cancelledPrompts?.has(pendingUuid!)).toBe(true);
 
     finish.resolve();

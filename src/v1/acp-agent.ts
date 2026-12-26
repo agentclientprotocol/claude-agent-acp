@@ -174,6 +174,7 @@ import {
   clientSupportsAsyncTasks,
 } from "../async-tasks.js";
 import { SessionBackgroundWork } from "./background-work.js";
+import { AutonomousSteers } from "./autonomous-steering.js";
 import {
   ASYNC_TASK_STOP_METHOD,
   parseAsyncTaskStopRequest,
@@ -307,6 +308,7 @@ import {
   isSyntheticUsageLimitMessage,
   type PublishedSessionFailure,
   providerFailureCategory,
+  resultFailureKind,
   SessionFailureController,
   type SessionFailureState,
   sessionFailureMeta,
@@ -507,7 +509,13 @@ import {
   providerCacheKeyFor,
   readContextUsage,
 } from "../context-window.js";
-import { isFailedResult, isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
+import {
+  isFailedResult,
+  isLoginRequiredText,
+  resultEnd,
+  type ResultEnd,
+  turnErrorData,
+} from "../result-end.js";
 import {
   STARTUP_FAILURE_RESULTS_ENV,
   rejectSkippedSettings,
@@ -1461,13 +1469,7 @@ export type Session = {
    *  yields none, and a pre-counted debt that never drains would mask one
    *  future issue-#825 detection. */
   lastSessionState?: "idle" | "running" | "requires_action";
-  /** Steer UUIDs injected into an active autonomous cycle whose replay echoes
-   *  have not been consumed yet (parallel to `Turn.steeredEchoes`). */
-  autonomousSteeredEchoes?: Set<string>;
-  /** The UUIDs of all steers injected into autonomous cycles. Kept after the
-   *  cycle ends: Claude Code can take a steer in only then, and the result that
-   *  names it must still not count as a queued prompt's. */
-  autonomousSteeredUuids?: Set<string>;
+  autonomousSteers?: AutonomousSteers;
   /** How many trailing `session_state_changed: idle` messages are already
    *  accounted for: every result is followed by one (user-turn results that
    *  terminate a turn — settle, reject, or orphan skip — and autonomous
@@ -1643,13 +1645,6 @@ function isTaskNotificationRecord(message: unknown): boolean {
     { kind?: unknown; subkind?: unknown } | null | undefined;
   return origin?.kind === "task-notification" && origin.subkind === undefined;
 }
-
-/** The session failure of an error result at one of Claude Code's limits. */
-const LIMIT_FAILURE_CATEGORY = {
-  error_max_budget_usd: "budget_exhausted",
-  error_max_turns: "context_exhausted",
-  error_max_structured_output_retries: "provider_error",
-} as const satisfies Record<string, ClaudeFailureKind>;
 
 function raceWithAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -3664,8 +3659,7 @@ export class ClaudeAcpAgent {
         this.startForeground(sessionId, turnInFlight);
       }
     } else {
-      (session.autonomousSteeredEchoes ??= new Set()).add(steeredUuid);
-      (session.autonomousSteeredUuids ??= new Set()).add(steeredUuid);
+      (session.autonomousSteers ??= new AutonomousSteers()).add(steeredUuid);
     }
     (session.sentUserUuids ??= new Set()).add(steeredUuid);
     session.input.push(userMessage);
@@ -4140,43 +4134,56 @@ export class ClaudeAcpAgent {
       lastRefusalExplanation = null;
     };
 
-    /** Show the client how a steer of an autonomous cycle ended, when only its
-     *  result tells: no prompt response carries its error, and the lanes that
-     *  forward a result's text are for the user's turns. */
-    const reportAutonomousSteerEnd = async (
+    /** Claude Code took `uuid` in. If that is a steer of an autonomous cycle,
+     *  its answer starts here: what the cycle sent before is not part of it. A
+     *  local command's output comes after the `started` frame but before the
+     *  echo, so the first of the two counts. */
+    const autonomousSteerTaken = (uuid: string) => {
+      if (!session.autonomousSteers?.taken(uuid) || session.activeTurn) return;
+      resetFailureScratch();
+      session.emittedAssistantText = false;
+    };
+
+    /** The session failure of a result that failed its work. */
+    const resultFailure = (
       message: SDKResultMessage,
-      deliveredText: boolean,
-      deliveredCompactionOutput: boolean,
+      ended: Extract<ResultEnd, { error: string }>,
     ) => {
+      const kind = resultFailureKind(
+        message,
+        ended,
+        lastAssistantError,
+        lastAssistantWasUsageLimit,
+      );
+      // The text and the reset of a refused request. At one of Claude Code's
+      // own limits only the result tells.
+      return message.subtype === "success" || message.subtype === "error_during_execution"
+        ? {
+            kind,
+            title: lastAssistantFailureTitle ?? ended.error,
+            resetsAt: turnQuotaResetsAt(),
+          }
+        : { kind, title: ended.error };
+    };
+
+    /** Tell the client how a steer of an autonomous cycle ended, as far as the
+     *  stream did not: no prompt response carries its outcome. */
+    const reportAutonomousSteerEnd = async (message: SDKResultMessage, answerShown: boolean) => {
       const ended = resultEnd(message);
       let text: string | null = null;
       if ("error" in ended) {
         if (supportsAirSessionFailures(this.clientCapabilities)) {
-          const kind = ended.loginRequired
-            ? "auth_required"
-            : message.subtype === "success"
-              ? providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit, {
-                  status: message.api_error_status,
-                  text: ended.error,
-                })
-              : message.subtype === "error_during_execution"
-                ? providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit)
-                : LIMIT_FAILURE_CATEGORY[message.subtype];
-          await publishSessionFailure(kind, {
-            turnScoped: false,
-            title: lastAssistantFailureTitle ?? ended.error,
-            resetsAt: turnQuotaResetsAt(),
-          });
+          const { kind, ...failure } = resultFailure(message, ended);
+          await publishSessionFailure(kind, { turnScoped: false, ...failure });
           return;
         }
         // An API error usually came as an assistant message already.
-        if (!deliveredText || lastAssistantFailureTitle !== ended.error) text = ended.error;
+        if (!answerShown || lastAssistantFailureTitle !== ended.error) text = ended.error;
       } else if (ended.stopReason === "refusal") {
         text = lastRefusalExplanation;
       } else if (
         message.subtype === "success" &&
-        !deliveredText &&
-        !deliveredCompactionOutput &&
+        !answerShown &&
         (message.usage.output_tokens ?? 0) === 0
       ) {
         text = message.result;
@@ -5098,6 +5105,22 @@ export class ClaudeAcpAgent {
       );
     };
 
+    /** Fail the active turn with the error of its result. */
+    const failActiveByResult = async (
+      message: SDKResultMessage,
+      ended: Extract<ResultEnd, { error: string }>,
+    ) => {
+      const { kind, title, resetsAt } = resultFailure(message, ended);
+      await failActiveWithSessionFailure(
+        kind,
+        ended.loginRequired
+          ? RequestError.authRequired()
+          : turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
+        title,
+        resetsAt,
+      );
+    };
+
     /** Reject every in-flight turn — used when the stream dies. After a
      *  cancel, the active turn and an autonomous cycle end "cancelled"
      *  instead: the abort the cancel started can kill the stream, and that
@@ -5338,6 +5361,7 @@ export class ClaudeAcpAgent {
             wakeup_source?: string;
             scheduled_for?: number;
           };
+          if (frame.state !== "queued") autonomousSteerTaken(frame.command_uuid);
           switch (frame.state) {
             case "started": {
               // CLIs 2.1.307+ (capability lifecycle_wakeup_source_v1) mark a
@@ -6403,13 +6427,8 @@ export class ClaudeAcpAgent {
             const resultUserUuids =
               message.user_message_uuids ??
               (message.user_message_uuid !== undefined ? [message.user_message_uuid] : []);
-            // The answer to a steer of an autonomous cycle belongs to that
-            // cycle, also when it has a `human` origin (the steer interrupted
-            // the cycle, or ran after it). In the user lane it would settle a
-            // prompt that waits behind the steer.
-            const answersAutonomousSteer = resultUserUuids.some((uuid) =>
-              session.autonomousSteeredUuids?.has(uuid),
-            );
+            const answeredSteers = session.autonomousSteers?.answered(resultUserUuids) ?? [];
+            const answersAutonomousSteer = answeredSteers.length > 0;
             const isAutonomousResult =
               (startedByClaudeCode || answersAutonomousSteer) && !answersPrompt;
             // A result with no turn to claim it also ends the cycle that
@@ -6422,16 +6441,15 @@ export class ClaudeAcpAgent {
             // and the #825 detector, which needs an unsettled turn, work as
             // before.
             const endsOwnCycle = isAutonomousResult || noTurnOwnsCycle();
-            for (const uuid of resultUserUuids) session.autonomousSteeredEchoes?.delete(uuid);
             const autonomousSteerPending =
               !session.cancelled &&
               endsOwnCycle &&
-              (session.autonomousSteeredEchoes?.size ?? 0) > 0 &&
+              session.autonomousSteers?.pending === true &&
               !answersAutonomousSteer;
             // A placeholder result (`num_turns: 0`, see below) comes before
             // the followup that answers it, so the autonomous turn goes on. If
             // no followup comes, the idle ends it. An interrupted autonomous
-            // cycle whose steer has not echoed yet also keeps the cycle open.
+            // cycle whose steer still waits also keeps the cycle open.
             if (endsOwnCycle && asyncTasks.autonomousTurnOpen && !autonomousSteerPending) {
               if (message.num_turns > 0 || message.is_error) {
                 await asyncTasks.autonomousTurnEnded(
@@ -6516,8 +6534,7 @@ export class ClaudeAcpAgent {
               if (
                 pendingGoalUpdate &&
                 (isAutonomousResult
-                  ? answersAutonomousSteer &&
-                    resultUserUuids.includes(pendingGoalUpdate.commandUuid)
+                  ? answeredSteers.includes(pendingGoalUpdate.commandUuid)
                   : pendingGoalUpdate.started)
               ) {
                 session.pendingGoalUpdate = undefined;
@@ -6748,8 +6765,7 @@ export class ClaudeAcpAgent {
                 } else if (answersAutonomousSteer && !isAbortedResult(message)) {
                   await reportAutonomousSteerEnd(
                     message,
-                    deliveredAssistantText,
-                    deliveredCompactionOutput,
+                    deliveredAssistantText || deliveredCompactionOutput,
                   );
                 }
                 // CLI 2.1.274+ answers background-task completions that were
@@ -6921,23 +6937,7 @@ export class ClaudeAcpAgent {
               switch (message.subtype) {
                 case "success": {
                   if ("error" in ended) {
-                    if (ended.loginRequired) {
-                      await failActiveWithSessionFailure(
-                        "auth_required",
-                        RequestError.authRequired(),
-                        ended.error,
-                      );
-                      break;
-                    }
-                    await failActiveWithSessionFailure(
-                      providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit, {
-                        status: message.api_error_status,
-                        text: ended.error,
-                      }),
-                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
-                      lastAssistantFailureTitle ?? ended.error,
-                      turnQuotaResetsAt(),
-                    );
+                    await failActiveByResult(message, ended);
                     break;
                   }
                   // `end_turn` keeps the stop reason as it was.
@@ -6994,12 +6994,7 @@ export class ClaudeAcpAgent {
                 }
                 case "error_during_execution":
                   if ("error" in ended) {
-                    await failActiveWithSessionFailure(
-                      providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
-                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
-                      lastAssistantFailureTitle ?? ended.error,
-                      turnQuotaResetsAt(),
-                    );
+                    await failActiveByResult(message, ended);
                     break;
                   }
                   stopReason = ended.stopReason;
@@ -7008,11 +7003,7 @@ export class ClaudeAcpAgent {
                 case "error_max_turns":
                 case "error_max_structured_output_retries":
                   if ("error" in ended) {
-                    await failActiveWithSessionFailure(
-                      LIMIT_FAILURE_CATEGORY[message.subtype],
-                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
-                      ended.error,
-                    );
+                    await failActiveByResult(message, ended);
                     break;
                   }
                   stopReason = ended.stopReason;
@@ -7388,13 +7379,7 @@ export class ClaudeAcpAgent {
                 ) {
                   session.activeTurn.steeredAwaitingResult = true;
                 }
-                session.autonomousSteeredEchoes?.delete(message.uuid);
-                if (session.autonomousSteeredUuids?.has(message.uuid) && !session.activeTurn) {
-                  // The steer's answer starts here: what the cycle sent before
-                  // does not count as it (see `reportAutonomousSteerEnd`).
-                  resetFailureScratch();
-                  session.emittedAssistantText = false;
-                }
+                autonomousSteerTaken(message.uuid);
                 // A message typed in another client of the session (Remote
                 // Control from claude.ai or the mobile app). The prompts and
                 // steers of this adapter's client are stamped human too, so
@@ -8161,7 +8146,7 @@ export class ClaudeAcpAgent {
       session.cancelledPrompts.add(turn.promptUuid);
       for (const uuid of turn.steeredUuids ?? []) session.cancelledPrompts.add(uuid);
     }
-    for (const uuid of session.autonomousSteeredUuids ?? []) session.cancelledPrompts.add(uuid);
+    for (const uuid of session.autonomousSteers?.uuids ?? []) session.cancelledPrompts.add(uuid);
     for (const turn of session.turnQueue ?? []) turn.localCommandAbort?.abort();
     session.pendingExitPlanModeInterruption = undefined;
     // The stream already ended (see closeQueryStream): every in-flight turn was
@@ -8218,13 +8203,9 @@ export class ClaudeAcpAgent {
         abandoned.push(uuid);
       }
     }
-    if (session.autonomousSteeredEchoes) {
-      for (const uuid of session.autonomousSteeredEchoes) {
-        this.trackOrphanCommand(session, uuid, "pending");
-        abandoned.push(uuid);
-      }
-      session.autonomousSteeredEchoes = undefined;
-      session.autonomousSteeredUuids = undefined;
+    for (const uuid of session.autonomousSteers?.abandon() ?? []) {
+      this.trackOrphanCommand(session, uuid, "pending");
+      abandoned.push(uuid);
     }
     // Capture the orphan-accounting lane before anything can await: the
     // consumer latches msgLifecycleV1 when it drains the first system/init,
@@ -9702,8 +9683,6 @@ export class ClaudeAcpAgent {
   /** End the session's model cycle that Claude Code started on its own, if one
    *  runs. */
   private endAutonomousCycle(sessionId: string): void {
-    const session = this.sessions[sessionId];
-    if (session) session.autonomousSteeredEchoes = undefined;
     this.endForeground(sessionId, AUTONOMOUS_CYCLE);
   }
 

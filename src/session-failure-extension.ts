@@ -3,6 +3,7 @@ import {
   getSessionMessages,
   type SDKAPIRetryMessage,
   type SDKAssistantMessageError,
+  type SDKResultMessage,
   USAGE_LIMIT_ERROR_PREFIXES,
 } from "@anthropic-ai/claude-agent-sdk";
 import { randomUUID } from "node:crypto";
@@ -603,5 +604,34 @@ export function providerFailureCategory(
       return "provider_error";
     default:
       return "provider_error";
+  }
+}
+
+/** The session failure of an error result at one of Claude Code's limits. */
+const LIMIT_FAILURE_CATEGORY = {
+  error_max_budget_usd: "budget_exhausted",
+  error_max_turns: "context_exhausted",
+  error_max_structured_output_retries: "provider_error",
+} as const satisfies Record<string, ClaudeFailureKind>;
+
+/** The session failure of a result that failed its work (see `resultEnd`).
+ *  `errorKind` and `isUsageLimit` tell of the last assistant message. */
+export function resultFailureKind(
+  result: SDKResultMessage,
+  ended: { error: string; loginRequired: boolean },
+  errorKind: SDKAssistantMessageError | undefined,
+  isUsageLimit: boolean,
+): ClaudeFailureKind {
+  if (ended.loginRequired) return "auth_required";
+  switch (result.subtype) {
+    case "success":
+      return providerFailureCategory(errorKind, isUsageLimit, {
+        status: result.api_error_status,
+        text: ended.error,
+      });
+    case "error_during_execution":
+      return providerFailureCategory(errorKind, isUsageLimit);
+    default:
+      return LIMIT_FAILURE_CATEGORY[result.subtype];
   }
 }
