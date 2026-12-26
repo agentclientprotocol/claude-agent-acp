@@ -341,21 +341,28 @@ export function forgetPublishedTaskPlan(state: TaskState): void {
   publishedTaskPlans.delete(state);
 }
 
-/* Callbacks are keyed globally because the SDK hook is process-wide, but each
- * entry retains its owning ACP session so cancellation/teardown can release it. */
-const toolUseCallbacks = new Map<
-  string,
-  {
-    ownerId?: string;
-    cleanupTimer?: ReturnType<typeof setTimeout>;
-    onPostToolUseHook?: (
-      toolUseID: string,
-      toolInput: unknown,
-      toolResponse: unknown,
-    ) => Promise<void>;
-    onRelease?: () => void;
+type ToolUseCallbackEntry = {
+  cleanupTimer?: ReturnType<typeof setTimeout>;
+  onPostToolUseHook?: (
+    toolUseID: string,
+    toolInput: unknown,
+    toolResponse: unknown,
+  ) => Promise<void>;
+  onRelease?: () => void;
+};
+
+/* Callbacks are scoped by owning ACP session (`ownerId`) so concurrent sessions
+ * sharing a toolUseID cannot overwrite or leak each other's PostToolUse hooks. */
+const toolUseCallbacks = new Map<string | undefined, Map<string, ToolUseCallbackEntry>>();
+
+function resolveCallbackOwner(toolUseID: string, ownerId?: string): string | undefined {
+  if (ownerId !== undefined) return ownerId;
+  if (toolUseCallbacks.get(undefined)?.has(toolUseID)) return undefined;
+  for (const [bucketOwner, bucket] of toolUseCallbacks) {
+    if (bucket.has(toolUseID)) return bucketOwner;
   }
->();
+  return undefined;
+}
 
 /* Setup callbacks that will be called when receiving hooks from Claude Code.
  * `onRelease` runs once when the callback leaves the registry: after the hook
@@ -375,44 +382,56 @@ export const registerHookCallback = (
   },
   ownerId?: string,
 ) => {
-  unregisterHookCallback(toolUseID);
-  toolUseCallbacks.set(toolUseID, {
-    ownerId,
+  unregisterHookCallback(toolUseID, ownerId);
+  let bucket = toolUseCallbacks.get(ownerId);
+  if (!bucket) {
+    bucket = new Map();
+    toolUseCallbacks.set(ownerId, bucket);
+  }
+  bucket.set(toolUseID, {
     onPostToolUseHook,
     onRelease,
   });
 };
 
-export function unregisterHookCallback(toolUseID: string): void {
-  const callback = toolUseCallbacks.get(toolUseID);
-  if (callback?.cleanupTimer) clearTimeout(callback.cleanupTimer);
-  toolUseCallbacks.delete(toolUseID);
-  callback?.onRelease?.();
+export function unregisterHookCallback(toolUseID: string, ownerId?: string): void {
+  const bucketOwner = ownerId !== undefined ? ownerId : resolveCallbackOwner(toolUseID);
+  const bucket = toolUseCallbacks.get(bucketOwner);
+  const callback = bucket?.get(toolUseID);
+  if (!callback || !bucket) return;
+  if (callback.cleanupTimer) clearTimeout(callback.cleanupTimer);
+  bucket.delete(toolUseID);
+  if (bucket.size === 0) toolUseCallbacks.delete(bucketOwner);
+  callback.onRelease?.();
 }
 
 /** Whether a PostToolUse callback for the tool use is still registered. */
-export function hasHookCallback(toolUseID: string): boolean {
-  return toolUseCallbacks.has(toolUseID);
+export function hasHookCallback(toolUseID: string, ownerId?: string): boolean {
+  const bucketOwner = ownerId !== undefined ? ownerId : resolveCallbackOwner(toolUseID);
+  return toolUseCallbacks.get(bucketOwner)?.has(toolUseID) === true;
 }
 
 /** PostToolUse normally follows tool_result, so keep the callback for a short
  * grace period while still bounding retention when the hook never arrives. */
-export function completeHookCallback(toolUseID: string): void {
-  const callback = toolUseCallbacks.get(toolUseID);
+export function completeHookCallback(toolUseID: string, ownerId?: string): void {
+  const bucketOwner = ownerId !== undefined ? ownerId : resolveCallbackOwner(toolUseID);
+  const callback = toolUseCallbacks.get(bucketOwner)?.get(toolUseID);
   if (!callback || callback.cleanupTimer) return;
-  callback.cleanupTimer = setTimeout(() => unregisterHookCallback(toolUseID), 30_000);
+  callback.cleanupTimer = setTimeout(() => unregisterHookCallback(toolUseID, bucketOwner), 30_000);
   callback.cleanupTimer.unref?.();
 }
 
 export function clearHookCallbacks(ownerId: string): void {
-  for (const [toolUseID, callback] of toolUseCallbacks) {
-    if (callback.ownerId === ownerId) unregisterHookCallback(toolUseID);
+  const bucket = toolUseCallbacks.get(ownerId);
+  if (!bucket) return;
+  for (const toolUseID of [...bucket.keys()]) {
+    unregisterHookCallback(toolUseID, ownerId);
   }
 }
 
 /* A callback for Claude Code that is called when receiving a PostToolUse hook */
 export const createPostToolUseHook =
-  (options?: { onEnterPlanMode?: () => Promise<void> }): HookCallback =>
+  (options?: { ownerId?: string; onEnterPlanMode?: () => Promise<void> }): HookCallback =>
   async (input: any, toolUseID: string | undefined): Promise<{ continue: boolean }> => {
     if (input.hook_event_name === "PostToolUse") {
       // Handle EnterPlanMode tool - notify client of mode change after successful execution
@@ -421,13 +440,17 @@ export const createPostToolUseHook =
       }
 
       if (toolUseID) {
-        const onPostToolUseHook = toolUseCallbacks.get(toolUseID)?.onPostToolUseHook;
+        const bucketOwner =
+          options?.ownerId !== undefined ? options.ownerId : resolveCallbackOwner(toolUseID);
+        const onPostToolUseHook = toolUseCallbacks
+          .get(bucketOwner)
+          ?.get(toolUseID)?.onPostToolUseHook;
         try {
           if (onPostToolUseHook) {
             await onPostToolUseHook(toolUseID, input.tool_input, input.tool_response);
           }
         } finally {
-          unregisterHookCallback(toolUseID);
+          unregisterHookCallback(toolUseID, bucketOwner);
         }
       }
     }

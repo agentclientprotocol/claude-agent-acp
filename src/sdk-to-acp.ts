@@ -295,10 +295,15 @@ export function toAcpNotifications(
     // a replay, the history names them (see `taskOutputFiles`). A live task can
     // end before the result of the call that started it.
     outputFiles?: ReadonlyMap<string, string>;
+    // Owning Query session for PostToolUse callback scoping (defaults to `sessionId`).
+    // A v2 subagent streams under its own child sessionId while its hooks fire on the
+    // root session's Query.
+    hookOwnerId?: string;
   },
 ): SessionNotification[] {
   const taskState = options?.taskState ?? new Map();
   const registerHooks = options?.registerHooks !== false;
+  const hookOwnerId = options?.hookOwnerId ?? sessionId;
   const renderer = toolCallRenderer(options);
   if (typeof content === "string") {
     if (content.length === 0) {
@@ -440,7 +445,7 @@ export function toAcpNotifications(
                 },
                 onRelease: () => options?.toolCallFields?.finishHook(hookToolCallId),
               },
-              sessionId,
+              hookOwnerId,
             );
           }
 
@@ -484,7 +489,7 @@ export function toAcpNotifications(
         // Resolve the server tool through the normal result path without rendering
         // opaque ciphertext. Server tools have no later PostToolUse hook to await.
         const result = chunk.content;
-        if (registerHooks) unregisterHookCallback(chunk.tool_use_id);
+        if (registerHooks) unregisterHookCallback(chunk.tool_use_id, hookOwnerId);
         output.push(
           ...toAcpNotifications(
             [
@@ -521,7 +526,7 @@ export function toAcpNotifications(
       case "mcp_tool_result": {
         const wasEmitted = options?.emittedToolCalls?.has(chunk.tool_use_id) === true;
         options?.emittedToolCalls?.delete(chunk.tool_use_id);
-        if (registerHooks) completeHookCallback(chunk.tool_use_id);
+        if (registerHooks) completeHookCallback(chunk.tool_use_id, hookOwnerId);
         finishedToolCallId = chunk.tool_use_id;
         // Why this is_error result carries harness prose instead of tool
         // output (user-rejected / interrupted / …), when the SDK said so.
@@ -714,7 +719,7 @@ export function toAcpNotifications(
       // stay tracked until its callback leaves the registry.
       options?.toolCallFields?.finishResult(
         finishedToolCallId,
-        hasHookCallback(finishedToolCallId),
+        hasHookCallback(finishedToolCallId, hookOwnerId),
       );
     }
   }
@@ -742,6 +747,8 @@ export function streamEventToAcpNotifications(
     // The stream's record for unstreamedRemainder, updated in place. With it,
     // a thinking block is held while it can be narration (see releasedDelta).
     streamedBlocks?: StreamedBlock[];
+    // See toAcpNotifications.
+    hookOwnerId?: string;
   },
 ): SessionNotification[] {
   const event = message.event;
@@ -759,6 +766,7 @@ export function streamEventToAcpNotifications(
     emittedToolCalls: options?.emittedToolCalls,
     toolCallFields: options?.toolCallFields,
     messageId: options?.messageId,
+    hookOwnerId: options?.hookOwnerId,
   };
   switch (event.type) {
     case "content_block_start": {

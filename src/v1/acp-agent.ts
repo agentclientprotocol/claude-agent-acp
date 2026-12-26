@@ -4620,7 +4620,7 @@ export class ClaudeAcpAgent {
       const terminalExit =
         toolUse && new AcpToolCallRenderer(this.toolCallCapabilities).terminalExit(toolUse);
       if (terminalExit) report._meta = { ...report._meta, ...terminalExit };
-      unregisterHookCallback(toolCallId);
+      unregisterHookCallback(toolCallId, params.sessionId);
       session.emittedToolCalls.delete(toolCallId);
       delete session.toolUseCache[toolCallId];
       session.toolCallFields?.delete(toolCallId);
@@ -5830,7 +5830,7 @@ export class ClaudeAcpAgent {
                 break;
               }
               case "permission_denied": {
-                unregisterHookCallback(message.tool_use_id);
+                unregisterHookCallback(message.tool_use_id, params.sessionId);
                 // A tool call was auto-denied (by a rule, the classifier,
                 // dontAsk mode, etc.) before running. The tool_use block was
                 // already emitted as a `tool_call`, so mark it failed with the
@@ -11268,6 +11268,7 @@ export class ClaudeAcpAgent {
             hooks: [
               ...(subagentConfigHook ? [subagentConfigHook] : []),
               createPostToolUseHook({
+                ownerId: sessionId,
                 // Claude Code reports the mode in a `status` frame too: the
                 // first of the two is recorded.
                 onEnterPlanMode: async () => {

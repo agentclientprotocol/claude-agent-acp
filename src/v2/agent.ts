@@ -1562,7 +1562,10 @@ class V2Agent implements AgentHandle, SessionConnection {
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
           {
             hooks: [
-              createPostToolUseHook({ onEnterPlanMode: async () => session.modeChanged("plan") }),
+              createPostToolUseHook({
+                ownerId: sessionId,
+                onEnterPlanMode: async () => session.modeChanged("plan"),
+              }),
             ],
           },
         ],
