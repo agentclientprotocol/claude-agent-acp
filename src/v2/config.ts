@@ -220,7 +220,6 @@ export class SessionConfig {
     this.rules = new SessionModeManager<ConfigSession>({
       getSession: () => this.session,
       sessionEndedMessage: "The session ended",
-      updateConfigOption: async () => {},
       sessionUpdate: async (notification) => notify(notification),
       // Every v2 client takes `notice` updates.
       supportsNotices: () => true,
@@ -253,7 +252,6 @@ export class SessionConfig {
     const rules = new SessionModeManager({
       getSession: () => undefined,
       sessionEndedMessage: "",
-      updateConfigOption: async () => {},
       sessionUpdate: async () => {},
       logError: (...args) => logger.error(...args),
     });
@@ -586,11 +584,8 @@ export class SessionConfig {
   private async applyMode(requested: PermissionMode, duringSetup = false): Promise<void> {
     const asked = this.rules.effectiveMode(this.session, requested);
     // The mode that Claude Code names in its answer, not always the one asked for.
-    this.rules.syncConfig(this.session, await this.rules.setQueryMode(this.session, asked));
-    await this.rules.persistEffectiveMode(
-      this.sessionId,
-      this.session.modes.currentModeId as PermissionMode,
-    );
+    const mode = await this.rules.setQueryMode(this.session, asked);
+    await this.rules.recordMode(this.sessionId, this.session, mode);
     if (asked !== requested) await this.warnOfFallback(duringSetup);
   }
 
@@ -605,8 +600,7 @@ export class SessionConfig {
     if (this.session.modes.currentModeId === mode || !this.availableModeIds().includes(mode)) {
       return;
     }
-    this.rules.syncConfig(this.session, mode);
-    return this.rules.persistEffectiveMode(this.sessionId, mode);
+    return this.rules.recordMode(this.sessionId, this.session, mode);
   }
 
   /**
@@ -739,13 +733,7 @@ export class SessionConfig {
   private async recordModel(value: string, duringSetup = false): Promise<void> {
     const info = this.modelInfos.find((model) => model.value === value);
     this.session.models = { ...this.session.models, currentModelId: value };
-    const modeDowngraded = await this.rules.reconcileForModel(this.session, info);
-    if (modeDowngraded) {
-      await this.rules.persistEffectiveMode(
-        this.sessionId,
-        this.session.modes.currentModeId as PermissionMode,
-      );
-    }
+    const modeDowngraded = await this.rules.reconcileForModel(this.sessionId, this.session, info);
     // `model_not_allowed` described the model the session left. The other
     // reasons are account- or environment-scoped and stay true.
     if (this.fastModeDisabledReason === "model_not_allowed") {

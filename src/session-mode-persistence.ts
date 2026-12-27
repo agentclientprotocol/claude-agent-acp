@@ -19,6 +19,12 @@ const PERMISSION_MODES = new Set<PermissionMode>([
 
 const writeQueues = new Map<string, Promise<void>>();
 
+/** Close and reopen must see every mode already accepted by this session.
+ * The queue's tail settles even when a write failed and was logged. */
+export function waitForSessionModeWrites(sessionId: string): Promise<void> | undefined {
+  return writeQueues.get(sessionId);
+}
+
 export type SessionModePersistenceLogger = {
   error(...args: unknown[]): void;
 };
@@ -36,6 +42,7 @@ export async function readPersistedSessionMode(
 ): Promise<PermissionMode | undefined> {
   try {
     if (!isSessionId(sessionId)) return undefined;
+    await waitForSessionModeWrites(sessionId);
     const transcript = options?.transcript ?? (await findTranscript(sessionId));
     if (!transcript) return undefined;
     const file = sidecarPathFor(transcript, sessionId);

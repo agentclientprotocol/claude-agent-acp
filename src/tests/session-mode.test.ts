@@ -13,6 +13,7 @@ const SESSION_ID = "session-1";
 function createSession(overrides: Partial<SessionMode> = {}): SessionMode {
   return {
     query: { setPermissionMode: vi.fn() },
+    configOptions: [],
     modes: {
       currentModeId: "default",
       availableModes: [
@@ -46,18 +47,27 @@ function createManager(
   } = {},
 ) {
   const notifications = createNotifications(updates);
-  const updateConfigOption = vi.fn();
+  if (session) session.configOptions = [SessionModeManager.configOption(session.modes)];
   const manager = new SessionModeManager({
     ...notifications,
     getSession: () => session,
     sessionEndedMessage: "start a new session",
-    updateConfigOption,
     ...(options.persistMode ? { persistMode: options.persistMode } : {}),
     ...(options.supportsNotices !== undefined
       ? { supportsNotices: () => options.supportsNotices! }
       : {}),
   });
-  return { manager, notifications, updateConfigOption };
+  return { manager, notifications };
+}
+
+function configUpdate(mode: string) {
+  return {
+    sessionId: SESSION_ID,
+    update: {
+      sessionUpdate: "config_option_update",
+      configOptions: [expect.objectContaining({ id: "mode", currentValue: mode })],
+    },
+  };
 }
 
 describe("session mode", () => {
@@ -153,6 +163,36 @@ describe("session mode", () => {
     expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "plan");
   });
 
+  it("keeps a later CLI mode when an Auto fallback warning finishes late", async () => {
+    const session = createSession({
+      modelInfos: [
+        { value: "opus", displayName: "Opus", description: "", supportsAutoMode: false },
+      ],
+    });
+    const persistMode = vi.fn(async () => {});
+    const { manager, notifications } = createManager(session, [], { persistMode });
+    const warning = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    notifications.sessionUpdate.mockImplementationOnce(async () => {
+      warning.resolve();
+      await release.promise;
+    });
+    const selection = manager.setSessionMode({ sessionId: SESSION_ID, modeId: "auto" });
+    try {
+      await warning.promise;
+      await manager.modeReported(SESSION_ID, session, "plan");
+    } finally {
+      release.resolve();
+      await selection;
+    }
+    expect(persistMode.mock.calls).toEqual([
+      [SESSION_ID, "acceptEdits"],
+      [SESSION_ID, "plan"],
+    ]);
+    expect(session.modes.currentModeId).toBe("plan");
+    expect(notifications.sessionUpdate).toHaveBeenLastCalledWith(configUpdate("plan"));
+  });
+
   it("persists a mode reported by Claude Code", async () => {
     const session = createSession();
     const persistMode = vi.fn(async () => {});
@@ -184,11 +224,11 @@ describe("session mode", () => {
   it("handles setSessionMode and publishes the updated config option", async () => {
     const updates: SessionNotification[] = [];
     const session = createSession();
-    const { manager, notifications, updateConfigOption } = createManager(session, updates);
+    const { manager, notifications } = createManager(session, updates);
 
     await manager.setSessionMode({ sessionId: SESSION_ID, modeId: "plan" });
 
-    expect(updateConfigOption).toHaveBeenCalledWith(SESSION_ID, "mode", "plan");
+    expect(updates).toEqual([configUpdate("plan")]);
     expect(notifications.sessionUpdate).not.toHaveBeenCalledWith(
       expect.objectContaining({
         update: expect.objectContaining({ sessionUpdate: "current_mode_update" }),
@@ -212,21 +252,21 @@ describe("session mode", () => {
     const session = createSession();
     vi.mocked(session.query.setPermissionMode).mockResolvedValue(answer as never);
     const updates: SessionNotification[] = [];
-    const { manager, updateConfigOption } = createManager(session, updates);
+    const { manager } = createManager(session, updates);
 
     await manager.setSessionMode({ sessionId: SESSION_ID, modeId: "acceptEdits" });
 
     expect(session.query.setPermissionMode).toHaveBeenCalledExactlyOnceWith("acceptEdits");
-    expect(updateConfigOption).toHaveBeenCalledWith(SESSION_ID, "mode", inEffect);
     // The client hears of a mode other than the one it set.
     expect(updates).toEqual(
       inEffect === "acceptEdits"
-        ? []
+        ? [configUpdate(inEffect)]
         : [
             {
               sessionId: SESSION_ID,
               update: { sessionUpdate: "current_mode_update", currentModeId: inEffect },
             },
+            configUpdate(inEffect),
           ],
     );
   });
@@ -251,7 +291,7 @@ describe("session mode", () => {
   ] as const)("$name", async ({ reported, recorded, logged = false, fromFormerQuery = false }) => {
     const session = createSession();
     const updates: SessionNotification[] = [];
-    const { manager, notifications, updateConfigOption } = createManager(session, updates);
+    const { manager, notifications } = createManager(session, updates);
 
     await manager.modeReported(SESSION_ID, fromFormerQuery ? createSession() : session, reported);
 
@@ -262,10 +302,10 @@ describe("session mode", () => {
               sessionId: SESSION_ID,
               update: { sessionUpdate: "current_mode_update", currentModeId: recorded },
             },
+            configUpdate(recorded),
           ]
         : [],
     );
-    expect(updateConfigOption.mock.calls).toEqual(recorded ? [[SESSION_ID, "mode", recorded]] : []);
     expect(notifications.logError).toHaveBeenCalledTimes(logged ? 1 : 0);
   });
 
@@ -371,7 +411,7 @@ describe("session mode", () => {
     const { manager } = createManager(session);
 
     await expect(
-      manager.reconcileForModel(session, {
+      manager.reconcileForModel(SESSION_ID, session, {
         value: "haiku",
         displayName: "Haiku",
         description: "",

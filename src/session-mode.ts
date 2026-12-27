@@ -39,6 +39,7 @@ export type SessionMode = {
   query: Pick<Query, "setPermissionMode">;
   queryClosed?: boolean;
   modes: SessionModeState;
+  configOptions: SessionConfigOption[];
   models: { currentModelId: string };
   modelInfos: ModelInfo[];
   /** Prevents the model-specific Auto fallback from spamming the transcript. */
@@ -52,7 +53,6 @@ export type SessionMode = {
 export type SessionModeManagerOptions<S extends SessionMode> = {
   getSession(sessionId: string): S | undefined;
   sessionEndedMessage: string;
-  updateConfigOption(sessionId: string, configId: string, value: string): Promise<void>;
   sessionUpdate(params: SessionNotification): Promise<void>;
   /** Whether the client can present `notice` updates; the fallback warning
    *  is a transcript line otherwise. Read per call: capabilities are only
@@ -63,10 +63,6 @@ export type SessionModeManagerOptions<S extends SessionMode> = {
   logError(...args: unknown[]): void;
   /** Whether the client is AIR. Only AIR gets the mode kind, under `_meta.jetbrains.air`. */
   airClient?(): boolean;
-};
-
-type ModeConfigSession = SessionMode & {
-  configOptions: SessionConfigOption[];
 };
 
 /** Which optional modes the session's mode catalog offers. */
@@ -277,7 +273,7 @@ export class SessionModeManager<S extends SessionMode> {
     };
   }
 
-  syncConfig(session: ModeConfigSession, mode: string): void {
+  syncConfig(session: SessionMode, mode: string): void {
     const previousMode = session.modes.currentModeId;
     if (mode !== "plan") {
       session.prePlanMode = undefined;
@@ -331,7 +327,7 @@ export class SessionModeManager<S extends SessionMode> {
 
   /** Reconcile mode after a model switch. The caller rebuilds config options
    * before publishing the returned state change. */
-  async reconcileForModel(session: SessionMode, model: ModelInfo | undefined) {
+  async reconcileForModel(sessionId: string, session: SessionMode, model: ModelInfo | undefined) {
     if (
       session.modes.currentModeId !== "auto" ||
       model === undefined ||
@@ -340,15 +336,13 @@ export class SessionModeManager<S extends SessionMode> {
       return false;
     }
 
-    session.modes = {
-      availableModes: session.modes.availableModes,
-      currentModeId: await this.trySyncMode(
-        session.query,
-        session.modes.availableModes,
-        AUTO_MODE_FALLBACK,
-        `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
-      ),
-    };
+    const mode = await this.trySyncMode(
+      session.query,
+      session.modes.availableModes,
+      AUTO_MODE_FALLBACK,
+      `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
+    );
+    await this.recordMode(sessionId, session, mode);
     return true;
   }
 
@@ -385,10 +379,12 @@ export class SessionModeManager<S extends SessionMode> {
       throw new Error("Invalid Mode");
     }
 
+    const saving = this.recordMode(sessionId, session, modeInEffect);
     if (askedMode !== requestedMode) {
       if (deferWarning) this.deferFallbackWarning(session);
       else await this.publishFallbackWarning(sessionId, session);
     }
+    await saving;
     return modeInEffect;
   }
 
@@ -432,13 +428,42 @@ export class SessionModeManager<S extends SessionMode> {
   }
 
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
+    const session = this.requireOpenSession(params.sessionId);
     const effectiveMode = await this.selectMode(params.sessionId, params.modeId);
-    if (effectiveMode !== params.modeId) {
-      await this.publishCurrent(params.sessionId, effectiveMode);
-    }
-    await this.options.updateConfigOption(params.sessionId, MODE_CONFIG_ID, effectiveMode);
-    await this.persistEffectiveMode(params.sessionId, effectiveMode);
+    await this.publishModeChange(
+      params.sessionId,
+      session,
+      effectiveMode,
+      effectiveMode !== params.modeId,
+    );
     return {};
+  }
+
+  /** Enqueue the save in the same step that changes the live mode. Waiting
+   * for a client notification first can put an older mode last in the queue. */
+  recordMode(sessionId: string, session: SessionMode, mode: PermissionMode): Promise<void> {
+    if (this.options.getSession(sessionId) !== session) return Promise.resolve();
+    this.syncConfig(session, mode);
+    return this.persistEffectiveMode(sessionId, mode);
+  }
+
+  /** v1 publishes the mode before the options, unless the client set it. */
+  async publishModeChange(
+    sessionId: string,
+    session: S,
+    mode: PermissionMode,
+    announce = true,
+  ): Promise<void> {
+    if (this.options.getSession(sessionId) !== session || session.modes.currentModeId !== mode)
+      return;
+    const modes = session.modes;
+    if (announce) await this.publishCurrent(sessionId, mode);
+    if (this.options.getSession(sessionId) === session && session.modes === modes) {
+      await this.options.sessionUpdate({
+        sessionId,
+        update: { sessionUpdate: "config_option_update", configOptions: session.configOptions },
+      });
+    }
   }
 
   async persistEffectiveMode(sessionId: string, mode: PermissionMode): Promise<void> {
@@ -483,9 +508,9 @@ export class SessionModeManager<S extends SessionMode> {
       );
       return;
     }
-    await this.publishCurrent(sessionId, mode);
-    await this.options.updateConfigOption(sessionId, MODE_CONFIG_ID, mode);
-    await this.persistEffectiveMode(sessionId, mode);
+    // The SDK stream can continue while the write drains. Close waits for it.
+    void this.recordMode(sessionId, session, mode);
+    await this.publishModeChange(sessionId, session, mode);
   }
 
   async publishFallbackWarning(sessionId: string, session: SessionMode): Promise<void> {

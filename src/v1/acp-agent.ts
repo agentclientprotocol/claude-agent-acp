@@ -422,7 +422,10 @@ import {
   SessionModeManager,
   startModeUnderPolicy,
 } from "../session-mode.js";
-import { writePersistedSessionMode } from "../session-mode-persistence.js";
+import {
+  waitForSessionModeWrites,
+  writePersistedSessionMode,
+} from "../session-mode-persistence.js";
 import {
   getAvailableModels,
   MODEL_CONFIG_ID,
@@ -1903,8 +1906,6 @@ export class ClaudeAcpAgent {
       getSession: (sessionId) => this.sessions[sessionId],
       airClient: () => this.toolCallCapabilities.air.client,
       sessionEndedMessage: SESSION_ENDED_MESSAGE,
-      updateConfigOption: (sessionId, configId, value) =>
-        this.updateConfigOption(sessionId, configId, value),
       sessionUpdate: (params: SessionNotification) => this.client.sessionUpdate(params),
       // Capabilities arrive at initialize, after this constructor runs.
       supportsNotices: () => clientSupportsNotices(this.clientCapabilities),
@@ -8506,6 +8507,7 @@ export class ClaudeAcpAgent {
       const owner = this.foregroundWork.get(sessionId);
       if (owner) this.endForeground(sessionId, owner);
     }
+    await waitForSessionModeWrites(sessionId);
   }
 
   /** Tear down all active sessions. Called when the ACP connection closes. */
@@ -8622,15 +8624,18 @@ export class ClaudeAcpAgent {
     }
     const resolvedValue = selected.value;
 
-    let effectiveValue = resolvedValue;
     if (params.configId === MODE_CONFIG_ID) {
-      effectiveValue = await this.sessionModes.selectMode(
+      const effectiveMode = await this.sessionModes.selectMode(
         params.sessionId,
         resolvedValue,
         duringSetup,
       );
-      if (!duringSetup) await this.sessionModes.publishCurrent(params.sessionId, effectiveValue);
-    } else if (params.configId === MODEL_CONFIG_ID) {
+      if (!duringSetup && session.modes.currentModeId === effectiveMode) {
+        await this.sessionModes.publishCurrent(params.sessionId, effectiveMode);
+      }
+      return { configOptions: session.configOptions };
+    }
+    if (params.configId === MODEL_CONFIG_ID) {
       await setSelectedModel(this.sessions[params.sessionId].query, selected);
     }
     // Effort SDK sync is handled inside applyConfigOptionValue so that direct
@@ -8641,15 +8646,9 @@ export class ClaudeAcpAgent {
       params.sessionId,
       session,
       params.configId,
-      effectiveValue,
+      resolvedValue,
       duringSetup,
     );
-    if (params.configId === MODE_CONFIG_ID) {
-      await this.sessionModes.persistEffectiveMode(
-        params.sessionId,
-        effectiveValue as PermissionMode,
-      );
-    }
 
     return { configOptions: session.configOptions };
   }
@@ -10114,9 +10113,8 @@ export class ClaudeAcpAgent {
         );
         if (modeUpdate?.type === "setMode") {
           try {
-            await this.sessionModes.publishCurrent(sessionId, modeUpdate.mode);
-            await this.updateConfigOption(sessionId, MODE_CONFIG_ID, modeUpdate.mode);
-            await this.sessionModes.persistEffectiveMode(sessionId, modeUpdate.mode);
+            await this.sessionModes.recordMode(sessionId, session, modeUpdate.mode);
+            await this.sessionModes.publishModeChange(sessionId, session, modeUpdate.mode);
           } catch (error) {
             // The user already approved the plan; a failed notification must not
             // turn that approval into a failed permission request.
@@ -10460,9 +10458,7 @@ export class ClaudeAcpAgent {
     /** See {@link selectSessionConfigOption}. */
     duringSetup = false,
   ): Promise<void> {
-    if (configId === MODE_CONFIG_ID) {
-      this.sessionModes.syncConfig(session, value);
-    } else if (configId === MODEL_CONFIG_ID) {
+    if (configId === MODEL_CONFIG_ID) {
       // `ModelInfo.supportsAutoMode` is the canonical SDK signal for applying
       // the Auto fallback below.
       const newModelInfo = session.modelInfos.find((m) => m.value === value);
@@ -10482,13 +10478,11 @@ export class ClaudeAcpAgent {
       }
       session.models = { ...session.models, currentModelId: value };
 
-      const modeDowngraded = await this.sessionModes.reconcileForModel(session, newModelInfo);
-      if (modeDowngraded) {
-        await this.sessionModes.persistEffectiveMode(
-          sessionId,
-          session.modes.currentModeId as PermissionMode,
-        );
-      }
+      const modeDowngraded = await this.sessionModes.reconcileForModel(
+        sessionId,
+        session,
+        newModelInfo,
+      );
 
       // `model_not_allowed` described the model we just left, so it must not
       // follow us onto the new one; the remaining reasons are account- or

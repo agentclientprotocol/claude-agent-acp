@@ -449,9 +449,10 @@ describe("ClaudeAcpAgent settings", () => {
 
       const { getCapturedOptions, setModelSpy } = mockQuery(models);
       const { ClaudeAcpAgent } = await import("../../v1/acp-agent.js");
-      const agent: ClaudeAcpAgentType = new ClaudeAcpAgent(createMockClient());
+      const client = createMockClient();
+      const agent: ClaudeAcpAgentType = new ClaudeAcpAgent(client);
       (agent as any).logger = { log: () => {}, error: () => {} };
-      return { agent, projectDir, getCapturedOptions, setModelSpy };
+      return { agent, client, projectDir, getCapturedOptions, setModelSpy };
     }
 
     async function resume(records: unknown[]) {
@@ -566,6 +567,67 @@ describe("ClaudeAcpAgent settings", () => {
       });
       expect(setModelSpy).not.toHaveBeenCalled();
     });
+
+    it.each(["current_mode_update", "config_option_update"])(
+      "keeps the mode selected on a live resume while an earlier %s is in flight",
+      async (notification) => {
+        const { agent, client, projectDir } = await setup([user("default")]);
+        const { readPersistedSessionMode } = await import("../../session-mode-persistence.js");
+        const params = { sessionId, cwd: projectDir, mcpServers: [] };
+        const report = Promise.withResolvers<void>();
+        const sending = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const handled = Promise.withResolvers<void>();
+        const closed = Promise.withResolvers<void>();
+        async function* messages() {
+          await report.promise;
+          yield {
+            type: "system",
+            subtype: "status",
+            status: null,
+            permissionMode: "acceptEdits",
+            uuid: crypto.randomUUID(),
+            session_id: sessionId,
+          };
+          handled.resolve();
+          await closed.promise;
+        }
+        const stream = messages();
+        querySpy.mockImplementationOnce(() =>
+          makeMockQuery({ next: () => stream.next(), close: () => closed.resolve() }),
+        );
+        try {
+          await agent.resumeSession(params);
+          const live = agent.sessions[sessionId];
+          vi.spyOn(client, "sessionUpdate").mockImplementation(async ({ update }) => {
+            if (update.sessionUpdate === notification) {
+              sending.resolve();
+              await release.promise;
+            }
+          });
+          report.resolve();
+          await sending.promise;
+          const selected = await agent.resumeSession({
+            ...params,
+            configOptions: [{ configId: "mode", value: "plan" }],
+          });
+          expect(agent.sessions[sessionId]).toBe(live);
+          expect(selected.modes?.currentModeId).toBe("plan");
+          expect(await readPersistedSessionMode(sessionId)).toBe("plan");
+          release.resolve();
+          await handled.promise;
+          expect(live.modes.currentModeId).toBe("plan");
+          expect(await readPersistedSessionMode(sessionId)).toBe("plan");
+          await agent.closeSession({ sessionId });
+          expect((await agent.resumeSession(params)).modes?.currentModeId).toBe("plan");
+        } finally {
+          report.resolve();
+          release.resolve();
+          closed.resolve();
+          await agent.dispose();
+        }
+      },
+    );
 
     it("restores a mode changed after the transcript prompt on session/load", async () => {
       const { agent, projectDir } = await setup([user("bypassPermissions")]);

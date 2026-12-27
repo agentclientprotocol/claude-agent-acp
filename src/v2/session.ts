@@ -73,6 +73,7 @@ import { v1PromptRequest } from "./prompt.js";
 import { V2Background, stateUpdate as currentStateUpdate } from "./background.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
 import { isLocalCommandOutput } from "../message-filters.js";
+import { waitForSessionModeWrites } from "../session-mode-persistence.js";
 import { MODEL_CONFIG_ID } from "../session-model.js";
 import type { UnservedMcpServer } from "../mcp-servers.js";
 import type { ProviderConfig } from "../providers.js";
@@ -975,6 +976,7 @@ export class V2Session implements RequestTarget {
       this.input.end();
       this.query?.close();
       await Promise.race([this.processExit, timeout]);
+      await waitForSessionModeWrites(this.sessionId);
     })();
     return this.closing;
   }
@@ -1077,19 +1079,13 @@ export class V2Session implements RequestTarget {
   }
 
   modeChanged(mode: PermissionMode): Promise<void> | undefined {
-    return this.config.modeChanged(mode)?.then(() => {
-      this.send({ sessionUpdate: "config_option_update", configOptions: this.config.options() });
-    });
-  }
-
-  /** Process the rest of an init or status frame after any mode change it reports. */
-  private afterModeReport(
-    mode: PermissionMode | undefined,
-    report: () => void,
-  ): void | Promise<void> {
-    const saving = mode && this.modeChanged(mode);
-    if (saving) return saving.then(report);
-    report();
+    if (this.closed) return;
+    const saving = this.config.modeChanged(mode);
+    if (!saving) return;
+    // Report the live mode before the next state update. Permission answers
+    // wait for the save, but SDK frames must keep announcing subagents.
+    this.send({ sessionUpdate: "config_option_update", configOptions: this.config.options() });
+    return saving;
   }
 
   prePlanMode(): string | undefined {
@@ -1224,7 +1220,7 @@ export class V2Session implements RequestTarget {
 
   /**
    * Return a promise only for work the next message must wait for, such as
-   * a mode change, a subagent history read or a turn's file-change reports.
+   * a subagent history read or a turn's file-change reports.
    */
   private handle(message: SDKMessage): void | Promise<void> {
     if ((message as { type: string }).type === "command_lifecycle") {
@@ -1290,22 +1286,24 @@ export class V2Session implements RequestTarget {
       case "system":
         switch (message.subtype) {
           case "init":
-            return this.afterModeReport(message.permissionMode, () => {
-              if (message.capabilities?.includes("msg_lifecycle_v1")) this.lifecycleFrames = true;
-              this.elicitations.init(message.capabilities);
-              // A fresh init (such as after a reinitialize) can carry another Fast mode state.
-              this.fastModeReported(message, "init");
-              this.reports.handle(message);
-              // Its terminal-bound commands leave the list.
-              if (this.commands.init(message)) this.resendCommands();
-            });
+            // Claude Code's report of the mode at the start of the turn.
+            if (message.permissionMode) void this.modeChanged(message.permissionMode);
+            if (message.capabilities?.includes("msg_lifecycle_v1")) this.lifecycleFrames = true;
+            this.elicitations.init(message.capabilities);
+            // A fresh init (such as after a reinitialize) can carry another Fast mode state.
+            this.fastModeReported(message, "init");
+            this.reports.handle(message);
+            // Its terminal-bound commands leave the list.
+            if (this.commands.init(message)) this.resendCommands();
+            return;
           case "status":
-            return this.afterModeReport(message.permissionMode, () => {
-              // Each model request of the main conversation starts with one, so a
-              // cycle is reported while the model has not answered yet.
-              if (message.status === "requesting") this.outputStarts();
-              this.report(message);
-            });
+            // Claude Code's report of the mode after a change, also one of its own.
+            if (message.permissionMode) void this.modeChanged(message.permissionMode);
+            // Each model request of the main conversation starts with one, so a
+            // cycle is reported while the model has not answered yet.
+            if (message.status === "requesting") this.outputStarts();
+            this.report(message);
+            return;
           case "local_command_output":
             // The output of a local command, such as `/cost`.
             this.output.agentMessage(message.content, message.uuid);

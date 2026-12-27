@@ -104,6 +104,7 @@ describe("session mode persistence", () => {
     const first = writePersistedSessionMode(sessionId, "default");
     await firstEntered.promise;
     const second = writePersistedSessionMode(sessionId, "plan");
+    const read = readPersistedSessionMode(sessionId);
     await Promise.resolve();
     expect(anchorSpy).toHaveBeenCalledTimes(1);
 
@@ -111,6 +112,7 @@ describe("session mode persistence", () => {
     await Promise.all([first, second]);
 
     expect(anchorSpy).toHaveBeenCalledTimes(2);
+    expect(await read).toBe("plan");
     expect(await readPersistedSessionMode(sessionId)).toBe("plan");
   });
 
