@@ -15,8 +15,8 @@ sent during a turn steers it.
 }
 ```
 
-`idleBehavior` is optional. Any value other than `promptRequired` is refused with
-`invalidParams`.
+`idleBehavior` is optional. Any value other than `promptRequired`, and an empty `prompt`,
+is refused with `invalidParams`.
 
 Claude Code takes the message in at the next tool boundary. If no tool call follows,
 it answers the message after the current reply. While a permission request or an
@@ -57,9 +57,10 @@ When Claude Code takes the message in, the agent sends one notification:
 }
 ```
 
-- The notification means that the message is in the conversation. It does not mean
-  that Claude followed it.
-- It can arrive before the `injected` response.
-- After `session/cancel`, a message that Claude Code had not taken in is dropped and
-  gets no notification. One that it had already taken in can still get it, even after
-  the `session/prompt` response.
+- The notification means that Claude Code took the message off its queue. It does not
+  mean that Claude followed it.
+- It can arrive before the `injected` response. After `session/cancel` it can also
+  arrive after the `session/prompt` response.
+- A missing notification does not prove that the message was not taken in: Claude Code
+  does not echo every message, and the result of a cancelled turn is not used as
+  evidence.
