@@ -10249,7 +10249,7 @@ export class ClaudeAcpAgent {
     try {
       do {
         session.skillFilesRerun = false;
-        const usage = await session.query.getContextUsage();
+        const usage = await readContextUsage(session.query);
         if (this.sessions[sessionId] !== session) return;
         const skillFiles = new Map<string, { path?: string }>();
         for (const skill of usage.skills?.skillFrontmatter ?? []) {

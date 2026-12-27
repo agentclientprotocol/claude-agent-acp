@@ -15904,6 +15904,8 @@ describe("skill files from getContextUsage in available_commands_update", () => 
     });
 
     expect(lastMeta(commandUpdates, "plug:pskill")).toEqual(skillMeta(pluginSkill));
+    // The default `full` detail sends `count_tokens` requests that hold up the next prompt.
+    expect(getContextUsage).toHaveBeenCalledWith({ detail: "summary" });
   });
 
   /**
