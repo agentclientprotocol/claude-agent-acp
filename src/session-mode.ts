@@ -242,12 +242,14 @@ export class SessionModeManager<S extends SessionMode> {
     }
     // The query runs in `startedIn`: another mode is set on it.
     if (effectiveMode !== startedIn) {
-      effectiveMode = await this.trySyncMode(
+      const synced = await this.trySyncMode(
         query,
         availableModes,
         effectiveMode,
         "Failed to sync permissionMode to SDK:",
       );
+      // Keep the policy-selected startup mode if the SDK refuses the switch.
+      effectiveMode = synced ?? effectiveMode;
     }
 
     return {
@@ -281,9 +283,14 @@ export class SessionModeManager<S extends SessionMode> {
       session.prePlanMode = previousMode;
     }
     session.modes = { ...session.modes, currentModeId: mode };
-    session.configOptions = session.configOptions.map((option) =>
+    this.setOptionsWithCurrentMode(session, session.configOptions);
+  }
+
+  /** Claude Code can report a new mode while a model switch reads the effort setting. */
+  setOptionsWithCurrentMode(session: SessionMode, options: SessionConfigOption[]): void {
+    session.configOptions = options.map((option) =>
       option.id === MODE_CONFIG_ID && typeof option.currentValue === "string"
-        ? { ...option, currentValue: mode }
+        ? { ...option, currentValue: session.modes.currentModeId }
         : option,
     );
   }
@@ -325,25 +332,28 @@ export class SessionModeManager<S extends SessionMode> {
     };
   }
 
-  /** Reconcile mode after a model switch. The caller rebuilds config options
-   * before publishing the returned state change. */
-  async reconcileForModel(sessionId: string, session: SessionMode, model: ModelInfo | undefined) {
-    if (
-      session.modes.currentModeId !== "auto" ||
-      model === undefined ||
-      model.supportsAutoMode === true
-    ) {
-      return false;
-    }
-
+  /** Each mode change replaces session.modes. The caller publishes this
+   * change only if it is still current after rebuilding the options. */
+  async reconcileForModel(
+    sessionId: string,
+    session: SessionMode,
+    model: ModelInfo | undefined,
+  ): Promise<SessionModeState | undefined> {
+    const previous = session.modes;
+    if (previous.currentModeId !== "auto" || model === undefined || model.supportsAutoMode === true)
+      return;
     const mode = await this.trySyncMode(
       session.query,
-      session.modes.availableModes,
+      previous.availableModes,
       AUTO_MODE_FALLBACK,
       `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
     );
-    await this.recordMode(sessionId, session, mode);
-    return true;
+    // A report received during the control request supersedes this attempt.
+    if (mode === undefined || mode === previous.currentModeId || session.modes !== previous) return;
+    const saving = this.recordMode(sessionId, session, mode);
+    const changed = session.modes;
+    await saving;
+    return changed;
   }
 
   /**
@@ -546,9 +556,19 @@ export class SessionModeManager<S extends SessionMode> {
     if (!session.autoModeFallbackWarningShown) session.autoModeFallbackWarningPending = true;
   }
 
-  async publishFallbackState(sessionId: string, session: SessionMode): Promise<void> {
-    await this.publishCurrent(sessionId, AUTO_MODE_FALLBACK);
-    await this.publishFallbackWarning(sessionId, session);
+  async publishModelModeChange(
+    sessionId: string,
+    session: SessionMode,
+    change: SessionModeState,
+    duringSetup: boolean,
+  ): Promise<void> {
+    const current = () =>
+      session.modes === change && this.options.getSession(sessionId) === session;
+    if (!current()) return;
+    if (!duringSetup) await this.publishCurrent(sessionId, change.currentModeId);
+    if (change.currentModeId !== AUTO_MODE_FALLBACK || !current()) return;
+    if (duringSetup) this.deferFallbackWarning(session);
+    else await this.publishFallbackWarning(sessionId, session);
   }
 
   private requireOpenSession(sessionId: string): S {
@@ -588,19 +608,19 @@ export class SessionModeManager<S extends SessionMode> {
 
   /**
    * Sets `mode` on the query, and returns the mode then in effect (see
-   * {@link setQueryMode}). A failure is logged, and `mode` is returned.
+   * {@link setQueryMode}). A failed request confirms no mode.
    */
   private async trySyncMode(
     query: Pick<Query, "setPermissionMode">,
     availableModes: SessionModeState["availableModes"],
     mode: PermissionMode,
     errorMessage: string,
-  ): Promise<PermissionMode> {
+  ): Promise<PermissionMode | undefined> {
     try {
       return this.namedMode(availableModes, mode, await query.setPermissionMode(mode));
     } catch (error) {
       this.options.logError(errorMessage, error);
-      return mode;
+      return undefined;
     }
   }
 }

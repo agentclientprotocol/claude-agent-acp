@@ -10478,7 +10478,7 @@ export class ClaudeAcpAgent {
       }
       session.models = { ...session.models, currentModelId: value };
 
-      const modeDowngraded = await this.sessionModes.reconcileForModel(
+      const modeChange = await this.sessionModes.reconcileForModel(
         sessionId,
         session,
         newModelInfo,
@@ -10549,12 +10549,13 @@ export class ClaudeAcpAgent {
       );
       session.effortPinnedLevel = effort.state.pinned;
       session.appliedEffortLevel = effort.state.applied;
-      session.configOptions = await withEffortInEffect(
+      const options = await withEffortInEffect(
         session.query,
         session.configOptions.flatMap((option) =>
           option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
         ),
       );
+      this.sessionModes.setOptionsWithCurrentMode(session, options);
       if ("error" in effort) {
         this.logger.error(
           `Failed to synchronize effort after model switch to "${value}":`,
@@ -10568,9 +10569,8 @@ export class ClaudeAcpAgent {
       // a clamped currentModeId but stale configOptions, and the notification
       // still precedes the caller's config_option_update so order-sensitive
       // clients update currentModeId before re-rendering the option list.
-      if (modeDowngraded) {
-        if (duringSetup) this.sessionModes.deferFallbackWarning(session);
-        else await this.sessionModes.publishFallbackState(sessionId, session);
+      if (modeChange) {
+        await this.sessionModes.publishModelModeChange(sessionId, session, modeChange, duringSetup);
       }
       // Last, so the switch's own control requests don't queue behind it.
       if (modelChanged) void this.refreshContextUsage(sessionId, session);

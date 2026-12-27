@@ -568,33 +568,43 @@ describe("ClaudeAcpAgent settings", () => {
       expect(setModelSpy).not.toHaveBeenCalled();
     });
 
+    function modeReport(permissionMode: string) {
+      const report = Promise.withResolvers<void>();
+      const handled = Promise.withResolvers<void>();
+      const closed = Promise.withResolvers<void>();
+      async function* messages() {
+        await report.promise;
+        yield {
+          type: "system",
+          subtype: "status",
+          status: null,
+          permissionMode,
+          uuid: crypto.randomUUID(),
+          session_id: sessionId,
+        };
+        handled.resolve();
+        await closed.promise;
+      }
+      const stream = messages();
+      return {
+        send: report.resolve,
+        handled: handled.promise,
+        next: () => stream.next(),
+        close: closed.resolve,
+      };
+    }
+
     it.each(["current_mode_update", "config_option_update"])(
       "keeps the mode selected on a live resume while an earlier %s is in flight",
       async (notification) => {
         const { agent, client, projectDir } = await setup([user("default")]);
         const { readPersistedSessionMode } = await import("../../session-mode-persistence.js");
         const params = { sessionId, cwd: projectDir, mcpServers: [] };
-        const report = Promise.withResolvers<void>();
+        const report = modeReport("acceptEdits");
         const sending = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
-        const handled = Promise.withResolvers<void>();
-        const closed = Promise.withResolvers<void>();
-        async function* messages() {
-          await report.promise;
-          yield {
-            type: "system",
-            subtype: "status",
-            status: null,
-            permissionMode: "acceptEdits",
-            uuid: crypto.randomUUID(),
-            session_id: sessionId,
-          };
-          handled.resolve();
-          await closed.promise;
-        }
-        const stream = messages();
         querySpy.mockImplementationOnce(() =>
-          makeMockQuery({ next: () => stream.next(), close: () => closed.resolve() }),
+          makeMockQuery({ next: report.next, close: report.close }),
         );
         try {
           await agent.resumeSession(params);
@@ -605,7 +615,7 @@ describe("ClaudeAcpAgent settings", () => {
               await release.promise;
             }
           });
-          report.resolve();
+          report.send();
           await sending.promise;
           const selected = await agent.resumeSession({
             ...params,
@@ -615,15 +625,15 @@ describe("ClaudeAcpAgent settings", () => {
           expect(selected.modes?.currentModeId).toBe("plan");
           expect(await readPersistedSessionMode(sessionId)).toBe("plan");
           release.resolve();
-          await handled.promise;
+          await report.handled;
           expect(live.modes.currentModeId).toBe("plan");
           expect(await readPersistedSessionMode(sessionId)).toBe("plan");
           await agent.closeSession({ sessionId });
           expect((await agent.resumeSession(params)).modes?.currentModeId).toBe("plan");
         } finally {
-          report.resolve();
+          report.send();
           release.resolve();
-          closed.resolve();
+          report.close();
           await agent.dispose();
         }
       },
@@ -738,30 +748,37 @@ describe("ClaudeAcpAgent settings", () => {
       }
     });
 
+    const autoModels = [
+      {
+        value: "claude-opus-5",
+        displayName: "Opus 5",
+        description: "Supports auto",
+        supportsAutoMode: true,
+      },
+      {
+        value: "claude-haiku-5",
+        displayName: "Haiku 5",
+        description: "No auto",
+        supportsAutoMode: false,
+      },
+    ];
+
     it("persists an auto-mode downgrade triggered by switching to a model without auto support", async () => {
-      const { agent, projectDir, getCapturedOptions } = await setup(
+      const { agent, client, projectDir, getCapturedOptions } = await setup(
         [user("auto")],
-        [
-          {
-            value: "claude-opus-5",
-            displayName: "Opus 5",
-            description: "Supports auto",
-            supportsAutoMode: true,
-          },
-          {
-            value: "claude-haiku-5",
-            displayName: "Haiku 5",
-            description: "No auto",
-            supportsAutoMode: false,
-          },
-        ],
+        autoModels,
       );
       try {
         await agent.resumeSession({ sessionId, cwd: projectDir, mcpServers: [] });
+        const updates = vi.spyOn(client, "sessionUpdate");
         await agent.setSessionConfigOption({
           sessionId,
           configId: "model",
           value: "claude-haiku-5",
+        });
+        expect(updates).toHaveBeenCalledWith({
+          sessionId,
+          update: { sessionUpdate: "current_mode_update", currentModeId: "acceptEdits" },
         });
         await agent.closeSession({ sessionId });
 
@@ -777,6 +794,80 @@ describe("ClaudeAcpAgent settings", () => {
         await agent.dispose();
       }
     });
+
+    it.each(["refusal", "rebuilding options"])(
+      "keeps a newer plan report during an Auto downgrade (%s)",
+      async (phase) => {
+        const { agent, client, projectDir, getCapturedOptions } = await setup(
+          [user("plan")],
+          autoModels,
+        );
+        const { readResumedTail } = await import("../../resumed-session.js");
+        const effort = await import("../../session-effort.js");
+        const params = { sessionId, cwd: projectDir, mcpServers: [] };
+        const report = modeReport("plan");
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        querySpy.mockImplementationOnce(() =>
+          makeMockQuery({
+            initializationResult: async () => ({ models: autoModels }),
+            next: report.next,
+            close: report.close,
+            setPermissionMode: async (mode: string) => {
+              if (mode === "acceptEdits" && phase === "refusal") {
+                entered.resolve();
+                await release.promise;
+                throw new Error("Mode control request failed");
+              }
+              return { mode };
+            },
+          }),
+        );
+        const readEffort = effort.withEffortInEffect;
+        const spy = vi.spyOn(effort, "withEffortInEffect");
+        try {
+          await agent.resumeSession(params);
+          await agent.setSessionMode({ sessionId, modeId: "auto" });
+          const modes: string[] = [];
+          vi.spyOn(client, "sessionUpdate").mockImplementation(async ({ update }) => {
+            if (update.sessionUpdate === "current_mode_update") modes.push(update.currentModeId);
+          });
+          if (phase === "rebuilding options") {
+            spy.mockImplementationOnce(async (...args) => {
+              entered.resolve();
+              await release.promise;
+              return readEffort(...args);
+            });
+          }
+          const switching = agent.setSessionConfigOption({
+            sessionId,
+            configId: "model",
+            value: "claude-haiku-5",
+          });
+          await entered.promise;
+          expect((await readResumedTail(sessionId)).persistedMode).toBe(
+            phase === "refusal" ? "auto" : "acceptEdits",
+          );
+          report.send();
+          await report.handled;
+          release.resolve();
+          const response = await switching;
+          expect(modes).toEqual(["plan"]);
+          expect(agent.sessions[sessionId].modes.currentModeId).toBe("plan");
+          expect(response.configOptions.find((o) => o.id === "mode")?.currentValue).toBe("plan");
+          await agent.closeSession({ sessionId });
+          expect((await readResumedTail(sessionId)).persistedMode).toBe("plan");
+          expect((await agent.resumeSession(params)).modes?.currentModeId).toBe("plan");
+          expect(getCapturedOptions().permissionMode).toBe("plan");
+        } finally {
+          report.send();
+          release.resolve();
+          report.close();
+          spy.mockRestore();
+          await agent.dispose();
+        }
+      },
+    );
 
     it("continues in the last permission mode on session/load", async () => {
       const { agent, projectDir, getCapturedOptions } = await setup([

@@ -405,18 +405,97 @@ describe("session mode", () => {
     expect(session.prePlanMode).toBeUndefined();
   });
 
+  it("keeps the policy fallback after a failed startup sync", async () => {
+    const { manager } = createManager(undefined);
+    const setPermissionMode = vi.fn().mockRejectedValue(new Error("Refused"));
+    const result = await manager.initialize({
+      query: { setPermissionMode },
+      requestedMode: "default",
+      startedIn: "bypassPermissions",
+      currentModelId: "opus",
+      allowBypass: false,
+      allowAuto: true,
+    });
+    expect(setPermissionMode).toHaveBeenCalledWith("default");
+    expect(result.modes.currentModeId).toBe("default");
+    expect(result.modes.availableModes.map((m) => m.id)).not.toContain("bypassPermissions");
+  });
+
+  it("does not save a rejected Auto downgrade without a new mode report", async () => {
+    const session = createSession();
+    session.modes.currentModeId = "auto";
+    const persistMode = vi.fn(async () => {});
+    const { manager, notifications } = createManager(session, [], { persistMode });
+    const refusal = new Error("Mode control request failed");
+    vi.mocked(session.query.setPermissionMode).mockRejectedValueOnce(refusal);
+    await manager.reconcileForModel(SESSION_ID, session, {
+      value: "haiku",
+      displayName: "Haiku",
+      description: "",
+    });
+    expect(notifications.logError).toHaveBeenCalledWith(
+      expect.stringContaining("acceptEdits"),
+      refusal,
+    );
+    expect(session.modes.currentModeId).toBe("auto");
+    expect(persistMode).not.toHaveBeenCalled();
+  });
+
+  it("keeps the mode reported while a successful Auto downgrade is pending", async () => {
+    const session = createSession();
+    session.modes.currentModeId = "auto";
+    const persistMode = vi.fn(async () => {});
+    const { manager } = createManager(session, [], { persistMode });
+    const reply =
+      Promise.withResolvers<Awaited<ReturnType<typeof session.query.setPermissionMode>>>();
+    vi.mocked(session.query.setPermissionMode).mockReturnValueOnce(reply.promise);
+    const switching = manager.reconcileForModel(SESSION_ID, session, {
+      value: "haiku",
+      displayName: "Haiku",
+      description: "",
+    });
+    expect(session.query.setPermissionMode).toHaveBeenCalledWith("acceptEdits");
+    await manager.modeReported(SESSION_ID, session, "plan");
+    reply.resolve({ mode: "acceptEdits" });
+    await switching;
+    expect(session.modes.currentModeId).toBe("plan");
+    expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "plan");
+  });
+
+  it("announces the mode named by the SDK after an Auto downgrade", async () => {
+    const session = createSession();
+    session.modes.currentModeId = "auto";
+    const updates: SessionNotification[] = [];
+    const persistMode = vi.fn(async () => {});
+    const { manager } = createManager(session, updates, { persistMode });
+    vi.mocked(session.query.setPermissionMode).mockResolvedValueOnce({ mode: "plan" });
+    const change = await manager.reconcileForModel(SESSION_ID, session, {
+      value: "haiku",
+      displayName: "Haiku",
+      description: "",
+    });
+    expect(change).toBe(session.modes);
+    await manager.publishModelModeChange(SESSION_ID, session, change!, false);
+    expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "plan");
+    expect(updates).toEqual([
+      {
+        sessionId: SESSION_ID,
+        update: { sessionUpdate: "current_mode_update", currentModeId: "plan" },
+      },
+    ]);
+  });
+
   it("reconciles Auto after a model switch", async () => {
     const session = createSession();
     session.modes.currentModeId = "auto";
     const { manager } = createManager(session);
 
-    await expect(
-      manager.reconcileForModel(SESSION_ID, session, {
-        value: "haiku",
-        displayName: "Haiku",
-        description: "",
-      }),
-    ).resolves.toBe(true);
+    const change = await manager.reconcileForModel(SESSION_ID, session, {
+      value: "haiku",
+      displayName: "Haiku",
+      description: "",
+    });
+    expect(change).toBe(session.modes);
     expect(session.modes.currentModeId).toBe("acceptEdits");
     expect(session.query.setPermissionMode).toHaveBeenCalledWith("acceptEdits");
   });

@@ -86,6 +86,7 @@ import type { SettingsManager } from "../settings.js";
 import { refreshedSessionModels } from "../model-list-refresh.js";
 import type { ProviderConfig } from "../providers.js";
 import {
+  AUTO_MODE_FALLBACK,
   MODE_CONFIG_ID,
   SessionModeManager,
   type SessionMode,
@@ -733,7 +734,7 @@ export class SessionConfig {
   private async recordModel(value: string, duringSetup = false): Promise<void> {
     const info = this.modelInfos.find((model) => model.value === value);
     this.session.models = { ...this.session.models, currentModelId: value };
-    const modeDowngraded = await this.rules.reconcileForModel(this.sessionId, this.session, info);
+    const modeChange = await this.rules.reconcileForModel(this.sessionId, this.session, info);
     // `model_not_allowed` described the model the session left. The other
     // reasons are account- or environment-scoped and stay true.
     if (this.fastModeDisabledReason === "model_not_allowed") {
@@ -778,12 +779,13 @@ export class SessionConfig {
       (settings) => this.session.query.applyFlagSettings(settings),
     );
     this.effort = effort.state;
-    this.session.configOptions = await withEffortInEffect(
+    const updated = await withEffortInEffect(
       this.session.query,
       options.flatMap((option) =>
         option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
       ),
     );
+    this.rules.setOptionsWithCurrentMode(this.session, updated);
     // The model switch already happened: a failed effort sync only logs.
     if ("error" in effort) {
       this.logger.error(
@@ -791,7 +793,9 @@ export class SessionConfig {
         effort.error,
       );
     }
-    if (modeDowngraded) await this.warnOfFallback(duringSetup);
+    if (modeChange === this.session.modes && modeChange.currentModeId === AUTO_MODE_FALLBACK) {
+      await this.warnOfFallback(duringSetup);
+    }
   }
 }
 
