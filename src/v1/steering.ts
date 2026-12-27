@@ -10,27 +10,14 @@ import {
  *  agreed ACP steering wire protocol; advertised to clients via the top-level
  *  `InitializeResponse._meta.steering.supported`. */
 export const STEER_METHOD = "_session/steering";
+
+/** Notification that Claude Code took a steered message in. Sent only to a client
+ *  that declares `clientCapabilities._meta.steering.foldNotification: true`. */
 export const STEER_FOLDED_METHOD = "_session/steering_folded";
 
-export function reportsSteerFolds(capabilities?: ClientCapabilities | null): boolean {
-  const steering = capabilities?._meta?.steering;
-  return (
-    typeof steering === "object" &&
-    steering !== null &&
-    "foldNotification" in steering &&
-    steering.foldNotification === true
-  );
-}
-
-/** An echo and a stamped result can both name the same steer. Only the first
- *  retires it. Internal goal changes have no client waiting for a receipt. */
-export class PendingSteers extends Map<string, boolean> {
-  consume(uuid: string, report: (uuid: string) => void): boolean {
-    const notify = this.get(uuid);
-    if (!this.delete(uuid)) return false;
-    if (notify) report(uuid);
-    return true;
-  }
+export function reportsSteerFolds(capabilities?: ClientCapabilities): boolean {
+  const steering = capabilities?._meta?.steering as { foldNotification?: unknown } | undefined;
+  return steering?.foldNotification === true;
 }
 
 /** Request-level steering options. `promptRequired` is opt-in so existing Hosts

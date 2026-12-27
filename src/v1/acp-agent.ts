@@ -185,7 +185,6 @@ import {
 import {
   STEER_METHOD,
   STEER_FOLDED_METHOD,
-  PendingSteers,
   reportsSteerFolds,
   parseSteerRequest,
   type SteerRequest,
@@ -875,7 +874,7 @@ type Turn = {
    *  `steeredAwaitingResult`), the only signal spanning both cycles
    *  (CLI 2.1.220).
    *
-   *  A non-empty map at an idle means the steered cycle hasn't started — the CLI
+   *  A non-empty set at an idle means the steered cycle hasn't started — the CLI
    *  replays a message only when it picks it up, always after the interrupted
    *  cycle's result — so that idle is swallowed. Drained by the replay handler
    *  and by stamped results.
@@ -883,7 +882,7 @@ type Turn = {
    *  Residual: a message the CLI drops unreplayed, with no stamped result naming
    *  it, parks the turn until `session/cancel` or the next prompt (both settle
    *  it). */
-  steeredEchoes?: PendingSteers;
+  steeredEchoes?: Set<string>;
   /** Every steer this turn has taken, echoed or not: a stamped result naming one
    *  answers the steer even after its echo drained `steeredEchoes`. */
   steeredUuids?: Set<string>;
@@ -1048,6 +1047,9 @@ export type Session = {
    *  as a message typed in another client, so the uuid is what tells the two
    *  apart. */
   sentUserUuids?: Set<string>;
+  /** Steers to report with `_session/steering_folded`. Kept on the session, not
+   *  the turn: Claude Code can echo a steer after a cancel settled its turn. */
+  foldReceipts?: Set<string>;
   /** The adapter commands and their slot, created by `adapterCommandsOf`. */
   adapterCommands?: AdapterCommands;
   /** Remote Control at the start of this query, which Claude Code can ask for
@@ -1542,9 +1544,7 @@ function isHeldOpen(turn: Turn | null | undefined): turn is Turn & { deferredSet
 
 /** Whether a steer moved this turn's settlement off the next result and onto the
  *  SDK's `idle` (see Turn.steeredEchoes). Shared by the consumer's settle lanes. */
-function isSteering(
-  turn: Turn | null | undefined,
-): turn is Turn & { steeredEchoes: PendingSteers } {
+function isSteering(turn: Turn | null | undefined): turn is Turn & { steeredEchoes: Set<string> } {
   return turn != null && turn.steeredEchoes !== undefined && !turn.settled;
 }
 
@@ -1553,7 +1553,7 @@ function isSteering(
  *  (see Turn.steeredAwaitingResult), so the next idle can settle it. */
 function isSteeredSettleReady(
   turn: Turn | null | undefined,
-): turn is Turn & { steeredEchoes: PendingSteers; steeredSettle: TurnOutcome } {
+): turn is Turn & { steeredEchoes: Set<string>; steeredSettle: TurnOutcome } {
   return (
     isSteering(turn) &&
     turn.steeredEchoes.size === 0 &&
@@ -3429,7 +3429,8 @@ export class ClaudeAcpAgent {
         prompt,
         _meta: { steering: { idleBehavior: "promptRequired" } },
       },
-      { interrupt: true, internal: true },
+      // The client gets no UUID for this message, so it could not match a receipt.
+      { interrupt: true, reportFold: false },
     );
     if (steering.outcome === "promptRequired") {
       await this.prompt({ sessionId: params.sessionId, prompt });
@@ -3541,7 +3542,7 @@ export class ClaudeAcpAgent {
    *  `startedNewTurn` result are preserved for compatibility. */
   async steer(
     params: SteerRequest,
-    options: { interrupt?: boolean; internal?: boolean } = {},
+    options: { interrupt?: boolean; reportFold?: boolean } = {},
   ): Promise<SteerResponse> {
     const sessionId = params.sessionId;
     let session = this.sessions[sessionId];
@@ -3649,9 +3650,10 @@ export class ClaudeAcpAgent {
     // time the consumer next runs, and an unmarked result would settle the turn
     // (see Turn.steeredEchoes).
     session.idleCompaction?.disarm("steer");
-    const reportFold = !options.internal && reportsSteerFolds(this.clientCapabilities);
-    (turnInFlight.steeredEchoes ??= new PendingSteers()).set(steeredUuid, reportFold);
+    (turnInFlight.steeredEchoes ??= new Set()).add(steeredUuid);
     (turnInFlight.steeredUuids ??= new Set()).add(steeredUuid);
+    const reportFold = options.reportFold ?? reportsSteerFolds(this.clientCapabilities);
+    if (reportFold) (session.foldReceipts ??= new Set()).add(steeredUuid);
     // A turn already held for background subagents has a recorded outcome the
     // steer supersedes: move it into the steer lane so one lane owns settlement.
     // The idle handler re-applies the hold through the subagent gate.
@@ -4366,9 +4368,11 @@ export class ClaudeAcpAgent {
       activateTurn(head);
     };
 
+    /** Tells the client that Claude Code took its steer in. An echo and a result
+     *  can both name the steer; only the first one is reported. */
     const reportFold = (uuid: string) => {
-      if (session.cancelled) return;
-      void this.client
+      if (!session.foldReceipts?.delete(uuid)) return;
+      this.client
         .extNotification(STEER_FOLDED_METHOD, { sessionId: params.sessionId, uuid })
         .catch((error) => this.logger.error("Failed to report a folded steer", error));
     };
@@ -6429,7 +6433,8 @@ export class ClaudeAcpAgent {
                     message.user_message_uuids ??
                     (message.user_message_uuid !== undefined ? [message.user_message_uuid] : []);
                   for (const uuid of consumed) {
-                    steeredTurn.steeredEchoes.consume(uuid, reportFold);
+                    steeredTurn.steeredEchoes.delete(uuid);
+                    reportFold(uuid);
                     if (steeredTurn.steeredUuids?.has(uuid)) answersSteer = true;
                   }
                   if (answersSteer && steeredTurn.steeredEchoes.size === 0) {
@@ -7214,6 +7219,7 @@ export class ClaudeAcpAgent {
               // Taken out for every echo, not only in the branch below, so the
               // set does not grow with each prompt.
               const sentByAdapter = session.sentUserUuids?.delete(message.uuid) ?? false;
+              reportFold(message.uuid);
               const queued = findUnsettledTurn(message.uuid);
               if (queued) {
                 // Only (re)activate if this isn't already the active turn — a
@@ -7296,7 +7302,7 @@ export class ClaudeAcpAgent {
                 // idle lane waits for that cycle's own result.
                 if (
                   isSteering(session.activeTurn) &&
-                  session.activeTurn.steeredEchoes.consume(message.uuid, reportFold)
+                  session.activeTurn.steeredEchoes.delete(message.uuid)
                 ) {
                   session.activeTurn.steeredAwaitingResult = true;
                 }
@@ -8117,7 +8123,7 @@ export class ClaudeAcpAgent {
     // settles its owning turn. Its later echo matches no live turn, and its
     // result must be skipped rather than promoted onto the next prompt.
     if (isSteering(session.activeTurn)) {
-      for (const uuid of session.activeTurn.steeredEchoes.keys()) {
+      for (const uuid of session.activeTurn.steeredEchoes) {
         this.trackOrphanCommand(session, uuid, "pending");
         abandoned.push(uuid);
       }

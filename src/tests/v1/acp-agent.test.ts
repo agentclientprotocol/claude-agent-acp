@@ -24289,7 +24289,10 @@ describe("output after a cancel", () => {
     );
     await initializeClient(agent, { _meta: { steering: { foldNotification: true } } });
     const { prompt, consumer } = await promptActive(agent, "build it");
-    await agent.steer({ sessionId: "test-session", prompt: [{ type: "text", text: "also X" }] });
+    const steered: any = await agent.steer({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "also X" }],
+    });
     vi.mocked(agent.sessions["test-session"]!.query.interrupt).mockResolvedValue({
       still_queued: [],
     });
@@ -24299,7 +24302,16 @@ describe("output after a cancel", () => {
 
     await expect(prompt).resolves.toMatchObject({ stopReason: "cancelled" });
     await consumer;
-    expect(extNotification).not.toHaveBeenCalledWith("_session/steering_folded", expect.anything());
+    // The message is in the conversation, so a client that resent it would duplicate it.
+    const receipts = extNotification.mock.calls.filter(
+      ([method]) => method === "_session/steering_folded",
+    );
+    expect(receipts).toEqual([
+      [
+        "_session/steering_folded",
+        { sessionId: "test-session", uuid: steered._meta.steering.uuid },
+      ],
+    ]);
     expect(texts).toEqual(["Starting the build.", "The build", " passed."]);
   });
 

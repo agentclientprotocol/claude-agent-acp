@@ -88,7 +88,8 @@ describe("a steer folded into an autonomous cycle", () => {
     ["plural", false],
     ["both", false],
   ] as const)("settles from its own %s UUID stamp (echo: %s)", async (fields, echo) => {
-    const notify = vi.fn().mockResolvedValue(undefined);
+    // A receipt that cannot be sent must not end the turn.
+    const notify = vi.fn().mockRejectedValue(new Error("client went away"));
     const agent = createAgent(notify);
     const init = await agent.initialize({
       protocolVersion: 1,
@@ -275,7 +276,7 @@ describe("a steer folded into an autonomous cycle", () => {
         });
         expect(session.accumulatedModelUsage).toEqual({});
         expect(owner.steeredUuids).toEqual(new Set([steerUuid]));
-        expect([...owner.steeredEchoes.keys()]).toEqual([steerUuid]);
+        expect(owner.steeredEchoes).toEqual(new Set([steerUuid]));
         expect(owner.steeredSettle).toBeUndefined();
         if (state === "held") expect(owner.deferredSettle).toBe(heldOutcome);
         if (state === "settled") expect(owner.settled).toBe(true);
