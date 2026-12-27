@@ -36,6 +36,7 @@ import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/prom
 import path from "node:path";
 import { isCompactSummaryMessage } from "./context-compaction.js";
 import { isReplayHiddenMetaMessage } from "./message-filters.js";
+import { isSessionId } from "./paths.js";
 import {
   findTranscript,
   loadFullSessionHistory,
@@ -403,8 +404,9 @@ export type RewindPoint = {
 
 /** `<projectDir>/<sessionId>/rewind.json`, beside the session's `subagents/`. */
 async function rewindPointFile(sessionId: string): Promise<string | undefined> {
+  if (!isSessionId(sessionId)) return undefined;
   const transcript = await findTranscript(sessionId);
-  return transcript && rewindPointPath(sessionId, transcript);
+  return transcript && rewindPointPath(transcript);
 }
 
 /** Records the last rewind of a session. */
@@ -436,9 +438,7 @@ export async function readRewindPoint(
   options?: { transcript: string },
 ): Promise<RewindPoint | undefined> {
   try {
-    const file = options
-      ? rewindPointPath(sessionId, options.transcript)
-      : await rewindPointFile(sessionId);
+    const file = options ? rewindPointPath(options.transcript) : await rewindPointFile(sessionId);
     if (!file) return undefined;
     let point: Partial<RewindPoint>;
     try {
@@ -456,7 +456,7 @@ export async function readRewindPoint(
     if (typeof options === "object") {
       if (typeof (error as { path?: unknown } | null)?.path === "string") throw error;
       throw Object.assign(new Error("Failed to read the rewind point", { cause: error }), {
-        path: rewindPointPath(sessionId, options.transcript),
+        path: rewindPointPath(options.transcript),
       });
     }
     logger?.error(`Failed to read the rewind point of session ${sessionId}:`, error);
@@ -466,8 +466,8 @@ export async function readRewindPoint(
   }
 }
 
-function rewindPointPath(sessionId: string, transcript: string): string {
-  return path.join(path.dirname(transcript), sessionId, "rewind.json");
+function rewindPointPath(transcript: string): string {
+  return path.join(path.dirname(transcript), path.basename(transcript, ".jsonl"), "rewind.json");
 }
 
 /** Maps a raw rewind-sidecar failure; unrelated transcript errors stay with the caller. */
@@ -480,7 +480,7 @@ export function rewindPointReadError(
   if (typeof file !== "string") return undefined;
   if (
     transcript !== undefined
-      ? file !== rewindPointPath(sessionId, transcript)
+      ? file !== rewindPointPath(transcript)
       : path.basename(file) !== "rewind.json" || path.basename(path.dirname(file)) !== sessionId
   )
     return undefined;

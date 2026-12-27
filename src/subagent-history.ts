@@ -64,7 +64,7 @@ export async function subagentHistory(
   const agents = new Map<string, SubagentRecord>();
   const transcript = options.transcript ?? (await findTranscript(sessionId));
   if (!transcript) return { agents };
-  const directory = subagentsDirectory(transcript, sessionId);
+  const directory = subagentsDirectory(transcript);
   let names: string[];
   try {
     names = await readdir(directory);
@@ -138,8 +138,8 @@ async function recordedCwd(file: string, strict = false): Promise<string | undef
 }
 
 /** The folder of the subagent transcripts, next to the session transcript `transcript`. */
-function subagentsDirectory(transcript: string, sessionId: string): string {
-  return path.join(path.dirname(transcript), sessionId, "subagents");
+function subagentsDirectory(transcript: string): string {
+  return path.join(path.dirname(transcript), path.basename(transcript, ".jsonl"), "subagents");
 }
 
 /** The transcript of the child `agentId` in the subagent folder `directory`. */
@@ -194,7 +194,7 @@ export async function subagentLineage(
       let launches = agentLaunches.get(candidate);
       if (!launches) {
         launches = await readLaunchIdsFromTranscript(
-          subagentTranscript(subagentsDirectory(transcript, sessionId), candidate),
+          subagentTranscript(subagentsDirectory(transcript), candidate),
           candidate,
           logger,
         );
@@ -383,7 +383,7 @@ export async function readSubagentRecords(
 ): Promise<SessionStoreEntry[] | undefined> {
   const transcript = await findTranscript(sessionId);
   if (!transcript) return undefined;
-  const directory = subagentsDirectory(transcript, sessionId);
+  const directory = subagentsDirectory(transcript);
   try {
     return stripForkPrefix(await readTranscriptEntries(subagentTranscript(directory, agentId)));
   } catch (error) {
