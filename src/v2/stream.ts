@@ -30,6 +30,7 @@ import {
 } from "../message-filters.js";
 import {
   messageIdForGrouping,
+  storedAt,
   streamEventToAcpNotifications,
   toAcpNotifications,
   type StreamedToolInputCache,
@@ -487,6 +488,7 @@ export class SessionOutput {
         if (message.type === "assistant" && Array.isArray(inner.content)) {
           this.content(inner.content as AssistantContent, "assistant", null, {
             messageId: inner.id ?? message.uuid,
+            timestamp: storedAt(message),
             replay: true,
           });
         } else if (message.type === "user" && inner.content !== undefined) {
@@ -500,6 +502,7 @@ export class SessionOutput {
             null,
             {
               messageId: message.uuid,
+              timestamp: storedAt(message),
               replay: true,
               commandRuns: (id) => live.has(id),
               outputFiles,
@@ -557,6 +560,7 @@ export class SessionOutput {
     parentToolUseId: string | null,
     options: {
       messageId?: string;
+      timestamp?: string;
       toolUseResult?: unknown;
       toolResultMeta?: unknown;
       cancelled?: boolean;

@@ -115,6 +115,13 @@ generation, count only in `cumulativeUsage`.
 
 A client can [read and follow a stored session](docs/session-read.md) through `_session/read` while a terminal continues writing it.
 
+When a client loads or reads a stored session, each replayed user message, agent message and thought
+carries the time that Claude Code stored it, as an ISO 8601 string in
+`_meta.claudeCode.timestamp` of its chunks. A long reply is stored in parts, so chunks with the same
+`messageId` can have different times. Without a time come live messages, messages whose transcript
+entry has none, tool calls and all other updates, and a report that a subagent handed back to its
+parent, when the adapter shows it as a message.
+
 The adapter announces two kinds of session cursor (`cursor_update`), both for `session/fork`, which
 fails with `-32602` for any other `cursorId`:
 

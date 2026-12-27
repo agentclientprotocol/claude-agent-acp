@@ -2428,6 +2428,7 @@ describe("ACP v2 sessions", () => {
             sessionUpdate: "agent_message_chunk",
             messageId: "msg_child",
             content: text("Found the entry point")[0],
+            _meta: { claudeCode: { timestamp: child[1].timestamp } },
           },
         });
         expect(client.updates("state_update")).toEqual([]);
