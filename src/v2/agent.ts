@@ -132,7 +132,7 @@ import { subagentHooks } from "./child-config.js";
 import { modelSwitchHook, SessionConfig } from "./config.js";
 import { v2ElicitationRequest } from "./elicitation.js";
 import { fileChangePreviewHook } from "./file-preview.js";
-import { canUseTool, denyingStoppedWork } from "./permissions.js";
+import { canUseTool } from "./permissions.js";
 import { PromptKeys } from "./prompt-keys.js";
 import { ReplayHolds } from "./replay-hold.js";
 import { reportHooks } from "./reports.js";
@@ -1299,15 +1299,9 @@ class V2Agent implements AgentHandle, SessionConnection {
     });
     let keys = this.promptKeys.get(sessionId);
     if (!keys) {
-      const { cwd } = opened.request;
-      keys = new PromptKeys(
-        sessionId,
-        () => storedPromptIds(sessionId, cwd, this.logger),
-        this.logger,
-      );
+      keys = new PromptKeys(sessionId);
       this.promptKeys.set(sessionId, keys);
     }
-    keys.queryStarted(resume !== undefined);
     session.start(q, config, opened.mcpServers, keys, {
       resumed: resume !== undefined,
       mcpServersRefused: opened.mcpServersRefused,
@@ -1526,7 +1520,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       mcpServers,
       permissionMode: mode,
       allowDangerouslySkipPermissions: allowBypass,
-      canUseTool: denyingStoppedWork(session, session.elicitations.canUseTool(canUseTool(session))),
+      canUseTool: session.elicitations.canUseTool(canUseTool(session)),
       // MCP elicitations and the refusal fallback, for the modes the client
       // renders. Without forms, AskUserQuestion is disallowed (below).
       ...elicitationOptions,
@@ -1563,7 +1557,15 @@ class V2Agent implements AgentHandle, SessionConnection {
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
           {
             hooks: [
-              createPostToolUseHook({ onEnterPlanMode: async () => session.modeChanged("plan") }),
+              createPostToolUseHook({
+                onEnterPlanMode: () => {
+                  session
+                    .modeChanged("plan")
+                    ?.catch((error) =>
+                      this.logger.error(`Session ${sessionId}: failed to report plan mode:`, error),
+                    );
+                },
+              }),
             ],
           },
         ],
@@ -1762,22 +1764,6 @@ async function validatedSetup(
     }
   }
   return request;
-}
-
-/**
- * The uuids of the user messages in the stored history of the session
- * `sessionId`, as a replay reads it: the messages before each compaction too.
- */
-async function storedPromptIds(sessionId: string, cwd: string, logger: Logger): Promise<string[]> {
-  const messages = await readHistoryAcrossCompactions(
-    sessionId,
-    await cutAtRewindPoint(sessionId, await getSessionMessages(sessionId, { dir: cwd }), logger),
-    logger,
-    cwd,
-  );
-  return messages.flatMap((message) =>
-    message.type === "user" && message.uuid ? [message.uuid] : [],
-  );
 }
 
 /** A request of the active `session` names its `cwd`, as `session/resume` must. */

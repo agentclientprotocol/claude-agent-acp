@@ -745,12 +745,11 @@ describe("authorization", () => {
     });
 
     describe("gateway authenticate validation", () => {
-      it("accepts a call with no gateway payload and installs no override", async () => {
-        const [agent] = await createAgentMock();
+      it("accepts a call with no gateway payload and changes nothing", async () => {
+        const [agent, , extNotification] = await createAgentMock();
 
-        // Historically a no-op: it stored a request that resolved to no
-        // provider config. Clients that probe the method this way must keep
-        // working, so this stays a success, not an `invalidParams`.
+        // Clients that probe the method this way must keep working, so this
+        // stays a success, not an `invalidParams`.
         await expect(agent.authenticate({ methodId: "gateway" } as any)).resolves.toBeUndefined();
         expect(agent.resolveProviderConfig()).toBeNull();
 
@@ -758,6 +757,15 @@ describe("authorization", () => {
           agent.authenticate({ methodId: "gateway", _meta: {} } as any),
         ).resolves.toBeUndefined();
         expect(agent.resolveProviderConfig()).toBeNull();
+        expect(authStatusUpdates(extNotification)).toEqual([]);
+
+        await agent.authenticate({
+          methodId: "gateway",
+          _meta: { gateway: { baseUrl: "https://gateway.example" } },
+        });
+        await agent.authenticate({ methodId: "gateway" });
+        expect(agent.resolveProviderConfig()?.baseUrl).toBe("https://gateway.example");
+        expect(authStatusUpdates(extNotification)).toHaveLength(1);
       });
 
       it("keeps the guard on when no gateway payload was installed", async () => {

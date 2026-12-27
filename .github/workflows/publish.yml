@@ -54,6 +54,15 @@ jobs:
           # instead, so nothing is lost by leaving this out.
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          # Only the release commit's own run creates the release, since the
+          # jobs below build the run's commit. The run of an earlier push can
+          # get here after the release PR merged, and would build its older
+          # commit for the release. Same check as on build-npm-preview.
+          skip-github-release: >-
+            ${{
+              github.event.head_commit.author.name != 'acp-release-bot[bot]'
+              && !startsWith(github.event.head_commit.message, 'chore(main): release ')
+            }}
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}

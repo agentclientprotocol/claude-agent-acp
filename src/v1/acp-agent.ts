@@ -2552,7 +2552,9 @@ export class ClaudeAcpAgent {
    */
   async authenticate(_params: AuthenticateRequest): Promise<void> {
     if (isGatewayAuthMethod(_params.methodId)) {
-      this.gatewayAuthRequest = validatedGatewayAuthRequest(_params);
+      const request = validatedGatewayAuthRequest(_params);
+      if (!request) return;
+      this.gatewayAuthRequest = request;
       // The gateway holds the credentials from here on, so it replaces
       // whatever the CLI store reported. Bumping the epoch discards any probe
       // that started before this login: its answer is now stale.
@@ -6301,9 +6303,12 @@ export class ClaudeAcpAgent {
                 break;
               }
               default: {
-                const title = titleChangedTo(message);
+                // `never` checks that every subtype in the SDK's types has a case
+                // above. Claude Code also sends internal subtypes that the types
+                // leave out, such as `task_summary`. Only the title change is used.
+                const internal: never = message;
+                const title = titleChangedTo(internal);
                 if (title !== undefined) await session.titles.onCliTitleChanged(title);
-                else unreachable(message, this.logger);
                 break;
               }
             }
@@ -9860,8 +9865,9 @@ export class ClaudeAcpAgent {
       const session = this.sessions[sessionId];
       if (!session || !input.agent_id) return { continue: true };
       // A hook's `cwd` is the child's working directory, e.g. its worktree.
-      // Reported before the hook returns, so before the work that follows it.
-      await session.nativeSubagentRuntime
+      // Neither report is awaited: a client that stopped reading must not hold
+      // the hook (see `createPostToolUseHook`).
+      session.nativeSubagentRuntime
         ?.reportCwd(input.agent_id, input.cwd)
         .catch((error) =>
           this.logger.error(`Session ${sessionId}: failed to report subagent cwd: ${error}`),
@@ -9871,7 +9877,7 @@ export class ClaudeAcpAgent {
         models: this.subagentModels(sessionId),
         agents: session.agents,
       });
-      await session.nativeSubagentRuntime
+      session.nativeSubagentRuntime
         ?.reportConfiguration(input.agent_id, options)
         .catch((error) =>
           this.logger.error(
@@ -11076,7 +11082,11 @@ export class ClaudeAcpAgent {
     const taskState: TaskState = creationOpts.replayState?.taskState ?? new Map();
     const taskHook = createTaskHook({
       taskState,
-      onChange: () => this.publishTaskPlan(sessionId, taskState),
+      onChange: () => {
+        this.publishTaskPlan(sessionId, taskState).catch((error) =>
+          this.logger.error(`Session ${sessionId}: failed to send the task plan:`, error),
+        );
+      },
       childSession: (agentID) => {
         const session = this.sessions[sessionId];
         return session ? this.announcedChildSession(session, agentID) : undefined;
@@ -11285,9 +11295,14 @@ export class ClaudeAcpAgent {
               createPostToolUseHook({
                 // Claude Code reports the mode in a `status` frame too: the
                 // first of the two is recorded.
-                onEnterPlanMode: async () => {
+                onEnterPlanMode: () => {
                   const entered = this.sessions[sessionId];
-                  if (entered) await this.sessionModes.modeReported(sessionId, entered, "plan");
+                  if (!entered) return;
+                  this.sessionModes
+                    .modeReported(sessionId, entered, "plan")
+                    .catch((error) =>
+                      this.logger.error(`Session ${sessionId}: failed to report plan mode:`, error),
+                    );
                 },
               }),
             ],

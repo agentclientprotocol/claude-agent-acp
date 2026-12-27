@@ -451,26 +451,26 @@ export function isGatewayAuthMethod(methodId: string): boolean {
  * `TypeError` deep in session creation, or installs an empty base URL that
  * silently turns the `--hide-claude-auth` subscription guard off.
  *
- * A request that carries no gateway payload at all keeps its historical
- * meaning: it installs no override and succeeds. A client that probes the
- * method this way must keep working. Only a payload that IS present has to be
- * usable.
+ * Returns `undefined` for a request without a gateway payload, which some
+ * clients send to probe the method. It must succeed and change nothing: an
+ * active gateway login stays, and the reported login too.
  */
-export function validatedGatewayAuthRequest(params: AuthenticateRequest): GatewayAuthRequest {
+export function validatedGatewayAuthRequest(
+  params: AuthenticateRequest,
+): GatewayAuthRequest | undefined {
   const gateway = (params as GatewayAuthRequest)._meta?.gateway;
-  if (gateway !== undefined && gateway !== null) {
-    if (typeof gateway !== "object" || !isValidBaseUrl(gateway.baseUrl)) {
-      throw RequestError.invalidParams(
-        { baseUrl: (gateway as { baseUrl?: unknown }).baseUrl },
-        "_meta.gateway.baseUrl must be a non-empty absolute http(s) URL.",
-      );
-    }
-    if (gateway.headers !== undefined && typeof gateway.headers !== "object") {
-      throw RequestError.invalidParams(
-        undefined,
-        "_meta.gateway.headers must be an object of header names to values.",
-      );
-    }
+  if (gateway === undefined || gateway === null) return undefined;
+  if (typeof gateway !== "object" || !isValidBaseUrl(gateway.baseUrl)) {
+    throw RequestError.invalidParams(
+      { baseUrl: (gateway as { baseUrl?: unknown }).baseUrl },
+      "_meta.gateway.baseUrl must be a non-empty absolute http(s) URL.",
+    );
+  }
+  if (gateway.headers !== undefined && typeof gateway.headers !== "object") {
+    throw RequestError.invalidParams(
+      undefined,
+      "_meta.gateway.headers must be an object of header names to values.",
+    );
   }
   return params as GatewayAuthRequest;
 }

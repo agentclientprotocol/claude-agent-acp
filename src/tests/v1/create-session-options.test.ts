@@ -374,6 +374,10 @@ describe("createSession options merging", () => {
       currentValue: listed!.value,
       options: [{ value: listed!.value, name: listed!.name }],
     });
+    // The hook also answers while the client does not read the update.
+    const unread = vi.spyOn(client, "sessionUpdate").mockReturnValue(new Promise(() => {}));
+    await invoke("PreToolUse", { agent_id: "child", permission_mode: "default" });
+    expect(unread).toHaveBeenCalledOnce();
     await new Promise((resolve) => setImmediate(resolve));
     expect(session.configOptions).toEqual(parentOptions);
     expect(
@@ -382,6 +386,38 @@ describe("createSession options merging", () => {
         .every(({ sessionId: target }) => target === "child"),
     ).toBe(true);
   });
+
+  it.each([
+    {
+      event: "TaskCreated",
+      input: { task_id: "1", task_subject: "Write tests" },
+      sessionUpdate: "plan",
+    },
+    {
+      event: "PostToolUse",
+      input: { tool_name: "EnterPlanMode" },
+      sessionUpdate: "current_mode_update",
+    },
+  ] as const)(
+    "answers a $event hook while the client does not read its $sessionUpdate",
+    async ({ event, input, sessionUpdate }) => {
+      const client = createMockClient();
+      const observedAgent = new ClaudeAcpAgent(client);
+      const { sessionId } = await observedAgent.newSession({ cwd: process.cwd(), mcpServers: [] });
+      const unread = vi.spyOn(client, "sessionUpdate").mockReturnValue(new Promise(() => {}));
+
+      await capturedOptions!.hooks![event]!.at(-1)!.hooks.at(-1)!(
+        { hook_event_name: event, ...input } as any,
+        undefined,
+        { signal: new AbortController().signal },
+      );
+
+      expect(unread).toHaveBeenCalledWith({
+        sessionId,
+        update: expect.objectContaining({ sessionUpdate }),
+      });
+    },
+  );
 
   it("reports a worktree child's cwd from its SubagentStart hook, and none for a child in the session's cwd", async () => {
     const updates: AcpSessionNotification[] = [];

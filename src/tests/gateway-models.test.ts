@@ -136,7 +136,7 @@ describe("listGatewayModels", () => {
 });
 
 describe("gateways without a listing", () => {
-  it.each([400, 401, 403, 404, 405, 429])("returns undefined for a %s answer", async (status) => {
+  it.each([400, 403, 404, 405, 429])("returns undefined for a %s answer", async (status) => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response("no", { status })),
@@ -144,6 +144,17 @@ describe("gateways without a listing", () => {
 
     await expect(listGatewayModels("https://gateway.example", {}, logger)).resolves.toBe(undefined);
     await expect(listBedrockModels("https://gateway.example", {}, logger)).resolves.toBe(undefined);
+  });
+
+  it("fails for a 401 answer", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("no", { status: 401 })),
+    );
+
+    await expect(listGatewayModels("https://gateway.example", {}, logger)).rejects.toThrow(
+      "Model listing GET /v1/models returned 401: the gateway rejected the credentials",
+    );
   });
 });
 

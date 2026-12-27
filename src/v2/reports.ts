@@ -658,7 +658,7 @@ export function reportHooks(session: {
 }): NonNullable<Options["hooks"]> {
   const taskHook = createTaskHook({
     taskState: session.output.taskState,
-    onChange: async () => session.output.taskPlanChanged(),
+    onChange: () => session.output.taskPlanChanged(),
     childSession: (agentId) => session.tasks.childSession(agentId),
   });
   return {

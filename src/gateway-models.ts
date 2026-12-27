@@ -62,8 +62,8 @@ export type GatewayListing = {
 };
 
 /**
- * A gateway listing that failed: a network error, a status other than 2xx or
- * 4xx, a body that is not the expected listing, or the 10 s timeout. The
+ * A gateway listing that failed: a network error, a 401, a status other than
+ * 2xx or 4xx, a body that is not the expected listing, or the 10 s timeout. The
  * message names the request path and the reason, never a header value.
  */
 export class GatewayListingError extends Error {
@@ -75,9 +75,9 @@ export class GatewayListingError extends Error {
  * `has_more` / `last_id` pagination. Each model has its id, its
  * `display_name` and its `x_air` field. The listing also keeps the `x_air`
  * field of the body. `modelListOf` (`model-list.ts`) reads them. Returns `undefined`
- * when the gateway answers 4xx: it has no listing, and nothing is narrowed.
- * Throws a {@link GatewayListingError} when the listing fails. Header values
- * are never logged.
+ * when the gateway answers a 4xx other than 401: it offers no listing, and
+ * nothing is narrowed. Throws a {@link GatewayListingError} when the listing
+ * fails. Header values are never logged.
  */
 export async function listGatewayModels(
   baseUrl: string,
@@ -214,9 +214,9 @@ function listedModels(entries: unknown[]): ListedModel[] {
 
 /**
  * Reads `endpoint` page by page; `parse` returns `undefined` for a body it does
- * not understand. A 4xx answer on any page means the gateway has no listing:
- * the result is `undefined`, and nothing is narrowed. `lastPage` is the parsed
- * body of the last page, and `headers` are its headers.
+ * not understand. A 4xx answer other than 401 on any page means the gateway
+ * offers no listing: the result is `undefined`, and nothing is narrowed.
+ * `lastPage` is the parsed body of the last page, and `headers` are its headers.
  */
 async function listPages<T>(
   endpoint: string,
@@ -249,9 +249,14 @@ async function listPages<T>(
     } catch (error) {
       throw failure(`failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    // Prompts send the same credentials, and Claude Code retries their 401 for
+    // about 3 minutes. Report it here instead. A 403 can be about the listing alone.
+    if (response.status === 401) {
+      throw failure("returned 401: the gateway rejected the credentials");
+    }
     if (response.status >= 400 && response.status < 500) {
       logger.log(
-        `[providers/set] Model listing GET ${path} returned ${response.status}: the gateway has no listing, models are not narrowed`,
+        `[providers/set] Model listing GET ${path} returned ${response.status}: the gateway offers no listing, models are not narrowed`,
       );
       return undefined;
     }

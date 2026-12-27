@@ -600,14 +600,13 @@ export class SessionConfig {
     else await this.rules.publishFallbackWarning(this.sessionId, this.session);
   }
 
-  /** Claude Code switched the mode itself. Returns whether the option changed. */
-  async modeChanged(mode: PermissionMode): Promise<boolean> {
+  /** Claude Code's report starts a save only when it changes the mode. */
+  modeChanged(mode: PermissionMode): Promise<void> | undefined {
     if (this.session.modes.currentModeId === mode || !this.availableModeIds().includes(mode)) {
-      return false;
+      return;
     }
     this.rules.syncConfig(this.session, mode);
-    await this.rules.persistEffectiveMode(this.sessionId, mode);
-    return true;
+    return this.rules.persistEffectiveMode(this.sessionId, mode);
   }
 
   /**
