@@ -215,6 +215,7 @@ import { steeringPriority } from "../steering-priority.js";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import packageJson from "../../package.json" with { type: "json" };
 import {
   answerAskUserQuestion,
@@ -9743,6 +9744,34 @@ export class ClaudeAcpAgent {
     recordDispatchedToolCall(session, toolCallId);
     if (session.emittedToolCalls.has(toolCallId)) {
       pinPreview();
+      // A PreToolUse hook can rewrite the input (`updatedInput`) after the tool
+      // call was reported with its first input. The client holds that reported
+      // input, and the permission request of a client that gets no preview patch
+      // carries no change of its own (see `permissionToolCall`), so the approval
+      // would show the input that was first streamed, not the one that runs.
+      // Resend the change when the permission check's input differs from the
+      // reported one (issue #1968). The field tracker drops pinned content and
+      // unchanged fields, so a client that already shows the change gets nothing.
+      const reportedInput = session.toolUseCache[toolCallId]?.input;
+      if (reportedInput !== undefined && !isDeepStrictEqual(toolInput, reportedInput)) {
+        const correction = new AcpToolCallRenderer(this.toolCallCapabilities).refinement(
+          { id: toolCallId, name: toolName, input: toolInput },
+          session.cwd,
+        );
+        if (toolCallFieldsOf(session).apply(correction)) {
+          try {
+            await this.client.sessionUpdate({
+              sessionId: notificationSessionId,
+              update: correction,
+            });
+          } catch (error) {
+            this.logger.error(
+              `[claude-agent-acp] Failed to resend the rewritten input of ${toolCallId}:`,
+              error,
+            );
+          }
+        }
+      }
       return;
     }
     session.emittedToolCalls.add(toolCallId);
