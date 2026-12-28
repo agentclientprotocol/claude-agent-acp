@@ -10,6 +10,7 @@ import type { RequestPermissionResponse, ToolCallUpdate } from "@agentclientprot
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { CanUseTool, PermissionMode, PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { previewPatchContent } from "../diff.js";
+import { bypassRemovalDenial } from "../permissions/bypass-removal-denial.js";
 import { normalizeDurablePermissionChangeSet } from "../permissions/normalization.js";
 import { buildClaudePermissionOptions } from "../permissions/options.js";
 import {
@@ -20,7 +21,6 @@ import {
 } from "../permissions/presentation.js";
 import { decodeClaudePermissionResponse } from "../permissions/response.js";
 import { ClientCapabilities } from "../tool-calls/client-capabilities.js";
-import type { ClearContextReset } from "../clear-context-coordinator.js";
 import type { RequestTarget } from "./tasks.js";
 import { v2ToolCallPatch } from "./tool-call.js";
 
@@ -34,6 +34,8 @@ export interface PermissionHost {
    * `permissionToolCallMeta`).
    */
   readonly airClient: boolean;
+  /** The session's permission mode. */
+  currentMode(): string;
   /** The ids of the modes that the session offers. */
   availableModes(): string[];
   /**
@@ -48,20 +50,8 @@ export interface PermissionHost {
   prePlanMode(): string | undefined;
   /** An allowed answer, with a mode the model cannot serve set as its fallback (see `config.ts`). */
   permissionAllowed(result: PermissionResult): Promise<PermissionResult>;
-  /**
-   * Whether ExitPlanMode of the agent `agentId` offers to clear the context
-   * (see `ClearContext`), and how much of the context is in use.
-   */
-  contextReset(agentId: string | undefined): {
-    offered: boolean;
-    shown: boolean;
-    usedPercent: number | undefined;
-  };
-  /**
-   * An ExitPlanMode answer that interrupts the cycle: "No, keep planning", or
-   * a plan accepted with clearing the context (`reset`).
-   */
-  exitPlanInterrupting(toolUseId: string, reset: ClearContextReset | undefined): void;
+  /** The user answered ExitPlanMode `toolUseId` with "No, keep planning", which interrupts the cycle. */
+  exitPlanInterrupting(toolUseId: string): void;
   /**
    * A permission request of `target` is about to show the tool call
    * `toolCallId` of `toolName` (see `SessionTasks.requestShows`).
@@ -69,41 +59,13 @@ export interface PermissionHost {
   requestShows(target: RequestTarget, toolName: string, toolCallId: string): void;
   /** The subject's tool call, with the `_meta` that the client holds of it. */
   toolCallSubject<T extends ToolCallUpdate>(sessionId: string, toolCall: T): T;
-  /**
-   * Whether the tool use is of work that a cancel stopped before the client
-   * saw it (see `StoppedWork`): it is denied without a request (see
-   * {@link denyingStoppedWork}).
-   */
-  dropsToolUse(
-    toolUseId: string,
-    agentId: string | undefined,
-    signal: AbortSignal,
-  ): Promise<boolean>;
-}
-
-/**
- * Denies the tool uses of work that a cancel stopped before the client saw it
- * (see `StoppedWork`), without a request, before `inner` asks the client
- * anything: a permission request, or AskUserQuestion's questions. The client
- * was told that this work never ran.
- */
-export function denyingStoppedWork(
-  host: Pick<PermissionHost, "dropsToolUse">,
-  inner: CanUseTool,
-): CanUseTool {
-  return async (toolName, toolInput, options) => {
-    if (await host.dropsToolUse(options.toolUseID, options.agentID, options.signal)) {
-      return { behavior: "deny", message: "The user cancelled this prompt." };
-    }
-    return inner(toolName, toolInput, options);
-  };
 }
 
 export function canUseTool(host: PermissionHost): CanUseTool {
-  return async (
-    toolName,
-    toolInput,
-    {
+  return async (toolName, toolInput, askOptions) => {
+    const removalDenial = bypassRemovalDenial(host.currentMode(), askOptions);
+    if (removalDenial) return removalDenial;
+    const {
       signal,
       suggestions,
       toolUseID,
@@ -117,8 +79,7 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       suppressAlwaysAllowRule,
       agentID,
       mcpServer,
-    },
-  ) => {
+    } = askOptions;
     // No persistent "always allow" when the user's own ask rule forced the
     // prompt, or when Claude Code says the rule it would write grants more
     // than this ask.
@@ -160,7 +121,6 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       airClient: host.airClient,
     });
     if (toolCallMeta) presentation.toolCall._meta = toolCallMeta;
-    const contextReset = host.contextReset(agentID);
     const options = buildClaudePermissionOptions({
       toolName,
       displayName,
@@ -171,9 +131,6 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       defaultToNo,
       availableModes: host.availableModes(),
       prePlanMode: host.prePlanMode(),
-      allowContextReset: contextReset.offered,
-      showClearContextOnPlanAccept: contextReset.shown,
-      contextUsedPercent: contextReset.usedPercent,
     });
     // The stream never shows SandboxNetworkAccess's tool call: the client
     // gets it before the request, and its status after the answer.
@@ -199,7 +156,7 @@ export function canUseTool(host: PermissionHost): CanUseTool {
         decisionClassification: "user_reject",
       };
     }
-    const decision = decodeClaudePermissionResponse(
+    const decoded = decodeClaudePermissionResponse(
       response,
       toolName,
       toolInput,
@@ -207,15 +164,8 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       options,
       durableChangeSet,
     );
-    const decoded = decision.permissionResult;
     if (toolName === "ExitPlanMode" && decoded.behavior === "deny" && decoded.interrupt === true) {
-      const plan = typeof toolInput.plan === "string" ? toolInput.plan.trim() : "";
-      host.exitPlanInterrupting(
-        toolUseID,
-        decision.contextResetMode && plan
-          ? { toolUseId: toolUseID, plan, mode: decision.contextResetMode }
-          : undefined,
-      );
+      host.exitPlanInterrupting(toolUseID);
     }
     const permissionResult = await host.permissionAllowed(decoded);
     if (networkAccess) {

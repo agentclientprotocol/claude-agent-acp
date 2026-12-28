@@ -22,7 +22,7 @@ export interface ClaudePermissionPresentationInput {
   toolUseID: string;
   cwd?: string;
   capabilities?: ClientCapabilities;
-  /** The exact patch of the change to approve, for a negotiated `diffPatch` client or a v2 client. */
+  /** The change to approve, as `previewPatchContent` builds it for the client. */
   previewContent?: ToolCallContent[];
   blockedPath?: string;
   title?: string;

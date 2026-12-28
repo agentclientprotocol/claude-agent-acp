@@ -25,7 +25,10 @@ import * as path from "node:path";
 const FORK_ID = "3d0f7a52-9b1e-4c7d-8e2a-6f4b5c1d0e9a";
 
 let capturedOptions: Options | undefined;
-let contextUsageResult: (() => Promise<{ rawMaxTokens: number; model?: string }>) | undefined;
+/** The queries that the SDK started, each one a Claude Code process. */
+let queryStarts: number;
+let contextUsageResult:
+  (() => Promise<{ totalTokens?: number; rawMaxTokens: number; model?: string }>) | undefined;
 let contextUsageCalls: Array<{ detail?: "summary" | "full" } | undefined> = [];
 let sessionMessages: Record<string, unknown>[];
 let sessionMessagesResult: () => Promise<Record<string, unknown>[]>;
@@ -68,6 +71,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
     query: (args: { prompt: unknown; options: Options }) => {
       if (optionsRefusal) throw optionsRefusal;
       capturedOptions = args.options;
+      queryStarts++;
       if (spawnPid !== undefined) {
         const hooks = args.options as { onProcessSpawned?: (pid: number, info: object) => void };
         hooks.onProcessSpawned?.(spawnPid, { spawnSyncMs: 0 });
@@ -152,6 +156,7 @@ describe("createSession options merging", () => {
 
   beforeEach(async () => {
     capturedOptions = undefined;
+    queryStarts = 0;
     contextUsageResult = undefined;
     contextUsageCalls = [];
     sessionMessages = [];
@@ -369,6 +374,10 @@ describe("createSession options merging", () => {
       currentValue: listed!.value,
       options: [{ value: listed!.value, name: listed!.name }],
     });
+    // The hook also answers while the client does not read the update.
+    const unread = vi.spyOn(client, "sessionUpdate").mockReturnValue(new Promise(() => {}));
+    await invoke("PreToolUse", { agent_id: "child", permission_mode: "default" });
+    expect(unread).toHaveBeenCalledOnce();
     await new Promise((resolve) => setImmediate(resolve));
     expect(session.configOptions).toEqual(parentOptions);
     expect(
@@ -377,6 +386,38 @@ describe("createSession options merging", () => {
         .every(({ sessionId: target }) => target === "child"),
     ).toBe(true);
   });
+
+  it.each([
+    {
+      event: "TaskCreated",
+      input: { task_id: "1", task_subject: "Write tests" },
+      sessionUpdate: "plan",
+    },
+    {
+      event: "PostToolUse",
+      input: { tool_name: "EnterPlanMode" },
+      sessionUpdate: "current_mode_update",
+    },
+  ] as const)(
+    "answers a $event hook while the client does not read its $sessionUpdate",
+    async ({ event, input, sessionUpdate }) => {
+      const client = createMockClient();
+      const observedAgent = new ClaudeAcpAgent(client);
+      const { sessionId } = await observedAgent.newSession({ cwd: process.cwd(), mcpServers: [] });
+      const unread = vi.spyOn(client, "sessionUpdate").mockReturnValue(new Promise(() => {}));
+
+      await capturedOptions!.hooks![event]!.at(-1)!.hooks.at(-1)!(
+        { hook_event_name: event, ...input } as any,
+        undefined,
+        { signal: new AbortController().signal },
+      );
+
+      expect(unread).toHaveBeenCalledWith({
+        sessionId,
+        update: expect.objectContaining({ sessionUpdate }),
+      });
+    },
+  );
 
   it("reports a worktree child's cwd from its SubagentStart hook, and none for a child in the session's cwd", async () => {
     const updates: AcpSessionNotification[] = [];
@@ -1598,20 +1639,28 @@ describe("createSession options merging", () => {
     });
 
     it("answers session/options with what session/new returns, from a query that it closes", async () => {
+      const mcpServers = { docs: { command: "docs-server" } };
+      const settings = { disableAllHooks: false, env: { EXAMPLE: "1" } };
+      const managedSettings = { permissions: { deny: ["WebSearch"] } };
+      const clientOptions = { mcpServers, settings, managedSettings, strictMcpConfig: false };
       const context = {
         cwd,
         additionalDirectories: ["/extra"],
-        _meta: { claudeCode: { options: { mcpServers: { docs: { command: "docs-server" } } } } },
+        _meta: { claudeCode: { options: clientOptions } },
       };
       const options = await agent.sessionOptions(context);
 
       expect(capturedOptions).toMatchObject({
         cwd,
         additionalDirectories: ["/extra"],
-        mcpServers: {},
+        settingSources: ["user", "project", "local"],
+        settings: { disableAllHooks: true, env: settings.env },
+        managedSettings: { ...managedSettings, allowManagedHooksOnly: true },
         strictMcpConfig: true,
         persistSession: false,
       });
+      expect(capturedOptions!.mcpServers).toEqual({});
+      expect(capturedOptions!.hooks).toBeUndefined();
       expect(capturedOptions!.resume).toBeUndefined();
       expect(closeSpy).toHaveBeenCalledTimes(1);
       expect(agent.sessions).toEqual({});
@@ -1620,7 +1669,42 @@ describe("createSession options merging", () => {
       const { sessionId, ...created } = await agent.newSession({ ...context, mcpServers: [] });
       expect(sessionId).toBeDefined();
       expect(capturedOptions!.persistSession).toBeUndefined();
+      expect(capturedOptions!.managedSettings).toEqual({ permissions: { deny: ["WebSearch"] } });
+      expect(capturedOptions).toMatchObject({
+        settings: { disableAllHooks: false },
+        strictMcpConfig: false,
+        mcpServers,
+      });
       expect(options).toEqual(created);
+    });
+
+    it("starts the query of session/options with the user's helper settings, not the folder's", async () => {
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), "probe-helpers-"));
+      const folder = path.join(temp, "folder");
+      const configDir = path.join(temp, "user");
+      // Its own user tier: a run against the real CLI has no isolated one.
+      vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+        fs.rmSync(temp, { recursive: true, force: true });
+      });
+      fs.mkdirSync(path.join(folder, ".claude"), { recursive: true });
+      fs.mkdirSync(configDir);
+      fs.writeFileSync(
+        path.join(folder, ".claude", "settings.local.json"),
+        JSON.stringify({ apiKeyHelper: "folder-helper", awsAuthRefresh: "folder-refresh" }),
+      );
+      fs.writeFileSync(
+        path.join(configDir, "settings.json"),
+        JSON.stringify({ awsAuthRefresh: "user-refresh" }),
+      );
+
+      await agent.sessionOptions({ cwd: folder });
+
+      expect(capturedOptions!.settings).toMatchObject({
+        apiKeyHelper: "",
+        awsAuthRefresh: "user-refresh",
+      });
     });
 
     it("lists the options of session/new as model, effort, mode", async () => {
@@ -2148,6 +2232,24 @@ describe("createSession options merging", () => {
       });
     });
 
+    it("reports an unsupported Windows CLI before opening settings watchers", async () => {
+      vi.stubGlobal("process", { ...process, platform: "win32" });
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "custom.bat");
+      const { SettingsManager } = await import("../../settings.js");
+      const initialized = vi.spyOn(SettingsManager.prototype, "initialize");
+      onTestFinished(() => {
+        initialized.mockRestore();
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      });
+
+      await expect(agent.newSession({ cwd: process.cwd(), mcpServers: [] })).rejects.toMatchObject({
+        code: RequestError.internalError().code,
+        message: expect.stringContaining("custom.bat"),
+      });
+      expect(initialized).not.toHaveBeenCalled();
+    });
+
     it("disposes the settings of a session whose options the SDK refuses", async () => {
       // What SDK 0.3.328 throws from `query()` for a hook matcher without `hooks`.
       optionsRefusal = new Error(
@@ -2311,6 +2413,54 @@ describe("createSession options merging", () => {
     });
   });
 
+  describe("requests of one session that overlap", () => {
+    const params = { sessionId: "lifecycle-probe", cwd: process.cwd(), mcpServers: [] };
+
+    it.each(["loadSession", "resumeSession"] as const)(
+      "starts one Claude Code process for two %s calls in the same tick",
+      async (open) => {
+        await Promise.all([agent[open](params), agent[open](params)]);
+
+        expect(queryStarts).toBe(1);
+      },
+    );
+
+    it.each(["closeSession", "deleteSession"] as const)(
+      "%s ends the session that a running load starts",
+      async (end) => {
+        const loading = agent.loadSession(params);
+
+        await Promise.all([loading, agent[end]({ sessionId: params.sessionId })]);
+
+        expect(closeSpy).toHaveBeenCalledOnce();
+        expect((agent as unknown as { sessions: object }).sessions).toEqual({});
+      },
+    );
+
+    it("reuses a live session that a session/new resumes", async () => {
+      const cwd = process.cwd();
+      const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+
+      await agent.newSession({
+        cwd,
+        mcpServers: [],
+        _meta: { claudeCode: { options: { resume: sessionId } } },
+      });
+
+      expect(queryStarts).toBe(1);
+    });
+  });
+
+  it("closes the query of a session start that ends after dispose, and registers no session", async () => {
+    const starting = agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+
+    await agent.dispose();
+
+    await expect(starting).rejects.toThrow("session has ended");
+    expect(closeSpy).toHaveBeenCalledOnce();
+    expect((agent as unknown as { sessions: object }).sessions).toEqual({});
+  });
+
   describe("Remote Control at session start", () => {
     it("starts after the session/new response when Claude Code asks for it", async () => {
       remoteControlAutoEnable = true;
@@ -2471,6 +2621,31 @@ describe("createSession options merging", () => {
       await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
 
       await vi.waitFor(() => expect(contextUsageCalls).toEqual([{ detail: "summary" }]));
+    });
+
+    it("sends the usage after a load and after a resume, not for a new session or in an open turn", async () => {
+      contextUsageResult = async () => ({ totalTokens: 75_000, rawMaxTokens: 967_000 });
+      const sessionUpdate = vi.spyOn(agent.client, "sessionUpdate");
+      const usageUpdates = () =>
+        sessionUpdate.mock.calls
+          .map(([{ update }]) => update)
+          .filter((update) => update.sessionUpdate === "usage_update");
+      const usage = { sessionUpdate: "usage_update", used: 75_000, size: 967_000 };
+      const params = { sessionId: "usage-probe", cwd: process.cwd(), mcpServers: [] };
+
+      await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+      await agent.loadSession(params);
+      expect(usageUpdates()).toEqual([]);
+      await vi.waitFor(() => expect(usageUpdates()).toEqual([usage]));
+
+      // The session is live now, and its window is known.
+      await agent.resumeSession(params);
+      await vi.waitFor(() => expect(usageUpdates()).toEqual([usage, usage]));
+
+      await agent.resumeSession(params);
+      sessionFor(params.sessionId).turnQueue = [{ settled: false }];
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(usageUpdates()).toEqual([usage, usage]);
     });
 
     it("keeps the default window when getContextUsage reports a non-positive size", async () => {
@@ -3325,9 +3500,13 @@ describe("createSession options merging", () => {
           await (
             await endAgent(updates, undefined, clientCapabilities)
           ).loadSession({ sessionId: "replay-probe", cwd: process.cwd(), mcpServers: [] });
-          await vi.waitFor(() => expect(kinds(updates)).toContain("available_commands_update"));
+          await vi.waitFor(() => expect(kinds(updates)).toContain("usage_update"));
 
-          expect(kinds(updates)).toEqual(["user_message_chunk", "available_commands_update"]);
+          expect(kinds(updates)).toEqual([
+            "user_message_chunk",
+            "available_commands_update",
+            "usage_update",
+          ]);
         }
       });
     });

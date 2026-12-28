@@ -13,7 +13,6 @@ import { query, type Options } from "@anthropic-ai/claude-agent-sdk";
 import type { AcpClient } from "../../acp-client.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import { LiveSessionRegistry } from "../../session-index/live-registry.js";
-import { computeSessionFingerprint } from "../../v1/session-fingerprint.js";
 import { SessionWriters } from "../../v1/session-writers.js";
 import { initializeClient } from "../helpers.js";
 import { mockSessionState } from "./session-doubles.js";
@@ -129,7 +128,7 @@ describe("the writer guard", () => {
     vi.restoreAllMocks();
     if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
-    await rm(configDir, { recursive: true, force: true });
+    await rm(configDir, { recursive: true, force: true, maxRetries: 10 });
   });
 
   it("refuses a load and a resume of a held session for a client that declared it", async () => {
@@ -554,40 +553,6 @@ describe("the writer guard", () => {
     }
   });
 
-  it.each([
-    ["loads", () => load()],
-    ["resumes", () => resume()],
-  ])(
-    "starts one Claude Code process for two %s of a session in the same tick",
-    async (_name, open) => {
-      await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
-      const sessions = (agent as any).sessions;
-      vi.spyOn(agent as any, "validateCwd").mockResolvedValue(undefined);
-      vi.spyOn(agent as any, "withInitialConfigOptions").mockImplementation(
-        async (r: unknown) => r,
-      );
-      vi.spyOn(agent as any, "afterSetupResponse").mockImplementation(() => {});
-      const params = { sessionId, cwd, mcpServers: [] };
-      const start = vi
-        .spyOn(agent as any, "startSessionAroundRefusedMcpServers")
-        .mockImplementation(async () => {
-          // The process starts for a while.
-          await new Promise((resolve) => setTimeout(resolve, 100));
-          const session = openSession();
-          session.sessionFingerprint = computeSessionFingerprint(params);
-          sessions[sessionId] = session;
-          return { sessionId };
-        });
-      try {
-        const results = await Promise.allSettled([open(), open()]);
-        expect(results.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
-        expect(start).toHaveBeenCalledOnce();
-      } finally {
-        delete sessions[sessionId];
-      }
-    },
-  );
-
   it("lets a writer check during a failed start go on after the start fails", async () => {
     await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
     let fail!: () => void;
@@ -640,90 +605,6 @@ describe("the writer guard", () => {
         (agent as any).admitPromptWriter(sessionId) as Promise<void>,
       ).rejects.toMatchObject({ data: { held: { entrypoint: "cli", status: "idle" } } });
     } finally {
-      await terminal.stop();
-      delete sessions[sessionId];
-    }
-  });
-
-  it("checks the Claude Code session of the query after a clear-context restart", async () => {
-    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
-    const sessions = (agent as any).sessions;
-    const claudeSessionId = "55555555-5555-4555-8555-555555555555";
-    sessions[sessionId] = mockSessionState({ claudeSessionId }, agent, sessionId);
-    const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
-    // The record of its own Claude Code process, which runs the new Claude session.
-    spawnedHere(process.pid);
-    await register(process.pid, { sessionId: claudeSessionId, entrypoint: "sdk-ts" });
-    await expect(
-      (agent as any).assertSoleWriter(sessionId) as Promise<void>,
-    ).resolves.toBeUndefined();
-    // A terminal resumed the transcript of the query, not the client's session id.
-    const terminal = await liveProcess({
-      sessionId: claudeSessionId,
-      entrypoint: "cli",
-      statusUpdatedAt: Date.now() + 1000,
-    });
-    try {
-      await expect(
-        (agent as any).admitPromptWriter(sessionId) as Promise<void>,
-      ).rejects.toMatchObject(refusal);
-      expect(teardown).toHaveBeenCalledWith(sessionId);
-    } finally {
-      await terminal.stop();
-      delete sessions[sessionId];
-    }
-  });
-
-  it("checks the session that a sign-out respawn resumes after a clear-context restart", async () => {
-    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
-    const sessions = (agent as any).sessions;
-    const claudeSessionId = "55555555-5555-4555-8555-555555555555";
-    const session = openSession();
-    session.claudeSessionId = claudeSessionId;
-    session.creationParams = { cwd, mcpServers: [] };
-    sessions[sessionId] = session;
-    const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
-    signOut(session);
-    // The respawn resumes the client's session id, and a terminal holds it.
-    const terminal = await liveProcess({ entrypoint: "cli" });
-    try {
-      await expect(
-        (agent as any).admitPromptWriter(sessionId) as Promise<void>,
-      ).rejects.toMatchObject(refusal);
-      expect(teardown).toHaveBeenCalledWith(sessionId);
-    } finally {
-      await terminal.stop();
-      delete sessions[sessionId];
-    }
-  });
-
-  it("refuses a prompt after a sign-out at once when a terminal holds the client's session id of a cleared-context query", async () => {
-    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
-    const sessions = (agent as any).sessions;
-    const claudeSessionId = "55555555-5555-4555-8555-555555555555";
-    const session = openSession();
-    session.claudeSessionId = claudeSessionId;
-    session.creationParams = { cwd, mcpServers: [] };
-    sessions[sessionId] = session;
-    const teardown = vi.spyOn(agent as any, "teardownSession").mockResolvedValue(undefined);
-    // The process of the query of this agent.
-    const own = await ownProcess({ sessionId: claudeSessionId });
-    await expect(
-      (agent as any).assertSoleWriter(sessionId) as Promise<void>,
-    ).resolves.toBeUndefined();
-    // A terminal holds the client's session id, the transcript before the clear.
-    const terminal = await liveProcess({ entrypoint: "cli" });
-    try {
-      signOut(session);
-      const startedAt = performance.now();
-      await expect(
-        (agent as any).admitPromptWriter(sessionId) as Promise<void>,
-      ).rejects.toMatchObject(refusal);
-      // A registry read can take a second under load.
-      expect(performance.now() - startedAt).toBeLessThan(3000);
-      expect(teardown).toHaveBeenCalledWith(sessionId);
-    } finally {
-      await own.stop();
       await terminal.stop();
       delete sessions[sessionId];
     }

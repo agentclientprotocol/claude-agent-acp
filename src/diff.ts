@@ -114,14 +114,22 @@ type V2DiffContent = v2.Diff & { type: "diff" };
  * The preview uses the tool input as it is. Claude can still remove the
  * trailing whitespace of a line before it writes. The PostToolUse hook then
  * sends the patch of the written file.
+ *
+ * `standard` is the form of a v1 client without `diffPatch`. Its Write tool
+ * call has a diff with `oldText` null, which claims a creation. So a Write
+ * gets the standard diff from the file's text, also when that text has CR
+ * line endings: CRLF is shown as LF, as Claude Code shows it. An Edit gets no
+ * preview, and neither does a Write over a file that is too large, binary or
+ * otherwise unreadable ({@link readPatchSource}): both keep the tool call's
+ * content.
  */
 export async function previewPatchContent(
   toolName: string,
   input: Record<string, unknown>,
   cwd?: string,
-  form: PatchForm = "air",
+  form: PatchForm | "standard" = "air",
 ): Promise<ToolCallContent[] | undefined> {
-  if (toolName === "Edit") {
+  if (toolName === "Edit" && form !== "standard") {
     const edit = input as EditPreviewInput;
     if (
       typeof edit.file_path !== "string" ||
@@ -160,11 +168,18 @@ export async function previewPatchContent(
     if (typeof write?.file_path !== "string" || typeof write.content !== "string") {
       return undefined;
     }
-    // The Write tool call shows no diff, so the approval is the only place that
-    // shows what the Write changes.
+    // The Write tool call shows no diff, or one without the old text, so the
+    // approval is the only place that shows what the Write changes.
     const content = write.content;
     const filePath = resolveToolPath(write.file_path, cwd);
-    const oldText = await readPatchSource(filePath);
+    const oldText = await readPatchSource(filePath, form === "standard");
+    if (form === "standard") {
+      if (oldText === undefined) return undefined;
+      // Claude Code's own approval and the diff of the finished Write show
+      // CRLF as LF too. A Write of the same text shows no change, not a creation.
+      const shown = oldText?.replaceAll("\r\n", "\n") ?? null;
+      return [{ type: "diff", path: write.file_path, oldText: shown, newText: content }];
+    }
     if (oldText === undefined) {
       return [
         {
@@ -621,9 +636,12 @@ export function clearDiffMemo(): void {
  * Returns null when the file does not exist. Returns undefined when the file
  * cannot be read, is not a regular file, is larger than
  * {@link MAX_PATCH_FILE_BYTES}, is binary, is not valid UTF-8, or contains a
- * CR.
+ * CR. With `allowCr`, a CR is no reason to decline.
  */
-async function readPatchSource(filePath: string): Promise<string | null | undefined> {
+async function readPatchSource(
+  filePath: string,
+  allowCr = false,
+): Promise<string | null | undefined> {
   let handle: FileHandle;
   try {
     // O_NONBLOCK keeps the open of a FIFO from waiting for a writer. It does not change a regular file.
@@ -645,7 +663,7 @@ async function readPatchSource(filePath: string): Promise<string | null | undefi
     }
     if (length > stats.size) return undefined;
     const text = decodeFileText(buffer.subarray(0, length));
-    return text?.includes("\r") ? undefined : text;
+    return !allowCr && text?.includes("\r") ? undefined : text;
   } catch {
     return undefined;
   } finally {

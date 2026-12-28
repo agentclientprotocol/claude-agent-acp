@@ -371,7 +371,7 @@ describe("resolveInitialPermissionMode", () => {
     expect(initialMode({ defaultMode: "plan" }, logger(), true)).toBe("plan");
   });
 
-  it.each(["default", "acceptEdits", "plan", "auto", "bypassPermissions"])(
+  it.each(["default", "acceptEdits", "plan", "auto"])(
     "continues in the supported restored mode %s instead of defaultMode",
     (resumed) => {
       expect(initialMode({ resumed, defaultMode: "dontAsk" }, logger(), true)).toBe(resumed);
@@ -381,26 +381,21 @@ describe("resolveInitialPermissionMode", () => {
   it("lets an explicit mode win over the resumed transcript", () => {
     expect(
       initialMode(
-        { explicit: "acceptEdits", resumed: "bypassPermissions", defaultMode: "plan" },
+        { explicit: "acceptEdits", resumed: "auto", defaultMode: "plan" },
         logger(),
         true,
       ),
     ).toBe("acceptEdits");
   });
 
-  it("falls back to defaultMode when bypass is not available now", () => {
-    const log = logger();
-    expect(initialMode({ resumed: "bypassPermissions", defaultMode: "plan" }, log, false)).toBe(
-      "plan",
-    );
-    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('"bypassPermissions"'));
-  });
-
-  it.each(["warp", "dontAsk"])("falls back to defaultMode for resumed mode %s", (resumed) => {
-    expect(initialMode({ resumed, defaultMode: "acceptEdits" }, logger(), true)).toBe(
-      "acceptEdits",
-    );
-  });
+  it.each(["warp", "dontAsk", "bypassPermissions"])(
+    "falls back to defaultMode for resumed mode %s",
+    (resumed) => {
+      expect(initialMode({ resumed, defaultMode: "acceptEdits" }, logger(), true)).toBe(
+        "acceptEdits",
+      );
+    },
+  );
 
   it.each([
     { defaultMode: "plan", allowBypass: true, expected: "plan" },

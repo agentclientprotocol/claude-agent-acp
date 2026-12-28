@@ -102,6 +102,10 @@ export interface ToolResultContext {
   result: { content?: unknown; is_error?: boolean | null; tool_use_id?: string };
   /** The structured `tool_use_result` of the SDK message, when it is known. */
   structured?: unknown;
+  /** The command still runs in the background, so its terminal stays open. */
+  running?: boolean;
+  /** The output file that the end of the call's background task named, if it ended. */
+  outputFilePath?: string;
   capabilities: ClientCapabilities;
 }
 

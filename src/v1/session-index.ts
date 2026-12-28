@@ -173,7 +173,7 @@ export class V1SessionIndex extends SessionIndexConnection {
   /** A new session this connection runs that may have no transcript yet: it
    *  resumed no stored conversation and no turn of it has ended. A session
    *  whose query ended, or that has history, needs its transcript. */
-  private isUnwrittenSession(sessionId: string): boolean {
+  isUnwrittenSession(sessionId: string): boolean {
     const session = this.host.agent.sessions[sessionId];
     return isUnwrittenSession(session, session?.queryClosed === true);
   }

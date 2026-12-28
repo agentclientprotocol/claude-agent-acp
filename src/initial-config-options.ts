@@ -1,5 +1,5 @@
 /**
- * The unstable "Session options" RFD, as both cores serve it: `session/options`
+ * The "Session options" RFD, as both cores serve it: `session/options`
  * answers with what a session would start with, and a setup request's
  * `configOptions` set the initial values of the session's config options.
  */

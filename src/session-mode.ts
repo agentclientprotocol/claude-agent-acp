@@ -96,9 +96,11 @@ export type StartMode = ModeAvailability & { mode: PermissionMode; builtInDefaul
  * The permission mode a new Claude query starts in.
  *
  * An explicit mode wins. A resume or a load continues in the mode of the last
- * user record of the transcript. If that mode is unknown or absent from the
- * session's mode catalog, use an available `defaultMode` from settings, or
- * `default` when that setting is unavailable too.
+ * user record of the transcript, but not in `bypassPermissions`: the user can
+ * have left it after that prompt, which the transcript does not record. Claude
+ * Code's terminal does not resume in it either. For bypass, and for a mode
+ * absent from the session's mode catalog, use an available `defaultMode` from
+ * settings, or `default` when that setting is unavailable too.
  *
  * With no `defaultMode` set, the session starts in `auto` when the catalog
  * offers it and in `default` otherwise (`builtInDefault: true`), like an
@@ -112,7 +114,7 @@ export function resolveInitialPermissionMode(
   availability: ModeAvailability,
 ): { mode: PermissionMode; builtInDefault: boolean } {
   const { allowBypass } = availability;
-  const available = (mode: PermissionMode) =>
+  const available = (mode: string) =>
     buildAvailableModes(availability).some((entry) => entry.id === mode);
   if (sources.explicit !== undefined) {
     return {
@@ -120,15 +122,9 @@ export function resolveInitialPermissionMode(
       builtInDefault: false,
     };
   }
-  if (sources.resumed !== undefined) {
-    let rejected = false;
-    const mode = resolvePermissionMode(
-      sources.resumed,
-      { error: () => (rejected = true) },
-      allowBypass,
-    );
-    if (!rejected && available(mode)) {
-      return { mode, builtInDefault: false };
+  if (sources.resumed !== undefined && sources.resumed !== "bypassPermissions") {
+    if (available(sources.resumed)) {
+      return { mode: sources.resumed as PermissionMode, builtInDefault: false };
     }
     logger.error(
       `Ignoring permission mode "${sources.resumed}" of the resumed transcript: ` +

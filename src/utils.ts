@@ -9,6 +9,7 @@ export class Pushable<T> implements AsyncIterable<T> {
   private queue: T[] = [];
   private resolvers: ((value: IteratorResult<T>) => void)[] = [];
   private done = false;
+  private drainWaiters: (() => void)[] = [];
 
   push(item: T) {
     if (this.resolvers.length > 0) {
@@ -27,6 +28,12 @@ export class Pushable<T> implements AsyncIterable<T> {
     }
   }
 
+  /** Resolves once the reader has processed every pushed item and asks for the next one. */
+  drained(): Promise<void> {
+    if (this.resolvers.length > 0) return Promise.resolve();
+    return new Promise((resolve) => this.drainWaiters.push(resolve));
+  }
+
   [Symbol.asyncIterator](): AsyncIterator<T> {
     return {
       next: (): Promise<IteratorResult<T>> => {
@@ -34,6 +41,7 @@ export class Pushable<T> implements AsyncIterable<T> {
           const value = this.queue.shift()!;
           return Promise.resolve({ value, done: false });
         }
+        for (const resolve of this.drainWaiters.splice(0)) resolve();
         if (this.done) {
           return Promise.resolve({ value: undefined as any, done: true });
         }

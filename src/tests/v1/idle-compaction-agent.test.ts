@@ -178,7 +178,8 @@ function scriptClaudeCode({
           compact_result: compactResult,
           ...(compactResult === "failed" ? { compact_error: "too short" } : {}),
         });
-      } else if (text === "/clear") {
+      } else if (text === "Start over") {
+        // Claude Code resets, as for a /clear typed in a Remote Control client.
         yield echo(value, options);
         yield {
           type: "conversation_reset",
@@ -376,19 +377,19 @@ describe("idle compaction in the agent", () => {
     await agent.dispose();
   });
 
-  /** A `/clear` during the wait forgets the request, so the next idle arms nothing. */
-  it("does not compact for a request that a /clear dropped", async () => {
+  /** A conversation reset during the wait forgets the request, so the next idle arms nothing. */
+  it("does not compact for a request that a conversation reset dropped", async () => {
     const claude = scriptClaudeCode();
     const { agent, sessionId } = await connect();
 
     await promptHi(agent, sessionId);
     await claude.untilIdle();
     await vi.advanceTimersByTimeAsync(10 * MINUTE_MS);
-    await agent.prompt({ sessionId, prompt: [{ type: "text", text: "/clear" }] });
+    await agent.prompt({ sessionId, prompt: [{ type: "text", text: "Start over" }] });
     await claude.untilIdle();
     await vi.advanceTimersByTimeAsync(3 * 60 * MINUTE_MS);
 
-    expect(claude.received).toEqual(["hi", "/clear"]);
+    expect(claude.received).toEqual(["hi", "Start over"]);
     await agent.dispose();
   });
 

@@ -281,7 +281,7 @@ describe("session cursors on v1", () => {
       const { agent, replay, allCursors: cursors, ready } = setup(WITH_CURSORS);
       await ready();
       vi.spyOn(agent as any, "validateCwd").mockResolvedValue(undefined);
-      vi.spyOn(agent as any, "getOrCreateSession").mockResolvedValue({
+      vi.spyOn(agent as any, "createSession").mockResolvedValue({
         sessionId: "forked",
         modes: null,
         configOptions: [],

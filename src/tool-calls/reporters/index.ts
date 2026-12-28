@@ -10,8 +10,10 @@ import {
   GenericReporter,
   PlanToolReporter,
   ReportFindingsReporter,
+  ScheduleReporter,
   SkillReporter,
 } from "./interaction.js";
+import { MonitorReporter } from "./monitor.js";
 import { ReadReporter } from "./read.js";
 import { GlobReporter, GrepReporter } from "./search.js";
 import { WebFetchReporter, WebSearchReporter } from "./web.js";
@@ -22,6 +24,7 @@ const reporters: Record<string, ToolReporter> = {
   Task: new AgentReporter(),
   Bash: bash,
   PowerShell: bash,
+  Monitor: new MonitorReporter(),
   Read: new ReadReporter(),
   Write: new WriteReporter(),
   Edit: new EditReporter(),
@@ -40,10 +43,13 @@ const reporters: Record<string, ToolReporter> = {
   ExitPlanMode: new ExitPlanModeReporter(),
   AskUserQuestion: new AskUserQuestionReporter(),
   Skill: new SkillReporter(),
+  ScheduleWakeup: new ScheduleReporter("ScheduleWakeup"),
+  CronCreate: new ScheduleReporter("CronCreate"),
+  CronDelete: new ScheduleReporter("CronDelete"),
 };
 
 /** The tools that control a subagent or a background task. */
-const AGENT_CONTROL_TOOLS = ["SendMessage", "TaskStop", "ListAgents", "Monitor"] as const;
+const AGENT_CONTROL_TOOLS = ["SendMessage", "TaskStop", "ListAgents"] as const;
 for (const name of AGENT_CONTROL_TOOLS) {
   reporters[name] = new AgentControlReporter(name);
 }

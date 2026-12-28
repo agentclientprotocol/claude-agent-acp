@@ -213,6 +213,14 @@ describe("session hooks with the Claude Code binary", () => {
     }
   }, 60_000);
 
+  it("keeps file hooks off when Claude Code skips the preview's invalid inline settings", async () => {
+    const settings = { permissions: { allow: "Bash" } };
+    await expect(
+      agent.sessionOptions({ cwd, _meta: { claudeCode: { options: { env, settings } } } }),
+    ).rejects.toThrow(/permissions\.allow: Expected array/);
+    expect(await hooksSinceLastCheck()).toEqual([]);
+  }, 60_000);
+
   // With CLAUDE_MODEL_CONFIG, the adapter passes the merged settings inline.
   for (const modelConfig of [
     undefined,
@@ -229,7 +237,10 @@ describe("session hooks with the Claude Code binary", () => {
         else process.env.CLAUDE_MODEL_CONFIG = original;
       });
 
-      it("runs the user, project and IDE hooks of one event, only in their session", async () => {
+      it("runs the user, project and IDE hooks in their session, not in the options preview", async () => {
+        await agent.sessionOptions({ cwd, _meta: meta("preview") });
+        expect(await hooksSinceLastCheck()).toEqual([]);
+
         const withHooks = await agent.newSession({ cwd, mcpServers: [], _meta: meta("ide") });
         await finishTurn(withHooks.sessionId);
         expect(await hooksSinceLastCheck()).toEqual(["ide", "project", "user"]);

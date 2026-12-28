@@ -108,7 +108,8 @@ export function endEntryAfter(
 
 /**
  * `update` with the `rewind` capability added: the cursor is also a position
- * that `_session/rewind` accepts. For a client that declared `sessionRewind`.
+ * that `session/rewind` and `_session/rewind` accept. For a client that
+ * declared `session.rewind`, or AIR's `sessionRewind`.
  */
 export function withRewindCapability<U extends { capabilities: { fork: object } }>(
   update: U,
@@ -226,11 +227,10 @@ export class LastReportedEntity {
     const before = records?.get(cursorId);
     if (before) this.bySession.set(sessionId, before);
     else this.bySession.delete(sessionId);
-    if (!records?.has(cursorId)) return;
     let cut = false;
-    for (const id of [...records.keys()]) {
+    for (const id of records?.keys() ?? []) {
       cut ||= id === cursorId;
-      if (cut) records.delete(id);
+      if (cut) records?.delete(id);
     }
   }
 

@@ -111,6 +111,32 @@ opening a PR.
 - For each behavior the docs or comments promise, including what is omitted or
   rejected, have a test that would fail if it broke.
 
+## Claude Code compatibility
+
+`minimumClaudeCodeVersion` in `package.json` tells clients when they can reuse
+an installed `claude`. Keep it at the oldest CLI the adapter can use for both
+ACP v1 and v2. When upgrading `@anthropic-ai/claude-agent-sdk` or changing how
+the adapter uses the CLI, review the SDK types and the changelogs for the
+[SDK](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md)
+and [Claude Code](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md).
+Check the flags, requests and events the adapter relies on.
+
+Exercise the changed behavior with `CLAUDE_CODE_EXECUTABLE` pointing to the
+declared minimum and again with it unset for the SDK's CLI. On macOS or Linux,
+this checks MCP on both protocols and settings over stdin without a paid prompt.
+
+```sh
+CLAUDE_CODE_EXECUTABLE=/absolute/path/to/claude npm run test:integration -- \
+  src/tests/mcp-servers-integration.test.ts src/tests/v2/v2-integration.test.ts \
+  -t 'MCP over ACP with Claude Code|settings to Claude Code over stdin'
+```
+
+Raise the minimum only if required behavior breaks without a working fallback.
+Verify the first working release and reproduce the failure on its predecessor.
+Update `package.json`, `README.md` and `docs/air-extensions.md` together. Check
+that `outdatedCliError` in `src/claude-cli.ts` and its tests cover the failure.
+Record the reason and versions checked in the PR.
+
 ## Pull requests
 
 Squash merges use the PR title as the commit subject, and release-please parses it

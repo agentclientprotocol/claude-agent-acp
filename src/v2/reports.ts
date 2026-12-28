@@ -33,7 +33,7 @@ import {
   cacheResultContextWindow,
   immediateContextWindow,
   providerCacheKeyFor,
-  readContextWindow,
+  readContextUsage,
 } from "../context-window.js";
 import { IdleCompaction } from "../idle-compaction.js";
 import type { UnservedMcpServer } from "../mcp-servers.js";
@@ -48,6 +48,7 @@ import {
 import {
   DEFAULT_CONTEXT_WINDOW,
   getMatchingModelUsage,
+  snapshotAfterDelta,
   snapshotFromUsage,
   totalTokens,
   ZERO_USAGE,
@@ -56,8 +57,10 @@ import {
 import { SessionTitles, titleChangedTo, type TitledSession } from "../session-titles.js";
 import type { RetitledSession } from "../session-index/rename.js";
 import type { SettingsManager } from "../settings.js";
+import { cumulativeUsage } from "../token-usage.js";
 import { createTaskHook } from "../tools.js";
 import type { SessionOutput } from "./stream.js";
+import type { SessionTasks } from "./tasks.js";
 
 type UsageUpdate = Extract<AcpSessionNotification["update"], { sessionUpdate: "usage_update" }>;
 
@@ -83,10 +86,7 @@ export interface ReportsHost {
 /** What the session's query was started with (see {@link SessionReports.configure}). */
 export interface ReportsSetup {
   /** The session's live Claude Code settings, disposed with the reports. */
-  settings: Pick<
-    SettingsManager,
-    "getCompactionSettings" | "getShowClearContextOnPlanAccept" | "dispose"
-  >;
+  settings: Pick<SettingsManager, "getCompactionSettings" | "dispose">;
   /** The client's `settings` option, which the query got as `--settings`. */
   configuredSettings: Settings | undefined;
   /** The query's environment. */
@@ -117,7 +117,6 @@ export class SessionReports {
   private readonly compaction: ContextCompactionLifecycle;
   private idleCompaction: IdleCompaction | undefined;
   private settings: ReportsSetup["settings"] | undefined;
-  private configuredSettings: Settings | undefined;
   private clientMcpServers = new Set<string>();
   private unservedMcpServers: readonly UnservedMcpServer[] = [];
   private mcpOAuth = false;
@@ -182,7 +181,6 @@ export class SessionReports {
     this.unservedMcpServers = setup.unservedMcpServers;
     this.mcpOAuth = setup.mcpOAuth;
     this.settings = setup.settings;
-    this.configuredSettings = setup.configuredSettings;
     this.query = setup.query;
     // From the same env the query got.
     this.providerCacheKey = providerCacheKeyFor(setup.env);
@@ -365,28 +363,6 @@ export class SessionReports {
     this.sendSuggestions(this.suggestions?.clear());
   }
 
-  /** Sends the usage of an empty context, as a fresh context for an approved plan starts. */
-  emptyContext(): void {
-    this.host.emit([
-      {
-        sessionId: this.host.sessionId,
-        update: { sessionUpdate: "usage_update", used: 0, size: this.contextWindow },
-      },
-    ]);
-  }
-
-  /** Claude Code's `showClearContextOnPlanAccept` for this session's query;
-   *  false before {@link configure}. */
-  showClearContextOnPlanAccept(): boolean {
-    return this.settings?.getShowClearContextOnPlanAccept(this.configuredSettings) ?? false;
-  }
-
-  /** The share of the context window in use, in percent, once a request reported it. */
-  contextUsedPercent(): number | undefined {
-    if (this.contextUsed === undefined || this.contextWindow <= 0) return undefined;
-    return Math.max(0, Math.min(100, Math.round((this.contextUsed / this.contextWindow) * 100)));
-  }
-
   dispose(): void {
     this.disposed = true;
     this.idleCompaction?.dispose();
@@ -421,17 +397,7 @@ export class SessionReports {
         this.idleCompaction?.noteRequest(event.message.usage, event.message.id || undefined);
       }
     } else if (event.type === "message_delta") {
-      const usage = event.usage;
-      const prev: Readonly<UsageSnapshot> = this.lastUsage ?? ZERO_USAGE;
-      // The delta's counters are cumulative; the nullable ones keep the
-      // previous value when the delta leaves them out.
-      this.lastUsage = {
-        input_tokens: usage.input_tokens ?? prev.input_tokens,
-        output_tokens: usage.output_tokens,
-        cache_read_input_tokens: usage.cache_read_input_tokens ?? prev.cache_read_input_tokens,
-        cache_creation_input_tokens:
-          usage.cache_creation_input_tokens ?? prev.cache_creation_input_tokens,
-      };
+      this.lastUsage = snapshotAfterDelta(this.lastUsage ?? ZERO_USAGE, event.usage);
     } else {
       return;
     }
@@ -456,7 +422,7 @@ export class SessionReports {
   }
 
   /**
-   * A result: its cost, and the model's context window. The idle's quota is
+   * A result: the session's cost and tokens, and the model's context window. The idle's quota is
    * `outcome.ts`'s. The CLI predicts the next prompt right after it.
    */
   result(message: SDKResultMessage): void {
@@ -481,6 +447,7 @@ export class SessionReports {
       used: this.lastTotal,
       size: this.contextWindow,
       cost: { amount: message.total_cost_usd, currency: "USD" },
+      cumulativeUsage: cumulativeUsage(message.modelUsage),
       ...(origin !== undefined ? { _meta: { "_claude/origin": origin } } : {}),
     });
   }
@@ -591,34 +558,46 @@ export class SessionReports {
    * The window of model `id` without IPC: one learned from a result of this
    * or another session on the same backend, else the default. The default is
    * then replaced by what Claude Code reports in the background
-   * (`readContextWindow`), until a result reports the window.
+   * (`readContextUsage`), until a result reports the window.
    */
   private seedContextWindow(id: string, info: ModelInfo | undefined): void {
     this.modelId = id;
     const seeded = immediateContextWindow(this.providerCacheKey, id, info);
     this.contextWindow = seeded.size;
     this.contextWindowAuthoritative = seeded.authoritative;
-    const query = this.query;
-    if (seeded.authoritative || !query) return;
-    const current = () => !this.disposed && this.modelId === id;
-    // A synchronous throw must not fail the caller either.
-    Promise.resolve()
-      .then(() => readContextWindow(query))
-      .then(
-        (window) => {
-          if (!current() || this.contextWindowAuthoritative || window === undefined) return;
-          this.contextWindow = window;
-          this.contextWindowAuthoritative = true;
-        },
-        (error: unknown) => {
-          if (current()) {
-            this.host.logger.error(
-              `Session ${this.host.sessionId}: failed to read the context window`,
-              error,
-            );
-          }
-        },
-      );
+    if (!seeded.authoritative) void this.refreshContextUsage();
+  }
+
+  /**
+   * Replaces a default context window with the one that Claude Code reports
+   * (`readContextUsage`). With `atTurnBoundary`, it also sends the reported
+   * usage, unless a turn is open by then: that turn sends its own.
+   */
+  async refreshContextUsage(atTurnBoundary?: () => boolean): Promise<void> {
+    const { query, modelId } = this;
+    if (!query) return;
+    const current = () => !this.disposed && this.modelId === modelId;
+    try {
+      const { totalTokens, rawMaxTokens } = await readContextUsage(query);
+      if (!current()) return;
+      if (!this.contextWindowAuthoritative && rawMaxTokens > 0) {
+        this.contextWindow = rawMaxTokens;
+        this.contextWindowAuthoritative = true;
+      }
+      if (!atTurnBoundary?.()) return;
+      this.sendUsage({
+        sessionUpdate: "usage_update",
+        used: totalTokens,
+        size: this.contextWindow,
+      });
+    } catch (error) {
+      if (current()) {
+        this.host.logger.error(
+          `Session ${this.host.sessionId}: failed to refresh the context usage`,
+          error,
+        );
+      }
+    }
   }
 
   /**
@@ -669,15 +648,18 @@ export class SessionReports {
 /**
  * The hooks that feed the reports: the PostCompact summary of the root
  * conversation's compaction (a subagent's own is not the session's), and
- * the TaskCreated and TaskCompleted changes of the session's Task* plan.
+ * the TaskCreated and TaskCompleted changes of the session's Task* plan
+ * (a subagent's own tasks are its child session's).
  */
 export function reportHooks(session: {
   readonly reports: SessionReports;
   readonly output: SessionOutput;
+  readonly tasks: Pick<SessionTasks, "childSession">;
 }): NonNullable<Options["hooks"]> {
   const taskHook = createTaskHook({
     taskState: session.output.taskState,
-    onChange: async () => session.output.taskPlanChanged(),
+    onChange: () => session.output.taskPlanChanged(),
+    childSession: (agentId) => session.tasks.childSession(agentId),
   });
   return {
     PostCompact: [

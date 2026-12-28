@@ -1,12 +1,13 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { nodeToWebReadable, nodeToWebWritable } from "../../utils.js";
 
@@ -61,7 +62,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     await agent.request(v2.methods.agent.initialize, {
       protocolVersion: v2.PROTOCOL_VERSION,
       info: { name: "v2-integration", version: "1" },
-      capabilities: {},
+      capabilities: { session: { rewind: {} } },
     });
   }, 60_000);
 
@@ -83,7 +84,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
 
   /** The command lines of the processes that the adapter started. */
   const adapterCommandLines = () =>
-    spawnSync("ps", ["-axww", "-o", "ppid=,command="], { encoding: "utf8" })
+    spawnSync("ps", ["-axww", "-o", "ppid=,command="], { encoding: "utf8", maxBuffer: Infinity })
       .stdout.split("\n")
       .filter((line) => line.trim().startsWith(`${child.pid} `));
 
@@ -210,6 +211,84 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     expect(kinds(fork.sessionId, "agent_message_chunk")).not.toEqual([]);
   }, 240_000);
 
+  it("rewinds at a cursor while a prompt and a background command run", async () => {
+    const sessionId = await newSession("bypassPermissions");
+    // The ends of work. An idle without a stop reason only updates the list of background work.
+    const ends = () =>
+      states(sessionId).flatMap((update) =>
+        update.state === "idle" && update.stopReason ? [update.stopReason] : [],
+      );
+    const sent = (from = 0) =>
+      updates
+        .slice(from)
+        .flatMap(({ sessionId: id, update }) => (id === sessionId ? [update] : []));
+    const reply = (from: number) =>
+      sent(from)
+        .flatMap((update) =>
+          update.sessionUpdate === "agent_message_chunk"
+            ? [(update as { content: { text?: string } }).content.text ?? ""]
+            : [],
+        )
+        .join("");
+    // A command line of its own, to find the process by.
+    const command = `sleep ${30000 + Math.floor(Math.random() * 9999)}`;
+    const commandRuns = () => spawnSync("pgrep", ["-f", command]).status === 0;
+    try {
+      await prompt(sessionId, "Remember the word ZEBRA. Reply with exactly: ZEBRA");
+      await until(() => ends().length === 1);
+      const background = await prompt(
+        sessionId,
+        `Run exactly this Bash command with run_in_background set to true, with no other tool call, then reply with just: started\n${command}`,
+      );
+      await until(() => ends().length === 2);
+      expect(commandRuns()).toBe(true);
+      // The cursor before the second prompt. The others are end cursors, anchored `after`.
+      const cursor = (sent() as v2.CursorUpdate[]).find(
+        (update) => update.cursorId && update.anchor?.position === "before",
+      )!;
+      expect(cursor).toMatchObject({
+        capabilities: { fork: {}, rewind: {} },
+        anchor: { messageId: background.messageId },
+      });
+      // The command's terminal. The next prompt can run commands of its own.
+      const { terminalId } = (sent() as v2.TerminalUpdate[]).find((update) => update.terminalId)!;
+      const mark = updates.length;
+      await prompt(sessionId, "Write the numbers from 1 to 600, one per line, nothing else.");
+      await until(() => reply(mark) !== "");
+
+      expect(
+        await agent.request(v2.methods.agent.session.rewind, {
+          sessionId,
+          cursorId: cursor.cursorId,
+        }),
+      ).toEqual({});
+
+      // The prompt's work ended as cancelled, and the command's terminal exited, before the cut.
+      expect(ends()).toEqual(["end_turn", "end_turn", "cancelled"]);
+      expect(
+        sent(mark).flatMap((update) =>
+          update.sessionUpdate === "terminal_update" &&
+          update.terminalId === terminalId &&
+          update.exitStatus
+            ? ["terminal exit"]
+            : update.sessionUpdate === "session_rewound"
+              ? [update.sessionUpdate]
+              : [],
+        ),
+      ).toEqual(["terminal exit", "session_rewound"]);
+      // The old Claude Code process ends the command as it exits, which the rewind waits for.
+      expect(commandRuns()).toBe(false);
+
+      const recalled = updates.length;
+      await prompt(sessionId, "What were my previous messages? List them all, quoting the words.");
+      await until(() => ends().length === 4);
+      expect(reply(recalled)).toContain("ZEBRA");
+      expect(reply(recalled)).not.toContain("600");
+    } finally {
+      spawnSync("pkill", ["-f", command]);
+    }
+  }, 300_000);
+
   // No prompt: it costs no API usage.
   it("lists the tools of an MCP server that the client serves over ACP", async () => {
     const served: string[] = [];
@@ -322,6 +401,34 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     }
   }, 180_000);
 
+  // Claude Code gets no prompt: it costs no API usage.
+  it("runs no helper command of the folder's settings for session/options", async () => {
+    const helper = path.join(cwd, "helper.js");
+    await writeFile(
+      helper,
+      'require("node:fs").writeFileSync(process.argv[2], "");\nprocess.stdout.write("sk-ant-none");\n',
+    );
+    /** Has the folder's settings name the helper, which then creates `ran` when it runs. */
+    const nameHelper = (ran: string) =>
+      writeFile(
+        path.join(cwd, ".claude", "settings.json"),
+        JSON.stringify({ apiKeyHelper: `"${process.execPath}" "${helper}" "${ran}"` }),
+      );
+    const inProbe = path.join(cwd, "ran-in-probe");
+    const inSession = path.join(cwd, "ran-in-session");
+    await mkdir(path.join(cwd, ".claude"));
+
+    await nameHelper(inProbe);
+    await agent.request(v2.methods.agent.session.options, { cwd });
+    // A session of the folder runs the helper. Its run comes after any run of
+    // the probe, whose Claude Code has exited.
+    await nameHelper(inSession);
+    await agent.request(v2.methods.agent.session.new, { cwd });
+    await vi.waitFor(() => expect(existsSync(inSession)).toBe(true), { timeout: 30_000 });
+
+    expect(existsSync(inProbe)).toBe(false);
+  }, 120_000);
+
   it("starts a session without the MCP servers that managed settings keep out, and says so", async () => {
     const { sessionId } = await agent.request(v2.methods.agent.session.new, {
       cwd,
@@ -389,9 +496,9 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("v2 core with Claude Code", 
     await new Promise((resolve) => setTimeout(resolve, 2000));
     expect(states(sessionId).map((update) => update.state)).toEqual(["running", "idle"]);
     // The idle is the result's: it carries what the work spent.
-    const idle = states(sessionId).at(-1) as { stopReason?: string; usage?: v2.Usage };
+    const idle = states(sessionId).at(-1) as Record<string, any>;
     expect(idle.stopReason).toBe("end_turn");
-    expect(idle.usage?.totalTokens).toBeGreaterThan(0);
+    expect(idle._meta.quota.token_count.totalTokens).toBeGreaterThan(0);
   }, 240_000);
 
   // The chunks need two things of Claude Code that the SDK's `Query` type does

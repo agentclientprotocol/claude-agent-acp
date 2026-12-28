@@ -256,10 +256,44 @@ export function applyTaskUpdate(state: TaskState, input: TaskUpdateInput | undef
   });
 }
 
+/** The lists of a root session's child sessions (see `childTaskState`), by the root's list. */
+const childTaskStates = new WeakMap<TaskState, Set<TaskState>>();
+const isChildTaskState = new WeakSet<TaskState>();
+
+/**
+ * A new Task* list for a child session of the session whose list is `root`.
+ * Claude Code keeps one list for all the agents of a session, so a TaskList
+ * result holds every agent's tasks, without saying whose: {@link applyTaskList}
+ * gives a child's list only its own tasks, and the root's those of no child.
+ */
+export function childTaskState(root: TaskState): TaskState {
+  const child: TaskState = new Map();
+  isChildTaskState.add(child);
+  let children = childTaskStates.get(root);
+  if (!children) childTaskStates.set(root, (children = new Set()));
+  children.add(child);
+  return child;
+}
+
+/**
+ * Empties a root's list for a new conversation, whose task ids start again at
+ * 1: the lists of its children go too, and the plan that the client holds.
+ */
+export function clearTaskState(state: TaskState): void {
+  state.clear();
+  childTaskStates.delete(state);
+  forgetPublishedTaskPlan(state);
+}
+
 export function applyTaskList(state: TaskState, output: TaskListOutput): void {
   const previous = new Map(state);
+  const children = [...(childTaskStates.get(state) ?? [])];
   state.clear();
   for (const task of output.tasks) {
+    const own = isChildTaskState.has(state)
+      ? previous.has(task.id)
+      : !children.some((child) => child.has(task.id));
+    if (!own) continue;
     const existing = previous.get(task.id);
     state.set(task.id, {
       subject: task.subject,
@@ -376,14 +410,24 @@ export function clearHookCallbacks(ownerId: string): void {
   }
 }
 
-/* A callback for Claude Code that is called when receiving a PostToolUse hook */
+/**
+ * Creates the hook that Claude Code runs after each successful tool call. It
+ * calls the callback that {@link registerHookCallback} stored for the tool
+ * call. When Claude enters plan mode in the main conversation, it also calls
+ * `onEnterPlanMode`.
+ *
+ * Claude Code pauses until a hook answers, for up to 10 minutes. The callbacks
+ * of this hook and of {@link createTaskHook} must therefore not wait for the
+ * client to read a session update. Updates reach the client in the order in
+ * which they were sent, so no callback needs to wait.
+ */
 export const createPostToolUseHook =
-  (options?: { onEnterPlanMode?: () => Promise<void> }): HookCallback =>
+  (options?: { onEnterPlanMode?: () => void }): HookCallback =>
   async (input: any, toolUseID: string | undefined): Promise<{ continue: boolean }> => {
     if (input.hook_event_name === "PostToolUse") {
       // Handle EnterPlanMode tool - notify client of mode change after successful execution
       if (input.tool_name === "EnterPlanMode" && !input.agent_id && options?.onEnterPlanMode) {
-        await options.onEnterPlanMode();
+        options.onEnterPlanMode();
       }
 
       if (toolUseID) {
@@ -411,11 +455,22 @@ export const createPostToolUseHook =
  * a real subject, instead of synthesizing a placeholder with empty content.
  */
 export const createTaskHook =
-  (options: { taskState: TaskState; onChange?: () => Promise<void> }): HookCallback =>
+  (options: {
+    taskState: TaskState;
+    /** Called after the hook added or completed a task in `taskState`. */
+    onChange?: () => void;
+    /** The child session of the subagent `agentId`, if it has one. */
+    childSession?: (agentId: string) => string | undefined;
+  }): HookCallback =>
   async (input): Promise<{ continue: boolean }> => {
     const taskId =
       "task_id" in input && typeof input.task_id === "string" ? input.task_id : undefined;
     if (!taskId) return { continue: true };
+    // A task of a subagent with a child session is that session's: its
+    // TaskCreate and TaskUpdate results already go to the child's plan. The
+    // child is announced at the subagent's `task_started`, before it runs a
+    // tool; a hook that came before it would still go to the parent's plan.
+    if (input.agent_id && options.childSession?.(input.agent_id)) return { continue: true };
 
     if (input.hook_event_name === "TaskCreated") {
       if (!input.task_subject) return { continue: true };
@@ -425,12 +480,12 @@ export const createTaskHook =
         status: "pending",
         description: input.task_description,
       });
-      if (options.onChange) await options.onChange();
+      options.onChange?.();
     } else if (input.hook_event_name === "TaskCompleted") {
       const existing = options.taskState.get(taskId);
       if (!existing || existing.status === "completed") return { continue: true };
       options.taskState.set(taskId, { ...existing, status: "completed" });
-      if (options.onChange) await options.onChange();
+      options.onChange?.();
     }
     return { continue: true };
   };

@@ -96,7 +96,7 @@ const HISTORY = [
   user("u3", "three"),
 ];
 
-describe("_session/rewind on v1", { timeout: 10_000 }, () => {
+describe("session rewind on v1", { timeout: 10_000 }, () => {
   let agent: ClaudeAcpAgent;
   let dir: string;
   let updates: any[];
@@ -105,6 +105,8 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
   let failInitialization: Error[];
   let initializationGate: Promise<void> | undefined;
   let turnGate: Promise<void> | undefined;
+  /** Holds the exit of every closed query while it is set. */
+  let exitGate: Promise<void> | undefined;
   /** Holds every `session/update` to the client while it is set. */
   let updateGate: Promise<void> | undefined;
   /** Resolved when a `session/update` starts to wait for `updateGate`. */
@@ -136,6 +138,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
           yield successfulResultMessage();
           yield { type: "system", subtype: "status", status: "idle" };
         }
+        await exitGate;
       },
     };
     const iterator = query[Symbol.asyncIterator]();
@@ -148,7 +151,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
     updates = [];
     queries = [];
     failInitialization = [];
-    initializationGate = turnGate = updateGate = undefined;
+    initializationGate = turnGate = exitGate = updateGate = undefined;
     updateReached = deferred();
     sdk.query.mockImplementation((request) => {
       const query = createQuery(request);
@@ -199,7 +202,7 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
   }
 
   const rewind = (sessionId: string, cursorId = "before:u3") =>
-    agent.rewindSession({ sessionId, cursorId });
+    agent.airRewindSession({ sessionId, cursorId });
   const prompt = (sessionId: string, text = "hi") =>
     agent.prompt({ sessionId, prompt: [{ type: "text", text }] });
 
@@ -269,18 +272,6 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
         ["before:ux", ["fork"]],
         ["before:u2", ["fork", "rewind"]],
       ]);
-    });
-
-    it("is fork alone in a session whose context was cleared, in a replay and live", async () => {
-      const sessionId = await start();
-      agent.sessions[sessionId]!.claudeSessionId = "another-session";
-      updates.length = 0;
-      await (agent as any).replaySessionHistory(sessionId);
-      await prompt(sessionId, "first");
-      await prompt(sessionId, "second");
-
-      // Two from the replay, two live prompts.
-      expect(cursorsOf().map(([, capabilities]) => capabilities)).toEqual(Array(4).fill(["fork"]));
     });
   });
 
@@ -420,6 +411,23 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
           position: "after",
         });
       });
+    });
+
+    // The closed process writes to the transcript as it exits, and a next
+    // rewind must not start before that.
+    it("answers once the closed query has ended", async () => {
+      const sessionId = await start();
+      await prompt(sessionId);
+      const exit = deferred();
+      exitGate = exit.promise;
+      let answered = false;
+      const rewound = rewind(sessionId).then(() => (answered = true));
+
+      await vi.waitFor(() => expect(agent.sessions[sessionId]!.query).toBe(queries[1]));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(answered).toBe(false);
+      exit.resolve();
+      await rewound;
     });
 
     it("does not guard an earlier turn with resumeDropsTurn", async () => {
@@ -714,16 +722,10 @@ describe("_session/rewind on v1", { timeout: 10_000 }, () => {
       expect(queries).toHaveLength(1);
     });
 
-    it.each([
-      [
-        "backgroundWork",
-        (session: any) => session.liveBackgroundTasks.set("task", { isSubagent: true }),
-      ],
-      ["clearedContext", (session: any) => (session.claudeSessionId = "another-session")],
-    ])("answers %s without replacing the query", async (reason, arrange) => {
+    it("answers backgroundWork without replacing the query", async () => {
       const sessionId = await start();
-      arrange(agent.sessions[sessionId]);
-      expect(await rewind(sessionId)).toEqual({ rewound: false, reason });
+      agent.sessions[sessionId]!.liveBackgroundTasks.set("task", { isSubagent: true } as any);
+      expect(await rewind(sessionId)).toEqual({ rewound: false, reason: "backgroundWork" });
       expect(queries).toHaveLength(1);
       expect(queries[0]!.close).not.toHaveBeenCalled();
     });

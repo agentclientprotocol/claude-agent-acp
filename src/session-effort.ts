@@ -5,6 +5,7 @@ import {
   AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY,
   withAirMeta,
 } from "./air-extension.js";
+import { readQuerySettings } from "./query-settings.js";
 import { EFFORT_CONFIG_ID } from "./session-config-ids.js";
 
 export { EFFORT_CONFIG_ID } from "./session-config-ids.js";
@@ -27,6 +28,32 @@ export function effortFlagSettings(
 ): { effortLevel: EffortLevel | null; ultracode?: true } {
   const effortLevel = toSdkEffortLevel(value);
   return ultracode ? { effortLevel, ultracode: true } : { effortLevel };
+}
+
+/**
+ * `configOptions` whose effort option shows the level that Claude Code runs:
+ * `applied.effort` of its `get_settings` answer, e.g. "medium". The adapter
+ * reads the level from the settings files, and Claude Code does not apply
+ * every level there: 2.1.337 and 2.1.341 ignore a top-level `effortLevel` of
+ * the user settings and run the model's own level.
+ *
+ * "Default" stays: it names no level, and Claude Code is asked only for an
+ * option that shows one. Nothing changes either when Claude Code reports no
+ * level, or one that the option does not list.
+ */
+export async function withEffortInEffect(
+  query: object,
+  configOptions: SessionConfigOption[],
+): Promise<SessionConfigOption[]> {
+  const option = configOptions.find((candidate) => candidate.id === EFFORT_CONFIG_ID);
+  if (option?.type !== "select" || option.currentValue === "default") return configOptions;
+  const inEffect = (await readQuerySettings(query))?.applied?.effort;
+  if (!option.options.some((entry) => "value" in entry && entry.value === inEffect)) {
+    return configOptions;
+  }
+  return configOptions.map((candidate) =>
+    candidate === option ? { ...option, currentValue: inEffect as string } : candidate,
+  );
 }
 
 /**

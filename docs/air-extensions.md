@@ -529,7 +529,6 @@ The CLI adds them only when the plan file exists.
 | Structured tool result, PostToolUse hook | `plan` and `filePath` in the `tool_response`.            |
 
 The adapter keeps the plan text for its own use.
-The clear-context choice continues the turn with the plan text.
 
 ### ExitPlanMode reports
 
@@ -560,7 +559,7 @@ Claude uses the SDK tool-call ID of ExitPlanMode.
 Each review keeps its own plan. Repeated updates of that review keep the same plan ID.
 AIR joins the plan to its review by ID, even when the text includes user edits.
 This link needs no extra metadata.
-The live result, history replay, and clear-context approval use the same identity.
+The live result and history replay use the same identity.
 The identity does not depend on `planFile`: it also applies when the request carries inline plan text.
 Other clients keep the `plan-mode` ID.
 
@@ -682,20 +681,17 @@ An example is `Yes, and don't ask again for npm test commands`.
 The selected option applies the exact snapshot of the Claude SDK `PermissionUpdate`.
 A selected reject is not the same as `{ "outcome": "cancelled" }`. Cancellation stops the tool use.
 
-| Option id                      | Meaning                                                         |
-| ------------------------------ | --------------------------------------------------------------- |
-| `allow-once`                   | Allow this call without a change to the permission state.       |
-| `allow-with-updates`           | Allow and apply the durable effect that the name shows.         |
-| `allow-skill-exact`            | Allow the exact Skill invocation in local settings.             |
-| `allow-skill-prefix`           | Allow the parameterized Skill prefix in local settings.         |
-| `exit-plan-auto`               | Exit plan mode and set the session mode to `auto`.              |
-| `exit-plan-bypass`             | Exit plan mode and set the session mode to `bypassPermissions`. |
-| `exit-plan-accept-edits`       | Exit plan mode and set the session mode to `acceptEdits`.       |
-| `exit-plan-default`            | Exit plan mode and set the session mode to `default`.           |
-| `exit-plan-clear-auto`         | Clear the context, continue the plan, and use `auto`.           |
-| `exit-plan-clear-bypass`       | Clear the context, continue the plan, and bypass permissions.   |
-| `exit-plan-clear-accept-edits` | Clear the context, continue the plan, and accept edits.         |
-| `reject`                       | Deny the call. Feedback to Claude is optional.                  |
+| Option id                | Meaning                                                         |
+| ------------------------ | --------------------------------------------------------------- |
+| `allow-once`             | Allow this call without a change to the permission state.       |
+| `allow-with-updates`     | Allow and apply the durable effect that the name shows.         |
+| `allow-skill-exact`      | Allow the exact Skill invocation in local settings.             |
+| `allow-skill-prefix`     | Allow the parameterized Skill prefix in local settings.         |
+| `exit-plan-auto`         | Exit plan mode and set the session mode to `auto`.              |
+| `exit-plan-bypass`       | Exit plan mode and set the session mode to `bypassPermissions`. |
+| `exit-plan-accept-edits` | Exit plan mode and set the session mode to `acceptEdits`.       |
+| `exit-plan-default`      | Exit plan mode and set the session mode to `default`.           |
+| `reject`                 | Deny the call. Feedback to Claude is optional.                  |
 
 The adapter groups the options as `allow_once`, then `allow_always`, then the reject kinds.
 Options of the same kind keep their builder order.
@@ -720,21 +716,21 @@ When `matchedAskRule` is present, the adapter offers no persistent choice. A con
 
 ### Choices per tool
 
-| Tool family               | Choices and effects                                                                                                          |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Bash, PowerShell          | One-time allow; an exact representable SDK bundle with its complete effect in the label; reject.                             |
-| Read, Glob, Grep          | One-time allow; a matching session-scoped read grant; reject.                                                                |
-| Edit, Write, NotebookEdit | One-time allow; a matching session edit grant, including `.claude` handling; reject.                                         |
-| WebFetch                  | One-time allow; a generated `domain:<hostname>` local rule; reject.                                                          |
-| Skill                     | One-time allow; exact skill and optional `prefix:*` local rules; reject.                                                     |
-| EnterPlanMode             | Enter plan mode once, or reject and continue.                                                                                |
-| ExitPlanMode              | One keep-context elevated mode, one clear-context mode (with `showClearContextOnPlanAccept` on), manual approval, or reject. |
-| SandboxNetworkAccess      | One-time allow; the exact SDK host rule when representable; reject.                                                          |
-| Computer Use MCP          | One-time allow; an exact representable SDK allow suggestion; reject.                                                         |
-| MCP                       | One-time allow; an exact representable SDK allow suggestion for that tool; reject.                                           |
-| WebSearch, Agent, Task    | One-time allow; a generated whole-tool local rule; reject.                                                                   |
-| ReviewArtifact, Workflow  | The generic fallback until the SDK exposes the renderer state.                                                               |
-| Monitor, unknown tools    | The generic fallback.                                                                                                        |
+| Tool family               | Choices and effects                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------ |
+| Bash, PowerShell          | One-time allow; an exact representable SDK bundle with its complete effect in the label; reject. |
+| Read, Glob, Grep          | One-time allow; a matching session-scoped read grant; reject.                                    |
+| Edit, Write, NotebookEdit | One-time allow; a matching session edit grant, including `.claude` handling; reject.             |
+| WebFetch                  | One-time allow; a generated `domain:<hostname>` local rule; reject.                              |
+| Skill                     | One-time allow; exact skill and optional `prefix:*` local rules; reject.                         |
+| EnterPlanMode             | Enter plan mode once, or reject and continue.                                                    |
+| ExitPlanMode              | One elevated mode, manual approval, or reject.                                                   |
+| SandboxNetworkAccess      | One-time allow; the exact SDK host rule when representable; reject.                              |
+| Computer Use MCP          | One-time allow; an exact representable SDK allow suggestion; reject.                             |
+| MCP                       | One-time allow; an exact representable SDK allow suggestion for that tool; reject.               |
+| WebSearch, Agent, Task    | One-time allow; a generated whole-tool local rule; reject.                                       |
+| ReviewArtifact, Workflow  | The generic fallback until the SDK exposes the renderer state.                                   |
+| Monitor, unknown tools    | The generic fallback.                                                                            |
 
 Generated WebFetch, Skill, and non-MCP fallback effects use `localSettings`.
 The adapter offers a filesystem grant only when the SDK bundle is session-scoped and covers the current path.
@@ -752,19 +748,19 @@ The adapter accepts the internal `dontAsk` mode from settings but does not offer
 A host removes `Bypass permissions` with `_meta.claudeCode.options.allowDangerouslySkipPermissions: false` on `session/new` and on `session/load`.
 A `bypassPermissions` settings default then falls back to `default`.
 
-`ExitPlanMode` offers one elevated keep-context choice by priority: `auto`, then `bypassPermissions`, then `acceptEdits`.
-When Claude Code's `showClearContextOnPlanAccept` setting is on, a non-empty plan also gets one clear-context choice with the same priority.
-The setting is off by default, as in Claude Code.
-The adapter reads it as Claude Code does: managed settings first, then the `settings` option of the session, then the user, project, and local settings files.
-After that choice, the adapter stops the old private Claude query and hides that internal rejection.
-It starts a new private query under the same ACP session.
-It continues the turn with `Implement the following plan:` and the complete plan.
-The mode, model, agent, effort, Fast mode, ultracode, and turn usage stay the same.
-The SDK cannot apply `allowedPrompts` again, so those hints do not survive the handoff.
+A session that is not live continues in the mode of its last prompt on `session/load`, `session/resume` and `session/fork`, but not in `bypassPermissions`.
+The transcript does not record that the user left bypass after that prompt, so the session then starts in the mode of a new session, or in `default` when it does not offer that mode.
+
+`ExitPlanMode` offers one elevated choice by priority: `auto`, then `bypassPermissions`, then `acceptEdits`.
+It offers no choice that clears the context, even with Claude Code's `showClearContextOnPlanAccept` setting on: a `session/load` could not find the conversation that a clear starts.
 
 The adapter does not allow a callback only because the session mode is `bypassPermissions`.
 Claude Code applies bypass before it calls `canUseTool`.
-A request that still arrives is bypass-immune, safety-sensitive, interactive, or forced by an explicit ask rule.
+A request that still arrives is bypass-immune, safety-sensitive, interactive, or forced by an explicit ask rule or a hook.
+
+In `bypassPermissions`, the adapter denies an `rm` or `rmdir` that Claude Code calls dangerous, such as `rm -rf $DIR/build`, without asking the client, as Claude Code does in its Desktop app.
+The denial gives Claude the reason, so it can rewrite the command, and the tool call fails with it.
+The client still gets such a request when an ask rule of the user matches it or the session is in another mode, and every other request.
 
 ### Cancellation and failures
 
@@ -1302,7 +1298,7 @@ has learned, so the answer can change after it. A failed start of Claude Code ke
 ### Errors
 
 A Claude Code that does not start gives the same error as a session start: its own message with `startupFailureReason`
-in the error data, or, for a `CLAUDE_CODE_EXECUTABLE` older than 2.1.328, `internal_error` with the version to
+in the error data, or, for a `CLAUDE_CODE_EXECUTABLE` older than 2.1.327, `internal_error` with the version to
 update to and the failure text in `data.details`. Any other failure gives `internal_error`.
 
 ## Async tasks
@@ -1311,11 +1307,11 @@ Claude can run work in the background, for example a backgrounded Bash command o
 The adapter publishes that work as async tasks when the client declares `asyncTasks`.
 Without the capability, the adapter sends no async task update.
 A subagent task (`local_agent`) is not an async task. Native subagent sessions report it.
-A task that a `Monitor` tool call started is not an async task either.
-Monitor streams its output to the model only, so the client gets nothing for it.
+A task that a `Monitor` tool call started has `taskType: "monitor"` and `showInTranscript: false`.
+Monitor streams its output to the model only, so the task has no transcript card. The `Monitor` tool call stays in the transcript.
+The client can stop the task, as in `/tasks` of Claude Code.
 The SDK reports such a task as `local_bash`, so the adapter finds it by the tool of its tool call.
-The `Monitor` tool call stays in the transcript.
-The adapter also ignores a `local_monitor` task.
+A `local_monitor` task of the SDK is published in the same way.
 A task that a subagent tool call started goes to the subagent session.
 Its spawn, progress and state updates go there also after the subagent finished.
 
@@ -1371,7 +1367,8 @@ Its description is the summary of the last task notification, when there is one.
 The task starts at the SDK `running` state while no prompt is active or queued.
 When the state stays `running`, as it does while background agents run, it starts at the first root output with no prompt open.
 It ends `completed` at the result of the turn or at the SDK `idle` state, and `failed` at an error result.
-A coalesced placeholder result (`num_turns: 0`) does not end it.
+A placeholder result (`num_turns: 0`) does not end it, because the result of a model call usually follows.
+When none follows, as for the notification that a forked session gets, the SDK `idle` state ends it.
 A prompt that the turn takes in ends the task, because that prompt owns the turn now.
 A stop request interrupts the turn instead of stopping an SDK task.
 A prompt that waits for its turn survives the stop and runs next.
@@ -1512,7 +1509,14 @@ Without it, the existing JSON-RPC errors and transcript text stay unchanged.
 | `title`    |      yes | string               | The complete user-facing text.                     |
 | `details`  |       no | string               | Long text that does not fit in `title`.            |
 | `reason`   |       no | string               | A machine-readable refinement of the failure kind. |
+| `resetsAt` |       no | RFC 3339 string      | When the quota that refused the turn resets.       |
 | `actions`  |      yes | ordered string array | Recovery actions that the adapter recommends.      |
+
+`resetsAt` comes only on a live turn failure whose prompt would get the ACP `-32003` (Quota exceeded) without the extension: Claude Code reported `rate_limit` and the turn's `rate_limit_event` rejected the request.
+It is the `resetsAt` of that `-32003`: the exceeded window of the rejected window's pool that resets last, such as a full weekly window after the 5-hour one.
+A prompt sent before that time fails again, so a client can offer to continue the session then.
+It is not a promise that the next prompt runs: another full pool, such as a model's weekly window, can still refuse it.
+A replayed usage-limit failure has no `resetsAt`: the transcript keeps no `rate_limit_event`.
 
 The record has no `phase`, `source`, `safeMessage`, `retryable`, `retryAfterMs`, `turnId`, retry counter, or provider code.
 Retry progress goes in `title` when Claude supplies it.
@@ -1551,6 +1555,7 @@ It does not publish a clear record, and it does not delete or rewrite the entry.
 | Claude condition                                                    | Category     | Severity | Actions                |
 | ------------------------------------------------------------------- | ------------ | -------- | ---------------------- |
 | `verification_required`, `cloud_credential_error`                   | `service`    | error    | `retry`                |
+| `authentication_failed` with HTTP 403, unless the token was revoked | `service`    | error    | `retry`                |
 | `billing_error`, `account_on_hold`, a usage or spend limit          | `limit`      | error    | none                   |
 | `rate_limit`                                                        | `limit`      | error    | `retry`                |
 | `max_output_tokens`, a turn limit                                   | `limit`      | error    | `new_session`          |
@@ -1563,7 +1568,8 @@ It does not publish a clear record, and it does not delete or rewrite the entry.
 | an API retry (`api_retry`), `connection` when no HTTP response came | as above     | warning  | none                   |
 | a model fallback notice                                             | `unknown`    | warning  | none                   |
 
-`authentication_failed`, `oauth_org_not_allowed`, and the synthetic login message get no session failure. The prompt ends with the ACP `authRequired` error.
+Any other `authentication_failed`, `oauth_org_not_allowed`, and the synthetic login message get no session failure. The prompt ends with the ACP `authRequired` error.
+A 403 gets one, with the `reason` `forbidden`, because a new sign-in does not fix it: a firewall in front of the API refused the request, or an access rule of a gateway or a cloud provider.
 
 An unknown SDK error kind becomes `service`. It never becomes a success.
 The category drives only the icon and a generic accessibility label.
@@ -2089,12 +2095,7 @@ ACP v2 has no hold: the v2 agent answers `session/prompt` when Claude Code takes
 ### Plan approval out of a turn
 
 The followup cycle can call ExitPlanMode. AIR then gets the permission request out of a turn.
-The request has no clear-context option, because the fresh query must continue an ACP turn.
 "No, keep planning" stops only the followup cycle. There is no turn to end.
-
-A prompt turn owns the request when the turn is active, or when Claude Code asks before the echo of its prompt.
-Then the request has the clear-context option, when `showClearContextOnPlanAccept` is on.
-A turn that took over a followup cycle also owns the request of that cycle, and the accepted plan continues in that turn.
 
 ## Context compaction
 
@@ -2272,7 +2273,10 @@ It adds this object to the `session/fork` request:
 ## Session rewind
 
 AIR edits a user message by removing that message and everything after it from the provider's context, in the same session: same session id, no fork.
-`_session/rewind` asks the agent for that, at a session cursor:
+`_session/rewind` asks the agent for that, at a session cursor.
+The standard method for it is [`session/rewind`](session-rewind.md), on ACP v2 only. The extension differs in three ways: it refuses with `rewound: false` where the standard method stops the work, it sends no `session_rewound` update, and it makes Claude Code check the removed range of the last turn.
+
+The request:
 
 ```json
 { "sessionId": "0f7c…", "cursorId": "before:<uuid of the user message>" }
@@ -2281,7 +2285,7 @@ AIR edits a user message by removing that message and everything after it from t
 The response is `{ "rewound": true }`, which means that the cut is live and persisted, or `{ "rewound": false, "reason": "<reason>" }` when the conversation was left as it was.
 The client keeps its own history then.
 
-- ACP v1 only. The agent advertises `sessionRewind` to a client that declares it, and then announces each `cursor_update` with the capabilities `{ "fork": {}, "rewind": {} }`, except a cursor whose resume point is before the newest compaction (`beforeCompaction`) and every cursor of a session whose context was cleared (`clearedContext`): those get `{ "fork": {} }`. Every other client gets `{ "fork": {} }` on all cursors, and the method is not found (`-32601`) for it. ACP v2 does not list `sessionRewind` and has no `_session/rewind`; it only honours a cut that v1 made.
+- ACP v1 only. The agent advertises `sessionRewind` to a client that declares it, and then announces each `cursor_update` with the capabilities `{ "fork": {}, "rewind": {} }`, except a cursor whose resume point is before the newest compaction (`beforeCompaction`), which gets `{ "fork": {} }`. Every other client gets `{ "fork": {} }` on all cursors. The method is not found (`-32601`) for a client that did not declare `sessionRewind`. ACP v2 does not list `sessionRewind` and has no `_session/rewind`; it honours a cut that v1 made, and serves `session/rewind`.
 - `cursorId` is one that the session announced with `rewind`: the cursor before a user message of its history. The first user message has no cursor, since Claude Code has no entry before it to resume at, so a client offers no edit for it.
 - The adapter resumes the stored conversation of the session at the entry before the cursor's message (`resumeSessionAt`). The agent replaces its query with that resume and restores the model, mode, effort, agent and Fast mode as the user left them. Claude Code deletes nothing: the dropped entries stay in the transcript as an orphan branch, and the agent records the cut in `rewind.json` beside the session's `subagents/` directory before it replaces the query, and puts the file back as it was when the cut does not happen (`busy`, `backgroundWork` or `providerRefused` after the file was written). When putting it back fails, the request fails with an internal error instead of `rewound: false`: the rewind did not happen and its point could not be removed, so the next load of the session applies the cut. A failed cut then still resumes the conversation first, so the session can be prompted. A crash between the two leaves the point on disk: the next resume of the session applies the cut, and the client's next load replays the cut history.
 - A live prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity the client holds. After a rewind it is the entity the client held before the removed message; if the agent holds no such record, the next prompt gets no cursor. When a turn reports no entity (it was cancelled or failed before any output, or it was a slash command), the next prompt's cursor has the same `after <entity>` anchor as the previous prompt's cursor, with a different `cursorId`: the client uses the latest.
@@ -2296,7 +2300,6 @@ The client keeps its own history then.
 | `busy`             | Claude is working, a prompt is queued, Claude Code runs a cycle on its own, or a `/remote-control` command is in flight. AIR stops the turn before it sends the request.                    |
 | `backgroundWork`   | A background task or subagent runs. Closing the query would end it.                                                                                                                         |
 | `beforeCompaction` | The message is before the newest compaction of the conversation: Claude Code resumes from that compaction on and finds no entry before it.                                                  |
-| `clearedContext`   | The session's context was cleared when a plan was accepted: the conversation went on in another Claude Code session.                                                                        |
 | `providerRefused`  | Claude Code refused the cut, or the query could not restart with it. The agent resumed the conversation as it was, once, and the session can be prompted.                                   |
 | `persistFailed`    | `rewind.json` could not be written. The conversation and the rewind point are unchanged: the query was not replaced. The transcript can gain the `last-prompt` line that any resume writes. |
 

@@ -19,6 +19,12 @@
  * the CLI, {@link SessionTitles.onTurnEnd} at `session_state_changed: idle`,
  * {@link SessionTitles.onCliTitleChanged} at `session_title_changed`, and, in
  * v1, {@link SessionTitles.reset} on `conversation_reset`.
+ *
+ * A forked session starts with the custom title that the fork wrote,
+ * `"<source title> (fork)"`, so every fork of a session would share its
+ * title, and the CLI generates none over a custom title. That inherited
+ * title is published until the fork has its own: one generated from the
+ * fork's own prompts, which `rename_session` stores in its place.
  */
 
 import type {
@@ -32,7 +38,9 @@ import {
   type SDKMessage,
   type SDKSessionInfo,
 } from "@anthropic-ai/claude-agent-sdk";
+import { findTranscript } from "./resumed-session.js";
 import { ExplicitTitle } from "./session-index/explicit-title.js";
+import { readForkTitle } from "./session-index/transcript-scan.js";
 
 /** What titles read of their session. */
 export interface TitledSession {
@@ -65,12 +73,14 @@ const MIN_TITLE_CONTEXT_LENGTH = 10;
 
 /** `generateSessionTitle` is present on the SDK's runtime `Query` class but is
  *  not declared in `sdk.d.ts` (0.3.220), so it is reached through this optional
- *  shape rather than the published interface. */
+ *  shape rather than the published interface. So is `renameSession`, which
+ *  stores a title with `rename_session`. */
 type TitleCapableQuery = Query & {
   generateSessionTitle?: (
     description: string,
     options?: { persist?: boolean },
   ) => Promise<string | null>;
+  renameSession?: (title: string, sessionId?: string) => Promise<void>;
 };
 
 /** A title already stored for the session, published when generation is
@@ -159,6 +169,11 @@ export class SessionTitles {
    *  holds. */
   private persistedTitle?: string;
 
+  /** The title the session's fork wrote (see {@link readForkTitle}), once
+   *  read; undefined for a session that is no fork. The record never
+   *  changes, so it is read once. */
+  private forkTitle?: Promise<string | undefined>;
+
   /** Client title changes in flight, and the title state before the first. */
   private explicitChanges = 0;
   private beforeExplicit?: { settled: boolean; context: string | undefined };
@@ -230,6 +245,7 @@ export class SessionTitles {
     this.context = undefined;
     this.lastTitle = undefined;
     this.persistedTitle = undefined;
+    this.forkTitle = undefined;
   }
 
   /** Turn-end title handling. `idle` is the SDK's turn-over signal, so it is
@@ -263,9 +279,10 @@ export class SessionTitles {
     // could still hold the previous title.
     if (this.explicit.active) return;
     const info = await this.readSessionInfo(session);
+    const inherited = await this.isInherited(info?.customTitle);
     if (this.explicit.active) return;
 
-    if (info?.customTitle) {
+    if (info?.customTitle && !inherited) {
       this.settled = true;
       this.context = undefined;
       await this.publish(info.customTitle, info.lastModified);
@@ -278,7 +295,9 @@ export class SessionTitles {
 
     if (!this.askedAtPrompt && this.canRequest(session)) {
       const description = this.context?.trim() ?? "";
-      this.startGeneration(() => this.requestGenerateTitle(session, description, fallback));
+      this.startGeneration(() =>
+        this.requestGenerateTitle(session, description, fallback, inherited),
+      );
       return;
     }
     // Only while this session has no title of its own: `summary` degrades to the
@@ -368,16 +387,24 @@ export class SessionTitles {
    * {@link titleChangedTo}). It sends one after each `/rename`, at the start
    * of a resumed session that has a name, after a `/clear` that keeps the
    * name, and as the echo of a client rename (`rename_session`). The name
-   * settles the title, as a stored title does at turn end. A name that comes
+   * settles the title, as a stored title does at turn end, unless it is the
+   * title a fork inherited (see {@link isInherited}). A name that comes
    * while a client rename is in flight is skipped: it is that rename's echo,
    * or a `/rename` that a later turn end adopts (see {@link onTurnEnd}). It
    * goes out without `updatedAt`, as a client title does: the frame also
    * comes at startup, when nothing changed.
    */
   async onCliTitleChanged(title: string): Promise<void> {
+    const inherited = await this.isInherited(title);
     if (this.explicit.changing) return;
-    this.settled = true;
-    this.context = undefined;
+    if (!inherited) {
+      this.settled = true;
+      this.context = undefined;
+    } else if (this.settled) {
+      // A resumed fork reports the title it inherited, which settles
+      // nothing; a title generated since is newer.
+      return;
+    }
     this.rememberStoredTitle(title);
     await this.publish(title);
   }
@@ -440,10 +467,11 @@ export class SessionTitles {
    *  memory before generating one. */
   private async titleFromPrompt(session: TitledSession, description: string): Promise<void> {
     const info = await this.readSessionInfo(session);
+    const inherited = await this.isInherited(info?.customTitle);
     if (this.agent.sessions[this.sessionId] !== session || this.explicit.active) {
       return;
     }
-    if (info?.customTitle) {
+    if (info?.customTitle && !inherited) {
       this.context = undefined;
       await this.publish(info.customTitle, info.lastModified);
       return;
@@ -451,26 +479,46 @@ export class SessionTitles {
     const fallback = info?.summary
       ? { title: info.summary, lastModified: info.lastModified }
       : undefined;
-    await this.requestGenerateTitle(session, description, fallback);
+    await this.requestGenerateTitle(session, description, fallback, inherited);
+  }
+
+  /** Whether `title` is the custom title that the session inherited as a
+   *  fork, which a title generated for the session replaces. */
+  private async isInherited(title: string | undefined): Promise<boolean> {
+    if (!title) return false;
+    this.forkTitle ??= findTranscript(this.sessionId)
+      .then((file) => (file ? readForkTitle(file) : undefined))
+      .catch((error) => {
+        this.agent.logger.error(
+          `Session ${this.sessionId}: failed to read the title of the fork: ${error}`,
+        );
+        this.forkTitle = undefined;
+        return undefined;
+      });
+    return title === (await this.forkTitle);
   }
 
   /** Generate a title from `description` and publish it. `persist` writes it
    *  to the session file, which is what carries it into `session/list` and
    *  `session/load`. A null or failed generation releases the latch so a later
    *  prompt or turn end retries, and publishes `fallback` (the stored summary)
-   *  so a backend that can't generate titles is no worse off than before. */
+   *  so a backend that can't generate titles is no worse off than before.
+   *
+   *  `replacing` is set when the session holds the custom title it inherited
+   *  as a fork. The CLI answers a `persist` request with the custom title it
+   *  holds, so the title is generated without `persist` and stored with
+   *  `rename_session`, which replaces the custom title. */
   private async requestGenerateTitle(
     session: TitledSession,
     description: string,
     fallback: TitleFallback | undefined,
+    replacing = false,
   ): Promise<void> {
+    const query = session.query as TitleCapableQuery;
     let title: string | null = null;
 
     try {
-      title =
-        (await (session.query as TitleCapableQuery).generateSessionTitle?.(description, {
-          persist: true,
-        })) ?? null;
+      title = (await query.generateSessionTitle?.(description, { persist: !replacing })) ?? null;
     } catch (error) {
       this.agent.logger.error(
         `Session ${this.sessionId}: failed to generate a session title: ${error}`,
@@ -490,6 +538,18 @@ export class SessionTitles {
         await this.publish(fallback.title, fallback.lastModified);
       }
       return;
+    }
+
+    if (replacing) {
+      try {
+        await query.renameSession!(title, this.sessionId);
+      } catch (error) {
+        this.agent.logger.error(
+          `Session ${this.sessionId}: failed to store the generated title: ${error}`,
+        );
+        this.settled = false;
+        return;
+      }
     }
 
     this.context = undefined;

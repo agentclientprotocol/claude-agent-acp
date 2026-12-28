@@ -184,6 +184,8 @@ export class ReplayTranscript<Child extends ReplayChild = ReplayChild> {
           if (handback) handback.status = block.is_error === true ? "failed" : "completed";
           const child = this.children.get(block.tool_use_id);
           // A background launch answers at once; its result is not the end.
+          // The metadata has a child that moved to the background as `foreground`.
+          if (child && isBackgroundLaunchResult(block)) child.record.background = true;
           if (child && !child.record.background) {
             child.launchEnd = replaySubagentTerminalState(block);
           }

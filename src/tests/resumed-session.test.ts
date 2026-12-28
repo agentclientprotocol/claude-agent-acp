@@ -152,6 +152,11 @@ describe("readResumedTail", () => {
     );
   });
 
+  it("finds no transcript outside the project directories", async () => {
+    await transcript("../../outside", []);
+    expect(await findTranscript("../../outside")).toBeUndefined();
+  });
+
   const record = (model: string, extra: object = {}) => ({
     type: "assistant",
     uuid: crypto.randomUUID(),

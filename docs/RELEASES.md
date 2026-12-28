@@ -40,7 +40,13 @@ If the workflow has already finished, `gh run list --workflow=publish.yml` shows
 the outcome instead.
 
 Merging main requires no review, so a green preflight and `Build` are the only
-gates. Once the workflow finishes, confirm both outputs landed:
+gates. The preflight does not read the release PR's `Binaries` checks
+([`check-binaries.yml`](../.github/workflows/check-binaries.yml)), so look at
+them before merging: a broken executable fails again in the release, which does
+not stop the npm publish. A macOS arm64 job that never got a runner says nothing
+about the code.
+
+Once the workflow finishes, confirm both outputs landed:
 
 ```sh
 gh release view "v<version>"
@@ -189,6 +195,10 @@ Releasing 1.0.0 is therefore an explicit act: add `"release-as": "1.0.0"` to
 The preflight fails with `release-please is jammed`. While a merged release PR
 still carries `autorelease: pending`, release-please refuses to open any new
 release PR at all, so every later release stalls silently until this is cleared.
+
+Only the publish run of the release commit creates the release, and a later push
+does not retry it. If its `release-please` job failed, re-run that first
+(`gh run rerun <run-id> --failed`), and go on here only if that does not help.
 
 Take the release notes release-please already wrote into the changelog, create
 the missing release, then move the label the way release-please would have:

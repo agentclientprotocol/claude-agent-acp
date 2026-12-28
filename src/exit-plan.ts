@@ -1,32 +1,6 @@
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import type { SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
-import {
-  type ClearContextCoordinatorHost,
-  type ClearContextReset,
-  type ClearContextSession,
-  type ClearContextTurn,
-  continuePlanInFreshContext,
-} from "./clear-context-coordinator.js";
-import { promptToClaude } from "./prompt-to-claude.js";
 import { parseToolResultMeta } from "./tool-result-meta.js";
-
-export function acceptedPlanToolResult(
-  notification: SessionNotification,
-  toolUseId: string | undefined,
-): SessionNotification {
-  const update = notification.update;
-  if (
-    !toolUseId ||
-    update.sessionUpdate !== "tool_call_update" ||
-    update.toolCallId !== toolUseId
-  ) {
-    return notification;
-  }
-  const completed = { ...update };
-  delete completed.rawOutput;
-  delete completed.content;
-  return { ...notification, update: { ...completed, status: "completed" } };
-}
 
 function containsToolResultFor(content: unknown, toolUseId: string): boolean {
   return (
@@ -44,7 +18,6 @@ function containsToolResultFor(content: unknown, toolUseId: string): boolean {
 type ExitPlanState = {
   toolUseCache: Record<string, { name: string } | undefined>;
   pendingExitPlanModeInterruption?: { toolUseId: string; toolResultSeen: boolean };
-  pendingExitPlanContextReset?: ClearContextReset;
 };
 
 function rejectedExitPlanToolUseId(
@@ -71,14 +44,14 @@ function rejectedExitPlanToolUseId(
   return undefined;
 }
 
-/** Reconcile an SDK user message with the two pending ExitPlanMode lanes and
- * return the accepted plan tool id whose rendered update must be completed. */
+/** Record in `state` the tool result of an ExitPlanMode that the user
+ * rejected with "No, keep planning". */
 export function observeExitPlanToolResults(
   message: { type: string; tool_result_meta?: unknown },
   content: unknown,
   state: ExitPlanState,
-): string | undefined {
-  if (message.type !== "user") return undefined;
+): void {
+  if (message.type !== "user") return;
 
   const rejectedToolUseId = rejectedExitPlanToolUseId(
     content,
@@ -98,11 +71,6 @@ export function observeExitPlanToolResults(
   if (pendingInterruption && containsToolResultFor(content, pendingInterruption.toolUseId)) {
     pendingInterruption.toolResultSeen = true;
   }
-
-  const pendingReset = state.pendingExitPlanContextReset;
-  return pendingReset && containsToolResultFor(content, pendingReset.toolUseId)
-    ? pendingReset.toolUseId
-    : undefined;
 }
 
 export function executionDiagnostic(message: SDKResultMessage): string | undefined {
@@ -174,120 +142,4 @@ export function exitPlanModeRawOutput(toolName: string, content: unknown): unkno
   }
   const fenced = /^\s*```[^\r\n]*\r?\n([\s\S]*?)\r?\n```\s*$/.exec(content);
   return fenced?.[1] ?? content;
-}
-
-export type ExitPlanRestartHost<
-  Session extends ClearContextSession<Turn>,
-  Turn extends ClearContextTurn,
-> = Omit<
-  ClearContextCoordinatorHost<Session, Turn>,
-  "publishSessionState" | "continuationMessage"
-> & {
-  sessionUpdate(notification: SessionNotification): Promise<void>;
-  /** Whether the client takes plan operations (see planModeUpdate). */
-  supportsPlanOperations(): boolean;
-  isAirClient(): boolean;
-  destroyReplacement(sessionId: string, session: Session): void;
-  settleCancelledTurn(oldSession: Session, turnSession: Session, turn: Turn): void;
-  settleFailedTurn(turnSession: Session, turn: Turn, error: unknown): void;
-};
-
-/** Owns the lifetime of accepted-plan context replacements. In particular, a
- * session cancellation invalidates an in-progress async restart so a late
- * restartSession result cannot recreate a closed public session. */
-export class ExitPlanCoordinator<
-  Session extends ClearContextSession<Turn>,
-  Turn extends ClearContextTurn,
-> {
-  private readonly restarts = new Map<string, AbortController>();
-
-  constructor(private readonly host: ExitPlanRestartHost<Session, Turn>) {}
-
-  cancel(sessionId: string): void {
-    this.restarts.get(sessionId)?.abort();
-  }
-
-  async restart(sessionId: string, oldSession: Session, reset: ClearContextReset): Promise<void> {
-    this.cancel(sessionId);
-    const controller = new AbortController();
-    this.restarts.set(sessionId, controller);
-    try {
-      const clearContextHost: ClearContextCoordinatorHost<Session, Turn> = {
-        ...this.host,
-        publishSessionState: async (id, mode, configOptions, contextWindowSize) => {
-          await this.host.sessionUpdate({
-            sessionId: id,
-            update: { sessionUpdate: "current_mode_update", currentModeId: mode },
-          });
-          await this.host.sessionUpdate({
-            sessionId: id,
-            update: { sessionUpdate: "config_option_update", configOptions },
-          });
-          // Otherwise the client shows the old context's usage until the fresh
-          // context first reports its own.
-          await this.host.sessionUpdate({
-            sessionId: id,
-            update: { sessionUpdate: "usage_update", used: 0, size: contextWindowSize },
-          });
-          // The approved plan becomes the session's plan once the fresh
-          // context that carries it out exists. Its ExitPlanMode ended with
-          // an error result, so toAcpNotifications did not publish it.
-          if (this.host.supportsPlanOperations()) {
-            await this.host.sessionUpdate({
-              sessionId: id,
-              update: planModeUpdate(
-                reset.plan,
-                this.host.isAirClient() ? reset.toolUseId : undefined,
-              ),
-            });
-          }
-        },
-        // The adapter's own text, with a plan that Claude wrote.
-        continuationMessage: (id, plan, promptUuid) => ({
-          ...promptToClaude(
-            {
-              sessionId: id,
-              prompt: [{ type: "text", text: `Implement the following plan:\n\n${plan}` }],
-            },
-            "adapter",
-          ),
-          uuid: promptUuid as `${string}-${string}-${string}-${string}-${string}`,
-        }),
-      };
-      await continuePlanInFreshContext(
-        sessionId,
-        oldSession,
-        reset,
-        clearContextHost,
-        controller.signal,
-      );
-    } catch (error) {
-      const currentSession = this.host.currentSession(sessionId);
-      const replacement = currentSession !== oldSession ? currentSession : undefined;
-      if (replacement) this.host.destroyReplacement(sessionId, replacement);
-
-      const turn = replacement?.activeTurn ?? oldSession.activeTurn;
-      if (turn && !turn.settled) {
-        const turnSession = replacement?.activeTurn === turn ? replacement : oldSession;
-        if (controller.signal.aborted) {
-          this.host.settleCancelledTurn(oldSession, turnSession, turn);
-        } else {
-          // A provider/session-creation failure is turn-scoped. Settling it
-          // here keeps it out of the query consumer's transport-loss catch.
-          this.host.settleFailedTurn(turnSession, turn, error);
-        }
-        oldSession.activeTurn = null;
-        oldSession.turnQueue = (oldSession.turnQueue ?? []).filter((queued) => queued !== turn);
-        if (replacement) {
-          replacement.activeTurn = null;
-          replacement.turnQueue = (replacement.turnQueue ?? []).filter((queued) => queued !== turn);
-        }
-      }
-      oldSession.pendingExitPlanContextReset = undefined;
-    } finally {
-      if (this.restarts.get(sessionId) === controller) {
-        this.restarts.delete(sessionId);
-      }
-    }
-  }
 }

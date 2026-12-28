@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
+import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "crypto";
 import {
   appendFile,
@@ -18,6 +19,14 @@ import { AIR_SESSION_REWIND_CAPABILITY } from "../../air-extension.js";
 
 type Update = { sessionId: string; update: Record<string, any> };
 
+/** A client of AIR's `_session/rewind`. */
+const AIR_CLIENT = {
+  session: { cursors: {} },
+  _meta: {
+    jetbrains: { air: { version: 1, capabilities: [AIR_SESSION_REWIND_CAPABILITY] } },
+  },
+} as ClientCapabilities;
+
 /** A client that records every notification, and the agent over it. */
 async function startAgent() {
   const updates: Update[] = [];
@@ -30,15 +39,7 @@ async function startAgent() {
     writeTextFile: async () => ({}),
   } as unknown as AcpClient;
   const agent = new ClaudeAcpAgent(client);
-  await agent.initialize({
-    protocolVersion: 1,
-    clientCapabilities: {
-      session: { cursors: {} },
-      _meta: {
-        jetbrains: { air: { version: 1, capabilities: [AIR_SESSION_REWIND_CAPABILITY] } },
-      },
-    },
-  } as any);
+  await agent.initialize({ protocolVersion: 1, clientCapabilities: AIR_CLIENT });
   return { agent, updates };
 }
 type Started = Awaited<ReturnType<typeof startAgent>>;
@@ -145,7 +146,7 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("session rewind against the 
   }
 
   const rewind = (s: { agent: ClaudeAcpAgent; sessionId: string }, cursorId: string) =>
-    s.agent.rewindSession({ sessionId: s.sessionId, cursorId });
+    s.agent.airRewindSession({ sessionId: s.sessionId, cursorId });
 
   /** The text of the user messages replayed by `session/load` in a fresh agent. */
   async function reload(sessionId: string, cwd: string) {
