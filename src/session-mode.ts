@@ -421,7 +421,12 @@ export class SessionModeManager<S extends SessionMode> {
     const before = typeof boundary === "number" ? boundary : await boundary;
     const previous = reports.effective;
     if (fallbackFrom && previous !== fallbackFrom) return;
-    if (this.options.getSession(sessionId) !== session || session.queryClosed) return;
+    if (this.options.getSession(sessionId) !== session || session.queryClosed) {
+      // A model fallback can expire while we read buffered reports. An
+      // explicit selection must not succeed without reaching the SDK.
+      if (fallbackFrom) return;
+      throw RequestError.internalError(undefined, this.options.sessionEndedMessage);
+    }
     const answer = await session.query.setPermissionMode(asked);
     if (this.options.getSession(sessionId) !== session) return;
     const { mode, confirmed } = this.modeReply(previous.availableModes, asked, answer);

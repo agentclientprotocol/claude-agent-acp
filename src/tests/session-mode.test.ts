@@ -782,6 +782,33 @@ describe("session mode", () => {
 });
 
 describe("mode changes while the query consumer is busy", () => {
+  it.each(["closed", "removed", "replaced"])(
+    "rejects a selection when the session is %s before the SDK call",
+    async (end) => {
+      const session = createSession();
+      let current: SessionMode | undefined = session;
+      const persistMode = vi.fn(async () => {});
+      const manager = new SessionModeManager({
+        ...createNotifications([]),
+        getSession: () => current,
+        sessionEndedMessage: "start a new session",
+        persistMode,
+      });
+      const input = new Pushable<SDKMessage>();
+      manager.messages(session, input[Symbol.asyncIterator]());
+      const selection = manager.setSessionMode({ sessionId: SESSION_ID, modeId: "plan" });
+      // The manager is checking for buffered reports before sending plan.
+      if (end === "closed") session.queryClosed = true;
+      else current = end === "removed" ? undefined : createSession();
+      input.end();
+
+      await expect(selection).rejects.toThrow("start a new session");
+      expect(session.query.setPermissionMode).not.toHaveBeenCalled();
+      if (current) expect(current.query.setPermissionMode).not.toHaveBeenCalled();
+      expect(persistMode).not.toHaveBeenCalled();
+    },
+  );
+
   it("delivers the pending read once, including a later error", async () => {
     const pending = Promise.withResolvers<IteratorResult<SDKMessage, void>>();
     const next = vi.fn(() => pending.promise);

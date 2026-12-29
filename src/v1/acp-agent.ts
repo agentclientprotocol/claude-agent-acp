@@ -8444,7 +8444,8 @@ export class ClaudeAcpAgent {
   private async teardownSession(sessionId: string): Promise<void> {
     const session = this.sessions[sessionId];
     if (!session) {
-      return;
+      // A process error can evict the session before its last mode report reaches disk.
+      return waitForSessionModeWrites(sessionId);
     }
     session.tornDown = true;
     const turns = [...(session.turnQueue ?? [])];

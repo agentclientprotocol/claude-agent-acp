@@ -698,6 +698,22 @@ describe("ClaudeAcpAgent settings", () => {
       }
     });
 
+    it("waits for a pending mode save on close even after the query was evicted", async () => {
+      const { agent } = await setup([user("acceptEdits")]);
+      const { writePersistedSessionMode } = await import("../../session-mode-persistence.js");
+      // A process error can remove the session while its last report is still being saved.
+      const saving = writePersistedSessionMode(sessionId, "plan");
+      try {
+        await agent.closeSession({ sessionId });
+        // A new process cannot wait for this adapter's in-memory write queue.
+        const file = path.join(tempDir, "projects", "-project", sessionId, "session-mode.json");
+        expect(JSON.parse(fs.readFileSync(file, "utf8")).permissionMode).toBe("plan");
+      } finally {
+        await saving;
+        await agent.dispose();
+      }
+    });
+
     it("resumes the last prompt mode when settings disable persisted auto", async () => {
       const { agent, projectDir, getCapturedOptions } = await setup([user("plan")]);
       try {
