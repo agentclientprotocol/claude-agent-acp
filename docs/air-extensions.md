@@ -169,6 +169,8 @@ It also serves the [session index](#session-index).
 It also serves the [permission presentation](#permission-presentation), the [question custom answers](#question-custom-answers), the [predicted follow-up prompt](#predicted-follow-up-prompt), and [load replay end](#load-replay-end).
 The [agent file-change report](#agent-file-change-report) goes out at the end of the turn that serves the prompt, before the turn's idle `state_update`, because a v2 `session/prompt` is answered when Claude Code takes the prompt in.
 ACP v2 covers subagents, background work, plans, patches, compaction, the system prompt, and turn failures itself, so the v2 core serves no `nativeSubagentSessions`, `backgroundSubagents`, `asyncTasks`, `planFile`, `diffPatch`, `contextCompaction`, `customInstructions`, or `sessionFailure`.
+It marks a skill command with `kind` and `skillPath` when a lookup on disk finds the skill's `SKILL.md`.
+Claude Code's own skill list, which also names plugin, nested and bundled skills that the lookup misses, is read on v1 only.
 It does not serve the [tool call contract](#tool-call-contract) yet.
 
 ### Capabilities
