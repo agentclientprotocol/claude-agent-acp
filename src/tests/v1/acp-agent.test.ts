@@ -13418,6 +13418,44 @@ describe("stop reason propagation", () => {
     expect(agent.sessions["test-session"].contextUsedTokens).toBe(170910);
   });
 
+  it.each([
+    ["the prompt error when the turn fails", true, ""],
+    ["one notice when the result repeats it", false, ""],
+    ["a notice alongside a distinct result", false, "Recovered answer"],
+  ] as const)("reports a synthetic API error as %s", async (_, failed, answer) => {
+    const agent = createMockAgent();
+    const sent = vi.spyOn(agent.client, "sessionUpdate");
+    await initializeClient(agent, { session: { notices: {} } });
+    const text = "API Error: Connection lost mid-response. The response above may be incomplete.";
+    const error = createAssistantError("server_error", text);
+    error.message.model = "<synthetic>";
+    const result = createResultMessage({
+      subtype: "success",
+      stop_reason: "end_turn",
+      is_error: failed,
+      result: answer || text,
+    });
+    result.usage.output_tokens = 0;
+    injectSession(agent, [error, result]);
+
+    const prompt = agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "test" }],
+    });
+    if (failed) await expect(prompt).rejects.toThrow(text);
+    else await expect(prompt).resolves.toMatchObject({ stopReason: "end_turn" });
+
+    const updates = sent.mock.calls.map(([notification]) => notification.update);
+    expect(updates.filter((u) => u.sessionUpdate === "agent_message_chunk")).toMatchObject(
+      answer ? [{ content: { text: answer } }] : [],
+    );
+    expect(updates.filter((u) => u.sessionUpdate === "notice")).toEqual(
+      failed
+        ? []
+        : [{ sessionUpdate: "notice", severity: "error", title: "Claude reported an API error" }],
+    );
+  });
+
   it("preserves live usage-limit prose for clients without typed failures", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(

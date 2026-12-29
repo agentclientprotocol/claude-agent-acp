@@ -356,6 +356,7 @@ import {
   modelRefusalFallback,
   normalizeNoticeText,
   noticeOrTranscriptUpdate,
+  noticeUpdate,
   sentenceCase,
 } from "../session-notices.js";
 import {
@@ -721,8 +722,9 @@ type Turn = {
   /** Whether the prompt gets a session cursor when Claude Code takes it in
    *  (see {@link promptGetsCursor}). */
   getsCursor: boolean;
-  /** Whitespace-normalized text this turn delivered as live `notice` updates
-   *  (SDK `informational` frames on the notice lane). A hook-blocked turn's
+  /** Defer the notice until we know whether the prompt error reports the failure. */
+  pendingApiErrorNotice?: boolean;
+  /** Whitespace-normalized SDK text covered by live notices. A hook-blocked turn's
    *  result repeats the block reason verbatim with zero output tokens; the
    *  issue-#453 result-text fallback skips a result that only repeats one of
    *  these, without the notice counting as the turn's answer. Recorded on the
@@ -4437,6 +4439,17 @@ export class ClaudeAcpAgent {
      *  the autonomous stretch-close guard. */
     const firstUnsettledQueuedTurn = () => (session.turnQueue ?? []).find((t) => !t.settled);
 
+    /** A request can fail before the CLI echoes the prompt that started it. */
+    const apiRequestTurn = () =>
+      session.activeTurn ??
+      (asyncTasks.autonomousTurnOpen ? undefined : firstUnsettledQueuedTurn());
+
+    const sendApiErrorNotice = () =>
+      sendUpdate({
+        sessionId: params.sessionId,
+        update: noticeUpdate({ severity: "error", title: "Claude reported an API error" }),
+      });
+
     /** Whether no turn can own what the stream carries now: nothing is
      *  cancelled, active or queued. Output then belongs to a cycle that Claude
      *  Code started on its own, such as a scheduler fire, and so does its
@@ -6177,11 +6190,8 @@ export class ClaudeAcpAgent {
                 // activates the turn. Give them the queue head, the prompt
                 // being sent: all retries and the terminal failure of one turn
                 // then share its `${turnId}:error` row.
-                const retryTurn =
-                  session.activeTurn ??
-                  (asyncTasks.autonomousTurnOpen ? undefined : firstUnsettledQueuedTurn());
                 await publishSessionFailure(kind, {
-                  turnId: retryTurn?.promptUuid,
+                  turnId: apiRequestTurn()?.promptUuid,
                   ...apiRetryWarning(message),
                   severity: "warning",
                 });
@@ -6812,6 +6822,10 @@ export class ClaudeAcpAgent {
 
               // The stop reason or the error, by the rules both cores share.
               const ended = resultEnd(message);
+              if (session.activeTurn?.pendingApiErrorNotice && !("error" in ended)) {
+                session.activeTurn.pendingApiErrorNotice = false;
+                await sendApiErrorNotice();
+              }
               switch (message.subtype) {
                 case "success": {
                   if ("error" in ended) {
@@ -7518,6 +7532,26 @@ export class ClaudeAcpAgent {
               (message.error || isSyntheticUsageLimitMessage(message.message)) &&
               supportsAirSessionFailures(this.clientCapabilities)
             ) {
+              break;
+            }
+
+            // Claude Code wrote this diagnostic. Only clients without a
+            // separate way to show it need it in the transcript.
+            if (
+              supportsNotices &&
+              message.type === "assistant" &&
+              message.parent_tool_use_id === null &&
+              message.error &&
+              message.message.model === "<synthetic>" &&
+              lastAssistantFailureTitle
+            ) {
+              const turn = apiRequestTurn();
+              if (turn) {
+                (turn.noticeTexts ??= []).push(normalizeNoticeText(lastAssistantFailureTitle));
+                turn.pendingApiErrorNotice = true;
+              } else {
+                await sendApiErrorNotice();
+              }
               break;
             }
 
