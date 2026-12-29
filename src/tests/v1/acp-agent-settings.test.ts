@@ -669,34 +669,43 @@ describe("ClaudeAcpAgent settings", () => {
       }
     });
 
-    it("restores the last selection when an earlier status arrives just before close", async () => {
-      const { agent, projectDir, getCapturedOptions } = await setup([user("bypassPermissions")]);
-      const report = modeReport("acceptEdits");
-      querySpy.mockImplementationOnce(() =>
-        makeMockQuery({ next: report.next, close: report.close }),
-      );
-      try {
-        await agent.resumeSession({ sessionId, cwd: projectDir, mcpServers: [] });
-        await agent.setSessionMode({ sessionId, modeId: "acceptEdits" });
-        await agent.setSessionMode({ sessionId, modeId: "default" });
-        report.send();
-        await report.handled;
-        await agent.closeSession({ sessionId });
-
-        const response = await agent.resumeSession({
-          sessionId,
-          cwd: projectDir,
-          mcpServers: [],
-          _meta: { disableBuiltInTools: true },
-        });
-        expect(getCapturedOptions().permissionMode).toBe("default");
-        expect(response.modes?.currentModeId).toBe("default");
-      } finally {
-        report.send();
-        report.close();
-        await agent.dispose();
-      }
-    });
+    it.each(["close", "restart", "fork"])(
+      "keeps the last selection after a delayed status and %s",
+      async (action) => {
+        const { agent, projectDir, getCapturedOptions } = await setup([user("bypassPermissions")]);
+        const report = modeReport("acceptEdits");
+        querySpy.mockImplementationOnce(() =>
+          makeMockQuery({ next: report.next, close: report.close }),
+        );
+        try {
+          const params = {
+            sessionId,
+            cwd: projectDir,
+            mcpServers: [],
+            _meta: { disableBuiltInTools: true },
+          };
+          await agent.resumeSession(params);
+          await agent.setSessionMode({ sessionId, modeId: "acceptEdits" });
+          await agent.setSessionMode({ sessionId, modeId: "default" });
+          report.send();
+          await report.handled;
+          if (action === "close") await agent.closeSession({ sessionId });
+          const response =
+            action === "fork"
+              ? await agent.unstable_forkSession(params)
+              : await agent.resumeSession({
+                  ...params,
+                  additionalDirectories: action === "restart" ? [tempDir] : [],
+                });
+          expect(getCapturedOptions().permissionMode).toBe("default");
+          expect(response.modes?.currentModeId).toBe("default");
+        } finally {
+          report.send();
+          report.close();
+          await agent.dispose();
+        }
+      },
+    );
 
     it("waits for a pending mode save on close even after the query was evicted", async () => {
       const { agent } = await setup([user("acceptEdits")]);

@@ -374,6 +374,10 @@ export class SessionConfig {
     return this.session.modes.currentModeId;
   }
 
+  modeToRestore(): PermissionMode {
+    return this.rules.modeToRestore(this.session);
+  }
+
   availableModeIds(): string[] {
     return this.session.modes.availableModes.map((mode) => mode.id);
   }
@@ -451,10 +455,10 @@ export class SessionConfig {
       const model = previous.session.models.currentModelId;
       if (this.session.models.currentModelId !== model) await select(MODEL_CONFIG_ID, model);
       // After the model: the start falls back from `auto` on a model without Auto.
-      const mode = previous.session.modes.currentModeId;
-      if (this.session.modes.currentModeId !== mode) {
+      const mode = previous.modeToRestore();
+      if (this.modeToRestore() !== mode) {
         await select(MODE_CONFIG_ID, mode);
-        if (this.session.modes.currentModeId === mode) {
+        if (this.modeToRestore() === mode) {
           this.session.autoModeFallbackWarningPending = false;
         }
       }
@@ -487,7 +491,7 @@ export class SessionConfig {
    * fork's source). Outside plan mode there is nothing to return to.
    */
   keepPrePlanMode(prePlanMode: string | undefined): void {
-    if (this.session.modes.currentModeId === "plan") {
+    if (this.modeToRestore() === "plan") {
       this.session.prePlanMode = prePlanMode;
     }
   }

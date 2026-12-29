@@ -3691,52 +3691,61 @@ describe("ACP v2 core", () => {
       expect(values(explicit.configOptions).mode).toBe("default");
     });
 
-    it("restores the latest persisted mode after a delayed status and session/close", async () => {
-      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
-      await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
-        transcriptUser("u1", "hello", { permissionMode: "bypassPermissions" }),
-      ]);
+    it.each(["close", "restart", "fork"])(
+      "keeps the last selection after a delayed status and %s",
+      async (action) => {
+        const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+        await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+          transcriptUser("u1", "hello", { permissionMode: "bypassPermissions" }),
+        ]);
 
-      const client = v2Client();
-      const resumed = await client.connect(async (agent) => {
-        await initialize(agent);
-        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
-        for (const value of ["acceptEdits", "plan"]) {
-          await agent.request(v2.methods.agent.session.setConfigOption, {
-            sessionId: STORED,
-            configId: "mode",
-            type: "id",
-            value,
+        const client = v2Client();
+        const resumed = await client.connect(async (agent) => {
+          await initialize(agent);
+          await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+          for (const value of ["acceptEdits", "plan"]) {
+            await agent.request(v2.methods.agent.session.setConfigOption, {
+              sessionId: STORED,
+              configId: "mode",
+              type: "id",
+              value,
+            });
+          }
+          // Start the next query between the two selections' echoes.
+          const claude = sdk.processes.at(-1)!;
+          const start = client.sessionUpdates.length;
+          claude.send({
+            type: "system",
+            subtype: "status",
+            status: null,
+            permissionMode: "acceptEdits",
+            uuid: randomUUID(),
           });
-        }
-        // Consume the first selection's echo, then close before the second.
-        const claude = sdk.processes.at(-1)!;
-        const start = client.sessionUpdates.length;
-        claude.send({
-          type: "system",
-          subtype: "status",
-          status: null,
-          permissionMode: "acceptEdits",
-          uuid: randomUUID(),
+          await vi.waitFor(() =>
+            expect(client.sessionUpdates.slice(start)).toContainEqual({
+              sessionUpdate: "config_option_update",
+              configOptions: expect.arrayContaining([
+                expect.objectContaining({ configId: "mode", currentValue: "acceptEdits" }),
+              ]),
+            }),
+          );
+          if (action === "fork")
+            return agent.request(v2.methods.agent.session.fork, { sessionId: STORED, cwd });
+          if (action === "close")
+            await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+          return agent.request(v2.methods.agent.session.resume, {
+            sessionId: STORED,
+            cwd,
+            additionalDirectories:
+              action === "restart" ? [await mkdtemp(path.join(tempDir, "extra-"))] : [],
+          });
         });
-        claude.send({
-          type: "system",
-          subtype: "status",
-          status: "requesting",
-          uuid: randomUUID(),
-        });
-        await vi.waitFor(() =>
-          expect(client.sessionUpdates.slice(start)).toContainEqual(
-            expect.objectContaining({ sessionUpdate: "state_update" }),
-          ),
-        );
-        await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
-        return agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
-      });
 
-      expect(sdk.processes.at(-1)?.options.permissionMode).toBe("plan");
-      expect(values(resumed.configOptions).mode).toBe("plan");
-    });
+        expect(sdk.processes.at(-1)?.setPermissionMode).not.toHaveBeenCalledWith("acceptEdits");
+        expect(sdk.processes.at(-1)?.options.permissionMode).toBe("plan");
+        expect(values(resumed.configOptions).mode).toBe("plan");
+      },
+    );
 
     it("keeps the running prompt's mode snapshot when a steering prompt is withdrawn", async () => {
       const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");

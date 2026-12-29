@@ -2223,7 +2223,7 @@ export class ClaudeAcpAgent {
     const source = this.sessions[params.sessionId];
     // `session/set_mode` and the `mode` option reach the transcript only with
     // the next prompt, so the copy can record a mode that the user has left.
-    const sourcePermissionMode = source?.modes.currentModeId as PermissionMode | undefined;
+    const sourcePermissionMode = source && this.sessionModes.modeToRestore(source);
     const sourcePrePlanMode = source?.prePlanMode;
     const { sessionId, copied } = await forkSession(params, {
       liveMessageIdToUuid: source?.messageIdToUuid,
@@ -10766,7 +10766,7 @@ export class ClaudeAcpAgent {
     clientSystemPrompt(params.systemPrompt);
     const existingSession = this.sessions[params.sessionId];
     // A recreated live session keeps its mode, not the mode of the transcript.
-    const livePermissionMode = existingSession?.modes.currentModeId as PermissionMode | undefined;
+    const livePermissionMode = existingSession && this.sessionModes.modeToRestore(existingSession);
     if (existingSession) {
       // `session/options` cannot supply MCP servers or a system prompt. Their
       // absence in a probe is not a request to replace the held session's.
@@ -11929,7 +11929,7 @@ export class ClaudeAcpAgent {
     // Keep the old record visible so closeSession and dispose can mark it torn down.
     // Without the creation-time effort: restoreSessionChoices restores the current pin instead.
     await this.recreateLiveSession(withoutEffort(creationParams), sessionId, {
-      permissionMode: session.modes.currentModeId as PermissionMode,
+      permissionMode: this.sessionModes.modeToRestore(session),
       replacingSession: session,
       ...resumeAt,
       ...(keepState ? { replayState: keepState } : {}),
@@ -11996,13 +11996,14 @@ export class ClaudeAcpAgent {
       await select(MODEL_CONFIG_ID, previous.models.currentModelId);
     }
     // After the model: creation falls back from "auto" to acceptEdits on a model without Auto.
-    if (session.modes.currentModeId !== previous.modes.currentModeId) {
-      await select(MODE_CONFIG_ID, previous.modes.currentModeId);
-      if (session.modes.currentModeId === previous.modes.currentModeId) {
+    const mode = this.sessionModes.modeToRestore(previous);
+    if (this.sessionModes.modeToRestore(session) !== mode) {
+      await select(MODE_CONFIG_ID, mode);
+      if (this.sessionModes.modeToRestore(session) === mode) {
         session.autoModeFallbackWarningPending = false;
       }
     }
-    if (session.modes.currentModeId === "plan") {
+    if (this.sessionModes.modeToRestore(session) === "plan") {
       session.prePlanMode = previous.prePlanMode;
     }
     // Compare intent, not the option: the option is hidden on a model without support.

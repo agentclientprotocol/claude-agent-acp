@@ -314,6 +314,13 @@ export class SessionModeManager<S extends SessionMode> {
     return reports;
   }
 
+  /** A delayed status can temporarily display an older mode. Restarts and
+   * forks inherit the effective mode even before its own status arrives. */
+  modeToRestore(session: SessionMode): PermissionMode {
+    const modes = this.reports.get(session.query)?.effective ?? session.modes;
+    return this.parseMode(modes.currentModeId);
+  }
+
   private showMode(session: SessionMode, mode: string): void {
     session.modes = { ...session.modes, currentModeId: mode };
     this.setOptionsWithCurrentMode(session, session.configOptions);

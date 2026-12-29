@@ -674,7 +674,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     // `session/set_mode` and the `mode` option reach the transcript only with
     // the next prompt, so the copy can record a mode that the user has left.
     const source = this.sessions.get(params.sessionId)?.config;
-    const permissionMode = source?.currentMode() as PermissionMode | undefined;
+    const permissionMode = source?.modeToRestore();
     const prePlanMode = source?.prePlanMode();
     const { sessionId, copied } = await forkSession(v1ForkSessionRequest(params), {
       logger: this.logger,
