@@ -2643,6 +2643,19 @@ describe("toolInfoFromToolUse - ReportFindings", () => {
     };
     expect(toolInfoFromToolUse(noFindings, false).title).toBe("Report findings: none found");
   });
+
+  it.each([
+    ["a JSON string", '[{"file":"src/foo.ts","summary":"Leak"}]'],
+    ["a list with null", [null]],
+    ["a list of strings", ["src/foo.ts leaks"]],
+  ])("reports no list and no count when findings is %s", (_label, findings) => {
+    const toolUse = { name: "ReportFindings", id: "toolu_findings_invalid", input: { findings } };
+
+    expect(toolInfoFromToolUse(toolUse, false)).toMatchObject({
+      title: "Report findings",
+      content: [],
+    });
+  });
 });
 
 describe("toolUpdateFromToolResult - ReportFindings", () => {
@@ -2699,6 +2712,23 @@ describe("toolUpdateFromToolResult - ReportFindings", () => {
     };
 
     expect(toolUpdateFromToolResult(toolResult, toolUse, false)).toEqual({});
+  });
+
+  it("shows the result text when the input has no valid findings list", () => {
+    const toolUse = {
+      name: "ReportFindings",
+      id: "toolu_findings_invalid_result",
+      input: { findings: '[{"file":"src/foo.ts","summary":"Leak"}]' },
+    };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_invalid_result",
+      content: "1 finding reported.",
+    };
+
+    expect(toolUpdateFromToolResult(toolResult, toolUse, false).content).toEqual([
+      { type: "content", content: { type: "text", text: "1 finding reported." } },
+    ]);
   });
 
   it("does not throw when the input is undefined", () => {
