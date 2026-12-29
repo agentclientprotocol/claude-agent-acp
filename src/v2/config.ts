@@ -86,7 +86,6 @@ import type { SettingsManager } from "../settings.js";
 import { refreshedSessionModels } from "../model-list-refresh.js";
 import type { ProviderConfig } from "../providers.js";
 import {
-  AUTO_MODE_FALLBACK,
   MODE_CONFIG_ID,
   SessionModeManager,
   type ModeSource,
@@ -396,6 +395,10 @@ export class SessionConfig {
     }
   }
 
+  promptQueued(): void {
+    this.rules.promptQueued(this.session);
+  }
+
   /**
    * Sets the value of `params` on the query, and records it once Claude Code
    * took it. The value is checked against the option as the session
@@ -586,12 +589,6 @@ export class SessionConfig {
           `Unknown config option: ${request.configId}`,
         );
     }
-  }
-
-  /** The notice of an Auto mode fallback: now, or with the next prompt during setup. */
-  private async warnOfFallback(duringSetup: boolean): Promise<void> {
-    if (duringSetup) this.rules.deferFallbackWarning(this.session);
-    else await this.rules.publishFallbackWarning(this.sessionId, this.session);
   }
 
   modeChanged(mode: PermissionMode, source: ModeSource = "change"): Promise<void> | undefined {
@@ -787,11 +784,8 @@ export class SessionConfig {
         effort.error,
       );
     }
-    if (
-      modeChange?.modes === this.session.modes &&
-      modeChange.modes.currentModeId === AUTO_MODE_FALLBACK
-    ) {
-      await this.warnOfFallback(duringSetup);
+    if (modeChange) {
+      await this.rules.warnIfFallbackCurrent(this.sessionId, this.session, modeChange, duringSetup);
     }
   }
 }

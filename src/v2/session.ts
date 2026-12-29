@@ -742,6 +742,7 @@ export class V2Session implements RequestTarget {
           }
           pending.pushed = true;
           this.adapterCommands.pushed(uuid);
+          this.config.promptQueued();
           this.input.push(message);
           this.reports.promptQueued(request.prompt);
         });
@@ -814,6 +815,7 @@ export class V2Session implements RequestTarget {
             return;
           }
           this.adapterCommands.pushed(message.uuid);
+          this.config.promptQueued();
           this.input.push(message);
         });
     });

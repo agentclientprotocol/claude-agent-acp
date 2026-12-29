@@ -61,6 +61,8 @@ export type ModeSource = "init" | "status" | "change";
 type ModeReports = {
   /** Delayed echoes change what the client sees, but not this snapshot. */
   effective: SessionModeState;
+  /** The next init describes the mode at the start of the prompt. */
+  atPrompt?: SessionModeState;
   remaining: Map<PermissionMode, number>;
 };
 
@@ -310,6 +312,11 @@ export class SessionModeManager<S extends SessionMode> {
     this.setOptionsWithCurrentMode(session, session.configOptions);
   }
 
+  promptQueued(session: SessionMode): void {
+    const reports = this.modeReports(session);
+    reports.atPrompt = reports.effective;
+  }
+
   syncConfig(session: SessionMode, mode: string): void {
     const reports = this.modeReports(session);
     const previousMode = reports.effective.currentModeId;
@@ -368,8 +375,7 @@ export class SessionModeManager<S extends SessionMode> {
     };
   }
 
-  /** Each mode change replaces session.modes. The caller publishes this
-   * change only if it is still current after rebuilding the options. */
+  /** The caller checks whether the fallback still applies after rebuilding the options. */
   async reconcileForModel(
     sessionId: string,
     session: SessionMode,
@@ -417,7 +423,7 @@ export class SessionModeManager<S extends SessionMode> {
       if (session.prePlanMode === mode) return;
     }
     const saving = this.recordMode(sessionId, session, mode);
-    const changed = session.modes;
+    const changed = this.modeReports(session).effective;
     await saving;
     return { modes: changed, alreadyReported: false };
   }
@@ -458,11 +464,9 @@ export class SessionModeManager<S extends SessionMode> {
     }
 
     const change = await this.recordModeReply(sessionId, session, previous, requestedMode, reply);
-    if (!change || session.modes !== change.modes || this.options.getSession(sessionId) !== session)
-      return;
-    if (askedMode !== requestedMode && reply.mode === AUTO_MODE_FALLBACK) {
-      if (deferWarning) this.deferFallbackWarning(session);
-      else await this.publishFallbackWarning(sessionId, session);
+    if (!change || this.options.getSession(sessionId) !== session) return;
+    if (askedMode !== requestedMode) {
+      await this.warnIfFallbackCurrent(sessionId, session, change, deferWarning);
     }
     if (!change.alreadyReported && session.modes === change.modes) return reply.mode;
   }
@@ -547,15 +551,26 @@ export class SessionModeManager<S extends SessionMode> {
     });
   }
 
-  /** Status frames have no request ID. Assume a matching status echoes a
-   * pending change until the last echo, an unrelated status or the next
-   * turn's init. A hook or a permission answer is itself a change. */
+  /** Status frames have no request ID. Match them to pending changes until
+   * the latest echo, an unrelated status or the next prompt's init. */
   private consumeModeEcho(
-    { effective, remaining }: ModeReports,
+    reports: ModeReports,
     mode: PermissionMode,
-    source: ModeSource,
+    source: "init" | "status",
   ): boolean {
-    const count = source === "status" ? remaining.get(mode) : undefined;
+    const { effective, remaining } = reports;
+    if (source === "init") {
+      const { atPrompt } = reports;
+      reports.atPrompt = undefined;
+      // Control replies can overtake the prompt's init, even when Claude
+      // Code started that prompt in a different mode. Without a queued
+      // prompt, an unchanged init alone doesn't retire pending statuses.
+      const older = atPrompt ? atPrompt !== effective : mode === effective.currentModeId;
+      if (remaining.size && older) return true;
+      remaining.clear();
+      return false;
+    }
+    const count = remaining.get(mode);
     if (!count || (effective.currentModeId === mode && count === 1)) {
       remaining.clear();
     } else if (count === 1) {
@@ -648,14 +663,28 @@ export class SessionModeManager<S extends SessionMode> {
     change: ModeChange,
     duringSetup: boolean,
   ): Promise<void> {
-    const current = () =>
-      session.modes === change.modes && this.options.getSession(sessionId) === session;
-    if (!current()) return;
-    if (!duringSetup && !change.alreadyReported) {
+    if (this.options.getSession(sessionId) !== session) return;
+    if (!duringSetup && !change.alreadyReported && session.modes === change.modes) {
       await this.publishCurrent(sessionId, change.modes.currentModeId);
     }
-    if (change.modes.currentModeId !== AUTO_MODE_FALLBACK || !current()) return;
-    if (duringSetup) this.deferFallbackWarning(session);
+    await this.warnIfFallbackCurrent(sessionId, session, change, duringSetup);
+  }
+
+  /** Echoes can replace the displayed options while the save drains. Only
+   * a later effective change supersedes the warning. */
+  async warnIfFallbackCurrent(
+    sessionId: string,
+    session: SessionMode,
+    change: ModeChange,
+    deferWarning: boolean,
+  ): Promise<void> {
+    if (
+      change.modes.currentModeId !== AUTO_MODE_FALLBACK ||
+      this.options.getSession(sessionId) !== session ||
+      this.modeReports(session).effective !== change.modes
+    )
+      return;
+    if (deferWarning) this.deferFallbackWarning(session);
     else await this.publishFallbackWarning(sessionId, session);
   }
 

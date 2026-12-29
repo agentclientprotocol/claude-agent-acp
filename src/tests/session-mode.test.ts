@@ -245,6 +245,44 @@ describe("session mode", () => {
     },
   );
 
+  it.each([
+    { initial: "plan", reported: "plan" },
+    { initial: "default", reported: "default" },
+    // Claude Code can leave Auto at the start of a prompt.
+    { initial: "auto", reported: "default" },
+  ] as const)(
+    "keeps a later plan when the prompt starts in $initial and reports $reported before queued echoes",
+    async ({ initial, reported }) => {
+      const session = createSession();
+      session.modes.currentModeId = initial;
+      const persistMode = vi.fn(async () => {});
+      const { manager } = createManager(session, [], { persistMode });
+      manager.promptQueued(session);
+      await manager.selectMode(SESSION_ID, "acceptEdits");
+      await manager.selectMode(SESSION_ID, "plan");
+
+      // The stream catches up only as far as the first choice before close.
+      await manager.modeReported(SESSION_ID, session, reported, "init");
+      await manager.modeReported(SESSION_ID, session, "acceptEdits");
+      expect(persistMode.mock.calls).toEqual([
+        [SESSION_ID, "acceptEdits"],
+        [SESSION_ID, "plan"],
+      ]);
+    },
+  );
+
+  it("accepts a fresh status after the next prompt starts in the selected mode", async () => {
+    const session = createSession();
+    const persistMode = vi.fn(async () => {});
+    const { manager } = createManager(session, [], { persistMode });
+    await manager.selectMode(SESSION_ID, "acceptEdits");
+    await manager.selectMode(SESSION_ID, "plan");
+    manager.promptQueued(session);
+    await manager.modeReported(SESSION_ID, session, "plan", "init");
+    await manager.modeReported(SESSION_ID, session, "acceptEdits");
+    expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "acceptEdits");
+  });
+
   it("keeps a reported plan when the reply names no mode", async () => {
     const session = createSession();
     const persistMode = vi.fn(async () => {});
@@ -332,6 +370,37 @@ describe("session mode", () => {
     expect(session.modes.currentModeId).toBe("plan");
     expect(notifications.sessionUpdate).toHaveBeenLastCalledWith(configUpdate("plan"));
   });
+
+  it.each(["selection", "model switch"])(
+    "warns once when status echoes catch up during the Auto fallback save on %s",
+    async (via) => {
+      const session = createSession();
+      const updates: SessionNotification[] = [];
+      const first = via === "selection" ? "default" : "auto";
+      const { manager } = createManager(session, updates, {
+        supportsNotices: true,
+        persistMode: async (_, mode) => {
+          if (mode !== "acceptEdits") return;
+          await manager.modeReported(SESSION_ID, session, first);
+          await manager.modeReported(SESSION_ID, session, mode);
+        },
+      });
+      await manager.selectMode(SESSION_ID, first);
+      const model = { value: "haiku", displayName: "Haiku", description: "" };
+      if (via === "selection") {
+        session.modelInfos = [model];
+        session.models.currentModelId = model.value;
+        await manager.setSessionMode({ sessionId: SESSION_ID, modeId: "auto" });
+      } else {
+        const change = await manager.reconcileForModel(SESSION_ID, session, model);
+        await manager.publishModelModeChange(SESSION_ID, session, change!, false);
+      }
+      expect(updates.filter(({ update }) => update.sessionUpdate === "notice")).toHaveLength(1);
+      expect(
+        updates.filter(({ update }) => update.sessionUpdate === "current_mode_update"),
+      ).toHaveLength(2);
+    },
+  );
 
   it("persists a mode reported by Claude Code", async () => {
     const session = createSession();

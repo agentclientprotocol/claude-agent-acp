@@ -3000,6 +3000,7 @@ export class ClaudeAcpAgent {
     session.turnQueue ??= [];
     session.turnQueue.push(turn);
     (session.sentUserUuids ??= new Set()).add(promptUuid);
+    this.sessionModes.promptQueued(session);
     session.input.push(userMessage);
     this.ensureConsumer(session, params.sessionId);
     if (origin === "client") session.titles.onPromptQueued(session, params.prompt);
