@@ -163,6 +163,14 @@ export class SessionOutput {
     this.rewind = rewind;
   }
 
+  earlyHookTarget() {
+    return {
+      fields: this.toolCallFields,
+      renderer: new AcpToolCallRenderer(V2_TOOL_CALL_CAPABILITIES),
+      cwd: this.cwd,
+    };
+  }
+
   /** Tool updates that a hook callback sends outside the stream (an Edit's diff). */
   private readonly hookClient = {
     sessionUpdate: async (notification: AcpSessionNotification) => this.emit([notification]),

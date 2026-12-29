@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AcpClient } from "../acp-client.js";
 import {
   StreamedToolInputCache,
@@ -11,7 +11,8 @@ import {
   ToolUseCache,
 } from "../sdk-to-acp.js";
 import { ToolCallFieldTracker } from "../tool-calls/field-tracker.js";
-import { createPostToolUseHook } from "../tools.js";
+import { AcpToolCallRenderer } from "../tool-calls/renderer.js";
+import { clearHookCallbacks, createPostToolUseHook } from "../tools.js";
 
 const logger = { log: () => {}, error: () => {} };
 const patchCapabilities = {
@@ -26,8 +27,13 @@ function recordingClient(updates: any[]): AcpClient {
   } as unknown as AcpClient;
 }
 
-async function firePostToolUse(toolUseId: string, toolName: string, toolResponse: unknown) {
-  await createPostToolUseHook()(
+async function firePostToolUse(
+  toolUseId: string,
+  toolName: string,
+  toolResponse: unknown,
+  options?: Parameters<typeof createPostToolUseHook>[0],
+) {
+  return createPostToolUseHook(options)(
     {
       hook_event_name: "PostToolUse",
       tool_name: toolName,
@@ -181,6 +187,45 @@ describe("ToolCallFieldTracker", () => {
     expect(start("3")).not.toHaveProperty("content");
   });
 
+  it("keeps an early hook only for the matching call and consumes it once", async () => {
+    const tracker = new ToolCallFieldTracker();
+    const update = { sessionUpdate: "tool_call_update" as const, toolCallId: "a" };
+    const stage = () => tracker.stageHook("a", "Read", Promise.resolve(update));
+    await stage();
+    expect(tracker.takeHook("a", "Write")).toBeUndefined();
+    expect(tracker.takeHook("a", "Read")).toBeUndefined();
+    const deleted = stage();
+    tracker.delete("a");
+    await deleted;
+    expect(tracker.takeHook("a", "Read")).toBeUndefined();
+    const cleared = stage();
+    tracker.clear();
+    await cleared;
+    expect(tracker.takeHook("a", "Read")).toBeUndefined();
+    await stage();
+    expect(tracker.takeHook("a", "Read")).toBe(update);
+    expect(tracker.takeHook("a", "Read")).toBeUndefined();
+  });
+
+  it("answers an early hook even when its report cannot be rendered", async () => {
+    const fields = new ToolCallFieldTracker();
+    const renderer = new AcpToolCallRenderer();
+    vi.spyOn(renderer, "hookResult").mockRejectedValueOnce(new Error("Cannot render patch"));
+    const error = vi.fn();
+    const answer = await firePostToolUse(
+      "t",
+      "Write",
+      {},
+      {
+        logger: { ...logger, error },
+        earlyHookTarget: async () => ({ fields, renderer, cwd: "/tmp" }),
+      },
+    );
+    expect(answer).toEqual({ continue: true });
+    expect(error).toHaveBeenCalledOnce();
+    expect(fields.takeHook("t", "Write")).toBeUndefined();
+  });
+
   it("ends an entry after both the tool_result and the hook", () => {
     const tracker = new ToolCallFieldTracker();
     tracker.apply({ sessionUpdate: "tool_call", toolCallId: "a", title: "A" });
@@ -254,6 +299,23 @@ describe("tool call refinements", () => {
     });
     expect(second[0].update).not.toHaveProperty("rawInput");
     expect(second[0].update).not.toHaveProperty("kind");
+  });
+
+  it("drops a hook that finishes rendering after its callback was cleared", async () => {
+    const updates: unknown[] = [];
+    const id = "toolu_cleared";
+    toAcpNotifications(
+      [{ type: "tool_use", id, name: "Write", input: {} }],
+      "assistant",
+      "test-session",
+      {},
+      recordingClient(updates),
+      logger,
+    );
+    const pending = firePostToolUse(id, "Write", {});
+    clearHookCallbacks("test-session");
+    await pending;
+    expect(updates).toEqual([]);
   });
 
   it("sends the file text of a Write once, in the hook patch", async () => {

@@ -11061,6 +11061,7 @@ export class ClaudeAcpAgent {
 
     const abortController = userProvidedOptions?.abortController || new AbortController();
 
+    const toolCallFields = new ToolCallFieldTracker();
     // Per-session task state. Created here (rather than in the session record
     // below) so the TaskCreated/TaskCompleted hook callbacks can close over
     // the same Map that the streaming message handler will read from.
@@ -11278,6 +11279,12 @@ export class ClaudeAcpAgent {
             hooks: [
               ...(subagentConfigHook ? [subagentConfigHook] : []),
               createPostToolUseHook({
+                logger: this.logger,
+                earlyHookTarget: async () => ({
+                  fields: toolCallFields,
+                  renderer: new AcpToolCallRenderer(this.toolCallCapabilities),
+                  cwd: params.cwd,
+                }),
                 // Claude Code reports the mode in a `status` frame too: the
                 // first of the two is recorded.
                 onEnterPlanMode: () => {
@@ -11722,6 +11729,7 @@ export class ClaudeAcpAgent {
         taskState,
         subagentChecklists: creationOpts.replayState?.subagentChecklists ?? new Set(),
         toolUseCache: {},
+        toolCallFields,
         emittedToolCalls: new Set(),
         eagerToolCallSessions: new Map(),
         liveBackgroundTasks: new Map(),
