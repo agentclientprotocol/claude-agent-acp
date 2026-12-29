@@ -163,6 +163,19 @@ describe("session mode", () => {
     expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "plan");
   });
 
+  it("skips the Auto fallback warning when Claude Code names plan instead", async () => {
+    const session = createSession({
+      modelInfos: [
+        { value: "opus", displayName: "Opus", description: "", supportsAutoMode: false },
+      ],
+    });
+    const { manager, notifications } = createManager(session);
+    vi.mocked(session.query.setPermissionMode).mockResolvedValueOnce({ mode: "plan" });
+    await expect(manager.selectMode(SESSION_ID, "auto")).resolves.toBe("plan");
+    expect(session.query.setPermissionMode).toHaveBeenCalledWith("acceptEdits");
+    expect(notifications.sessionUpdate).not.toHaveBeenCalled();
+  });
+
   it("keeps a later CLI mode when an Auto fallback warning finishes late", async () => {
     const session = createSession({
       modelInfos: [
@@ -474,7 +487,7 @@ describe("session mode", () => {
       displayName: "Haiku",
       description: "",
     });
-    expect(change).toBe(session.modes);
+    expect(change?.modes).toBe(session.modes);
     await manager.publishModelModeChange(SESSION_ID, session, change!, false);
     expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "plan");
     expect(updates).toEqual([
@@ -495,7 +508,7 @@ describe("session mode", () => {
       displayName: "Haiku",
       description: "",
     });
-    expect(change).toBe(session.modes);
+    expect(change?.modes).toBe(session.modes);
     expect(session.modes.currentModeId).toBe("acceptEdits");
     expect(session.query.setPermissionMode).toHaveBeenCalledWith("acceptEdits");
   });

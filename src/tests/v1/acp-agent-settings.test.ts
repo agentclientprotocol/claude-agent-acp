@@ -795,8 +795,8 @@ describe("ClaudeAcpAgent settings", () => {
       }
     });
 
-    it.each(["refusal", "rebuilding options"])(
-      "keeps a newer plan report during an Auto downgrade (%s)",
+    it.each(["refusal", "rebuilding options", "matching report"])(
+      "saves the reported mode before replying to an Auto downgrade (%s)",
       async (phase) => {
         const { agent, client, projectDir, getCapturedOptions } = await setup(
           [user("plan")],
@@ -805,7 +805,8 @@ describe("ClaudeAcpAgent settings", () => {
         const { readResumedTail } = await import("../../resumed-session.js");
         const effort = await import("../../session-effort.js");
         const params = { sessionId, cwd: projectDir, mcpServers: [] };
-        const report = modeReport("plan");
+        const expected = phase === "matching report" ? "acceptEdits" : "plan";
+        const report = modeReport(expected);
         const entered = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
         querySpy.mockImplementationOnce(() =>
@@ -814,10 +815,11 @@ describe("ClaudeAcpAgent settings", () => {
             next: report.next,
             close: report.close,
             setPermissionMode: async (mode: string) => {
-              if (mode === "acceptEdits" && phase === "refusal") {
+              if (mode === "acceptEdits" && phase !== "rebuilding options") {
                 entered.resolve();
                 await release.promise;
-                throw new Error("Mode control request failed");
+                if (phase === "refusal") throw new Error("Mode control request failed");
+                return undefined; // Older SDKs acknowledge the switch without naming a mode.
               }
               return { mode };
             },
@@ -829,8 +831,15 @@ describe("ClaudeAcpAgent settings", () => {
           await agent.resumeSession(params);
           await agent.setSessionMode({ sessionId, modeId: "auto" });
           const modes: string[] = [];
+          const warnings: string[] = [];
           vi.spyOn(client, "sessionUpdate").mockImplementation(async ({ update }) => {
             if (update.sessionUpdate === "current_mode_update") modes.push(update.currentModeId);
+            if (
+              update.sessionUpdate === "agent_message_chunk" &&
+              update.content.type === "text" &&
+              update.content.text.includes("Auto mode unavailable")
+            )
+              warnings.push(update.content.text);
           });
           if (phase === "rebuilding options") {
             spy.mockImplementationOnce(async (...args) => {
@@ -846,19 +855,23 @@ describe("ClaudeAcpAgent settings", () => {
           });
           await entered.promise;
           expect((await readResumedTail(sessionId)).persistedMode).toBe(
-            phase === "refusal" ? "auto" : "acceptEdits",
+            phase === "rebuilding options" ? "acceptEdits" : "auto",
           );
           report.send();
           await report.handled;
           release.resolve();
           const response = await switching;
-          expect(modes).toEqual(["plan"]);
-          expect(agent.sessions[sessionId].modes.currentModeId).toBe("plan");
-          expect(response.configOptions.find((o) => o.id === "mode")?.currentValue).toBe("plan");
+          // A fresh process has no in-memory write queue to wait for.
+          const file = path.join(tempDir, "projects", "-project", sessionId, "session-mode.json");
+          expect(JSON.parse(fs.readFileSync(file, "utf8")).permissionMode).toBe(expected);
+          expect(modes).toEqual([expected]);
+          expect(warnings).toHaveLength(phase === "matching report" ? 1 : 0);
+          expect(agent.sessions[sessionId].modes.currentModeId).toBe(expected);
+          expect(response.configOptions.find((o) => o.id === "mode")?.currentValue).toBe(expected);
           await agent.closeSession({ sessionId });
-          expect((await readResumedTail(sessionId)).persistedMode).toBe("plan");
-          expect((await agent.resumeSession(params)).modes?.currentModeId).toBe("plan");
-          expect(getCapturedOptions().permissionMode).toBe("plan");
+          expect((await readResumedTail(sessionId)).persistedMode).toBe(expected);
+          expect((await agent.resumeSession(params)).modes?.currentModeId).toBe(expected);
+          expect(getCapturedOptions().permissionMode).toBe(expected);
         } finally {
           report.send();
           release.resolve();

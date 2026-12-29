@@ -103,6 +103,11 @@ describe("session mode persistence", () => {
 
     const first = writePersistedSessionMode(sessionId, "default");
     await firstEntered.promise;
+    // The new report arrives after a caller has already started waiting.
+    const waiting = readPersistedSessionMode(sessionId, undefined, {
+      transcript,
+      anchor: { afterPromptUuid: "u1" },
+    });
     const second = writePersistedSessionMode(sessionId, "plan");
     const read = readPersistedSessionMode(sessionId);
     await Promise.resolve();
@@ -112,6 +117,7 @@ describe("session mode persistence", () => {
     await Promise.all([first, second]);
 
     expect(anchorSpy).toHaveBeenCalledTimes(2);
+    expect(await waiting).toBe("plan");
     expect(await read).toBe("plan");
     expect(await readPersistedSessionMode(sessionId)).toBe("plan");
   });

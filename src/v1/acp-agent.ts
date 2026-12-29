@@ -8567,9 +8567,11 @@ export class ClaudeAcpAgent {
   }
 
   setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
-    return this.serializeConfigurationChange(params.sessionId, () =>
-      this.sessionModes.setSessionMode(params),
-    );
+    return this.serializeConfigurationChange(params.sessionId, async () => {
+      const response = await this.sessionModes.setSessionMode(params);
+      await waitForSessionModeWrites(params.sessionId);
+      return response;
+    });
   }
 
   setSessionConfigOption(
@@ -8633,6 +8635,7 @@ export class ClaudeAcpAgent {
       if (!duringSetup && session.modes.currentModeId === effectiveMode) {
         await this.sessionModes.publishCurrent(params.sessionId, effectiveMode);
       }
+      await waitForSessionModeWrites(params.sessionId);
       return { configOptions: session.configOptions };
     }
     if (params.configId === MODEL_CONFIG_ID) {
@@ -8649,7 +8652,8 @@ export class ClaudeAcpAgent {
       resolvedValue,
       duringSetup,
     );
-
+    // A status frame may have selected the returned mode during the switch.
+    if (params.configId === MODEL_CONFIG_ID) await waitForSessionModeWrites(params.sessionId);
     return { configOptions: session.configOptions };
   }
 

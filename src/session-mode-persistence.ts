@@ -19,10 +19,15 @@ const PERMISSION_MODES = new Set<PermissionMode>([
 
 const writeQueues = new Map<string, Promise<void>>();
 
-/** Close and reopen must see every mode already accepted by this session.
- * The queue's tail settles even when a write failed and was logged. */
-export function waitForSessionModeWrites(sessionId: string): Promise<void> | undefined {
-  return writeQueues.get(sessionId);
+/** A report can supersede the mode while its write is in progress. Follow
+ * the queue to its end before returning the live mode or reopening the session.
+ * Each tail settles even when a write failed and was logged. */
+export async function waitForSessionModeWrites(sessionId: string): Promise<void> {
+  let pending = writeQueues.get(sessionId);
+  while (pending) {
+    await pending;
+    pending = writeQueues.get(sessionId);
+  }
 }
 
 export type SessionModePersistenceLogger = {

@@ -3677,28 +3677,127 @@ describe("ACP v2 core", () => {
       },
     ];
 
-    it("persists an auto-mode downgrade triggered by switching to a model without auto support", async () => {
-      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
-      await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
-        transcriptUser("u1", "hello", { permissionMode: "auto" }),
-      ]);
-      sdk.models = autoModels;
-      const resumed = await v2Client().connect(async (agent) => {
-        await initialize(agent);
-        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
-        await agent.request(v2.methods.agent.session.setConfigOption, {
-          sessionId: STORED,
-          configId: "model",
-          type: "id",
-          value: "claude-haiku-5",
+    it.each(["reply", "matching report"])(
+      "persists an auto-mode downgrade before replying (%s)",
+      async (source) => {
+        const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+        await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+          transcriptUser("u1", "hello", { permissionMode: "auto" }),
+        ]);
+        sdk.models = autoModels;
+        const client = v2Client();
+        const resumed = await client.connect(async (agent) => {
+          await initialize(agent);
+          await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+          const claude = sdk.processes.at(-1)!;
+          const save = pauseModeSave();
+          if (source === "matching report") {
+            claude.setPermissionMode.mockImplementationOnce(async () => {
+              claude.send({
+                type: "system",
+                subtype: "status",
+                status: null,
+                permissionMode: "acceptEdits",
+                uuid: randomUUID(),
+              });
+              await save.started;
+              return { mode: "acceptEdits" };
+            });
+          }
+          const switching = agent.request(v2.methods.agent.session.setConfigOption, {
+            sessionId: STORED,
+            configId: "model",
+            type: "id",
+            value: "claude-haiku-5",
+          });
+          try {
+            await save.started;
+            const replied = vi.fn();
+            void switching.then(replied, replied);
+            await agent.request(v2.methods.agent.session.options, { sessionId: STORED, cwd });
+            expect(replied).not.toHaveBeenCalled();
+          } finally {
+            save.release();
+          }
+          await switching;
+          expect(
+            client.sessionUpdates.filter(
+              (u) => u.sessionUpdate === "notice" && u.title === "Auto mode unavailable",
+            ),
+          ).toHaveLength(1);
+          expect(save.anchor).toHaveBeenCalledOnce();
+          await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+          return agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
         });
-        await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
-        return agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
-      });
 
-      expect(sdk.processes.at(-1)?.options.permissionMode).toBe("acceptEdits");
-      expect(values(resumed.configOptions).mode).toBe("acceptEdits");
-    });
+        expect(sdk.processes.at(-1)?.options.permissionMode).toBe("acceptEdits");
+        expect(values(resumed.configOptions).mode).toBe("acceptEdits");
+      },
+    );
+
+    it.each(["reply", "newer report"])(
+      "does not warn about Accept edits when Auto resolves to plan (%s)",
+      async (source) => {
+        const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+        await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+          transcriptUser("u1", "hello", { permissionMode: "default" }),
+        ]);
+        sdk.models = autoModels;
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          await initialize(agent);
+          await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+          const set = (configId: string, value: string) =>
+            agent.request(v2.methods.agent.session.setConfigOption, {
+              sessionId: STORED,
+              configId,
+              type: "id",
+              value,
+            });
+          await set("model", "claude-haiku-5");
+          const claude = sdk.processes.at(-1)!;
+          if (source === "reply") claude.setPermissionMode.mockResolvedValueOnce({ mode: "plan" });
+          const save = pauseModeSave();
+          const selecting = set("mode", "auto");
+          try {
+            await save.started;
+            expect(claude.setPermissionMode).toHaveBeenLastCalledWith("acceptEdits");
+            if (source === "newer report") {
+              claude.send({
+                type: "system",
+                subtype: "status",
+                status: null,
+                permissionMode: "plan",
+                uuid: randomUUID(),
+              });
+              await vi.waitFor(() =>
+                expect(client.sessionUpdates).toContainEqual({
+                  sessionUpdate: "config_option_update",
+                  configOptions: expect.arrayContaining([
+                    expect.objectContaining({ configId: "mode", currentValue: "plan" }),
+                  ]),
+                }),
+              );
+            }
+          } finally {
+            save.release();
+          }
+          expect(values((await selecting).configOptions).mode).toBe("plan");
+          const file = path.join(
+            tempDir,
+            "claude",
+            "projects",
+            project,
+            STORED,
+            "session-mode.json",
+          );
+          expect(JSON.parse(await readFile(file, "utf8")).permissionMode).toBe("plan");
+          expect(client.sessionUpdates).not.toContainEqual(
+            expect.objectContaining({ sessionUpdate: "notice", title: "Auto mode unavailable" }),
+          );
+        });
+      },
+    );
 
     it.each(["refusal", "close", "rebuilding options"])(
       "keeps a newer plan report during an Auto downgrade (%s)",

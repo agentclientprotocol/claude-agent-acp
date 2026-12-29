@@ -50,6 +50,12 @@ export type SessionMode = {
   prePlanMode?: string;
 };
 
+type ModelModeChange = {
+  modes: SessionModeState;
+  /** A preceding status report already announced the mode to the client. */
+  alreadyReported: boolean;
+};
+
 export type SessionModeManagerOptions<S extends SessionMode> = {
   getSession(sessionId: string): S | undefined;
   sessionEndedMessage: string;
@@ -338,7 +344,7 @@ export class SessionModeManager<S extends SessionMode> {
     sessionId: string,
     session: SessionMode,
     model: ModelInfo | undefined,
-  ): Promise<SessionModeState | undefined> {
+  ): Promise<ModelModeChange | undefined> {
     const previous = session.modes;
     if (previous.currentModeId !== "auto" || model === undefined || model.supportsAutoMode === true)
       return;
@@ -348,12 +354,18 @@ export class SessionModeManager<S extends SessionMode> {
       AUTO_MODE_FALLBACK,
       `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
     );
-    // A report received during the control request supersedes this attempt.
-    if (mode === undefined || mode === previous.currentModeId || session.modes !== previous) return;
+    if (mode === undefined || mode === previous.currentModeId) return;
+    // The status frame can precede the reply. A matching report still calls
+    // for the fallback warning, but the frame already started the save
+    // and announced the mode.
+    if (session.modes !== previous) {
+      if (session.modes.currentModeId !== mode) return;
+      return { modes: session.modes, alreadyReported: true };
+    }
     const saving = this.recordMode(sessionId, session, mode);
     const changed = session.modes;
     await saving;
-    return changed;
+    return { modes: changed, alreadyReported: false };
   }
 
   /**
@@ -390,7 +402,7 @@ export class SessionModeManager<S extends SessionMode> {
     }
 
     const saving = this.recordMode(sessionId, session, modeInEffect);
-    if (askedMode !== requestedMode) {
+    if (askedMode !== requestedMode && modeInEffect === AUTO_MODE_FALLBACK) {
       if (deferWarning) this.deferFallbackWarning(session);
       else await this.publishFallbackWarning(sessionId, session);
     }
@@ -559,14 +571,16 @@ export class SessionModeManager<S extends SessionMode> {
   async publishModelModeChange(
     sessionId: string,
     session: SessionMode,
-    change: SessionModeState,
+    change: ModelModeChange,
     duringSetup: boolean,
   ): Promise<void> {
     const current = () =>
-      session.modes === change && this.options.getSession(sessionId) === session;
+      session.modes === change.modes && this.options.getSession(sessionId) === session;
     if (!current()) return;
-    if (!duringSetup) await this.publishCurrent(sessionId, change.currentModeId);
-    if (change.currentModeId !== AUTO_MODE_FALLBACK || !current()) return;
+    if (!duringSetup && !change.alreadyReported) {
+      await this.publishCurrent(sessionId, change.modes.currentModeId);
+    }
+    if (change.modes.currentModeId !== AUTO_MODE_FALLBACK || !current()) return;
     if (duringSetup) this.deferFallbackWarning(session);
     else await this.publishFallbackWarning(sessionId, session);
   }

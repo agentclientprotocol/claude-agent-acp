@@ -92,7 +92,10 @@ import {
   type SessionMode,
   type StartMode,
 } from "../session-mode.js";
-import { writePersistedSessionMode } from "../session-mode-persistence.js";
+import {
+  waitForSessionModeWrites,
+  writePersistedSessionMode,
+} from "../session-mode-persistence.js";
 import { noticeUpdate } from "../session-notices.js";
 import {
   createUltracodeConfigOption,
@@ -554,11 +557,12 @@ export class SessionConfig {
     switch (request.configId) {
       case MODE_CONFIG_ID:
         await this.applyMode(value as PermissionMode, duringSetup);
-        return;
+        return waitForSessionModeWrites(this.sessionId);
       case MODEL_CONFIG_ID:
         await setSelectedModel(this.session.query, selected);
         await this.recordModel(value, duringSetup);
-        return;
+        // A status frame may have selected the returned mode during the switch.
+        return waitForSessionModeWrites(this.sessionId);
       case EFFORT_CONFIG_ID:
         // Applied first, so a rejected control request leaves the option as it was.
         await this.session.query.applyFlagSettings(
@@ -586,8 +590,12 @@ export class SessionConfig {
     const asked = this.rules.effectiveMode(this.session, requested);
     // The mode that Claude Code names in its answer, not always the one asked for.
     const mode = await this.rules.setQueryMode(this.session, asked);
-    await this.rules.recordMode(this.sessionId, this.session, mode);
-    if (asked !== requested) await this.warnOfFallback(duringSetup);
+    const saving = this.rules.recordMode(this.sessionId, this.session, mode);
+    const selected = this.session.modes;
+    await saving;
+    if (asked !== requested && mode === AUTO_MODE_FALLBACK && this.session.modes === selected) {
+      await this.warnOfFallback(duringSetup);
+    }
   }
 
   /** The notice of an Auto mode fallback: now, or with the next prompt during setup. */
@@ -793,7 +801,10 @@ export class SessionConfig {
         effort.error,
       );
     }
-    if (modeChange === this.session.modes && modeChange.currentModeId === AUTO_MODE_FALLBACK) {
+    if (
+      modeChange?.modes === this.session.modes &&
+      modeChange.modes.currentModeId === AUTO_MODE_FALLBACK
+    ) {
       await this.warnOfFallback(duringSetup);
     }
   }
