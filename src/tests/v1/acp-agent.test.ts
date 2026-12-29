@@ -12942,6 +12942,52 @@ describe("stop reason propagation", () => {
     },
   );
 
+  it.each([
+    [401, true, false],
+    [403, true, false],
+    [401, true, true],
+    [401, false, false],
+  ] as const)("reports a %i retry with notices=%s and AIR=%s", async (status, notices, air) => {
+    const agent = createMockAgent();
+    const sent = vi.spyOn(agent.client, "sessionUpdate");
+    await initializeClient(agent, {
+      ...(notices && { session: { notices: {} } }),
+      ...(air && airSessionFailureCapabilities),
+    });
+    const retries = [1, 2].map((attempt) => ({
+      type: "system",
+      subtype: "api_retry",
+      attempt,
+      max_retries: 10,
+      retry_delay_ms: 1_000,
+      error_status: status,
+      error: "authentication_failed",
+      uuid: randomUUID(),
+      session_id: "test-session",
+    }));
+    injectSession(agent, [
+      ...retries,
+      createResultMessage({ subtype: "success", stop_reason: "end_turn", is_error: false }),
+    ]);
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+
+    const updates = sent.mock.calls.map(([notification]) => notification.update);
+    expect(updates.filter((u) => u.sessionUpdate === "notice")).toEqual(
+      notices && !air
+        ? [
+            {
+              sessionUpdate: "notice",
+              severity: "warning",
+              title: "Retrying Claude, attempt 2 of 10.",
+            },
+          ]
+        : [],
+    );
+    expect(updates.filter((u) => u._meta?.jetbrains)).toHaveLength(air ? 1 : 0);
+    expect(updates.filter((u) => u.sessionUpdate === "agent_message_chunk")).toEqual([]);
+  });
+
   it("updates an api retry warning into the terminal failure", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(

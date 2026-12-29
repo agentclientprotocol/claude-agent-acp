@@ -6184,6 +6184,14 @@ export class ClaudeAcpAgent {
                 // whether the token was revoked, so a sign-out may follow it too.
                 if ((kind === "auth_required" || kind === "forbidden") && message.attempt <= 1)
                   break;
+                const warning = apiRetryWarning(message);
+                if (supportsNotices && !supportsAirSessionFailures(this.clientCapabilities)) {
+                  await sendUpdate({
+                    sessionId: params.sessionId,
+                    update: noticeUpdate({ severity: "warning", title: warning.title }),
+                  });
+                  break;
+                }
                 // The CLI holds the echo of a prompt back until the first
                 // assistant frame or stream event of the turn, so the retries
                 // of a request that gets no response come before the echo
@@ -6192,7 +6200,7 @@ export class ClaudeAcpAgent {
                 // then share its `${turnId}:error` row.
                 await publishSessionFailure(kind, {
                   turnId: apiRequestTurn()?.promptUuid,
-                  ...apiRetryWarning(message),
+                  ...warning,
                   severity: "warning",
                 });
                 break;
