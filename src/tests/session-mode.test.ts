@@ -163,28 +163,36 @@ describe("session mode", () => {
     expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "plan");
   });
 
-  it("saves a confirmed plan even when earlier mode reports arrive during the request", async () => {
-    const session = createSession();
-    session.modes.currentModeId = "plan";
-    const persistMode = vi.fn(async () => {});
-    const updates: SessionNotification[] = [];
-    const { manager } = createManager(session, updates, { persistMode });
-    const queued: PermissionMode[] = [];
-    vi.mocked(session.query.setPermissionMode).mockImplementation(async (mode) => {
-      // The control replies can get ahead of the query's message stream.
-      if (mode === "plan") {
-        for (const earlier of queued) await manager.modeReported(SESSION_ID, session, earlier);
+  it.each([
+    { choices: ["default", "acceptEdits", "plan"], named: true },
+    { choices: ["default", "acceptEdits", "plan"], named: false },
+    { choices: ["default", "plan", "default"], named: true },
+  ] as const)(
+    "saves the last choice in $choices despite earlier mode reports (named=$named)",
+    async ({ choices, named }) => {
+      const session = createSession();
+      session.modes.currentModeId = "plan";
+      const persistMode = vi.fn(async () => {});
+      const updates: SessionNotification[] = [];
+      const { manager } = createManager(session, updates, { persistMode });
+      const queued: PermissionMode[] = [];
+      vi.mocked(session.query.setPermissionMode).mockImplementation(async (mode) => {
+        // The control replies can get ahead of the query's message stream.
+        if (queued.length === choices.length - 1) {
+          for (const earlier of queued) await manager.modeReported(SESSION_ID, session, earlier);
+        }
+        queued.push(mode);
+        return named ? { mode } : undefined;
+      });
+      for (const modeId of choices) {
+        await manager.setSessionMode({ sessionId: SESSION_ID, modeId });
       }
-      queued.push(mode);
-      return { mode };
-    });
-    for (const modeId of ["default", "acceptEdits", "plan"]) {
-      await manager.setSessionMode({ sessionId: SESSION_ID, modeId });
-    }
-    expect(session.modes.currentModeId).toBe("plan");
-    expect(updates.at(-1)).toEqual(configUpdate("plan"));
-    expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "plan");
-  });
+      const last = choices[2];
+      expect(session.modes.currentModeId).toBe(last);
+      expect(updates.at(-1)).toEqual(configUpdate(last));
+      expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, last);
+    },
+  );
 
   it("keeps a plan entered just after the SDK confirms a mode selection", async () => {
     const session = createSession();
@@ -214,6 +222,7 @@ describe("session mode", () => {
     for (const mode of selections) {
       await manager.modeReported(SESSION_ID, session, mode);
       expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "plan");
+      expect(session.prePlanMode).toBe("acceptEdits");
     }
     // After the echoes, Claude Code can still change the mode on its own.
     await manager.modeReported(SESSION_ID, session, "acceptEdits");

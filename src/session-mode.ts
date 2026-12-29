@@ -58,8 +58,9 @@ type ModeReply = {
 
 export type ModeSource = "init" | "status" | "change";
 
-type PendingModeReports = {
-  latest: PermissionMode;
+type ModeReports = {
+  /** Delayed echoes change what the client sees, but not this snapshot. */
+  effective: SessionModeState;
   remaining: Map<PermissionMode, number>;
 };
 
@@ -214,7 +215,7 @@ export function startModeUnderPolicy(
 
 /** Owns session-mode policy and the ACP/SDK synchronization it requires. */
 export class SessionModeManager<S extends SessionMode> {
-  private readonly pendingReports = new WeakMap<SessionMode["query"], PendingModeReports>();
+  private readonly reports = new WeakMap<SessionMode["query"], ModeReports>();
 
   constructor(private readonly options: SessionModeManagerOptions<S>) {}
 
@@ -295,15 +296,30 @@ export class SessionModeManager<S extends SessionMode> {
     };
   }
 
+  private modeReports(session: SessionMode): ModeReports {
+    let reports = this.reports.get(session.query);
+    if (!reports) {
+      reports = { effective: session.modes, remaining: new Map() };
+      this.reports.set(session.query, reports);
+    }
+    return reports;
+  }
+
+  private showMode(session: SessionMode, mode: string): void {
+    session.modes = { ...session.modes, currentModeId: mode };
+    this.setOptionsWithCurrentMode(session, session.configOptions);
+  }
+
   syncConfig(session: SessionMode, mode: string): void {
-    const previousMode = session.modes.currentModeId;
+    const reports = this.modeReports(session);
+    const previousMode = reports.effective.currentModeId;
     if (mode !== "plan") {
       session.prePlanMode = undefined;
     } else if (previousMode !== "plan") {
       session.prePlanMode = previousMode;
     }
-    session.modes = { ...session.modes, currentModeId: mode };
-    this.setOptionsWithCurrentMode(session, session.configOptions);
+    this.showMode(session, mode);
+    reports.effective = session.modes;
   }
 
   /** Claude Code can report a new mode while a model switch reads the effort setting. */
@@ -359,7 +375,7 @@ export class SessionModeManager<S extends SessionMode> {
     session: SessionMode,
     model: ModelInfo | undefined,
   ): Promise<ModeChange | undefined> {
-    const previous = session.modes;
+    const previous = this.modeReports(session).effective;
     if (previous.currentModeId !== "auto" || model === undefined || model.supportsAutoMode === true)
       return;
     try {
@@ -386,11 +402,11 @@ export class SessionModeManager<S extends SessionMode> {
     { mode, confirmed }: ModeReply,
   ): Promise<ModeChange | undefined> {
     if (this.options.getSession(sessionId) !== session) return;
-    const recorded = this.pendingReports.get(session.query)?.latest ?? session.modes.currentModeId;
-    if (session.modes !== previous && session.modes.currentModeId === recorded) {
+    const effective = this.modeReports(session).effective;
+    if (effective !== previous) {
       // A matching frame already queued the save and announced the mode.
-      if (session.modes.currentModeId === mode) {
-        return { modes: session.modes, alreadyReported: true };
+      if (effective.currentModeId === mode) {
+        return { modes: effective, alreadyReported: true };
       }
       // Status frames have no request ID and can belong to earlier selections.
       // Trust a named reply to an explicit choice, but never replace a report
@@ -427,7 +443,7 @@ export class SessionModeManager<S extends SessionMode> {
     }
 
     const askedMode = this.effectiveMode(session, requestedMode);
-    const previous = session.modes;
+    const previous = this.modeReports(session).effective;
     let reply;
     try {
       const answer = await session.query.setPermissionMode(askedMode);
@@ -491,10 +507,8 @@ export class SessionModeManager<S extends SessionMode> {
     if (this.options.getSession(sessionId) !== session) return Promise.resolve();
     // A repeated selection can have its own status. Count by mode so the
     // space used stays bounded even when Claude Code omits the echoes.
-    const remaining =
-      this.pendingReports.get(session.query)?.remaining ?? new Map<PermissionMode, number>();
+    const { remaining } = this.modeReports(session);
     remaining.set(mode, (remaining.get(mode) ?? 0) + 1);
-    this.pendingReports.set(session.query, { latest: mode, remaining });
     this.syncConfig(session, mode);
     return this.persistEffectiveMode(sessionId, mode);
   }
@@ -536,16 +550,18 @@ export class SessionModeManager<S extends SessionMode> {
   /** Status frames have no request ID. Assume a matching status echoes a
    * pending change until the last echo, an unrelated status or the next
    * turn's init. A hook or a permission answer is itself a change. */
-  private consumeModeEcho(session: SessionMode, mode: PermissionMode, source: ModeSource): boolean {
-    const pending = this.pendingReports.get(session.query);
-    if (!pending) return false;
-    const count = source === "status" ? pending.remaining.get(mode) : undefined;
-    if (!count || (pending.latest === mode && count === 1)) {
-      this.pendingReports.delete(session.query);
+  private consumeModeEcho(
+    { effective, remaining }: ModeReports,
+    mode: PermissionMode,
+    source: ModeSource,
+  ): boolean {
+    const count = source === "status" ? remaining.get(mode) : undefined;
+    if (!count || (effective.currentModeId === mode && count === 1)) {
+      remaining.clear();
     } else if (count === 1) {
-      pending.remaining.delete(mode);
+      remaining.delete(mode);
     } else {
-      pending.remaining.set(mode, count - 1);
+      remaining.set(mode, count - 1);
     }
     return count !== undefined;
   }
@@ -566,16 +582,20 @@ export class SessionModeManager<S extends SessionMode> {
       return;
     }
     const current = session.modes.currentModeId;
-    const recorded = this.pendingReports.get(session.query)?.latest ?? current;
+    const reports = this.modeReports(session);
+    const recorded = reports.effective.currentModeId;
     if (source === "change") {
       if (current === mode && recorded === mode) return;
       return this.recordMode(sessionId, session, mode);
     }
-    const echo = this.consumeModeEcho(session, mode, source);
-    if (current !== mode) this.syncConfig(session, mode);
-    const saving =
-      !echo && recorded !== mode ? this.persistEffectiveMode(sessionId, mode) : undefined;
-    if (current !== mode) return saving ?? Promise.resolve();
+    if (this.consumeModeEcho(reports, mode, source) || recorded === mode) {
+      if (current === mode) return;
+      this.showMode(session, mode);
+      return Promise.resolve();
+    }
+    this.syncConfig(session, mode);
+    const saving = this.persistEffectiveMode(sessionId, mode);
+    if (current !== mode) return saving;
   }
 
   async modeReported(
