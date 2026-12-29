@@ -19,6 +19,27 @@ const PERMISSION_MODES = new Set<PermissionMode>([
 
 const writeQueues = new Map<string, Promise<void>>();
 
+/** A connection can lose a query before its last report reaches disk.
+ * Track the connection's writes independently of its live sessions. */
+export class SessionModeWriter {
+  private readonly pending = new Set<Promise<void>>();
+
+  async write(sessionId: string, mode: PermissionMode): Promise<void> {
+    const saving = writePersistedSessionMode(sessionId, mode);
+    this.pending.add(saving);
+    try {
+      await saving;
+    } finally {
+      this.pending.delete(saving);
+    }
+  }
+
+  async flush(): Promise<void> {
+    // The mode manager logs individual failures. Still wait for the rest.
+    while (this.pending.size > 0) await Promise.allSettled(this.pending);
+  }
+}
+
 /** A report can supersede the mode while its write is in progress. Follow
  * the queue to its end before returning the live mode or reopening the session.
  * Each tail settles even when a write failed and was logged. */

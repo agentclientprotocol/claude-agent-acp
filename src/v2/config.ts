@@ -92,10 +92,7 @@ import {
   type SessionMode,
   type StartMode,
 } from "../session-mode.js";
-import {
-  waitForSessionModeWrites,
-  writePersistedSessionMode,
-} from "../session-mode-persistence.js";
+import { type SessionModeWriter, waitForSessionModeWrites } from "../session-mode-persistence.js";
 import { noticeUpdate } from "../session-notices.js";
 import {
   createUltracodeConfigOption,
@@ -128,6 +125,7 @@ type ConfigSession = SessionMode & {
 
 /** What a session starts with besides its mode and models (see {@link SessionConfig.start}). */
 export interface ConfigSetup {
+  modeWriter: SessionModeWriter;
   /** The `fast_mode_state` and `fast_mode_disabled_reason` of the query's initialization. */
   fastMode: { state?: FastModeState; disabledReason?: FastModeDisabledReason };
   /** The client's `_meta.claudeCode.options`: its `effort` and `agent`. */
@@ -204,6 +202,7 @@ export class SessionConfig {
     private readonly logger: Logger,
     autoModeFallbackWarningPending: boolean,
     narrowsModels: boolean,
+    modeWriter: SessionModeWriter,
   ) {
     this.passUnlistedModels = !narrowsModels;
     this.session = {
@@ -227,7 +226,7 @@ export class SessionConfig {
       sessionUpdate: async (notification) => notify(notification),
       // Every v2 client takes `notice` updates.
       supportsNotices: () => true,
-      persistMode: (sessionId, mode) => writePersistedSessionMode(sessionId, mode),
+      persistMode: (sessionId, mode) => modeWriter.write(sessionId, mode),
       logError: (...args) => logger.error(...args),
     });
   }
@@ -348,6 +347,7 @@ export class SessionConfig {
       logger,
       autoModeFallbackWarningPending,
       setup.narrowsModels,
+      setup.modeWriter,
     );
   }
 

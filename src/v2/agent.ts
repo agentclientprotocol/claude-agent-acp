@@ -82,6 +82,7 @@ import {
   SessionReads,
 } from "../session-read.js";
 import { mapSdkSessionList } from "../session-list.js";
+import { SessionModeWriter, waitForSessionModeWrites } from "../session-mode-persistence.js";
 import {
   cutAtRewindPoint,
   loadRewindableHistory,
@@ -265,6 +266,7 @@ export function v2AgentApp(
 
 class V2Agent implements AgentHandle, SessionConnection {
   readonly sessions = new Map<string, V2Session>();
+  private readonly modeWriter = new SessionModeWriter();
   /**
    * The sessions whose query ended without `session/close`, with what to tell
    * the client. v2 keeps a session active until it is closed or the
@@ -1014,7 +1016,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     }
   }
 
-  /** Closing is idempotent: a session that is not active closes at once. */
+  /** Closing is idempotent even when the query has already ended. */
   async closeSession({ sessionId }: v2.CloseSessionRequest): Promise<v2.CloseSessionResponse> {
     if (this.children.has(sessionId)) throw restrictedChild(sessionId, "close");
     return this.sessionReads.transition(sessionId, "close", () => this.close(sessionId));
@@ -1041,6 +1043,9 @@ class V2Agent implements AgentHandle, SessionConnection {
       this.translator.forget(sessionId);
       this.auth.sessionEnded(sessionId);
       this.guard.sessionEnded(sessionId);
+    } else {
+      // The query can stop after reporting a mode but before its save finishes.
+      await waitForSessionModeWrites(sessionId);
     }
     this.restarts.closed(sessionId);
     // After the close's last updates, which name the session's children.
@@ -1172,6 +1177,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.stopped.clear();
     this.promptKeys.clear();
     await Promise.all(sessions.map((session) => session.close()));
+    await this.modeWriter.flush();
   }
 
   // --- Session setup -----------------------------------------------------------
@@ -1684,6 +1690,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         models.modelInfos,
         models.currentModelInfo,
         {
+          modeWriter: this.modeWriter,
           fastMode: {
             state: initialization.fast_mode_state,
             disabledReason: initialization.fast_mode_disabled_reason,

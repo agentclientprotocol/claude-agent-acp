@@ -3602,6 +3602,56 @@ describe("ACP v2 core", () => {
       },
     );
 
+    it.each(["close", "dispose"])(
+      "finishes saving the last reported mode on %s after the query ends",
+      async (end) => {
+        const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+        const directory = path.join(tempDir, "claude", "projects", project);
+        await writeTranscript(directory, STORED, [
+          transcriptUser("u1", "hello", { permissionMode: "acceptEdits" }),
+        ]);
+        await v2Client().connect(async (agent) => {
+          await initialize(agent);
+          await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+          const claude = sdk.processes.at(-1)!;
+          const save = pauseModeSave();
+          try {
+            claude.send({
+              type: "system",
+              subtype: "status",
+              permissionMode: "plan",
+              status: null,
+              uuid: randomUUID(),
+            });
+            claude.end();
+            await save.started;
+            await expect(
+              agent.request(v2.methods.agent.session.setConfigOption, {
+                sessionId: STORED,
+                configId: "mode",
+                type: "id",
+                value: "default",
+              }),
+            ).rejects.toThrow("Claude Code stopped");
+            let finished = false;
+            const closing = (
+              end === "close"
+                ? agent.request(v2.methods.agent.session.close, { sessionId: STORED })
+                : agents.at(-1)!.dispose()
+            ).then(() => (finished = true));
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(finished).toBe(false);
+            save.release();
+            await closing;
+            const file = path.join(directory, STORED, "session-mode.json");
+            expect(JSON.parse(await readFile(file, "utf8")).permissionMode).toBe("plan");
+          } finally {
+            save.release();
+          }
+        });
+      },
+    );
+
     it("restores the latest persisted mode on a new session/resume", async () => {
       const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
       await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [

@@ -5,6 +5,7 @@ import path from "node:path";
 import * as resumedSession from "../resumed-session.js";
 import {
   readPersistedSessionMode,
+  SessionModeWriter,
   writePersistedSessionMode,
 } from "../session-mode-persistence.js";
 
@@ -120,6 +121,28 @@ describe("session mode persistence", () => {
     expect(await waiting).toBe("plan");
     expect(await read).toBe("plan");
     expect(await readPersistedSessionMode(sessionId)).toBe("plan");
+  });
+
+  it("waits only for this connection's writes and leaves errors with the caller", async () => {
+    const writer = new SessionModeWriter();
+    const other = new SessionModeWriter();
+    const release = Promise.withResolvers<void>();
+    vi.spyOn(resumedSession, "readModeAnchor").mockImplementationOnce(async () => {
+      await release.promise;
+      throw new Error("save failed");
+    });
+
+    const saving = writer.write(sessionId, "plan");
+    let finished = false;
+    const flushing = writer.flush().then(() => (finished = true));
+    try {
+      await other.flush();
+      expect(finished).toBe(false);
+    } finally {
+      release.resolve();
+    }
+    await expect(saving).rejects.toThrow("save failed");
+    await flushing;
   });
 
   it("discards a superseded mode when saving its replacement fails", async () => {

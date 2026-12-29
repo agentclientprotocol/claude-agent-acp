@@ -422,10 +422,7 @@ import {
   SessionModeManager,
   startModeUnderPolicy,
 } from "../session-mode.js";
-import {
-  waitForSessionModeWrites,
-  writePersistedSessionMode,
-} from "../session-mode-persistence.js";
+import { SessionModeWriter, waitForSessionModeWrites } from "../session-mode-persistence.js";
 import {
   getAvailableModels,
   MODEL_CONFIG_ID,
@@ -1759,6 +1756,7 @@ export class ClaudeAcpAgent {
   private toolCallCapabilities = new ToolCallClientCapabilities();
   logger: Logger;
   private readonly sessionModes: SessionModeManager<Session>;
+  private readonly modeWriter = new SessionModeWriter();
   gatewayAuthRequest?: GatewayAuthRequest;
   /** Set while ACP overrides the agent's native provider configuration. */
   providerConfig?: ProviderConfig;
@@ -1909,7 +1907,7 @@ export class ClaudeAcpAgent {
       sessionUpdate: (params: SessionNotification) => this.client.sessionUpdate(params),
       // Capabilities arrive at initialize, after this constructor runs.
       supportsNotices: () => clientSupportsNotices(this.clientCapabilities),
-      persistMode: (sessionId, mode) => writePersistedSessionMode(sessionId, mode),
+      persistMode: (sessionId, mode) => this.modeWriter.write(sessionId, mode),
       logError: (...args: unknown[]) => this.logger.error(...args),
     });
   }
@@ -8518,6 +8516,7 @@ export class ClaudeAcpAgent {
     this.sessionReads.dispose();
     this.sessionIndex.dispose();
     await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
+    await this.modeWriter.flush();
   }
 
   /**

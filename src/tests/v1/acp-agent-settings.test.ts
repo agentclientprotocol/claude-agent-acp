@@ -714,6 +714,52 @@ describe("ClaudeAcpAgent settings", () => {
       }
     });
 
+    it("finishes saving the last reported mode on dispose after a process error", async () => {
+      const { agent, projectDir } = await setup([user("acceptEdits")]);
+      const report = modeReport("plan");
+      querySpy.mockImplementationOnce(() =>
+        makeMockQuery({
+          next: async () => {
+            const frame = await report.next();
+            if (frame.done) throw new Error("ProcessTransport closed");
+            return frame;
+          },
+          close: report.close,
+        }),
+      );
+      const resumed = await import("../../resumed-session.js");
+      const read = resumed.readModeAnchor;
+      const release = Promise.withResolvers<void>();
+      const anchor = vi.spyOn(resumed, "readModeAnchor");
+      try {
+        await agent.resumeSession({ sessionId, cwd: projectDir, mcpServers: [] });
+        anchor.mockImplementationOnce(async (file) => {
+          await release.promise;
+          return read(file);
+        });
+        report.send();
+        await report.handled;
+        const consumer = agent.sessions[sessionId].consumer;
+        report.close();
+        await consumer;
+        expect(agent.sessions[sessionId]).toBeUndefined();
+
+        let finished = false;
+        const disposing = agent.dispose().then(() => (finished = true));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(finished).toBe(false);
+        release.resolve();
+        await disposing;
+        const file = path.join(tempDir, "projects", "-project", sessionId, "session-mode.json");
+        expect(JSON.parse(fs.readFileSync(file, "utf8")).permissionMode).toBe("plan");
+      } finally {
+        release.resolve();
+        anchor.mockRestore();
+        report.close();
+        await agent.dispose();
+      }
+    });
+
     it("resumes the last prompt mode when settings disable persisted auto", async () => {
       const { agent, projectDir, getCapturedOptions } = await setup([user("plan")]);
       try {
