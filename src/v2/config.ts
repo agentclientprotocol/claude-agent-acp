@@ -512,6 +512,7 @@ export class SessionConfig {
       this.passUnlistedModels = provider.listedModels === undefined;
       this.session.models = refreshed.models;
       await this.recordModel(refreshed.models.currentModelId);
+      await waitForSessionModeWrites(this.sessionId);
     });
   }
 
@@ -556,7 +557,7 @@ export class SessionConfig {
     const value = selected.value;
     switch (request.configId) {
       case MODE_CONFIG_ID:
-        await this.applyMode(value as PermissionMode, duringSetup);
+        await this.rules.selectMode(this.sessionId, value, duringSetup);
         return waitForSessionModeWrites(this.sessionId);
       case MODEL_CONFIG_ID:
         await setSelectedModel(this.session.query, selected);
@@ -583,18 +584,6 @@ export class SessionConfig {
           { configId: request.configId },
           `Unknown config option: ${request.configId}`,
         );
-    }
-  }
-
-  private async applyMode(requested: PermissionMode, duringSetup = false): Promise<void> {
-    const asked = this.rules.effectiveMode(this.session, requested);
-    // The mode that Claude Code names in its answer, not always the one asked for.
-    const mode = await this.rules.setQueryMode(this.session, asked);
-    const saving = this.rules.recordMode(this.sessionId, this.session, mode);
-    const selected = this.session.modes;
-    await saving;
-    if (asked !== requested && mode === AUTO_MODE_FALLBACK && this.session.modes === selected) {
-      await this.warnOfFallback(duringSetup);
     }
   }
 

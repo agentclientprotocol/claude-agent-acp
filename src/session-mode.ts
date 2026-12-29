@@ -50,7 +50,7 @@ export type SessionMode = {
   prePlanMode?: string;
 };
 
-type ModelModeChange = {
+type ModeChange = {
   modes: SessionModeState;
   /** A preceding status report already announced the mode to the client. */
   alreadyReported: boolean;
@@ -344,7 +344,7 @@ export class SessionModeManager<S extends SessionMode> {
     sessionId: string,
     session: SessionMode,
     model: ModelInfo | undefined,
-  ): Promise<ModelModeChange | undefined> {
+  ): Promise<ModeChange | undefined> {
     const previous = session.modes;
     if (previous.currentModeId !== "auto" || model === undefined || model.supportsAutoMode === true)
       return;
@@ -355,6 +355,16 @@ export class SessionModeManager<S extends SessionMode> {
       `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
     );
     if (mode === undefined || mode === previous.currentModeId) return;
+    return this.recordModeReply(sessionId, session, previous, mode);
+  }
+
+  private async recordModeReply(
+    sessionId: string,
+    session: SessionMode,
+    previous: SessionModeState,
+    mode: PermissionMode,
+  ): Promise<ModeChange | undefined> {
+    if (this.options.getSession(sessionId) !== session) return;
     // The status frame can precede the reply. A matching report still calls
     // for the fallback warning, but the frame already started the save
     // and announced the mode.
@@ -369,16 +379,16 @@ export class SessionModeManager<S extends SessionMode> {
   }
 
   /**
-   * Sets the mode on the query, and returns the mode that is then in effect
-   * (see {@link setQueryMode}). `auto` on a model without Auto runs as its
-   * fallback, with the warning. With `deferWarning`, the warning waits for
-   * the next prompt (see {@link deferFallbackWarning}).
+   * Sets the mode on the query. Returns the mode to announce unless a
+   * status frame already reported or superseded it. On a model without
+   * Auto, warn when its fallback takes effect. With `deferWarning`, the
+   * warning waits for the next prompt (see {@link deferFallbackWarning}).
    */
   async selectMode(
     sessionId: string,
     modeId: string,
     deferWarning = false,
-  ): Promise<PermissionMode> {
+  ): Promise<PermissionMode | undefined> {
     const session = this.requireOpenSession(sessionId);
     const requestedMode = this.parseMode(modeId);
     if (!this.isAvailable(session.modes.availableModes, requestedMode)) {
@@ -389,6 +399,7 @@ export class SessionModeManager<S extends SessionMode> {
     }
 
     const askedMode = this.effectiveMode(session, requestedMode);
+    const previous = session.modes;
     let modeInEffect;
     try {
       modeInEffect = await this.setQueryMode(session, askedMode);
@@ -401,13 +412,14 @@ export class SessionModeManager<S extends SessionMode> {
       throw new Error("Invalid Mode");
     }
 
-    const saving = this.recordMode(sessionId, session, modeInEffect);
+    const change = await this.recordModeReply(sessionId, session, previous, modeInEffect);
+    if (!change || session.modes !== change.modes || this.options.getSession(sessionId) !== session)
+      return;
     if (askedMode !== requestedMode && modeInEffect === AUTO_MODE_FALLBACK) {
       if (deferWarning) this.deferFallbackWarning(session);
       else await this.publishFallbackWarning(sessionId, session);
     }
-    await saving;
-    return modeInEffect;
+    if (!change.alreadyReported && session.modes === change.modes) return modeInEffect;
   }
 
   /**
@@ -452,6 +464,7 @@ export class SessionModeManager<S extends SessionMode> {
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
     const session = this.requireOpenSession(params.sessionId);
     const effectiveMode = await this.selectMode(params.sessionId, params.modeId);
+    if (effectiveMode === undefined) return {};
     await this.publishModeChange(
       params.sessionId,
       session,
@@ -571,7 +584,7 @@ export class SessionModeManager<S extends SessionMode> {
   async publishModelModeChange(
     sessionId: string,
     session: SessionMode,
-    change: ModelModeChange,
+    change: ModeChange,
     duringSetup: boolean,
   ): Promise<void> {
     const current = () =>

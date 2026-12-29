@@ -4,7 +4,13 @@ import * as path from "node:path";
 import * as os from "node:os";
 import type { ClaudeAcpAgent as ClaudeAcpAgentType } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
-import { catalogRows, cliSettingsReport, makeMockQuery } from "../helpers.js";
+import {
+  autoModelListing,
+  autoModels,
+  catalogRows,
+  cliSettingsReport,
+  makeMockQuery,
+} from "../helpers.js";
 
 const { querySpy } = vi.hoisted(() => ({
   querySpy: vi.fn(),
@@ -748,21 +754,6 @@ describe("ClaudeAcpAgent settings", () => {
       }
     });
 
-    const autoModels = [
-      {
-        value: "claude-opus-5",
-        displayName: "Opus 5",
-        description: "Supports auto",
-        supportsAutoMode: true,
-      },
-      {
-        value: "claude-haiku-5",
-        displayName: "Haiku 5",
-        description: "No auto",
-        supportsAutoMode: false,
-      },
-    ];
-
     it("persists an auto-mode downgrade triggered by switching to a model without auto support", async () => {
       const { agent, client, projectDir, getCapturedOptions } = await setup(
         [user("auto")],
@@ -795,7 +786,7 @@ describe("ClaudeAcpAgent settings", () => {
       }
     });
 
-    it.each(["refusal", "rebuilding options", "matching report"])(
+    it.each(["refusal", "rebuilding options", "matching report", "provider refresh"])(
       "saves the reported mode before replying to an Auto downgrade (%s)",
       async (phase) => {
         const { agent, client, projectDir, getCapturedOptions } = await setup(
@@ -827,7 +818,13 @@ describe("ClaudeAcpAgent settings", () => {
         );
         const readEffort = effort.withEffortInEffect;
         const spy = vi.spyOn(effort, "withEffortInEffect");
+        const refresh = async (revision: 1 | 2) => {
+          const { provider, response } = autoModelListing(revision);
+          vi.mocked(fetch).mockResolvedValueOnce(response);
+          await agent.unstable_setProvider(provider);
+        };
         try {
+          if (phase === "provider refresh") await refresh(1);
           await agent.resumeSession(params);
           await agent.setSessionMode({ sessionId, modeId: "auto" });
           const modes: string[] = [];
@@ -848,11 +845,14 @@ describe("ClaudeAcpAgent settings", () => {
               return readEffort(...args);
             });
           }
-          const switching = agent.setSessionConfigOption({
-            sessionId,
-            configId: "model",
-            value: "claude-haiku-5",
-          });
+          const switching =
+            phase === "provider refresh"
+              ? refresh(2)
+              : agent.setSessionConfigOption({
+                  sessionId,
+                  configId: "model",
+                  value: "claude-haiku-5",
+                });
           await entered.promise;
           expect((await readResumedTail(sessionId)).persistedMode).toBe(
             phase === "rebuilding options" ? "acceptEdits" : "auto",
@@ -867,7 +867,10 @@ describe("ClaudeAcpAgent settings", () => {
           expect(modes).toEqual([expected]);
           expect(warnings).toHaveLength(phase === "matching report" ? 1 : 0);
           expect(agent.sessions[sessionId].modes.currentModeId).toBe(expected);
-          expect(response.configOptions.find((o) => o.id === "mode")?.currentValue).toBe(expected);
+          if (response)
+            expect(response.configOptions.find((o) => o.id === "mode")?.currentValue).toBe(
+              expected,
+            );
           await agent.closeSession({ sessionId });
           expect((await readResumedTail(sessionId)).persistedMode).toBe(expected);
           expect((await agent.resumeSession(params)).modes?.currentModeId).toBe(expected);

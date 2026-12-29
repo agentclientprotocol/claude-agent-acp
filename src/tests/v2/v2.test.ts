@@ -36,6 +36,8 @@ import { V2Session } from "../../v2/session.js";
 import { SessionTasks } from "../../v2/tasks.js";
 import {
   appendSubagentTranscript,
+  autoModelListing,
+  autoModels,
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
@@ -3662,22 +3664,7 @@ describe("ACP v2 core", () => {
       expect(values(resumed.configOptions).mode).toBe("plan");
     });
 
-    const autoModels = [
-      {
-        value: "claude-opus-5",
-        displayName: "Opus 5",
-        description: "Supports auto",
-        supportsAutoMode: true,
-      },
-      {
-        value: "claude-haiku-5",
-        displayName: "Haiku 5",
-        description: "No auto",
-        supportsAutoMode: false,
-      },
-    ];
-
-    it.each(["reply", "matching report"])(
+    it.each(["reply", "matching report", "provider refresh"])(
       "persists an auto-mode downgrade before replying (%s)",
       async (source) => {
         const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
@@ -3688,10 +3675,16 @@ describe("ACP v2 core", () => {
         const client = v2Client();
         const resumed = await client.connect(async (agent) => {
           await initialize(agent);
+          const refresh = (revision: 1 | 2) => {
+            const { provider, response } = autoModelListing(revision);
+            vi.mocked(fetch).mockResolvedValueOnce(response);
+            return agent.request(v2.methods.agent.providers.set, provider);
+          };
+          if (source === "provider refresh") await refresh(1);
           await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
           const claude = sdk.processes.at(-1)!;
           const save = pauseModeSave();
-          if (source === "matching report") {
+          if (source !== "reply") {
             claude.setPermissionMode.mockImplementationOnce(async () => {
               claude.send({
                 type: "system",
@@ -3704,17 +3697,21 @@ describe("ACP v2 core", () => {
               return { mode: "acceptEdits" };
             });
           }
-          const switching = agent.request(v2.methods.agent.session.setConfigOption, {
-            sessionId: STORED,
-            configId: "model",
-            type: "id",
-            value: "claude-haiku-5",
-          });
+          const switching =
+            source === "provider refresh"
+              ? refresh(2)
+              : agent.request(v2.methods.agent.session.setConfigOption, {
+                  sessionId: STORED,
+                  configId: "model",
+                  type: "id",
+                  value: "claude-haiku-5",
+                });
           try {
             await save.started;
             const replied = vi.fn();
             void switching.then(replied, replied);
-            await agent.request(v2.methods.agent.session.options, { sessionId: STORED, cwd });
+            // A live session/options request waits for the provider refresh itself.
+            await agent.request(v2.methods.agent.session.list, {});
             expect(replied).not.toHaveBeenCalled();
           } finally {
             save.release();
@@ -3735,7 +3732,7 @@ describe("ACP v2 core", () => {
       },
     );
 
-    it.each(["reply", "newer report"])(
+    it.each(["reply", "newer report", "late reply"])(
       "does not warn about Accept edits when Auto resolves to plan (%s)",
       async (source) => {
         const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
@@ -3757,12 +3754,26 @@ describe("ACP v2 core", () => {
           await set("model", "claude-haiku-5");
           const claude = sdk.processes.at(-1)!;
           if (source === "reply") claude.setPermissionMode.mockResolvedValueOnce({ mode: "plan" });
+          const reply = Promise.withResolvers<void>();
+          if (source === "late reply") {
+            claude.setPermissionMode.mockImplementationOnce(async () => {
+              claude.send({
+                type: "system",
+                subtype: "status",
+                status: null,
+                permissionMode: "acceptEdits",
+                uuid: randomUUID(),
+              });
+              await reply.promise;
+              return { mode: "acceptEdits" };
+            });
+          }
           const save = pauseModeSave();
           const selecting = set("mode", "auto");
           try {
             await save.started;
             expect(claude.setPermissionMode).toHaveBeenLastCalledWith("acceptEdits");
-            if (source === "newer report") {
+            if (source !== "reply") {
               claude.send({
                 type: "system",
                 subtype: "status",
@@ -3780,6 +3791,7 @@ describe("ACP v2 core", () => {
               );
             }
           } finally {
+            reply.resolve();
             save.release();
           }
           expect(values((await selecting).configOptions).mode).toBe("plan");

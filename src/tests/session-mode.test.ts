@@ -176,6 +176,35 @@ describe("session mode", () => {
     expect(notifications.sessionUpdate).not.toHaveBeenCalled();
   });
 
+  it.each(["acceptEdits", "plan"])(
+    "does not repeat a reported Auto fallback or overwrite a later mode (%s)",
+    async (latest) => {
+      const session = createSession({
+        modelInfos: [
+          { value: "opus", displayName: "Opus", description: "", supportsAutoMode: false },
+        ],
+      });
+      const updates: SessionNotification[] = [];
+      const persistMode = vi.fn(async () => {});
+      const { manager } = createManager(session, updates, { persistMode, supportsNotices: true });
+      vi.mocked(session.query.setPermissionMode).mockImplementationOnce(async () => {
+        await manager.modeReported(SESSION_ID, session, "acceptEdits");
+        if (latest === "plan") await manager.modeReported(SESSION_ID, session, "plan");
+        return { mode: "acceptEdits" };
+      });
+      await manager.setSessionMode({ sessionId: SESSION_ID, modeId: "auto" });
+      const reports = latest === "plan" ? ["acceptEdits", "plan"] : ["acceptEdits"];
+      expect(session.modes.currentModeId).toBe(latest);
+      expect(persistMode.mock.calls).toEqual(reports.map((mode) => [SESSION_ID, mode]));
+      expect(
+        updates.filter(({ update }) => update.sessionUpdate === "current_mode_update"),
+      ).toHaveLength(reports.length);
+      expect(updates.filter(({ update }) => update.sessionUpdate === "notice")).toHaveLength(
+        latest === "plan" ? 0 : 1,
+      );
+    },
+  );
+
   it("keeps a later CLI mode when an Auto fallback warning finishes late", async () => {
     const session = createSession({
       modelInfos: [

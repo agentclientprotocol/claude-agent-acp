@@ -27,6 +27,36 @@ import path from "node:path";
  *  default. */
 export const DEFAULT_CONTEXT_USAGE = { totalTokens: 0, rawMaxTokens: 200000 };
 
+export const autoModels = [
+  {
+    value: "claude-opus-5",
+    displayName: "Opus 5",
+    description: "Supports auto",
+    supportsAutoMode: true,
+  },
+  {
+    value: "claude-haiku-5",
+    displayName: "Haiku 5",
+    description: "No auto",
+    supportsAutoMode: false,
+  },
+];
+
+/** The same provider drops its only Auto-capable model on the second refresh. */
+export function autoModelListing(revision: 1 | 2) {
+  const models =
+    revision === 1 ? autoModels : autoModels.filter((model) => !model.supportsAutoMode);
+  return {
+    response: Response.json({ data: models.map(({ value }) => ({ id: value })) }),
+    provider: {
+      providerId: "main",
+      apiType: "anthropic" as const,
+      baseUrl: "https://gateway.example.com",
+      _meta: { jetbrains: { air: { modelList: { revision } } } },
+    },
+  };
+}
+
 /** The catalog names of the models that the fake Claude Code of {@link catalogRows} knows. */
 const CATALOG: Record<string, string> = {
   "anthropic/claude-opus-5.5": "Opus 5.5",

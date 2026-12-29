@@ -11878,8 +11878,8 @@ export class ClaudeAcpAgent {
   }
 
   /** Gives the running query of the session the model list of `config` (`refreshSessionModelList`). */
-  private refreshModelList(sessionId: string, config: ProviderConfig): Promise<void> {
-    return refreshSessionModelList(sessionId, config, {
+  private async refreshModelList(sessionId: string, config: ProviderConfig): Promise<void> {
+    await refreshSessionModelList(sessionId, config, {
       current: () => this.sessions[sessionId],
       applyModel: (modelId) =>
         this.applyConfigOptionValue(sessionId, this.sessions[sessionId], MODEL_CONFIG_ID, modelId),
@@ -11891,6 +11891,7 @@ export class ClaudeAcpAgent {
         }),
       logger: this.logger,
     });
+    await waitForSessionModeWrites(sessionId);
   }
 
   /** Starts a new query for the session under the new provider and restores its choices. */
