@@ -13,6 +13,7 @@ import type {
   HookCallbackMatcher,
   ModelInfo,
   Options,
+  PermissionMode,
   SDKControlGetUsageResponse,
   Settings,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -26,6 +27,40 @@ import path from "node:path";
  *  DEFAULT_CONTEXT_WINDOW, so a test can tell a window that was read from the
  *  default. */
 export const DEFAULT_CONTEXT_USAGE = { totalTokens: 0, rawMaxTokens: 200000 };
+
+export function modeStatus(sessionId: string, permissionMode: PermissionMode) {
+  return {
+    type: "system",
+    subtype: "status",
+    permissionMode,
+    status: null,
+    session_id: sessionId,
+    uuid: randomUUID(),
+  } as const;
+}
+
+export async function runEnterPlanModeHook(
+  options: Options,
+  sessionId: string,
+  cwd: string,
+  transcript: string,
+) {
+  const hook = options.hooks!.PostToolUse!.at(-1)!.hooks.at(-1)!;
+  await hook(
+    {
+      hook_event_name: "PostToolUse",
+      tool_name: "EnterPlanMode",
+      tool_use_id: "toolu_plan",
+      tool_input: {},
+      tool_response: {},
+      session_id: sessionId,
+      cwd,
+      transcript_path: transcript,
+    },
+    "toolu_plan",
+    { signal: new AbortController().signal },
+  );
+}
 
 export const autoModels = [
   {

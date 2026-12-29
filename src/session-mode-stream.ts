@@ -94,9 +94,9 @@ export class SessionModeStream implements AsyncIterableIterator<SDKMessage, void
 
   /** Hooks bypass the queue. Protect queued frames even while we count
    * them so the hook can return without waiting for the consumer. */
-  markChange(): { through: number } {
-    const mark = { through: Infinity };
-    void this.beforeSelection().then((position) => {
+  markChange() {
+    const mark = { through: Infinity, ready: this.beforeSelection() };
+    void mark.ready.then((position) => {
       mark.through = position;
     });
     return mark;

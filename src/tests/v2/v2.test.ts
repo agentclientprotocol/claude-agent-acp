@@ -41,6 +41,8 @@ import {
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
+  modeStatus,
+  runEnterPlanModeHook,
   thinkingSignature,
   transcriptAssistant,
   transcriptCall,
@@ -3545,20 +3547,11 @@ describe("ACP v2 core", () => {
           const start = client.sessionUpdates.length;
           try {
             if (source === "EnterPlanMode") {
-              const hook = claude.options.hooks!.PostToolUse!.at(-1)!.hooks[0];
-              await hook(
-                {
-                  hook_event_name: "PostToolUse",
-                  tool_name: source,
-                  tool_use_id: "toolu_plan",
-                  tool_input: {},
-                  tool_response: {},
-                  session_id: STORED,
-                  cwd,
-                  transcript_path: path.join(directory, STORED + ".jsonl"),
-                },
-                "toolu_plan",
-                { signal: new AbortController().signal },
+              await runEnterPlanModeHook(
+                claude.options,
+                STORED,
+                cwd,
+                path.join(directory, STORED + ".jsonl"),
               );
             }
             claude.send({
@@ -3651,6 +3644,45 @@ describe("ACP v2 core", () => {
         });
       },
     );
+
+    it("saves a new status immediately after the hook confirms a reported plan", async () => {
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      const directory = path.join(tempDir, "claude", "projects", project);
+      await writeTranscript(directory, STORED, [
+        transcriptUser("u1", "hello", { permissionMode: "acceptEdits" }),
+      ]);
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await initialize(agent);
+        const params = { sessionId: STORED, cwd };
+        await agent.request(v2.methods.agent.session.resume, params);
+        const claude = sdk.processes.at(-1)!;
+        const report = async (mode: "plan" | "default") => {
+          const start = client.sessionUpdates.length;
+          claude.send(modeStatus(STORED, mode));
+          await vi.waitFor(() =>
+            expect(client.sessionUpdates.slice(start)).toContainEqual({
+              sessionUpdate: "config_option_update",
+              configOptions: expect.arrayContaining([
+                expect.objectContaining({ configId: "mode", currentValue: mode }),
+              ]),
+            }),
+          );
+        };
+        await report("plan");
+        await runEnterPlanModeHook(
+          claude.options,
+          STORED,
+          cwd,
+          path.join(directory, STORED + ".jsonl"),
+        );
+        await report("default");
+        await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+        const resumed = await agent.request(v2.methods.agent.session.resume, params);
+        expect(values(resumed.configOptions).mode).toBe("default");
+        expect(sdk.processes.at(-1)?.options.permissionMode).toBe("default");
+      });
+    });
 
     it("restores the latest persisted mode on a new session/resume", async () => {
       const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");

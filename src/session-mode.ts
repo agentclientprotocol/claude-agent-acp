@@ -69,7 +69,7 @@ type ModeReports = {
   /** Last message already received before the successful request. */
   beforeSelection: number;
   /** A hook or approval can overtake the stream without a mode request. */
-  change?: { through: number };
+  change?: ReturnType<SessionModeStream["markChange"]>;
   /** Position of the report that set the effective mode, if any. */
   reportedAt?: number;
   remaining: Map<PermissionMode, number>;
@@ -330,6 +330,12 @@ export class SessionModeManager<S extends SessionMode> {
 
   messages(session: SessionMode, query: AsyncIterator<SDKMessage, void>): SessionModeStream {
     return (this.modeReports(session).stream ??= new SessionModeStream(query));
+  }
+
+  /** Finish counting queued frames before answering EnterPlanMode. A status
+   * sent just after the hook returns belongs to a later change. */
+  async waitForQueuedReports(session: SessionMode): Promise<void> {
+    await this.reports.get(session.query)?.change?.ready;
   }
 
   promptQueued(session: SessionMode): void {

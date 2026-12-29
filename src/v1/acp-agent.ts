@@ -11302,6 +11302,7 @@ export class ClaudeAcpAgent {
                     .catch((error) =>
                       this.logger.error(`Session ${sessionId}: failed to report plan mode:`, error),
                     );
+                  return this.sessionModes.waitForQueuedReports(entered);
                 },
               }),
             ],

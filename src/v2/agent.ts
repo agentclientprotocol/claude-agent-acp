@@ -1562,7 +1562,14 @@ class V2Agent implements AgentHandle, SessionConnection {
           subagent.PostToolUse,
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
           {
-            hooks: [createPostToolUseHook({ onEnterPlanMode: () => session.modeChanged("plan") })],
+            hooks: [
+              createPostToolUseHook({
+                onEnterPlanMode: () => {
+                  void session.modeChanged("plan");
+                  return session.config.waitForQueuedReports();
+                },
+              }),
+            ],
           },
         ],
         PostModelSwitch: [

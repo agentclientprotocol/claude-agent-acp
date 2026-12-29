@@ -10,6 +10,8 @@ import {
   catalogRows,
   cliSettingsReport,
   makeMockQuery,
+  modeStatus,
+  runEnterPlanModeHook,
 } from "../helpers.js";
 
 const { querySpy } = vi.hoisted(() => ({
@@ -644,6 +646,37 @@ describe("ClaudeAcpAgent settings", () => {
         }
       },
     );
+
+    it("saves a new status immediately after the hook confirms a reported plan", async () => {
+      const { agent, projectDir, getCapturedOptions } = await setup([user("acceptEdits")]);
+      const { Pushable } = await import("../../utils.js");
+      const queue = new Pushable<ReturnType<typeof modeStatus>>();
+      const iterator = queue[Symbol.asyncIterator]();
+      querySpy.mockReturnValueOnce(
+        makeMockQuery({ next: () => iterator.next(), close: () => queue.end() }),
+      );
+      const params = { sessionId, cwd: projectDir, mcpServers: [] };
+      try {
+        await agent.resumeSession(params);
+        const live = agent.sessions[sessionId];
+        queue.push(modeStatus(sessionId, "plan"));
+        await vi.waitFor(() => expect(live.modes.currentModeId).toBe("plan"));
+        await runEnterPlanModeHook(
+          querySpy.mock.calls[0][0].options,
+          sessionId,
+          projectDir,
+          path.join(tempDir, "projects", "-project", `${sessionId}.jsonl`),
+        );
+        queue.push(modeStatus(sessionId, "default"));
+        await vi.waitFor(() => expect(live.modes.currentModeId).toBe("default"));
+        await agent.closeSession({ sessionId });
+        expect((await agent.resumeSession(params)).modes?.currentModeId).toBe("default");
+        expect(getCapturedOptions().permissionMode).toBe("default");
+      } finally {
+        queue.end();
+        await agent.dispose();
+      }
+    });
 
     it("restores a mode changed after the transcript prompt on session/load", async () => {
       const { agent, projectDir } = await setup([user("bypassPermissions")]);
