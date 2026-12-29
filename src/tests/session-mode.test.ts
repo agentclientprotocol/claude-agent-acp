@@ -163,6 +163,41 @@ describe("session mode", () => {
     expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "plan");
   });
 
+  it("saves a confirmed plan even when earlier mode reports arrive during the request", async () => {
+    const session = createSession();
+    session.modes.currentModeId = "plan";
+    const persistMode = vi.fn(async () => {});
+    const updates: SessionNotification[] = [];
+    const { manager } = createManager(session, updates, { persistMode });
+    const queued: PermissionMode[] = [];
+    vi.mocked(session.query.setPermissionMode).mockImplementation(async (mode) => {
+      // The control replies can get ahead of the query's message stream.
+      if (mode === "plan") {
+        for (const earlier of queued) await manager.modeReported(SESSION_ID, session, earlier);
+      }
+      queued.push(mode);
+      return { mode };
+    });
+    for (const modeId of ["default", "acceptEdits", "plan"]) {
+      await manager.setSessionMode({ sessionId: SESSION_ID, modeId });
+    }
+    expect(session.modes.currentModeId).toBe("plan");
+    expect(updates.at(-1)).toEqual(configUpdate("plan"));
+    expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "plan");
+  });
+
+  it("keeps a reported plan when the reply names no mode", async () => {
+    const session = createSession();
+    const persistMode = vi.fn(async () => {});
+    const { manager } = createManager(session, [], { persistMode });
+    vi.mocked(session.query.setPermissionMode).mockImplementationOnce(async () => {
+      await manager.modeReported(SESSION_ID, session, "plan");
+      return undefined;
+    });
+    await manager.setSessionMode({ sessionId: SESSION_ID, modeId: "acceptEdits" });
+    expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "plan");
+  });
+
   it("skips the Auto fallback warning when Claude Code names plan instead", async () => {
     const session = createSession({
       modelInfos: [
@@ -176,9 +211,13 @@ describe("session mode", () => {
     expect(notifications.sessionUpdate).not.toHaveBeenCalled();
   });
 
-  it.each(["acceptEdits", "plan"])(
-    "does not repeat a reported Auto fallback or overwrite a later mode (%s)",
-    async (latest) => {
+  it.each([
+    { requested: "auto", latest: "acceptEdits" },
+    { requested: "auto", latest: "plan" },
+    { requested: "acceptEdits", latest: "plan" },
+  ])(
+    "does not repeat or undo a transition reported during $requested selection (now $latest)",
+    async ({ requested, latest }) => {
       const session = createSession({
         modelInfos: [
           { value: "opus", displayName: "Opus", description: "", supportsAutoMode: false },
@@ -192,7 +231,7 @@ describe("session mode", () => {
         if (latest === "plan") await manager.modeReported(SESSION_ID, session, "plan");
         return { mode: "acceptEdits" };
       });
-      await manager.setSessionMode({ sessionId: SESSION_ID, modeId: "auto" });
+      await manager.setSessionMode({ sessionId: SESSION_ID, modeId: requested });
       const reports = latest === "plan" ? ["acceptEdits", "plan"] : ["acceptEdits"];
       expect(session.modes.currentModeId).toBe(latest);
       expect(persistMode.mock.calls).toEqual(reports.map((mode) => [SESSION_ID, mode]));

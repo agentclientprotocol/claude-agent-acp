@@ -50,6 +50,12 @@ export type SessionMode = {
   prePlanMode?: string;
 };
 
+type ModeReply = {
+  mode: PermissionMode;
+  /** The SDK named an available mode in its reply. */
+  confirmed: boolean;
+};
+
 type ModeChange = {
   modes: SessionModeState;
   /** A preceding status report already announced the mode to the client. */
@@ -255,7 +261,7 @@ export class SessionModeManager<S extends SessionMode> {
         "Failed to sync permissionMode to SDK:",
       );
       // Keep the policy-selected startup mode if the SDK refuses the switch.
-      effectiveMode = synced ?? effectiveMode;
+      effectiveMode = synced?.mode ?? effectiveMode;
     }
 
     return {
@@ -348,29 +354,36 @@ export class SessionModeManager<S extends SessionMode> {
     const previous = session.modes;
     if (previous.currentModeId !== "auto" || model === undefined || model.supportsAutoMode === true)
       return;
-    const mode = await this.trySyncMode(
+    const reply = await this.trySyncMode(
       session.query,
       previous.availableModes,
       AUTO_MODE_FALLBACK,
       `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
     );
-    if (mode === undefined || mode === previous.currentModeId) return;
-    return this.recordModeReply(sessionId, session, previous, mode);
+    if (!reply || reply.mode === previous.currentModeId) return;
+    return this.recordModeReply(sessionId, session, previous, "auto", reply);
   }
 
   private async recordModeReply(
     sessionId: string,
     session: SessionMode,
     previous: SessionModeState,
-    mode: PermissionMode,
+    requested: PermissionMode,
+    { mode, confirmed }: ModeReply,
   ): Promise<ModeChange | undefined> {
     if (this.options.getSession(sessionId) !== session) return;
-    // The status frame can precede the reply. A matching report still calls
-    // for the fallback warning, but the frame already started the save
-    // and announced the mode.
     if (session.modes !== previous) {
-      if (session.modes.currentModeId !== mode) return;
-      return { modes: session.modes, alreadyReported: true };
+      // A matching frame already queued the save and announced the mode.
+      if (session.modes.currentModeId === mode) {
+        return { modes: session.modes, alreadyReported: true };
+      }
+      // Status frames have no request ID and can belong to earlier selections.
+      // Trust a named reply to an explicit choice, but never replace a report
+      // with a guess or a late Auto fallback.
+      if (!confirmed || (requested === "auto" && mode === AUTO_MODE_FALLBACK)) return;
+      // If the session entered plan from this very mode while the reply
+      // was pending, recording it again would silently exit plan.
+      if (session.prePlanMode === mode) return;
     }
     const saving = this.recordMode(sessionId, session, mode);
     const changed = session.modes;
@@ -400,9 +413,9 @@ export class SessionModeManager<S extends SessionMode> {
 
     const askedMode = this.effectiveMode(session, requestedMode);
     const previous = session.modes;
-    let modeInEffect;
+    let reply;
     try {
-      modeInEffect = await this.setQueryMode(session, askedMode);
+      reply = await this.setQueryMode(session.query, previous.availableModes, askedMode);
     } catch (error) {
       if (error instanceof Error) {
         if (!error.message) error.message = "Invalid Mode";
@@ -412,53 +425,35 @@ export class SessionModeManager<S extends SessionMode> {
       throw new Error("Invalid Mode");
     }
 
-    const change = await this.recordModeReply(sessionId, session, previous, modeInEffect);
+    const change = await this.recordModeReply(sessionId, session, previous, requestedMode, reply);
     if (!change || session.modes !== change.modes || this.options.getSession(sessionId) !== session)
       return;
-    if (askedMode !== requestedMode && modeInEffect === AUTO_MODE_FALLBACK) {
+    if (askedMode !== requestedMode && reply.mode === AUTO_MODE_FALLBACK) {
       if (deferWarning) this.deferFallbackWarning(session);
       else await this.publishFallbackWarning(sessionId, session);
     }
-    if (!change.alreadyReported && session.modes === change.modes) return modeInEffect;
+    if (!change.alreadyReported && session.modes === change.modes) return reply.mode;
   }
 
   /**
-   * Sets `mode` on the session's query, and returns the mode that Claude Code
-   * names as in effect in its answer (SDK 0.3.332). That is not always the
-   * mode asked for, so the session records the answer.
-   *
-   * Returns `mode` where the answer names no mode, as from a Claude Code
-   * before 2.1.332, or names one that the session does not offer: the
-   * session's current mode is always one of its `availableModes`. Rejects
-   * where Claude Code refuses the mode, e.g. "Cannot set permission mode to
-   * auto: auto mode disabled by settings".
+   * Claude Code can confirm a different mode than the one requested.
+   * If the reply omits the mode (before 2.1.332) or the session does
+   * not offer it, use the requested mode only as an estimate.
    */
-  async setQueryMode(
-    session: Pick<SessionMode, "query" | "modes">,
-    mode: PermissionMode,
-  ): Promise<PermissionMode> {
-    return this.namedMode(
-      session.modes.availableModes,
-      mode,
-      await session.query.setPermissionMode(mode),
-    );
-  }
-
-  /** The mode of Claude Code's `answer` to a request for `asked` (see {@link setQueryMode}). */
-  private namedMode(
+  private async setQueryMode(
+    query: Pick<Query, "setPermissionMode">,
     availableModes: SessionModeState["availableModes"],
     asked: PermissionMode,
-    answer: Awaited<ReturnType<Query["setPermissionMode"]>>,
-  ): PermissionMode {
-    const named = answer?.mode;
-    if (named === undefined || named === asked) return asked;
+  ): Promise<ModeReply> {
+    const named = (await query.setPermissionMode(asked))?.mode;
+    if (named === undefined) return { mode: asked, confirmed: false };
     if (!this.isAvailable(availableModes, named)) {
       this.options.logError(
         `Claude Code is in permission mode "${named}" after a request for "${asked}", and the session does not offer "${named}"; keeping "${asked}".`,
       );
-      return asked;
+      return { mode: asked, confirmed: false };
     }
-    return named;
+    return { mode: named, confirmed: true };
   }
 
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -642,9 +637,9 @@ export class SessionModeManager<S extends SessionMode> {
     availableModes: SessionModeState["availableModes"],
     mode: PermissionMode,
     errorMessage: string,
-  ): Promise<PermissionMode | undefined> {
+  ): Promise<ModeReply | undefined> {
     try {
-      return this.namedMode(availableModes, mode, await query.setPermissionMode(mode));
+      return await this.setQueryMode(query, availableModes, mode);
     } catch (error) {
       this.options.logError(errorMessage, error);
       return undefined;
