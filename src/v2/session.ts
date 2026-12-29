@@ -739,10 +739,11 @@ export class V2Session implements RequestTarget {
             // A `next` prompt that Claude Code takes in after the cycle's
             // last tool call runs as a second cycle: the turn waits for it.
             if (message.priority !== "later") this.steeredPrompts.add(uuid);
+          } else {
+            this.config.promptQueued();
           }
           pending.pushed = true;
           this.adapterCommands.pushed(uuid);
-          this.config.promptQueued();
           this.input.push(message);
           this.reports.promptQueued(request.prompt);
         });
@@ -1173,7 +1174,7 @@ export class V2Session implements RequestTarget {
 
   private async consume(query: Query): Promise<void> {
     try {
-      for await (const message of query) {
+      for await (const message of this.config.messages(query)) {
         if (this.closed) break;
         try {
           // Yielding on a synchronous frame can let a permission request

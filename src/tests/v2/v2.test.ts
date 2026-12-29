@@ -3688,6 +3688,70 @@ describe("ACP v2 core", () => {
       expect(values(resumed.configOptions).mode).toBe("plan");
     });
 
+    it("keeps the running prompt's mode snapshot when a steering prompt is withdrawn", async () => {
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+        transcriptUser("u1", "hello", { permissionMode: "plan" }),
+      ]);
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await initialize(agent);
+        const params = { sessionId: STORED, cwd };
+        await agent.request(v2.methods.agent.session.resume, params);
+        const claude = sdk.processes.at(-1)!;
+        const input = { sessionId: STORED, prompt: PROMPT };
+        const first = agent.request(v2.methods.agent.session.prompt, input);
+        claude.send(sessionState("running"));
+        claude.send(lifecycle(await claude.prompt(0), "started"));
+        await first;
+        for (const value of ["acceptEdits", "plan"]) {
+          await agent.request(v2.methods.agent.session.setConfigOption, {
+            sessionId: STORED,
+            configId: "mode",
+            type: "id",
+            value,
+          });
+        }
+        const controller = new AbortController();
+        const queued = agent
+          .request(v2.methods.agent.session.prompt, input, {
+            cancellationSignal: controller.signal,
+          })
+          .catch((error: unknown) => error);
+        expect((await claude.prompt(1)).priority).toBe("next");
+        controller.abort();
+        expect(await queued).toMatchObject({ code: -32800 });
+
+        // The init belongs to the first prompt. Close after only the first selection's echo.
+        const start = client.sessionUpdates.length;
+        claude.send({
+          type: "system",
+          subtype: "init",
+          permissionMode: "plan",
+          mcp_servers: [],
+          uuid: randomUUID(),
+        });
+        claude.send({
+          type: "system",
+          subtype: "status",
+          status: null,
+          permissionMode: "acceptEdits",
+          uuid: randomUUID(),
+        });
+        await vi.waitFor(() =>
+          expect(client.sessionUpdates.slice(start)).toContainEqual({
+            sessionUpdate: "config_option_update",
+            configOptions: expect.arrayContaining([
+              expect.objectContaining({ configId: "mode", currentValue: "acceptEdits" }),
+            ]),
+          }),
+        );
+        await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+        const resumed = await agent.request(v2.methods.agent.session.resume, params);
+        expect(values(resumed.configOptions).mode).toBe("plan");
+      });
+    });
+
     it.each(["reply", "matching report", "provider refresh"])(
       "persists an auto-mode downgrade before replying (%s)",
       async (source) => {

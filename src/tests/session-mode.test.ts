@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import type { PermissionMode } from "@anthropic-ai/claude-agent-sdk";
+import type { PermissionMode, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { randomUUID } from "node:crypto";
+import { Pushable } from "../utils.js";
+import { SessionModeStream } from "../session-mode-stream.js";
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import {
   AUTO_MODE_FALLBACK,
@@ -282,6 +285,74 @@ describe("session mode", () => {
     await manager.modeReported(SESSION_ID, session, "acceptEdits");
     expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "acceptEdits");
   });
+
+  it.each(["after", "backlog", "during", "refused"])(
+    "orders an independent status queued before a mode request (%s)",
+    async (when) => {
+      const session = createSession();
+      session.modes.currentModeId = "auto";
+      const persistMode = vi.fn(async () => {});
+      const { manager } = createManager(session, [], { persistMode });
+      const input = new Pushable<SDKMessage>();
+      const messages = manager.messages(session, input[Symbol.asyncIterator]());
+      const send = (permissionMode: PermissionMode) =>
+        input.push({
+          type: "system",
+          subtype: "status",
+          status: null,
+          session_id: SESSION_ID,
+          uuid: randomUUID(),
+          permissionMode,
+        });
+      const receive = async () => {
+        const { value } = await messages.next();
+        if (value?.type !== "system" || value.subtype !== "status" || !value.permissionMode) {
+          throw new Error("Expected a mode status");
+        }
+        await manager.modeReported(SESSION_ID, session, value.permissionMode);
+      };
+      // Claude Code left Auto before the client made its selection.
+      if (when === "backlog") {
+        for (let i = 0; i < 300; i++) {
+          input.push({
+            type: "system",
+            subtype: "status",
+            status: null,
+            session_id: SESSION_ID,
+            uuid: randomUUID(),
+          });
+        }
+      }
+      send("default");
+      vi.mocked(session.query.setPermissionMode).mockImplementation(async (mode) => {
+        if (when === "refused") throw new Error("refused");
+        if (when === "during") await receive();
+        send(mode);
+        return undefined;
+      });
+      if (when === "refused") {
+        await expect(manager.selectMode(SESSION_ID, "plan")).rejects.toThrow("refused");
+        await receive();
+        expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "default");
+        return;
+      }
+      if (when !== "during") await manager.selectMode(SESSION_ID, "acceptEdits");
+      await manager.selectMode(SESSION_ID, "plan");
+      if (when === "backlog") {
+        for (let i = 0; i < 300; i++) await messages.next();
+      }
+      if (when !== "during") {
+        await receive();
+        await receive();
+      }
+      expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "plan");
+      await receive();
+      // A genuinely later independent change must still be saved.
+      send("default");
+      await receive();
+      expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "default");
+    },
+  );
 
   it("keeps a reported plan when the reply names no mode", async () => {
     const session = createSession();
@@ -707,6 +778,47 @@ describe("session mode", () => {
     expect(change?.modes).toBe(session.modes);
     expect(session.modes.currentModeId).toBe("acceptEdits");
     expect(session.query.setPermissionMode).toHaveBeenCalledWith("acceptEdits");
+  });
+});
+
+describe("mode changes while the query consumer is busy", () => {
+  it("delivers the pending read once, including a later error", async () => {
+    const pending = Promise.withResolvers<IteratorResult<SDKMessage, void>>();
+    const next = vi.fn(() => pending.promise);
+    const messages = new SessionModeStream({ next });
+    expect(await messages.beforeSelection()).toBe(0);
+    expect(await messages.beforeSelection()).toBe(0);
+    const message = messages.next();
+    expect(next).toHaveBeenCalledTimes(1);
+    pending.reject(new Error("stream ended"));
+    await expect(message).rejects.toThrow("stream ended");
+  });
+
+  it("keeps a bounded backlog in order and stops reading at the end", async () => {
+    const frames = Array.from(
+      { length: 300 },
+      () =>
+        ({
+          type: "system",
+          subtype: "status",
+          status: null,
+          session_id: SESSION_ID,
+          uuid: randomUUID(),
+        }) as const,
+    );
+    let read = 0;
+    const messages = new SessionModeStream({
+      next: async () =>
+        read < frames.length
+          ? { done: false, value: frames[read++] }
+          : { done: true, value: undefined },
+    });
+    const boundary = await messages.beforeSelection();
+    expect(boundary).toBeGreaterThan(0);
+    expect(boundary).toBeLessThan(frames.length);
+    const seen = [];
+    for await (const message of messages) seen.push(message);
+    expect(seen).toEqual(frames);
   });
 });
 

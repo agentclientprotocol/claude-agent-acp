@@ -399,6 +399,10 @@ export class SessionConfig {
     this.rules.promptQueued(this.session);
   }
 
+  messages(query: Query) {
+    return this.rules.messages(this.session, query[Symbol.asyncIterator]());
+  }
+
   /**
    * Sets the value of `params` on the query, and records it once Claude Code
    * took it. The value is checked against the option as the session

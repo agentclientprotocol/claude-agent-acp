@@ -5069,6 +5069,7 @@ export class ClaudeAcpAgent {
     // settle "cancelled" even when query.next() is wedged (issue #680). Re-armed
     // after each fire so the consumer keeps serving later turns.
     let cancelController = session.cancelController!;
+    const messages = this.sessionModes.messages(session, session.query);
 
     // The in-flight query.next(), kept across abort wake-ups that don't
     // consume a message, so no yielded message is ever dropped — async
@@ -5089,9 +5090,7 @@ export class ClaudeAcpAgent {
         // pulled only after the pause.
         const pause = messageLoopYielder.maybeYield();
         if (pause) await pause;
-        pendingNext ??= session.query
-          .next()
-          .then((result) => ({ kind: "message" as const, result }));
+        pendingNext ??= messages.next().then((result) => ({ kind: "message" as const, result }));
         const nextMessage = pendingNext;
         // Fresh abort listener per iteration, removed when next() wins, so a
         // long-lived session doesn't accumulate listeners on one signal. An

@@ -11,10 +11,12 @@ import type {
   PermissionMode,
   PermissionResult,
   Query,
+  SDKMessage,
   Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { AIR_KIND_KEY, airOnlyMeta } from "./air-extension.js";
 import { autoModeDisabled, resolvePermissionMode } from "./permissions/modes.js";
+import { SessionModeStream } from "./session-mode-stream.js";
 import {
   noticeOrTranscriptUpdate,
   noticeTranscriptText,
@@ -63,6 +65,11 @@ type ModeReports = {
   effective: SessionModeState;
   /** The next init describes the mode at the start of the prompt. */
   atPrompt?: SessionModeState;
+  stream?: SessionModeStream;
+  /** Last message already received before the successful request. */
+  beforeSelection: number;
+  /** Position of the report that set the effective mode, if any. */
+  reportedAt?: number;
   remaining: Map<PermissionMode, number>;
 };
 
@@ -301,7 +308,7 @@ export class SessionModeManager<S extends SessionMode> {
   private modeReports(session: SessionMode): ModeReports {
     let reports = this.reports.get(session.query);
     if (!reports) {
-      reports = { effective: session.modes, remaining: new Map() };
+      reports = { effective: session.modes, remaining: new Map(), beforeSelection: 0 };
       this.reports.set(session.query, reports);
     }
     return reports;
@@ -312,12 +319,16 @@ export class SessionModeManager<S extends SessionMode> {
     this.setOptionsWithCurrentMode(session, session.configOptions);
   }
 
+  messages(session: SessionMode, query: AsyncIterator<SDKMessage, void>): SessionModeStream {
+    return (this.modeReports(session).stream ??= new SessionModeStream(query));
+  }
+
   promptQueued(session: SessionMode): void {
     const reports = this.modeReports(session);
     reports.atPrompt = reports.effective;
   }
 
-  syncConfig(session: SessionMode, mode: string): void {
+  syncConfig(session: SessionMode, mode: string, reportedAt?: number): void {
     const reports = this.modeReports(session);
     const previousMode = reports.effective.currentModeId;
     if (mode !== "plan") {
@@ -327,6 +338,7 @@ export class SessionModeManager<S extends SessionMode> {
     }
     this.showMode(session, mode);
     reports.effective = session.modes;
+    reports.reportedAt = reportedAt;
   }
 
   /** Claude Code can report a new mode while a model switch reads the effort setting. */
@@ -385,10 +397,7 @@ export class SessionModeManager<S extends SessionMode> {
     if (previous.currentModeId !== "auto" || model === undefined || model.supportsAutoMode === true)
       return;
     try {
-      const answer = await session.query.setPermissionMode(AUTO_MODE_FALLBACK);
-      const reply = this.modeReply(previous.availableModes, AUTO_MODE_FALLBACK, answer);
-      if (reply.mode === previous.currentModeId) return;
-      return this.recordModeReply(sessionId, session, previous, "auto", reply);
+      return await this.requestMode(sessionId, session, "auto", AUTO_MODE_FALLBACK, previous);
     } catch (error) {
       this.options.logError(
         `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
@@ -398,18 +407,29 @@ export class SessionModeManager<S extends SessionMode> {
     }
   }
 
-  /** Call in the same step that reads the SDK reply. EnterPlanMode can
-   * run before the next await resumes and must then be the later save. */
-  private async recordModeReply(
+  /** Read the SDK reply and queue the save in the same step. EnterPlanMode
+   * can run before the next await resumes and must then be the later save. */
+  private async requestMode(
     sessionId: string,
     session: SessionMode,
-    previous: SessionModeState,
     requested: PermissionMode,
-    { mode, confirmed }: ModeReply,
+    asked: PermissionMode,
+    fallbackFrom?: SessionModeState,
   ): Promise<ModeChange | undefined> {
+    const reports = this.modeReports(session);
+    const boundary = reports.stream?.beforeSelection() ?? 0;
+    const before = typeof boundary === "number" ? boundary : await boundary;
+    const previous = reports.effective;
+    if (fallbackFrom && previous !== fallbackFrom) return;
+    if (this.options.getSession(sessionId) !== session || session.queryClosed) return;
+    const answer = await session.query.setPermissionMode(asked);
     if (this.options.getSession(sessionId) !== session) return;
-    const effective = this.modeReports(session).effective;
-    if (effective !== previous) {
+    const { mode, confirmed } = this.modeReply(previous.availableModes, asked, answer);
+    if (fallbackFrom && mode === fallbackFrom.currentModeId) return;
+    const { effective, reportedAt } = reports;
+    // A frame that was already waiting when the request began can be
+    // handled during the request. Only a later change supersedes the reply.
+    if (effective !== previous && (reportedAt === undefined || reportedAt > before)) {
       // A matching frame already queued the save and announced the mode.
       if (effective.currentModeId === mode) {
         return { modes: effective, alreadyReported: true };
@@ -422,8 +442,9 @@ export class SessionModeManager<S extends SessionMode> {
       // was pending, recording it again would silently exit plan.
       if (session.prePlanMode === mode) return;
     }
+    reports.beforeSelection = before;
     const saving = this.recordMode(sessionId, session, mode);
-    const changed = this.modeReports(session).effective;
+    const changed = reports.effective;
     await saving;
     return { modes: changed, alreadyReported: false };
   }
@@ -449,11 +470,9 @@ export class SessionModeManager<S extends SessionMode> {
     }
 
     const askedMode = this.effectiveMode(session, requestedMode);
-    const previous = this.modeReports(session).effective;
-    let reply;
+    let change;
     try {
-      const answer = await session.query.setPermissionMode(askedMode);
-      reply = this.modeReply(previous.availableModes, askedMode, answer);
+      change = await this.requestMode(sessionId, session, requestedMode, askedMode);
     } catch (error) {
       if (error instanceof Error) {
         if (!error.message) error.message = "Invalid Mode";
@@ -463,12 +482,12 @@ export class SessionModeManager<S extends SessionMode> {
       throw new Error("Invalid Mode");
     }
 
-    const change = await this.recordModeReply(sessionId, session, previous, requestedMode, reply);
     if (!change || this.options.getSession(sessionId) !== session) return;
     if (askedMode !== requestedMode) {
       await this.warnIfFallbackCurrent(sessionId, session, change, deferWarning);
     }
-    if (!change.alreadyReported && session.modes === change.modes) return reply.mode;
+    if (!change.alreadyReported && session.modes === change.modes)
+      return change.modes.currentModeId as PermissionMode;
   }
 
   /**
@@ -559,6 +578,10 @@ export class SessionModeManager<S extends SessionMode> {
     source: "init" | "status",
   ): boolean {
     const { effective, remaining } = reports;
+    const earlier = reports.stream && reports.stream.position <= reports.beforeSelection;
+    // If the input filled the buffer, an unrelated report in the rest of
+    // that burst cannot establish that the pending echoes are finished.
+    const catchingUp = remaining.size > 0 && reports.stream?.catchingUp;
     if (source === "init") {
       const { atPrompt } = reports;
       reports.atPrompt = undefined;
@@ -566,12 +589,13 @@ export class SessionModeManager<S extends SessionMode> {
       // Code started that prompt in a different mode. Without a queued
       // prompt, an unchanged init alone doesn't retire pending statuses.
       const older = atPrompt ? atPrompt !== effective : mode === effective.currentModeId;
-      if (remaining.size && older) return true;
+      if (earlier || catchingUp || (remaining.size && older)) return true;
       remaining.clear();
       return false;
     }
     const count = remaining.get(mode);
     if (!count || (effective.currentModeId === mode && count === 1)) {
+      if (earlier || (!count && catchingUp)) return true;
       remaining.clear();
     } else if (count === 1) {
       remaining.delete(mode);
@@ -608,7 +632,7 @@ export class SessionModeManager<S extends SessionMode> {
       this.showMode(session, mode);
       return Promise.resolve();
     }
-    this.syncConfig(session, mode);
+    this.syncConfig(session, mode, reports.stream?.position);
     const saving = this.persistEffectiveMode(sessionId, mode);
     if (current !== mode) return saving;
   }
