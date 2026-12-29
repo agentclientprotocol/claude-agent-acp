@@ -286,31 +286,76 @@ describe("session mode", () => {
     expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "acceptEdits");
   });
 
-  it.each(["after", "backlog", "during", "refused"])(
+  function queuedModeReports() {
+    const session = createSession();
+    session.modes.currentModeId = "auto";
+    const persistMode = vi.fn(async () => {});
+    const { manager } = createManager(session, [], { persistMode });
+    const input = new Pushable<SDKMessage>();
+    // The SDK forwards the input stream through an async generator.
+    async function* query() {
+      for await (const message of input) yield message;
+    }
+    const messages = manager.messages(session, query());
+    const send = (permissionMode: PermissionMode) =>
+      input.push({
+        type: "system",
+        subtype: "status",
+        status: null,
+        session_id: SESSION_ID,
+        uuid: randomUUID(),
+        permissionMode,
+      });
+    const receive = async () => {
+      const { value } = await messages.next();
+      if (value?.type !== "system" || value.subtype !== "status" || !value.permissionMode) {
+        throw new Error("Expected a mode status");
+      }
+      await manager.modeReported(SESSION_ID, session, value.permissionMode);
+    };
+    return { session, manager, persistMode, input, messages, send, receive };
+  }
+
+  it.each(["hook", "pending read", "approval"])(
+    "keeps a plan change when an older status was already queued (%s)",
+    async (when) => {
+      const { session, manager, persistMode, send, receive } = queuedModeReports();
+      const pending = when === "pending read" ? receive() : undefined;
+      send("default");
+      const mode = when === "approval" ? "acceptEdits" : "plan";
+      // EnterPlanMode can have its own status waiting already. ExitPlanMode
+      // takes effect when the adapter returns the approval to Claude Code.
+      if (when === "approval") {
+        await manager.recordMode(SESSION_ID, session, mode);
+        send(mode);
+      } else {
+        send(mode);
+        await manager.modeReported(SESSION_ID, session, mode, "change");
+      }
+      await (pending ?? receive());
+      expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, mode);
+      await receive();
+      send("default");
+      await receive();
+      expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "default");
+    },
+  );
+
+  it("keeps plan when the hook confirms the displayed mode before queued changes arrive", async () => {
+    const { session, manager, persistMode, send, receive } = queuedModeReports();
+    session.modes.currentModeId = "plan";
+    send("default");
+    send("plan");
+    await manager.modeReported(SESSION_ID, session, "plan", "change");
+    await receive();
+    expect(manager.modeToRestore(session)).toBe("plan");
+    expect(persistMode).not.toHaveBeenCalled();
+  });
+
+  it.each(["after", "backlog", "during", "waiting", "refused"])(
     "orders an independent status queued before a mode request (%s)",
     async (when) => {
-      const session = createSession();
-      session.modes.currentModeId = "auto";
-      const persistMode = vi.fn(async () => {});
-      const { manager } = createManager(session, [], { persistMode });
-      const input = new Pushable<SDKMessage>();
-      const messages = manager.messages(session, input[Symbol.asyncIterator]());
-      const send = (permissionMode: PermissionMode) =>
-        input.push({
-          type: "system",
-          subtype: "status",
-          status: null,
-          session_id: SESSION_ID,
-          uuid: randomUUID(),
-          permissionMode,
-        });
-      const receive = async () => {
-        const { value } = await messages.next();
-        if (value?.type !== "system" || value.subtype !== "status" || !value.permissionMode) {
-          throw new Error("Expected a mode status");
-        }
-        await manager.modeReported(SESSION_ID, session, value.permissionMode);
-      };
+      const { session, manager, persistMode, input, messages, send, receive } = queuedModeReports();
       // Claude Code left Auto before the client made its selection.
       if (when === "backlog") {
         for (let i = 0; i < 300; i++) {
@@ -323,11 +368,13 @@ describe("session mode", () => {
           });
         }
       }
+      const pending = when === "waiting" ? receive() : undefined;
       send("default");
       vi.mocked(session.query.setPermissionMode).mockImplementation(async (mode) => {
         if (when === "refused") throw new Error("refused");
         if (when === "during") await receive();
         send(mode);
+        if (pending) await pending;
         return undefined;
       });
       if (when === "refused") {
@@ -336,12 +383,12 @@ describe("session mode", () => {
         expect(persistMode).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "default");
         return;
       }
-      if (when !== "during") await manager.selectMode(SESSION_ID, "acceptEdits");
+      if (when !== "during" && !pending) await manager.selectMode(SESSION_ID, "acceptEdits");
       await manager.selectMode(SESSION_ID, "plan");
       if (when === "backlog") {
         for (let i = 0; i < 300; i++) await messages.next();
       }
-      if (when !== "during") {
+      if (when !== "during" && !pending) {
         await receive();
         await receive();
       }

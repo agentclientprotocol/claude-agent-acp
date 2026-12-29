@@ -11,6 +11,7 @@ export class SessionModeStream implements AsyncIterableIterator<SDKMessage, void
   private delivered = 0;
   private received = 0;
   private reading = false;
+  private boundary?: Promise<number>;
   private ended = false;
   private overflow = false;
 
@@ -47,6 +48,8 @@ export class SessionModeStream implements AsyncIterableIterator<SDKMessage, void
         this.received++;
         this.reading = false;
         if (result.done) this.ended = true;
+        // An outstanding next() may have been forwarding an already queued frame.
+        if (this.boundary) this.collect();
       },
       () => {
         if (idle) clearImmediate(idle);
@@ -66,27 +69,37 @@ export class SessionModeStream implements AsyncIterableIterator<SDKMessage, void
 
   /** Stop at the next event-loop turn. Never wait for the CLI to send
    * another message, or drain an unbounded stream into the adapter. */
-  beforeSelection(): number | Promise<number> {
-    if (this.reading || this.ended) return this.received;
-    return new Promise((resolve) => {
-      let collecting = true;
-      const collect = () => {
-        if (!collecting || this.ended || this.reading) return;
-        if (this.queue.size >= MAX_BUFFERED_MESSAGES) {
-          this.overflow = true;
-          return;
-        }
-        const pending = this.read();
-        this.queue.set(this.received + 1, pending);
-        // next() delivers a failed read in its original place too.
-        void pending.then(collect, () => {});
-      };
-      setImmediate(() => {
-        collecting = false;
-        resolve(this.received);
+  beforeSelection(): Promise<number> {
+    if (!this.boundary) {
+      this.boundary = new Promise((resolve) => {
+        setImmediate(() => {
+          this.boundary = undefined;
+          resolve(this.received);
+        });
       });
-      collect();
+      this.collect();
+    }
+    return this.boundary;
+  }
+
+  private collect(): void {
+    if (this.ended || this.reading) return;
+    if (this.queue.size >= MAX_BUFFERED_MESSAGES) {
+      this.overflow = true;
+      return;
+    }
+    // next() delivers a failed read in its original place too.
+    this.queue.set(this.received + 1, this.read());
+  }
+
+  /** Hooks bypass the queue. Protect queued frames even while we count
+   * them so the hook can return without waiting for the consumer. */
+  markChange(): { through: number } {
+    const mark = { through: Infinity };
+    void this.beforeSelection().then((position) => {
+      mark.through = position;
     });
+    return mark;
   }
 
   get position(): number {

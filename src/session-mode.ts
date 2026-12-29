@@ -68,6 +68,8 @@ type ModeReports = {
   stream?: SessionModeStream;
   /** Last message already received before the successful request. */
   beforeSelection: number;
+  /** A hook or approval can overtake the stream without a mode request. */
+  change?: { through: number };
   /** Position of the report that set the effective mode, if any. */
   reportedAt?: number;
   remaining: Map<PermissionMode, number>;
@@ -424,8 +426,7 @@ export class SessionModeManager<S extends SessionMode> {
     fallbackFrom?: SessionModeState,
   ): Promise<ModeChange | undefined> {
     const reports = this.modeReports(session);
-    const boundary = reports.stream?.beforeSelection() ?? 0;
-    const before = typeof boundary === "number" ? boundary : await boundary;
+    const before = reports.stream ? await reports.stream.beforeSelection() : 0;
     const previous = reports.effective;
     if (fallbackFrom && previous !== fallbackFrom) return;
     if (this.options.getSession(sessionId) !== session || session.queryClosed) {
@@ -455,7 +456,8 @@ export class SessionModeManager<S extends SessionMode> {
       if (session.prePlanMode === mode) return;
     }
     reports.beforeSelection = before;
-    const saving = this.recordMode(sessionId, session, mode);
+    reports.change = undefined;
+    const saving = this.saveSelection(sessionId, session, mode);
     const changed = reports.effective;
     await saving;
     return { modes: changed, alreadyReported: false };
@@ -540,6 +542,16 @@ export class SessionModeManager<S extends SessionMode> {
    * for a client notification first can put an older mode last in the queue. */
   recordMode(sessionId: string, session: SessionMode, mode: PermissionMode): Promise<void> {
     if (this.options.getSession(sessionId) !== session) return Promise.resolve();
+    const reports = this.modeReports(session);
+    reports.change = reports.stream?.markChange();
+    return this.saveSelection(sessionId, session, mode);
+  }
+
+  private saveSelection(
+    sessionId: string,
+    session: SessionMode,
+    mode: PermissionMode,
+  ): Promise<void> {
     // A repeated selection can have its own status. Count by mode so the
     // space used stays bounded even when Claude Code omits the echoes.
     const { remaining } = this.modeReports(session);
@@ -589,11 +601,12 @@ export class SessionModeManager<S extends SessionMode> {
     mode: PermissionMode,
     source: "init" | "status",
   ): boolean {
-    const { effective, remaining } = reports;
-    const earlier = reports.stream && reports.stream.position <= reports.beforeSelection;
+    const { effective, remaining, stream, change } = reports;
+    const earlier = stream && stream.position <= reports.beforeSelection;
+    const beforeChange = stream && change && stream.position <= change.through;
     // If the input filled the buffer, an unrelated report in the rest of
     // that burst cannot establish that the pending echoes are finished.
-    const catchingUp = remaining.size > 0 && reports.stream?.catchingUp;
+    const catchingUp = remaining.size > 0 && stream?.catchingUp;
     if (source === "init") {
       const { atPrompt } = reports;
       reports.atPrompt = undefined;
@@ -601,13 +614,18 @@ export class SessionModeManager<S extends SessionMode> {
       // Code started that prompt in a different mode. Without a queued
       // prompt, an unchanged init alone doesn't retire pending statuses.
       const older = atPrompt ? atPrompt !== effective : mode === effective.currentModeId;
-      if (earlier || catchingUp || (remaining.size && older)) return true;
+      if (earlier || beforeChange || catchingUp || (remaining.size && older)) return true;
+      reports.change = undefined;
       remaining.clear();
       return false;
     }
     const count = remaining.get(mode);
     if (!count || (effective.currentModeId === mode && count === 1)) {
       if (earlier || (!count && catchingUp)) return true;
+      // The hook's own status can already be in the queue. A later
+      // independent change counts even if it follows in the same burst.
+      if (beforeChange && mode !== effective.currentModeId) return true;
+      reports.change = undefined;
       remaining.clear();
     } else if (count === 1) {
       remaining.delete(mode);
@@ -636,8 +654,9 @@ export class SessionModeManager<S extends SessionMode> {
     const reports = this.modeReports(session);
     const recorded = reports.effective.currentModeId;
     if (source === "change") {
+      reports.change = reports.stream?.markChange();
       if (current === mode && recorded === mode) return;
-      return this.recordMode(sessionId, session, mode);
+      return this.saveSelection(sessionId, session, mode);
     }
     if (this.consumeModeEcho(reports, mode, source) || recorded === mode) {
       if (current === mode) return;
