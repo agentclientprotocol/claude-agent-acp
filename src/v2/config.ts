@@ -89,6 +89,7 @@ import {
   AUTO_MODE_FALLBACK,
   MODE_CONFIG_ID,
   SessionModeManager,
+  type ModeSource,
   type SessionMode,
   type StartMode,
 } from "../session-mode.js";
@@ -593,12 +594,8 @@ export class SessionConfig {
     else await this.rules.publishFallbackWarning(this.sessionId, this.session);
   }
 
-  /** Claude Code's report starts a save only when it changes the mode. */
-  modeChanged(mode: PermissionMode): Promise<void> | undefined {
-    if (this.session.modes.currentModeId === mode || !this.availableModeIds().includes(mode)) {
-      return;
-    }
-    return this.rules.recordMode(this.sessionId, this.session, mode);
+  modeChanged(mode: PermissionMode, source: ModeSource = "change"): Promise<void> | undefined {
+    return this.rules.applyModeReport(this.sessionId, this.session, mode, source);
   }
 
   /**

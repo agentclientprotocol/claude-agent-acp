@@ -56,6 +56,13 @@ type ModeReply = {
   confirmed: boolean;
 };
 
+export type ModeSource = "init" | "status" | "change";
+
+type PendingModeReports = {
+  latest: PermissionMode;
+  remaining: Map<PermissionMode, number>;
+};
+
 type ModeChange = {
   modes: SessionModeState;
   /** A preceding status report already announced the mode to the client. */
@@ -207,6 +214,8 @@ export function startModeUnderPolicy(
 
 /** Owns session-mode policy and the ACP/SDK synchronization it requires. */
 export class SessionModeManager<S extends SessionMode> {
+  private readonly pendingReports = new WeakMap<SessionMode["query"], PendingModeReports>();
+
   constructor(private readonly options: SessionModeManagerOptions<S>) {}
 
   async initialize({
@@ -254,14 +263,13 @@ export class SessionModeManager<S extends SessionMode> {
     }
     // The query runs in `startedIn`: another mode is set on it.
     if (effectiveMode !== startedIn) {
-      const synced = await this.trySyncMode(
-        query,
-        availableModes,
-        effectiveMode,
-        "Failed to sync permissionMode to SDK:",
-      );
-      // Keep the policy-selected startup mode if the SDK refuses the switch.
-      effectiveMode = synced?.mode ?? effectiveMode;
+      try {
+        const answer = await query.setPermissionMode(effectiveMode);
+        effectiveMode = this.modeReply(availableModes, effectiveMode, answer).mode;
+      } catch (error) {
+        // Keep the policy-selected startup mode if the SDK refuses the switch.
+        this.options.logError("Failed to sync permissionMode to SDK:", error);
+      }
     }
 
     return {
@@ -354,16 +362,22 @@ export class SessionModeManager<S extends SessionMode> {
     const previous = session.modes;
     if (previous.currentModeId !== "auto" || model === undefined || model.supportsAutoMode === true)
       return;
-    const reply = await this.trySyncMode(
-      session.query,
-      previous.availableModes,
-      AUTO_MODE_FALLBACK,
-      `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
-    );
-    if (!reply || reply.mode === previous.currentModeId) return;
-    return this.recordModeReply(sessionId, session, previous, "auto", reply);
+    try {
+      const answer = await session.query.setPermissionMode(AUTO_MODE_FALLBACK);
+      const reply = this.modeReply(previous.availableModes, AUTO_MODE_FALLBACK, answer);
+      if (reply.mode === previous.currentModeId) return;
+      return this.recordModeReply(sessionId, session, previous, "auto", reply);
+    } catch (error) {
+      this.options.logError(
+        `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
+        error,
+      );
+      return;
+    }
   }
 
+  /** Call in the same step that reads the SDK reply. EnterPlanMode can
+   * run before the next await resumes and must then be the later save. */
   private async recordModeReply(
     sessionId: string,
     session: SessionMode,
@@ -372,7 +386,8 @@ export class SessionModeManager<S extends SessionMode> {
     { mode, confirmed }: ModeReply,
   ): Promise<ModeChange | undefined> {
     if (this.options.getSession(sessionId) !== session) return;
-    if (session.modes !== previous) {
+    const recorded = this.pendingReports.get(session.query)?.latest ?? session.modes.currentModeId;
+    if (session.modes !== previous && session.modes.currentModeId === recorded) {
       // A matching frame already queued the save and announced the mode.
       if (session.modes.currentModeId === mode) {
         return { modes: session.modes, alreadyReported: true };
@@ -415,7 +430,8 @@ export class SessionModeManager<S extends SessionMode> {
     const previous = session.modes;
     let reply;
     try {
-      reply = await this.setQueryMode(session.query, previous.availableModes, askedMode);
+      const answer = await session.query.setPermissionMode(askedMode);
+      reply = this.modeReply(previous.availableModes, askedMode, answer);
     } catch (error) {
       if (error instanceof Error) {
         if (!error.message) error.message = "Invalid Mode";
@@ -440,12 +456,12 @@ export class SessionModeManager<S extends SessionMode> {
    * If the reply omits the mode (before 2.1.332) or the session does
    * not offer it, use the requested mode only as an estimate.
    */
-  private async setQueryMode(
-    query: Pick<Query, "setPermissionMode">,
+  private modeReply(
     availableModes: SessionModeState["availableModes"],
     asked: PermissionMode,
-  ): Promise<ModeReply> {
-    const named = (await query.setPermissionMode(asked))?.mode;
+    answer: Awaited<ReturnType<Query["setPermissionMode"]>>,
+  ): ModeReply {
+    const named = answer?.mode;
     if (named === undefined) return { mode: asked, confirmed: false };
     if (!this.isAvailable(availableModes, named)) {
       this.options.logError(
@@ -473,6 +489,12 @@ export class SessionModeManager<S extends SessionMode> {
    * for a client notification first can put an older mode last in the queue. */
   recordMode(sessionId: string, session: SessionMode, mode: PermissionMode): Promise<void> {
     if (this.options.getSession(sessionId) !== session) return Promise.resolve();
+    // A repeated selection can have its own status. Count by mode so the
+    // space used stays bounded even when Claude Code omits the echoes.
+    const remaining =
+      this.pendingReports.get(session.query)?.remaining ?? new Map<PermissionMode, number>();
+    remaining.set(mode, (remaining.get(mode) ?? 0) + 1);
+    this.pendingReports.set(session.query, { latest: mode, remaining });
     this.syncConfig(session, mode);
     return this.persistEffectiveMode(sessionId, mode);
   }
@@ -511,35 +533,59 @@ export class SessionModeManager<S extends SessionMode> {
     });
   }
 
-  /**
-   * Records the mode that Claude Code reports for `session`, and tells the
-   * client. Claude Code reports the mode in the `init` frame at the start of
-   * each turn, and in a `status` frame after a change. That covers a change
-   * of its own: a session that starts in `auto` while settings disable Auto
-   * mode is in `default` a moment later, with a `status` frame or, when the
-   * change came before the answer to the initialize request, without one.
-   *
-   * Changes nothing for the mode already recorded, which is what a frame
-   * names after a change that the adapter asked for, and for a mode that the
-   * session does not offer, which is logged (see {@link setQueryMode}).
-   *
-   * Nothing ties a frame to the request that caused it. After two quick
-   * changes by the client, the first one's frame can arrive when the second
-   * mode is already recorded: the session then shows the first mode until
-   * the second frame arrives.
-   */
-  async modeReported(sessionId: string, session: S, mode: PermissionMode): Promise<void> {
-    // A frame of a query that the session no longer runs on is not its mode.
+  /** Status frames have no request ID. Assume a matching status echoes a
+   * pending change until the last echo, an unrelated status or the next
+   * turn's init. A hook or a permission answer is itself a change. */
+  private consumeModeEcho(session: SessionMode, mode: PermissionMode, source: ModeSource): boolean {
+    const pending = this.pendingReports.get(session.query);
+    if (!pending) return false;
+    const count = source === "status" ? pending.remaining.get(mode) : undefined;
+    if (!count || (pending.latest === mode && count === 1)) {
+      this.pendingReports.delete(session.query);
+    } else if (count === 1) {
+      pending.remaining.delete(mode);
+    } else {
+      pending.remaining.set(mode, count - 1);
+    }
+    return count !== undefined;
+  }
+
+  /** Keep reporting the stream in order, but do not save an old status
+   * over a later choice when the client closes before its echo arrives. */
+  applyModeReport(
+    sessionId: string,
+    session: S,
+    mode: PermissionMode,
+    source: ModeSource,
+  ): Promise<void> | undefined {
     if (this.options.getSession(sessionId) !== session) return;
-    if (session.modes.currentModeId === mode) return;
     if (!this.isAvailable(session.modes.availableModes, mode)) {
       this.options.logError(
         `Claude Code reports permission mode "${mode}", which the session does not offer; keeping "${session.modes.currentModeId}".`,
       );
       return;
     }
+    const current = session.modes.currentModeId;
+    const recorded = this.pendingReports.get(session.query)?.latest ?? current;
+    if (source === "change") {
+      if (current === mode && recorded === mode) return;
+      return this.recordMode(sessionId, session, mode);
+    }
+    const echo = this.consumeModeEcho(session, mode, source);
+    if (current !== mode) this.syncConfig(session, mode);
+    const saving =
+      !echo && recorded !== mode ? this.persistEffectiveMode(sessionId, mode) : undefined;
+    if (current !== mode) return saving ?? Promise.resolve();
+  }
+
+  async modeReported(
+    sessionId: string,
+    session: S,
+    mode: PermissionMode,
+    source: ModeSource = "status",
+  ): Promise<void> {
     // The SDK stream can continue while the write drains. Close waits for it.
-    void this.recordMode(sessionId, session, mode);
+    if (!this.applyModeReport(sessionId, session, mode, source)) return;
     await this.publishModeChange(sessionId, session, mode);
   }
 
@@ -625,24 +671,6 @@ export class SessionModeManager<S extends SessionMode> {
         return modeId;
       default:
         throw RequestError.invalidParams(undefined, `Invalid Mode: ${modeId}`);
-    }
-  }
-
-  /**
-   * Sets `mode` on the query, and returns the mode then in effect (see
-   * {@link setQueryMode}). A failed request confirms no mode.
-   */
-  private async trySyncMode(
-    query: Pick<Query, "setPermissionMode">,
-    availableModes: SessionModeState["availableModes"],
-    mode: PermissionMode,
-    errorMessage: string,
-  ): Promise<ModeReply | undefined> {
-    try {
-      return await this.setQueryMode(query, availableModes, mode);
-    } catch (error) {
-      this.options.logError(errorMessage, error);
-      return undefined;
     }
   }
 }

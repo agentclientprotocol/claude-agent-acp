@@ -3641,21 +3641,45 @@ describe("ACP v2 core", () => {
       expect(values(explicit.configOptions).mode).toBe("default");
     });
 
-    it("restores the latest persisted mode after session/close and session/resume", async () => {
+    it("restores the latest persisted mode after a delayed status and session/close", async () => {
       const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
       await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
         transcriptUser("u1", "hello", { permissionMode: "bypassPermissions" }),
       ]);
 
-      const resumed = await v2Client().connect(async (agent) => {
+      const client = v2Client();
+      const resumed = await client.connect(async (agent) => {
         await initialize(agent);
         await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
-        await agent.request(v2.methods.agent.session.setConfigOption, {
-          sessionId: STORED,
-          configId: "mode",
-          type: "id",
-          value: "plan",
+        for (const value of ["acceptEdits", "plan"]) {
+          await agent.request(v2.methods.agent.session.setConfigOption, {
+            sessionId: STORED,
+            configId: "mode",
+            type: "id",
+            value,
+          });
+        }
+        // Consume the first selection's echo, then close before the second.
+        const claude = sdk.processes.at(-1)!;
+        const start = client.sessionUpdates.length;
+        claude.send({
+          type: "system",
+          subtype: "status",
+          status: null,
+          permissionMode: "acceptEdits",
+          uuid: randomUUID(),
         });
+        claude.send({
+          type: "system",
+          subtype: "status",
+          status: "requesting",
+          uuid: randomUUID(),
+        });
+        await vi.waitFor(() =>
+          expect(client.sessionUpdates.slice(start)).toContainEqual(
+            expect.objectContaining({ sessionUpdate: "state_update" }),
+          ),
+        );
         await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
         return agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
       });

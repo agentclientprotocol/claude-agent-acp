@@ -186,6 +186,56 @@ describe("session mode", () => {
     expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "plan");
   });
 
+  it("keeps a plan entered just after the SDK confirms a mode selection", async () => {
+    const session = createSession();
+    const persistMode = vi.fn(async () => {});
+    const { manager } = createManager(session, [], { persistMode });
+    const answer = Promise.withResolvers<{ mode: "acceptEdits" }>();
+    vi.mocked(session.query.setPermissionMode).mockReturnValueOnce(answer.promise);
+    const selection = manager.setSessionMode({ sessionId: SESSION_ID, modeId: "acceptEdits" });
+    answer.resolve({ mode: "acceptEdits" });
+    // Let the adapter read the answer before the EnterPlanMode hook runs.
+    await Promise.resolve();
+    await manager.modeReported(SESSION_ID, session, "plan", "change");
+    await selection;
+    expect(session.modes.currentModeId).toBe("plan");
+    expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "plan");
+  });
+
+  it("does not save delayed echoes of earlier selections over a confirmed plan", async () => {
+    const session = createSession();
+    const persistMode = vi.fn(async () => {});
+    const { manager } = createManager(session, [], { persistMode });
+    vi.mocked(session.query.setPermissionMode).mockImplementation(async (mode) => ({ mode }));
+    const selections = ["acceptEdits", "acceptEdits", "plan", "acceptEdits", "plan"] as const;
+    for (const modeId of selections) {
+      await manager.setSessionMode({ sessionId: SESSION_ID, modeId });
+    }
+    for (const mode of selections) {
+      await manager.modeReported(SESSION_ID, session, mode);
+      expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "plan");
+    }
+    // After the echoes, Claude Code can still change the mode on its own.
+    await manager.modeReported(SESSION_ID, session, "acceptEdits");
+    expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "acceptEdits");
+  });
+
+  it.each(["init", "status"] as const)(
+    "accepts a fresh mode after %s ends a run of delayed reports",
+    async (source) => {
+      const session = createSession();
+      const persistMode = vi.fn(async () => {});
+      const { manager } = createManager(session, [], { persistMode });
+      await manager.selectMode(SESSION_ID, "acceptEdits");
+      await manager.selectMode(SESSION_ID, "plan");
+      // The next init is authoritative, even if it names an earlier choice.
+      // An unrelated status also ends the sequence of expected echoes.
+      if (source === "status") await manager.modeReported(SESSION_ID, session, "default");
+      await manager.modeReported(SESSION_ID, session, "acceptEdits", source);
+      expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, "acceptEdits");
+    },
+  );
+
   it("keeps a reported plan when the reply names no mode", async () => {
     const session = createSession();
     const persistMode = vi.fn(async () => {});

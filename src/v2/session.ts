@@ -112,6 +112,7 @@ import { SessionAdapterCommands } from "./adapter-commands.js";
 import { RemoteControlAtStartup } from "../remote-control.js";
 import { TokenUsageReports } from "../token-usage.js";
 import { clearTaskState } from "../tools.js";
+import type { ModeSource } from "../session-mode.js";
 import { SessionTasks, type RequestTarget, type RequestContext } from "./tasks.js";
 
 /** What a session needs of its connection. */
@@ -1078,9 +1079,9 @@ export class V2Session implements RequestTarget {
     }
   }
 
-  modeChanged(mode: PermissionMode): Promise<void> | undefined {
+  modeChanged(mode: PermissionMode, source: ModeSource = "change"): Promise<void> | undefined {
     if (this.closed) return;
-    const saving = this.config.modeChanged(mode);
+    const saving = this.config.modeChanged(mode, source);
     if (!saving) return;
     // Report the live mode before the next state update. Permission answers
     // wait for the save, but SDK frames must keep announcing subagents.
@@ -1287,7 +1288,7 @@ export class V2Session implements RequestTarget {
         switch (message.subtype) {
           case "init":
             // Claude Code's report of the mode at the start of the turn.
-            if (message.permissionMode) void this.modeChanged(message.permissionMode);
+            if (message.permissionMode) void this.modeChanged(message.permissionMode, "init");
             if (message.capabilities?.includes("msg_lifecycle_v1")) this.lifecycleFrames = true;
             this.elicitations.init(message.capabilities);
             // A fresh init (such as after a reinitialize) can carry another Fast mode state.
@@ -1298,7 +1299,7 @@ export class V2Session implements RequestTarget {
             return;
           case "status":
             // Claude Code's report of the mode after a change, also one of its own.
-            if (message.permissionMode) void this.modeChanged(message.permissionMode);
+            if (message.permissionMode) void this.modeChanged(message.permissionMode, "status");
             // Each model request of the main conversation starts with one, so a
             // cycle is reported while the model has not answered yet.
             if (message.status === "requesting") this.outputStarts();

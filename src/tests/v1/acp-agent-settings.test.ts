@@ -669,11 +669,18 @@ describe("ClaudeAcpAgent settings", () => {
       }
     });
 
-    it("restores a mode changed before session/close on session/resume", async () => {
+    it("restores the last selection when an earlier status arrives just before close", async () => {
       const { agent, projectDir, getCapturedOptions } = await setup([user("bypassPermissions")]);
+      const report = modeReport("acceptEdits");
+      querySpy.mockImplementationOnce(() =>
+        makeMockQuery({ next: report.next, close: report.close }),
+      );
       try {
         await agent.resumeSession({ sessionId, cwd: projectDir, mcpServers: [] });
+        await agent.setSessionMode({ sessionId, modeId: "acceptEdits" });
         await agent.setSessionMode({ sessionId, modeId: "default" });
+        report.send();
+        await report.handled;
         await agent.closeSession({ sessionId });
 
         const response = await agent.resumeSession({
@@ -685,6 +692,8 @@ describe("ClaudeAcpAgent settings", () => {
         expect(getCapturedOptions().permissionMode).toBe("default");
         expect(response.modes?.currentModeId).toBe("default");
       } finally {
+        report.send();
+        report.close();
         await agent.dispose();
       }
     });

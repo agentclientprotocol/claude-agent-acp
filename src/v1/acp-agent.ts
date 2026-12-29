@@ -5416,6 +5416,7 @@ export class ClaudeAcpAgent {
                     params.sessionId,
                     session,
                     message.permissionMode,
+                    "init",
                   );
                 }
                 // Latch the lifecycle capability so cancel() routes orphan
@@ -11297,7 +11298,7 @@ export class ClaudeAcpAgent {
                   const entered = this.sessions[sessionId];
                   if (!entered) return;
                   this.sessionModes
-                    .modeReported(sessionId, entered, "plan")
+                    .modeReported(sessionId, entered, "plan", "change")
                     .catch((error) =>
                       this.logger.error(`Session ${sessionId}: failed to report plan mode:`, error),
                     );
