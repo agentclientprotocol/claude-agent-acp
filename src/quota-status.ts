@@ -97,6 +97,15 @@ const WINDOWS: Record<RateLimitType, Meter> = {
   overage: { pool: EXTRA_USAGE, meterId: "monthly_cap", label: "Monthly spend limit" },
 };
 
+// A newer Claude Code can report a window the SDK doesn't know yet.
+function isKnownWindow(type: unknown): type is RateLimitType {
+  return typeof type === "string" && Object.hasOwn(WINDOWS, type);
+}
+
+function eventMeter({ rateLimitType }: SDKRateLimitInfo): Meter | undefined {
+  return isKnownWindow(rateLimitType) ? WINDOWS[rateLimitType] : undefined;
+}
+
 /**
  * A window of `rate_limit_info.unifiedWindows`. Claude Code 2.1.341 sends
  * `{ seven_day: { utilization: 0.17, resetsAt: 1797588000, status: "allowed" } }`.
@@ -252,18 +261,18 @@ export class QuotaStatusReporter {
    */
   noteRateLimit(info: SDKRateLimitInfo): Promise<void> | undefined {
     // An event without windows only reports on extra usage.
-    if (info.rateLimitType) {
+    if (isKnownWindow(info.rateLimitType)) {
       this.windows.set(info.rateLimitType, { ...info, afterRead: this.reads });
     }
     const { unifiedWindows } = info as { unifiedWindows?: unknown };
     // A non-object yields no entries of a known type.
     for (const [type, value] of Object.entries(unifiedWindows ?? {})) {
       const window = unifiedWindowSchema.safeParse(value);
-      if (!window.success || !Object.hasOwn(WINDOWS, type)) continue;
+      if (!window.success || !isKnownWindow(type)) continue;
       // The window the event names keeps its own fields and takes the ones it
       // lacks, such as an allowed window's usage, from its entry.
       const named = type === info.rateLimitType ? info : {};
-      this.windows.set(type as RateLimitType, { ...window.data, ...named, afterRead: this.reads });
+      this.windows.set(type, { ...window.data, ...named, afterRead: this.reads });
     }
     if (
       info.overageStatus !== undefined ||
@@ -289,12 +298,12 @@ export class QuotaStatusReporter {
 
   /**
    * The `-32003` error of a turn that {@link isQuotaExceeded}. Its data names
-   * the pool of the rejected window, when the event named one, the
+   * the pool of the rejected window, when the event named a known one, the
    * {@link exceededReset} meter and time, and keeps the `errorKind` and
    * `rateLimit` keys of the internal error it replaces.
    */
   exceededError(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
-    const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
+    const window = eventMeter(rateLimit);
     const { meterId, resetsAt } = this.exceededReset(rateLimit);
     // ACP's Quota exceeded.
     return new RequestError(-32003, message || "Quota exceeded", {
@@ -315,7 +324,7 @@ export class QuotaStatusReporter {
    * Undefined when Claude Code sent no reset time.
    */
   exceededReset(rateLimit: SDKRateLimitInfo): { meterId?: string; resetsAt?: string } {
-    const window = rateLimit.rateLimitType && WINDOWS[rateLimit.rateLimitType];
+    const window = eventMeter(rateLimit);
     let meterId = window?.meterId;
     let resetsAt = isoTime(rateLimit.resetsAt);
     const pool = window && this.snapshot().pools.find((p) => p.poolId === window.pool.poolId);
