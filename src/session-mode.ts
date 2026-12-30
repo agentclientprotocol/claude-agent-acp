@@ -58,7 +58,7 @@ type ModeReply = {
   confirmed: boolean;
 };
 
-export type ModeSource = "init" | "status" | "change";
+export type ModeSource = "init" | "status" | "change" | "approval";
 
 type ModeReports = {
   /** Delayed echoes change what the client sees, but not this snapshot. */
@@ -544,13 +544,13 @@ export class SessionModeManager<S extends SessionMode> {
     return {};
   }
 
-  /** Enqueue the save in the same step that changes the live mode. Waiting
-   * for a client notification first can put an older mode last in the queue. */
-  recordMode(sessionId: string, session: SessionMode, mode: PermissionMode): Promise<void> {
-    if (this.options.getSession(sessionId) !== session) return Promise.resolve();
+  /** Save the approved mode immediately. Finish counting older frames before
+   * answering the permission request so its own echo comes after them. */
+  async recordMode(sessionId: string, session: SessionMode, mode: PermissionMode): Promise<void> {
+    if (this.options.getSession(sessionId) !== session) return;
     const reports = this.modeReports(session);
-    reports.change = reports.stream?.markChange();
-    return this.saveSelection(sessionId, session, mode);
+    reports.change = reports.stream?.markChange("approval");
+    await Promise.all([this.saveSelection(sessionId, session, mode), reports.change?.ready]);
   }
 
   private saveSelection(
@@ -628,10 +628,13 @@ export class SessionModeManager<S extends SessionMode> {
     const count = remaining.get(mode);
     if (!count || (effective.currentModeId === mode && count === 1)) {
       if (earlier || (!count && catchingUp)) return true;
-      // The hook's own status can already be in the queue. A later
-      // independent change counts even if it follows in the same burst.
-      if (beforeChange && mode !== effective.currentModeId) return true;
-      reports.change = undefined;
+      // EnterPlanMode can report plan before the hook. An approval cannot
+      // have an echo before we answer it. Neither ends the queued interval.
+      if (beforeChange) {
+        if (change.source === "approval" || mode !== effective.currentModeId) return true;
+      } else {
+        reports.change = undefined;
+      }
       remaining.clear();
     } else if (count === 1) {
       remaining.delete(mode);
@@ -656,11 +659,12 @@ export class SessionModeManager<S extends SessionMode> {
       );
       return;
     }
+    if (source === "approval") return this.recordMode(sessionId, session, mode);
     const current = session.modes.currentModeId;
     const reports = this.modeReports(session);
     const recorded = reports.effective.currentModeId;
     if (source === "change") {
-      reports.change = reports.stream?.markChange();
+      reports.change = reports.stream?.markChange("hook");
       if (current === mode && recorded === mode) return;
       return this.saveSelection(sessionId, session, mode);
     }
@@ -681,8 +685,17 @@ export class SessionModeManager<S extends SessionMode> {
     source: ModeSource = "status",
   ): Promise<void> {
     // The SDK stream can continue while the write drains. Close waits for it.
-    if (!this.applyModeReport(sessionId, session, mode, source)) return;
-    await this.publishModeChange(sessionId, session, mode);
+    const changed = this.applyModeReport(sessionId, session, mode, source);
+    const publishing = changed && this.publishModeChange(sessionId, session, mode);
+    if (source === "change") {
+      // Answer the hook after counting queued frames, even if plan was
+      // already displayed. The client may still be reading an older update.
+      publishing?.catch((error) =>
+        this.options.logError(`Session ${sessionId}: failed to report plan mode:`, error),
+      );
+      return this.waitForQueuedReports(session);
+    }
+    if (publishing) await publishing;
   }
 
   async publishFallbackWarning(sessionId: string, session: SessionMode): Promise<void> {

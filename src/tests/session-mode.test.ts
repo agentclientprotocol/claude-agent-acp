@@ -401,6 +401,35 @@ describe("session mode", () => {
     },
   );
 
+  it.each([
+    { exit: true, queued: ["default", "plan"] },
+    { exit: true, queued: ["plan", "default", "plan"] },
+    { exit: false, queued: ["plan", "default", "plan"] },
+  ] as const)(
+    "keeps the last plan decision while delivering $queued (exit: $exit)",
+    async ({ exit, queued }) => {
+      const { session, manager, persistMode, send, receive } = queuedModeReports();
+      for (const mode of queued) send(mode);
+      await manager.modeReported(SESSION_ID, session, "plan", "change");
+      if (exit) {
+        await manager.recordMode(SESSION_ID, session, "default");
+        send("default"); // The approval's own echo follows the answer.
+      }
+      const selected = exit ? "default" : "plan";
+      for (const mode of queued) {
+        await receive();
+        expect(session.modes.currentModeId).toBe(mode);
+        expect(manager.modeToRestore(session)).toBe(selected);
+        expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, selected);
+      }
+      if (exit) await receive();
+      const later = exit ? "plan" : "default";
+      send(later);
+      await receive();
+      expect(persistMode).toHaveBeenLastCalledWith(SESSION_ID, later);
+    },
+  );
+
   it("keeps a reported plan when the reply names no mode", async () => {
     const session = createSession();
     const persistMode = vi.fn(async () => {});

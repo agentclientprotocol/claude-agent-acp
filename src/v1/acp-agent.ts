@@ -11297,12 +11297,7 @@ export class ClaudeAcpAgent {
                 onEnterPlanMode: () => {
                   const entered = this.sessions[sessionId];
                   if (!entered) return;
-                  this.sessionModes
-                    .modeReported(sessionId, entered, "plan", "change")
-                    .catch((error) =>
-                      this.logger.error(`Session ${sessionId}: failed to report plan mode:`, error),
-                    );
-                  return this.sessionModes.waitForQueuedReports(entered);
+                  return this.sessionModes.modeReported(sessionId, entered, "plan", "change");
                 },
               }),
             ],
