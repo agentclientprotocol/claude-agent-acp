@@ -36,6 +36,7 @@ import {
   shouldHideClaudeAuth,
 } from "./hide-claude-auth.js";
 import type { SettingsManager } from "./settings.js";
+import { execFileWithTokenFds } from "./token-file-descriptors.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -307,11 +308,13 @@ export class AuthStatusReporter {
       // `--settings` is a global CLI option: after the `auth status` subcommand the CLI rejects
       // it with "unknown option '--settings'", so it has to come first.
       if (context?.override) args.unshift("--settings", JSON.stringify(context.override));
-      ({ stdout } = await execFileAsync(cliPath, args, {
+      const probeOptions = {
         timeout: AUTH_STATUS_PROBE_TIMEOUT_MS,
         cwd: context?.manager.getCwd() ?? process.cwd(),
         env: context?.env ? { ...process.env, ...context.env } : process.env,
-      }));
+      };
+      const tokenFdRun = execFileWithTokenFds(cliPath, args, probeOptions);
+      ({ stdout } = await (tokenFdRun ?? execFileAsync(cliPath, args, probeOptions)));
     } catch (error) {
       const failed = error as { stdout?: unknown; killed?: boolean; signal?: unknown } | null;
       // Node killed the child on the timeout. Whatever it printed so far is a

@@ -2,6 +2,7 @@ import * as v2 from "@agentclientprotocol/sdk/experimental/v2";
 import { v1AgentApp, type ClaudeAcpAgent } from "./v1/acp-agent.js";
 import type { Logger } from "./logger.js";
 import { nodeToWebReadable, nodeToWebWritable } from "./utils.js";
+import { captureTokenFileDescriptors } from "./token-file-descriptors.js";
 import { v2AgentApp, type AgentHandle } from "./v2/agent.js";
 
 /**
@@ -29,6 +30,7 @@ export function serveAcp(
   logger: Logger | undefined,
   options: { protocols: AcpProtocols },
 ): { closed: Promise<void>; dispose(): Promise<void> } {
+  captureTokenFileDescriptors(process.env, logger);
   const output = nodeToWebWritable(process.stdout);
   const input = nodeToWebReadable(process.stdin);
   // The router opens the connection of the negotiated version only when it

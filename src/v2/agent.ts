@@ -67,6 +67,7 @@ import {
   type PromptSuggestionForms,
 } from "../prompt-suggestions.js";
 import { applyProviderRoute, sessionSettings } from "../providers.js";
+import { withTokenFileDescriptors } from "../token-file-descriptors.js";
 import { QuotaStatusReporter } from "../quota-status.js";
 import {
   readHistoryAcrossCompactions,
@@ -1578,10 +1579,11 @@ class V2Agent implements AgentHandle, SessionConnection {
       ...(optionsOnly &&
         cliProbeOptions(querySettings, client?.managedSettings, settings.getUserSettings())),
     };
+    const queryOptions = withTokenFileDescriptors(options);
     // The SDK calls `onProcessExit`, which its typings do not have, when the
     // process that it spawned exits. It does not for the process of a
-    // client's `spawnClaudeCodeProcess`.
-    const hooks = options as Options & { onProcessExit?: (code: number | null) => void };
+    // client's `spawnClaudeCodeProcess` (our token-fd wrapper forwards it).
+    const hooks = queryOptions as Options & { onProcessExit?: (code: number | null) => void };
     const clientHook = hooks.onProcessExit;
     session.processExit = new Promise((resolve) => {
       hooks.onProcessExit = (code) => {
@@ -1591,7 +1593,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     });
     let q: Query;
     try {
-      q = query({ prompt: input, options });
+      q = query({ prompt: input, options: queryOptions });
     } catch (error) {
       // The SDK refuses options that it cannot send to Claude Code, e.g. a
       // client's hook matcher without `hooks`: "hooks.PreToolUse[0].hooks must

@@ -27,6 +27,7 @@ import { claudeCliPath, cliDelivery, cliProbeOptions } from "./claude-cli.js";
 import type { Logger } from "./logger.js";
 import { versionedModelDisplayName } from "./session-model.js";
 import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "./startup-failure.js";
+import { withTokenFileDescriptors } from "./token-file-descriptors.js";
 
 /**
  * The sessionless extension request of AIR for the models that the agent
@@ -318,14 +319,14 @@ async function probeRows(
   const timeout = setTimeout(() => abortController.abort(), PROBE_TIMEOUT_MS);
   let q: ReturnType<QueryFunction> | undefined;
   try {
-    const probeOptions: Options = {
+    const probeOptions: Options = withTokenFileDescriptors({
       ...cliDelivery(undefined),
       settingSources: [],
       env: { ...process.env, ...STARTUP_FAILURE_RESULTS_ENV },
       pathToClaudeCodeExecutable: await claudeCliPath(),
       abortController,
       ...cliProbeOptions(ids !== undefined ? pickerSettings(ids) : undefined),
-    };
+    });
     q = query({ prompt: prompt(), options: probeOptions });
     return (await q.initializationResult()).models;
   } finally {

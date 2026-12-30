@@ -194,6 +194,8 @@ export function createEnvForProvider(config: ProviderConfig | null): Record<stri
     ANTHROPIC_API_KEY: "",
     ANTHROPIC_AUTH_TOKEN: "",
     CLAUDE_CODE_OAUTH_TOKEN: "",
+    CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "",
+    CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR: "",
   };
   const customHeaders = Object.entries(config.headers)
     .map(([key, value]) => `${key}: ${value}`)

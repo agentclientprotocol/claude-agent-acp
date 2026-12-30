@@ -209,6 +209,7 @@ import {
   type UnservedMcpServer,
 } from "../mcp-servers.js";
 import { claudeCliPath, cliDelivery, cliProbeOptions } from "../claude-cli.js";
+import { withTokenFileDescriptors } from "../token-file-descriptors.js";
 import { ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { randomUUID } from "node:crypto";
 import { steeringPriority } from "../steering-priority.js";
@@ -11396,9 +11397,13 @@ export class ClaudeAcpAgent {
       options.sessionId = sessionId;
     }
 
+    const queryOptions = withTokenFileDescriptors(options);
+
     // Each Claude Code process of this agent, a `session/options` probe too,
     // is never another writer of its session.
-    const tracked = this.guardsWriters() ? this.sessionWriters.trackProcesses(options) : undefined;
+    const tracked = this.guardsWriters()
+      ? this.sessionWriters.trackProcesses(queryOptions)
+      : undefined;
 
     // Handle abort controller from meta options
     if (abortController?.signal.aborted) {
@@ -11409,7 +11414,7 @@ export class ClaudeAcpAgent {
     try {
       q = query({
         prompt: input,
-        options,
+        options: queryOptions,
       });
     } catch (error) {
       // The SDK refuses options that it cannot send to Claude Code, e.g. a
