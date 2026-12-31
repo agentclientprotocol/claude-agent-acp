@@ -554,7 +554,7 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
       expect(initialize.agentCapabilities._meta.claudeCode).toEqual({ promptQueueing: true });
       expect(initialize._meta).toEqual({
         sessionRead: { supported: true },
-        steering: { supported: true },
+        steering: { supported: true, interrupt: true },
       });
     });
 
@@ -608,7 +608,7 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
           },
         },
         sessionRead: { supported: true, subagents: {}, filters: { subagents: {} } },
-        steering: { supported: true },
+        steering: { supported: true, interrupt: true },
       });
       const session = air("session-setup").find((record) => record.kind === "newSession")!
         .payload as Record<string, any>;

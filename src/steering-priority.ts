@@ -6,8 +6,9 @@
  *   to the background, as `now` does.
  * - `later`: while a permission or elicitation is open, the message waits for
  *   the running cycle to end. A `now` would cancel the open request.
- * - `now`: only where `interrupt` asks for it, for a command that must not
- *   wait for the turn (`/goal` while a goal keeps the turn going).
+ * - `now`: only where `interrupt` asks for it: a command that must not wait for
+ *   the turn (`/goal` while a goal keeps the turn going), or a steer whose
+ *   client set `_meta.steering.interrupt`.
  */
 export function steeringPriority(
   hasOpenRequests: boolean,
