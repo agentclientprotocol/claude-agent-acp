@@ -1,4 +1,8 @@
-import { PromptRequest, RequestError } from "@agentclientprotocol/sdk/unstable";
+import {
+  type ClientCapabilities,
+  PromptRequest,
+  RequestError,
+} from "@agentclientprotocol/sdk/unstable";
 
 /** Custom (extension) request method a client uses to steer the turn that is
  *  currently running: the message is injected into the in-flight turn rather
@@ -6,6 +10,15 @@ import { PromptRequest, RequestError } from "@agentclientprotocol/sdk/unstable";
  *  agreed ACP steering wire protocol; advertised to clients via the top-level
  *  `InitializeResponse._meta.steering.supported`. */
 export const STEER_METHOD = "_session/steering";
+
+/** Notification that Claude Code took a steered message in. Sent only to a client
+ *  that declares `clientCapabilities._meta.steering.foldNotification: true`. */
+export const STEER_FOLDED_METHOD = "_session/steering_folded";
+
+export function reportsSteerFolds(capabilities?: ClientCapabilities): boolean {
+  const steering = capabilities?._meta?.steering as { foldNotification?: unknown } | undefined;
+  return steering?.foldNotification === true;
+}
 
 /** Request-level steering options. `promptRequired` is opt-in so existing Hosts
  *  keep the established idle fallback behavior. */
@@ -30,7 +43,7 @@ export type SteerRequest = {
  *  remains the default idle behavior; `promptRequired` is returned only when the
  *  Host explicitly opts into the host-owned fallback in request `_meta`. */
 export type SteerResponse =
-  | { outcome: "injected" }
+  | { outcome: "injected"; _meta?: { steering: { uuid: string } } }
   | { outcome: "startedNewTurn" }
   | { outcome: "promptRequired"; reason: "noRunningTurn" };
 

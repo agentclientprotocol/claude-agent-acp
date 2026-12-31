@@ -42,8 +42,8 @@ async function untilDone<T>(promise: Promise<T>): Promise<T> {
   }
 }
 
-function createAgent() {
-  const client = { sessionUpdate: async () => {} } as unknown as AcpClient;
+function createAgent(extNotification = vi.fn().mockResolvedValue(undefined)) {
+  const client = { sessionUpdate: async () => {}, extNotification } as unknown as AcpClient;
   return new ClaudeAcpAgent(client, { log: () => {}, error: () => {} });
 }
 
@@ -88,7 +88,17 @@ describe("a steer folded into an autonomous cycle", () => {
     ["plural", false],
     ["both", false],
   ] as const)("settles from its own %s UUID stamp (echo: %s)", async (fields, echo) => {
-    const agent = createAgent();
+    // A receipt that cannot be sent must not end the turn.
+    const notify = vi.fn().mockRejectedValue(new Error("client went away"));
+    const agent = createAgent(notify);
+    const init = await agent.initialize({
+      protocolVersion: 1,
+      clientCapabilities: { _meta: { steering: { foldNotification: true } } },
+    });
+    expect(init._meta?.steering).toEqual({ supported: true, foldNotification: true });
+    const receipts = () =>
+      notify.mock.calls.filter(([method]) => method === "_session/steering_folded");
+    let uuid = "";
     const input = new Pushable<any>();
     const echoed = Promise.withResolvers<void>();
     const interrupted = Promise.withResolvers<void>();
@@ -101,6 +111,7 @@ describe("a steer folded into an autonomous cycle", () => {
       yield userEcho(original);
       echoed.resolve();
       const { value: steered } = await iter.next();
+      uuid = steered.uuid;
       yield successfulResultMessage({
         origin: { kind: "human" },
         ...stamp(original.uuid, "both"),
@@ -111,7 +122,10 @@ describe("a steer folded into an autonomous cycle", () => {
       });
       interrupted.resolve();
       await resume.promise;
-      if (echo) yield userEcho(steered);
+      if (echo) {
+        yield userEcho(steered);
+        expect(receipts()).toHaveLength(1);
+      }
       // Only the steer's UUID is named; it has no queued Turn of its own.
       yield successfulResultMessage({
         origin: { kind: "task-notification" },
@@ -134,16 +148,19 @@ describe("a steer folded into an autonomous cycle", () => {
       .then((value) => (response = value));
     try {
       await untilDone(echoed.promise);
-      await expect(
-        agent.steer({
-          sessionId: "test-session",
-          prompt: [{ type: "text", text: "also handle this" }],
-        }),
-      ).resolves.toEqual({ outcome: "injected" });
+      const result = await agent.steer({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "also handle this" }],
+      });
       await untilDone(interrupted.promise);
+      expect(result).toEqual({ outcome: "injected", _meta: { steering: { uuid } } });
+      expect(receipts()).toEqual([]);
       expect(response).toBeUndefined();
       resume.resolve();
       await untilDone(processed.promise);
+      expect(receipts()).toEqual([
+        ["_session/steering_folded", { sessionId: "test-session", uuid }],
+      ]);
       await untilDone(prompt);
       const tokenCount = {
         totalTokens: 42,

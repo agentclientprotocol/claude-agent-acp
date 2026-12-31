@@ -23582,8 +23582,10 @@ describe("output after a cancel", () => {
     const texts: string[] = [];
     const updates: SessionNotification["update"][] = [];
     const permissionRequests: RequestPermissionRequest[] = [];
+    const extNotification = vi.fn().mockResolvedValue(undefined);
     const agent = new ClaudeAcpAgent(
       {
+        extNotification,
         sessionUpdate: async ({ update }: SessionNotification) => {
           updates.push(update);
           if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
@@ -23600,7 +23602,7 @@ describe("output after a cancel", () => {
       { log: () => {}, error: () => {} },
     );
     injectGeneratorSession(agent, makeGenerator);
-    return { agent, texts, updates, permissionRequests };
+    return { agent, texts, updates, permissionRequests, extNotification };
   }
 
   /** How Claude Code starts to stream an assistant message that runs the tool
@@ -24263,7 +24265,7 @@ describe("output after a cancel", () => {
 
   it("drops the answer to a steer that Claude Code had taken before the cancel", async () => {
     const cancelled = Promise.withResolvers<void>();
-    const { agent, texts } = setup((input) =>
+    const { agent, texts, extNotification } = setup((input) =>
       (async function* () {
         const iter = input[Symbol.asyncIterator]();
         const { value: prompt } = await iter.next();
@@ -24285,8 +24287,12 @@ describe("output after a cancel", () => {
         yield* followup();
       })(),
     );
+    await initializeClient(agent, { _meta: { steering: { foldNotification: true } } });
     const { prompt, consumer } = await promptActive(agent, "build it");
-    await agent.steer({ sessionId: "test-session", prompt: [{ type: "text", text: "also X" }] });
+    const steered: any = await agent.steer({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "also X" }],
+    });
     vi.mocked(agent.sessions["test-session"]!.query.interrupt).mockResolvedValue({
       still_queued: [],
     });
@@ -24296,6 +24302,16 @@ describe("output after a cancel", () => {
 
     await expect(prompt).resolves.toMatchObject({ stopReason: "cancelled" });
     await consumer;
+    // The message is in the conversation, so a client that resent it would duplicate it.
+    const receipts = extNotification.mock.calls.filter(
+      ([method]) => method === "_session/steering_folded",
+    );
+    expect(receipts).toEqual([
+      [
+        "_session/steering_folded",
+        { sessionId: "test-session", uuid: steered._meta.steering.uuid },
+      ],
+    ]);
     expect(texts).toEqual(["Starting the build.", "The build", " passed."]);
   });
 
@@ -28467,13 +28483,18 @@ describe("turn steering (_session/steering)", () => {
   it("replaces a running goal through the goal extension and publishes it immediately", async () => {
     const updates: any[] = [];
     const captured: any[] = [];
+    const extNotification = vi.fn().mockResolvedValue(undefined);
     const agent = new ClaudeAcpAgent(
       {
+        extNotification,
         sessionUpdate: async (notification: any) => updates.push(notification),
       } as unknown as AcpClient,
       { log: () => {}, error: () => {} },
     );
-    await initializeClient(agent, AIR_CLIENT_CAPABILITIES);
+    await initializeClient(agent, {
+      ...AIR_CLIENT_CAPABILITIES,
+      _meta: { ...AIR_CLIENT_CAPABILITIES._meta, steering: { foldNotification: true } },
+    });
     injectGeneratorSession(agent, (input) => {
       async function* messageGenerator() {
         const iter = input[Symbol.asyncIterator]();
@@ -28520,6 +28541,7 @@ describe("turn steering (_session/steering)", () => {
       },
     });
     await expect(runningGoal).resolves.toEqual(expect.objectContaining({ stopReason: "end_turn" }));
+    expect(extNotification).not.toHaveBeenCalledWith("_session/steering_folded", expect.anything());
   });
 
   it("does not let a stale runtime update overwrite an optimistic goal replacement", async () => {
