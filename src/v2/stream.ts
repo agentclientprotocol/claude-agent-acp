@@ -137,6 +137,8 @@ export class SessionOutput {
   private readonly detached: boolean;
   /** The client can rewind the session: a replayed cursor carries `rewind` where the rewind can act. */
   private readonly rewind: boolean;
+  /** The root Query session that owns PostToolUse hooks for this stream. */
+  private readonly hookOwnerId: string;
 
   constructor(
     readonly sessionId: string,
@@ -149,18 +151,22 @@ export class SessionOutput {
       detached = false,
       taskState = new Map(),
       rewind = false,
+      hookOwnerId = sessionId,
     }: {
       subagent?: boolean;
       detached?: boolean;
       /** A child session's own list (see `childTaskState`). */
       taskState?: TaskState;
       rewind?: boolean;
+      /** Owning Query session for PostToolUse hook callbacks (root session for subagents). */
+      hookOwnerId?: string;
     } = {},
   ) {
     this.subagent = subagent;
     this.detached = detached;
     this.taskState = taskState;
     this.rewind = rewind;
+    this.hookOwnerId = hookOwnerId;
   }
 
   /** Tool updates that a hook callback sends outside the stream (an Edit's diff). */
@@ -197,6 +203,7 @@ export class SessionOutput {
           messageId: this.streamingMessageId,
           streamedToolInputs: this.streamedToolInputs,
           streamedBlocks: this.streamedBlocks,
+          hookOwnerId: this.hookOwnerId,
         },
       ),
     );
@@ -415,7 +422,7 @@ export class SessionOutput {
    */
   permissionDenied(message: SDKPermissionDeniedMessage, parentToolUseId?: string): void {
     // Its PostToolUse hook never runs.
-    unregisterHookCallback(message.tool_use_id);
+    unregisterHookCallback(message.tool_use_id, this.hookOwnerId);
     if (!this.emittedToolCalls.has(message.tool_use_id)) return;
     const denied = new AcpToolCallRenderer(V2_TOOL_CALL_CAPABILITIES).permissionDenied({
       toolCallId: message.tool_use_id,
@@ -584,6 +591,7 @@ export class SessionOutput {
           ...(live
             ? { emittedToolCalls: this.emittedToolCalls, toolCallFields: this.toolCallFields }
             : {}),
+          hookOwnerId: this.hookOwnerId,
           taskState: this.taskState,
           parentToolUseId,
           // A replayed tool use runs no hook that could report its result.
