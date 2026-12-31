@@ -47,17 +47,22 @@ function sameName(a: string, b: string): boolean {
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+/** The part before the hash of an encoded long project directory. */
+export function longProjectPrefix(dirName: string): string | undefined {
+  if (dirName[MAX_SANITIZED_LENGTH] !== "-") return undefined;
+  const prefix = dirName.slice(0, MAX_SANITIZED_LENGTH);
+  return process.platform === "win32" ? prefix.toLowerCase() : prefix;
+}
+
 /**
  * Whether `dirName` is the project directory of `cwd`: the exact encoding, or,
  * for a long path, a directory with the same cut prefix and any hash suffix.
  */
 export function projectDirMatches(dirName: string, cwd: string): boolean {
-  if (sameName(dirName, encodeProjectPath(cwd))) return true;
-  const sanitized = sanitize(normalizePath(cwd));
-  if (sanitized.length <= MAX_SANITIZED_LENGTH) return false;
-  const prefix = `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-`;
-  const name = process.platform === "win32" ? dirName.toLowerCase() : dirName;
-  return name.startsWith(process.platform === "win32" ? prefix.toLowerCase() : prefix);
+  const exact = encodeProjectPath(cwd);
+  if (sameName(dirName, exact)) return true;
+  const prefix = longProjectPrefix(exact);
+  return prefix !== undefined && longProjectPrefix(dirName) === prefix;
 }
 
 /** Whether a transcript's `cwd` belongs to `projectPath`, compared the way

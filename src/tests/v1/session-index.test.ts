@@ -1806,6 +1806,248 @@ describe("session/list of a sessionIndex client", () => {
 });
 
 describe("old session/list path", () => {
+  it("keeps a synced row without waiting for a FIFO writer or reading the pipe", async () => {
+    const source = path.join(workspace, "source");
+    const { id, file } = await writeTranscript({ recordCwd: source });
+    const { size, mtime } = await fs.stat(file);
+    const pipe = {
+      stat: async () => ({ isFile: () => false, size, mtime }),
+      read: vi.fn(async () => ({ bytesRead: 0 })),
+      close: vi.fn(),
+    };
+    vi.mocked(fs.open).mockResolvedValueOnce(pipe as unknown as fs.FileHandle);
+
+    const page = await createAgent().agent.listSessions({});
+    expect(page.sessions.map((row) => [row.sessionId, row._meta])).toEqual([[id, undefined]]);
+    expect(fs.open).toHaveBeenCalledWith(
+      path.join(configDir, "projects", encodeProjectPath(source), `${id}.jsonl`),
+      fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK,
+    );
+    expect(pipe.read).not.toHaveBeenCalled();
+    expect(pipe.close).toHaveBeenCalledOnce();
+  });
+
+  it("does not mark a newer synced session from an older team copy of the same size", async () => {
+    const source = path.join(workspace, "source");
+    const team = await writeTranscript({
+      cwd: source,
+      prompt: "old agent",
+      mtimeMs: Date.parse("2026-01-01T00:00:00Z") + 0.875,
+      trailer: [transcriptUser(randomUUID(), "Check", { teamName: "builders" })],
+    });
+    const human = await writeTranscript({
+      sessionId: team.id,
+      recordCwd: source,
+      prompt: "new human",
+      mtimeMs: Date.parse("2026-01-02T00:00:00Z"),
+      trailer: [transcriptUser(randomUUID(), "Check", { userType: "external" })],
+    });
+    expect((await fs.stat(human.file)).size).toBe((await fs.stat(team.file)).size);
+
+    const { agent } = createAgent();
+    const all = await agent.listSessions({});
+    expect(all.sessions.map((s) => [s.title, s.cwd, s._meta])).toEqual([
+      ["new human", source, undefined],
+    ]);
+    expect((await agent.listSessions({ cwd: workspace })).sessions).toEqual([
+      { ...all.sessions[0], cwd: workspace },
+    ]);
+    expect((await agent.listSessions({ cwd: source })).sessions[0]?._meta).toEqual({
+      claudeCode: { background: true },
+    });
+  });
+
+  it("ignores a marker added after the SDK listed a shorter file with the same mtime", async () => {
+    const cwd = path.join(workspace, "x".repeat(210));
+    const { file } = await writeTranscript({ cwd });
+    const modified = (await fs.stat(file)).mtime;
+    const listed = await listSessions({ dir: cwd, includeWorktrees: false, limit: 1001 });
+    vi.mocked(listSessions).mockResolvedValueOnce(listed);
+    await fs.appendFile(file, '{"type":"user","teamName":"builders"}\n');
+    await fs.utimes(file, modified, modified);
+
+    const page = await createAgent().agent.listSessions({ cwd });
+    expect(page.sessions[0]).not.toHaveProperty("_meta");
+  });
+
+  it.each([{ isSidechain: true }, { teamName: "reviewers" }])(
+    "marks a background session with %j after a mode record",
+    async (marker) => {
+      const sessionId = randomUUID();
+      const project = path.join(configDir, "projects", encodeProjectPath(workspace));
+      const recordedCwd = path.join(workspace, "other-machine");
+      await writeLinkedTranscript(project, sessionId, [
+        { type: "mode", mode: "default" },
+        transcriptUser(randomUUID(), "Review this", { cwd: recordedCwd, ...marker }),
+      ]);
+
+      const page = await createAgent().agent.listSessions({ cwd: workspace });
+      expect(fs.readdir).not.toHaveBeenCalledWith(path.join(configDir, "projects"));
+      expect(page.sessions).toEqual([
+        {
+          sessionId,
+          cwd: workspace,
+          title: "Review this",
+          updatedAt: (await fs.stat(path.join(project, `${sessionId}.jsonl`))).mtime.toISOString(),
+          _meta: { claudeCode: { background: true } },
+        },
+      ]);
+    },
+  );
+
+  it.each([true, false])(
+    "checks the CLI's long project directory once per page (filtered=%s)",
+    async (filtered) => {
+      const cwd = path.join(workspace, "x".repeat(210));
+      const dirName = `${encodeProjectPath(cwd).slice(0, 200)}-bunhash`;
+      const team = await writeTranscript({
+        cwd,
+        dirName,
+        mtimeMs: Date.parse("2026-01-02T00:00:00Z"),
+        trailer: [transcriptUser(randomUUID(), "Review this", { teamName: "reviewers" })],
+      });
+      const ordinary = await writeTranscript({ cwd, dirName });
+      const page = await createAgent().agent.listSessions(filtered ? { cwd } : {});
+      expect(page.sessions.map((s) => [s.sessionId, s._meta])).toEqual([
+        [team.id, { claudeCode: { background: true } }],
+        [ordinary.id, undefined],
+      ]);
+      expect(
+        vi
+          .mocked(fs.readdir)
+          .mock.calls.filter(([dir]) => dir === path.join(configDir, "projects")),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each([true, false])(
+    "does not borrow a background marker from a copy under the same long prefix (filtered=%s)",
+    async (filtered) => {
+      const base = path.join(workspace, "x".repeat(210));
+      const cwd = path.join(base, "mine");
+      const prefix = encodeProjectPath(cwd).slice(0, 200);
+      const copy = await writeTranscript({
+        cwd: path.join(base, "theirs"),
+        dirName: `${prefix}-a`,
+        trailer: [transcriptUser(randomUUID(), "Review this", { teamName: "reviewers" })],
+      });
+      await writeTranscript({
+        cwd,
+        dirName: `${prefix}-b`,
+        sessionId: copy.id,
+        mtimeMs: Date.parse("2026-01-02T00:00:00Z"),
+      });
+
+      const page = await createAgent().agent.listSessions(filtered ? { cwd } : {});
+      expect(page.sessions.map((s) => [s.sessionId, s.cwd, s._meta])).toEqual([
+        [copy.id, cwd, undefined],
+      ]);
+      expect(fs.open).not.toHaveBeenCalled();
+    },
+  );
+
+  it("lists each directory sharing a long prefix once and opens only the visible files", async () => {
+    const base = path.join(workspace, "x".repeat(210));
+    const prefix = encodeProjectPath(base).slice(0, 200);
+    const sessions = await Promise.all(
+      Array.from({ length: 18 }, (_, i) =>
+        writeTranscript({
+          cwd: path.join(base, String(i)),
+          dirName: `${prefix}-cli${i}`,
+          mtimeMs: Date.parse("2026-01-02T00:00:00Z") - i * 1000,
+          trailer: [transcriptUser(randomUUID(), "Review this", { teamName: "reviewers" })],
+        }),
+      ),
+    );
+    await writeTranscript({ cwd: base, dirName: `${prefix}-cli0`, sidechain: true });
+
+    const page = await createAgent().agent.listSessions({});
+    expect(page.sessions.map((s) => [s.sessionId, s._meta])).toEqual(
+      sessions.map((s) => [s.id, { claudeCode: { background: true } }]),
+    );
+    expect(
+      vi
+        .mocked(fs.open)
+        .mock.calls.map(([file]) => file)
+        .sort(),
+    ).toEqual(sessions.map((s) => s.file).sort());
+    expect(
+      vi
+        .mocked(fs.readdir)
+        .mock.calls.map(([dir]) => dir)
+        .sort(),
+    ).toEqual(
+      [path.join(configDir, "projects"), ...sessions.map((s) => path.dirname(s.file))].sort(),
+    );
+  });
+
+  it("keeps the rows unmarked if one directory sharing the prefix cannot be listed", async () => {
+    const cwd = path.join(workspace, "x".repeat(210));
+    const prefix = encodeProjectPath(cwd).slice(0, 200);
+    for (const dirName of [encodeProjectPath(cwd), `${prefix}-bunhash`]) {
+      await writeTranscript({
+        cwd,
+        dirName,
+        trailer: [transcriptUser(randomUUID(), "Review this", { teamName: "reviewers" })],
+      });
+    }
+    const actual = await vi.importActual<typeof fs>("node:fs/promises");
+    vi.mocked(fs.readdir)
+      .mockImplementationOnce(actual.readdir)
+      .mockRejectedValueOnce(new Error("directory inaccessible"));
+
+    const page = await createAgent().agent.listSessions({});
+    expect(page.sessions.map((row) => row._meta)).toEqual([undefined, undefined]);
+    expect(fs.open).not.toHaveBeenCalled();
+  });
+
+  it("ignores quoted, nested, invalid and out-of-window background markers", async () => {
+    const session = await writeTranscript({
+      prompt: 'Explain {"isSidechain":true,"teamName":"reviewers"}',
+      trailer: [
+        { type: "progress", data: { isSidechain: true, teamName: "reviewers" } },
+        { type: "user", isSidechain: "true", teamName: " " },
+        { type: "user", teamName: false },
+        {
+          type: "user",
+          teamName: "cut",
+          message: { role: "user", content: "x".repeat(64 * 1024) },
+        },
+        { type: "user", teamName: "late" },
+      ],
+    });
+    const page = await createAgent().agent.listSessions({});
+    expect(page.sessions.map((row) => row.sessionId)).toEqual([session.id]);
+    expect(page.sessions[0]).not.toHaveProperty("_meta");
+  });
+
+  it("reads only visible session heads and keeps the SDK cursor when a file disappears", async () => {
+    const { agent } = createAgent();
+    await initializeClient(agent, air());
+    const row = (cwd?: string) => ({
+      sessionId: randomUUID(),
+      cwd,
+      summary: "Fix it",
+      lastModified: 0,
+    });
+    const missing = row(workspace);
+    const next = row(workspace);
+    vi.mocked(listSessions).mockResolvedValueOnce([
+      missing,
+      row(),
+      ...Array.from({ length: 998 }, () => ({ ...row(workspace), customTitle: "[archived] Done" })),
+      next,
+    ]);
+    const opens = vi.mocked(fs.open).mockClear();
+    const page = await agent.listSessions({ cwd: workspace });
+    expect(page.sessions.map((session) => session.sessionId)).toEqual([missing.sessionId]);
+    expect(page.sessions[0]).not.toHaveProperty("_meta");
+    expect(page.nextCursor).toBe("offset:1000");
+    expect(opens.mock.calls.map(([file]) => path.basename(String(file)))).toEqual([
+      `${missing.sessionId}.jsonl`,
+    ]);
+  });
+
   it("calls the SDK exactly as before for a client without sessionIndex", async () => {
     const session = await writeTranscript({});
 
