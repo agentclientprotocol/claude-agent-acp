@@ -93,7 +93,8 @@ export async function refreshSessionModelList(
     // The options still have the rows of the previous model list.
     return restart(error);
   }
-  // `session/close` does not wait for this refresh.
+  // A close or replacement waits for this refresh in the agent's lifecycle
+  // queue. The check is for a caller that runs it outside that queue.
   if (replaced()) return;
   await agent.sendOptions(session.configOptions).catch((error: unknown) => {
     agent.logger.error(
