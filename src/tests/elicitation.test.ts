@@ -321,12 +321,21 @@ describe("askUserQuestionsToCreateRequest", () => {
       },
     });
 
-    // A client that is not AIR gets the field without the AIR marker.
+    // A client that is not AIR still gets the root custom-answer marker (without AIR keys).
     const plain = askUserQuestionsToCreateRequest(questions, SESSION_ID, undefined);
     expect(plain).not.toHaveProperty("_meta");
     const plainSchema = (plain as Extract<CreateElicitationRequest, { mode: "form" }>)
       .requestedSchema;
-    expect(plainSchema.properties?.["question_0_custom"]).not.toHaveProperty("_meta");
+    expect(plainSchema.properties?.["question_0_custom"]).toMatchObject({
+      _meta: {
+        _askUserQuestionCustomAnswer: { questionId: "question_0", isCustomAnswer: true },
+      },
+    });
+    expect(plainSchema.properties?.["question_1_custom"]).toMatchObject({
+      _meta: {
+        _askUserQuestionCustomAnswer: { questionId: "question_1", isCustomAnswer: true },
+      },
+    });
   });
 
   it("builds an array property for multi-select questions and includes per-field question text", () => {

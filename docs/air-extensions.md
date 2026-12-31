@@ -2148,9 +2148,8 @@ For AIR, the companion field carries `_meta.jetbrains.air.customAnswer`:
 `questionId` names the select field of the same question.
 A client can render the companion as the free-text choice of that question.
 
-For AIR, the companion field also carries the same value under the root key `_meta._askUserQuestionCustomAnswer`.
-Released AIR versions read only that key.
-A client that is not AIR gets neither key.
+Every client receives the root key `_meta._askUserQuestionCustomAnswer` with the same value on the companion field.
+Only AIR also receives `_meta.jetbrains.air.customAnswer`.
 
 For AIR on both protocol versions, the request also lists the companion field keys in `_meta.jetbrains.air.customAnswerFields`:
 

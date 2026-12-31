@@ -71,7 +71,6 @@ export const AIR_ONLY_META_KEYS = new Set([
   "contextCompaction",
   "kind",
   "permission",
-  "_askUserQuestionCustomAnswer",
 ]);
 
 /** The `_meta.claudeCode` keys that exist only for AIR. */

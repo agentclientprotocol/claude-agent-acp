@@ -436,9 +436,15 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
       expect(request).not.toHaveProperty("_meta");
     });
 
-    it("gets the question of a single AskUserQuestion as the title", () => {
-      const reports = toolCallReports(run("plain", "ask-user-question").raw, "toolu_ask");
+    it("gets the question of a single AskUserQuestion as the title and tags its Other field", () => {
+      const raw = run("plain", "ask-user-question").raw;
+      const reports = toolCallReports(raw, "toolu_ask");
       expect(reports.map((r) => r.title)).toContain("Which database?");
+      const elicitation = raw.find((record) => record.kind === "createElicitation")?.payload as
+        { requestedSchema?: { properties?: Record<string, { _meta?: unknown }> } } | undefined;
+      expect(elicitation?.requestedSchema?.properties?.question_0_custom?._meta).toEqual({
+        [LEGACY_AIR_CUSTOM_ANSWER_KEY]: { questionId: "question_0", isCustomAnswer: true },
+      });
     });
 
     it("gets the upstream NotebookEdit rendering and the result text", () => {
@@ -695,13 +701,7 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
       for (const scenario of SCENARIOS) {
         for (const { at, meta } of metaObjects(air(scenario.name))) {
           const duplicates = [
-            // Released AIR versions read only the legacy custom answer key, so AIR gets both.
-            ...Object.keys(meta).filter(
-              (k) =>
-                AIR_ONLY_META_KEYS.has(k) &&
-                k !== "jetbrains" &&
-                k !== LEGACY_AIR_CUSTOM_ANSWER_KEY,
-            ),
+            ...Object.keys(meta).filter((k) => AIR_ONLY_META_KEYS.has(k) && k !== "jetbrains"),
             ...Object.keys((meta.claudeCode as Record<string, unknown> | undefined) ?? {}).filter(
               (k) => AIR_ONLY_CLAUDE_CODE_KEYS.has(k),
             ),
