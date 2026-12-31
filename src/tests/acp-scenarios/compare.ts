@@ -44,6 +44,9 @@
  *   `agentCapabilities.sessionCapabilities.options`, which origin/main did
  *   not: the agent now serves `session/options` and takes `configOptions` on
  *   session setup requests.
+ * - The `initialize` response also advertises
+ *   `agentCapabilities.sessionCapabilities.archive`, which origin/main did
+ *   not: the agent now serves `session/archive` and `session/unarchive`.
  * - The `initialize` response also advertises `_meta.sessionRead` for
  *   `_session/read`.
  * - The `initialize` response also advertises
@@ -346,7 +349,13 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
         withoutTopLevelAgentCapability(
           withoutAgentCapability(
             withoutAgentCapability(
-              withoutSessionCapabilities(record, ["systemPrompt", "status", "title", "options"]),
+              withoutSessionCapabilities(record, [
+                "systemPrompt",
+                "status",
+                "title",
+                "options",
+                "archive",
+              ]),
               "auth",
               "status",
             ),

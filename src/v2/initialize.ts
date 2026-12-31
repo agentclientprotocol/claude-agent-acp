@@ -7,6 +7,7 @@ import type { AuthMethod } from "@agentclientprotocol/sdk/unstable";
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { SYSTEM_PROMPT_CAPABILITY } from "../client-system-prompt.js";
 import { SESSION_OPTIONS_CAPABILITY } from "../initial-config-options.js";
+import { SESSION_ARCHIVE_CAPABILITY } from "../session-archive.js";
 import { SESSION_STATUS_CAPABILITY } from "../session-status.js";
 
 /**
@@ -21,6 +22,8 @@ import { SESSION_STATUS_CAPABILITY } from "../session-status.js";
  *   serves over the ACP connection (`acp`). v2 has no SSE transport.
  * - `systemPrompt`, in `append` and `override` mode.
  * - `session/status` (unstable), with the foreground state of an open session.
+ * - `session/archive` and `session/unarchive` (unstable), for every client but
+ *   AIR (`sessionCapabilities`).
  * - `session/options`, and `configOptions` on `session/new`,
  *   `session/resume` and `session/fork`.
  */
@@ -36,6 +39,13 @@ export const V2_SESSION_CAPABILITIES: v2.SessionCapabilities = {
   // `session/set_title`.
   title: {},
 };
+
+/** What a client is offered: AIR archives through its own extension. */
+export function sessionCapabilities(airClient: boolean): v2.SessionCapabilities {
+  return airClient
+    ? V2_SESSION_CAPABILITIES
+    : { ...V2_SESSION_CAPABILITIES, archive: SESSION_ARCHIVE_CAPABILITY };
+}
 
 /** v2 names the id of a method `methodId`, requires `type`, and lists `env` as name and value pairs. */
 export function v2AuthMethod(method: AuthMethod): v2.AuthMethod {
