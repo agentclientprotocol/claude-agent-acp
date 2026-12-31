@@ -21,7 +21,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { exitPlanModeRawOutput } from "../../exit-plan.js";
-import { textContent, toAcpContentUpdate } from "../content.js";
+import { resultText, textContent, toAcpContentUpdate } from "../content.js";
 import type {
   ToolReporter,
   ToolResultContext,
@@ -175,7 +175,8 @@ export class PlanToolReporter implements ToolReporter {
 /** ReportFindings: the findings are input that the user reads. */
 export class ReportFindingsReporter implements ToolReporter {
   toolUse(input: unknown): ToolUseFacts {
-    const findings = (input as ReportFindingsInput | undefined)?.findings ?? [];
+    const findings = reportedFindings(input);
+    if (!findings) return { title: "Report findings", kind: "think" };
     return {
       title:
         findings.length === 0
@@ -191,10 +192,27 @@ export class ReportFindingsReporter implements ToolReporter {
    * would otherwise replace the findings list the tool use showed. The
    * completed call keeps the same list as its content instead.
    */
-  toolResult({ toolUse }: ToolResultContext): ToolResultFacts {
-    const findings = (toolUse.input as ReportFindingsInput | undefined)?.findings ?? [];
+  toolResult({ toolUse, result }: ToolResultContext): ToolResultFacts {
+    const findings = reportedFindings(toolUse.input);
+    if (!findings) return resultText(result);
     return findings.length > 0 ? { content: reportFindingsDisplay(findings) } : {};
   }
+}
+
+/**
+ * The findings of a ReportFindings input: an empty list when the input has
+ * none, or undefined when `findings` is not a list of findings. Claude Code
+ * validates the input after the adapter reported the tool use, so the model
+ * can send the list as a JSON string, for example.
+ */
+function reportedFindings(input: unknown): ReportFindingsInput["findings"] | undefined {
+  const findings: unknown = (input as { findings?: unknown } | undefined)?.findings ?? [];
+  const valid =
+    Array.isArray(findings) &&
+    findings.every(
+      (finding) => typeof finding?.file === "string" && typeof finding.summary === "string",
+    );
+  return valid ? (findings as ReportFindingsInput["findings"]) : undefined;
 }
 
 /** The findings of a ReportFindings input, as the user reads them. */
