@@ -4,6 +4,7 @@ import {
   LiveSessionRegistry,
   bySession,
   processStartOf,
+  sameProcessStart,
   type LiveRecord,
 } from "../session-index/live-registry.js";
 
@@ -130,9 +131,14 @@ export class SessionWriters {
     this.started.delete(pid);
   }
 
-  /** The live records of `sessionId`. A registry that cannot be read has none. */
-  private records(sessionId: string): Promise<LiveRecord[]> {
-    return this.registry.recordsOf(sessionId).catch(() => []);
+  /**
+   * The live records of `sessionId`. A registry that cannot be read has none.
+   * The registry reads no start time for `own`, the processes that this agent
+   * spawned: {@link isOwn} compares theirs. On Windows a read runs
+   * PowerShell, so a prompt of a session that only this agent holds runs none.
+   */
+  private records(sessionId: string, own: ReadonlySet<number>): Promise<LiveRecord[]> {
+    return this.registry.recordsOf(sessionId, own).catch(() => []);
   }
 
   /**
@@ -149,7 +155,9 @@ export class SessionWriters {
     if (!start) return false;
     const spawnedAt = await start;
     return (
-      record.procStart === undefined || spawnedAt === undefined || record.procStart === spawnedAt
+      record.procStart === undefined ||
+      spawnedAt === undefined ||
+      sameProcessStart(record.procStart, spawnedAt)
     );
   }
 
@@ -162,7 +170,7 @@ export class SessionWriters {
   async assertWritable(sessionId: string): Promise<void> {
     // A process of this agent can exit during the read and keep its record.
     const before = new Map(this.started);
-    const records = await this.records(sessionId);
+    const records = await this.records(sessionId, new Set(before.keys()));
     const own = await Promise.all(records.map((record) => this.isOwn(record, before)));
     const others = records.filter((_, index) => !own[index]);
     const held = heldBy(others);

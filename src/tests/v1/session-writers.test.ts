@@ -44,12 +44,23 @@ const record = {
 
 /**
  * The start time of `pid` as the CLI records it in the live registry:
- * field 22 of `/proc/<pid>/stat` on Linux, `ps -o lstart=` elsewhere.
+ * field 22 of `/proc/<pid>/stat` on Linux, the exact creation FILETIME on
+ * Windows, `ps -o lstart=` elsewhere.
  */
 const processStart = (pid: number) => {
   if (process.platform === "linux") {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]!;
+  }
+  if (process.platform === "win32") {
+    return execFileSync("powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `[System.Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToFileTimeUtc()`,
+    ])
+      .toString()
+      .trim();
   }
   return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
     env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
@@ -171,6 +182,21 @@ describe("the writer guard", () => {
     stubStart();
 
     await expect(load()).rejects.toThrow("the session starts");
+  });
+
+  it("starts a session whose record has the pid of another live process", async () => {
+    await newAgent(["nativeSubagentSessions", "sessionWriterGuard"]);
+    // A killed Claude Code process left its record, and a new process got its pid.
+    const other = spawn("sleep", ["30"]);
+    try {
+      await new Promise((resolve) => other.once("spawn", resolve));
+      await register(other.pid!, { procStart: processStart(process.pid) });
+      stubStart();
+
+      await expect(load()).rejects.toThrow("the session starts");
+    } finally {
+      other.kill();
+    }
   });
 
   it("counts a session whose query closed as not run here: a live record holds it", async () => {
