@@ -157,6 +157,16 @@ describe("readResumedTail", () => {
     expect(await findTranscript("../../outside")).toBeUndefined();
   });
 
+  it.each(["", ".", "..", "../../outside", "..\\..\\outside", "C:outside", "foo\0bar"])(
+    "rejects unsafe sessionId %j before scanning project directories",
+    async (sessionId) => {
+      const loop = path.join(configDir, "projects", "-a");
+      await mkdir(path.dirname(loop), { recursive: true });
+      await symlink(loop, loop);
+      expect(await findTranscript(sessionId, { strict: true })).toBeUndefined();
+    },
+  );
+
   const record = (model: string, extra: object = {}) => ({
     type: "assistant",
     uuid: crypto.randomUUID(),

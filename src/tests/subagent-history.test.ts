@@ -10,6 +10,7 @@ import {
   subagentHistory,
   readSubagentMessages,
   readSubagentMessagesOrFail,
+  readSubagentRecords,
 } from "../subagent-history.js";
 
 const sessionId = "33333333-3333-4333-8333-333333333333";
@@ -413,6 +414,41 @@ describe("strict subagent history", () => {
       readSubagentMessagesOrFail(sessionId, "bad", { agents: new Map(), directory: dir }, "launch"),
     ).rejects.toMatchObject({ path: file });
   });
+
+  it("derives the subagents directory from the transcript name instead of sessionId", async () => {
+    const nested = path.join(dir, "projects", "-workspace");
+    const transcript = path.join(nested, `${sessionId}.jsonl`);
+    const outside = path.join(dir, "outside", "subagents");
+    const sibling = path.join(nested, sessionId, "subagents");
+    await mkdir(outside, { recursive: true });
+    await mkdir(sibling, { recursive: true });
+    await writeFile(
+      path.join(outside, "agent-bad.meta.json"),
+      JSON.stringify({ toolUseId: "toolu_outside" }),
+    );
+    await writeFile(
+      path.join(sibling, "agent-good.meta.json"),
+      JSON.stringify({ toolUseId: "toolu_sibling" }),
+    );
+    const history = await subagentHistory("../../outside", { strict: true, transcript });
+    expect(history.directory).toBe(sibling);
+    expect([...history.agents.keys()]).toEqual(["toolu_sibling"]);
+  });
+
+  it.each(["", ".", "..", "../../outside", "..\\..\\outside", "C:outside", "foo\0bar"])(
+    "ignores unsafe sessionId %j in subagentHistory and readSubagentRecords",
+    async (badId) => {
+      const configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-subagent-guard-"));
+      vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+      try {
+        expect((await subagentHistory(badId)).agents.size).toBe(0);
+        expect(await readSubagentRecords(badId, "child")).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+        await rm(configDir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("subagent load replay", () => {

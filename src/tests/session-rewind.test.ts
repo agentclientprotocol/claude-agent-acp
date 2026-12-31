@@ -816,4 +816,51 @@ describe("rewind read of a resolved transcript", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("derives rewind.json from the transcript name instead of sessionId", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-rewind-path-"));
+    try {
+      const nested = path.join(dir, "projects", "-workspace");
+      const transcript = path.join(nested, `${SESSION_ID}.jsonl`);
+      const outside = path.join(dir, "outside", "rewind.json");
+      const sibling = path.join(nested, SESSION_ID, "rewind.json");
+      await mkdir(path.dirname(outside), { recursive: true });
+      await mkdir(path.dirname(sibling), { recursive: true });
+      await writeFile(
+        outside,
+        JSON.stringify({ resumeSessionAt: "bad", droppedPromptUuid: "bad" }),
+      );
+      await writeFile(sibling, JSON.stringify({ resumeSessionAt: "a1", droppedPromptUuid: "u2" }));
+      expect(await readRewindPoint("../../outside", undefined, { transcript })).toEqual({
+        resumeSessionAt: "a1",
+        droppedPromptUuid: "u2",
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["../../outside", "..\\..\\outside", "not-a-uuid"])(
+    "ignores non-UUID sessionId %j without reading outside projects",
+    async (badId) => {
+      const configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-rewind-guard-"));
+      const previous = process.env.CLAUDE_CONFIG_DIR;
+      process.env.CLAUDE_CONFIG_DIR = configDir;
+      try {
+        const project = path.join(configDir, "projects", "-workspace");
+        await mkdir(project, { recursive: true });
+        await writeFile(path.join(project, "not-a-uuid.jsonl"), '{"type":"user"}\n');
+        await mkdir(path.join(project, "not-a-uuid"), { recursive: true });
+        await writeFile(
+          path.join(project, "not-a-uuid", "rewind.json"),
+          JSON.stringify({ resumeSessionAt: "a1", droppedPromptUuid: "u2" }),
+        );
+        expect(await readRewindPoint(badId)).toBeUndefined();
+      } finally {
+        if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = previous;
+        await rm(configDir, { recursive: true, force: true });
+      }
+    },
+  );
 });
