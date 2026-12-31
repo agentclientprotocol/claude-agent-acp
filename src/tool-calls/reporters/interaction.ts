@@ -21,7 +21,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { exitPlanModeRawOutput } from "../../exit-plan.js";
-import { textContent, toAcpContentUpdate } from "../content.js";
+import { markdownEscape, textContent, toAcpContentUpdate } from "../content.js";
 import type {
   ToolReporter,
   ToolResultContext,
@@ -229,6 +229,38 @@ export class GenericReporter implements ToolReporter {
       kind: "other",
       display: [textContent(`\`\`\`json\n${json}\`\`\``)],
     };
+  }
+
+  toolResult({ result }: ToolResultContext): ToolResultFacts {
+    const update = toAcpContentUpdate(result.content, result.is_error === true);
+    if (!mcpToolName(this.toolName) || result.is_error === true || !update.content) {
+      return update;
+    }
+    return {
+      content: update.content.map((item) => {
+        if (item.type !== "content" || item.content.type !== "text") {
+          return item;
+        }
+        const formatted = formatJsonCodeBlock(item.content.text);
+        return formatted ? textContent(formatted) : item;
+      }),
+    };
+  }
+}
+
+function formatJsonCodeBlock(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed === null || typeof parsed !== "object") {
+      return undefined;
+    }
+    return markdownEscape(JSON.stringify(parsed, null, 2), "json");
+  } catch {
+    return undefined;
   }
 }
 

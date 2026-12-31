@@ -442,6 +442,15 @@ describe("tool output in tool call updates", () => {
       sessionUpdate: "tool_call_update",
       toolCallId: "toolu_789",
       status: "completed",
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: '```json\n{\n  "result": "success",\n  "data": [\n    1,\n    2,\n    3\n  ]\n}\n```',
+          },
+        },
+      ],
       rawOutput: '{"result": "success", "data": [1, 2, 3]}',
     });
   });
