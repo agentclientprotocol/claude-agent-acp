@@ -38,9 +38,10 @@ import {
   type SDKMessage,
   type SDKSessionInfo,
 } from "@anthropic-ai/claude-agent-sdk";
+import { stat } from "node:fs/promises";
 import { findTranscript } from "./resumed-session.js";
 import { ExplicitTitle } from "./session-index/explicit-title.js";
-import { readForkTitle } from "./session-index/transcript-scan.js";
+import { readForkTitle, transcriptUpdatedAt } from "./session-index/transcript-scan.js";
 
 /** What titles read of their session. */
 export interface TitledSession {
@@ -409,11 +410,17 @@ export class SessionTitles {
     await this.publish(title);
   }
 
-  /** Read the SDK's stored info for this session. A missing session file or read
+  /** Read the SDK's stored info for this session, with `lastModified` the
+   *  session's `updatedAt` as `session/list` reports it (see
+   *  {@link transcriptUpdatedAt}), not the SDK's transcript mtime: a resume
+   *  appends records that move the mtime to now. A missing session file or read
    *  error is non-fatal: the title is best-effort and another turn will retry. */
   private async readSessionInfo(session: TitledSession): Promise<SDKSessionInfo | undefined> {
     try {
-      return await getSessionInfo(this.sessionId, { dir: session.cwd });
+      const info = await getSessionInfo(this.sessionId, { dir: session.cwd });
+      const file = info && (await findTranscript(this.sessionId));
+      if (!info || !file) return info;
+      return { ...info, lastModified: await transcriptUpdatedAt(file, await stat(file)) };
     } catch (error) {
       this.agent.logger.error(`Session ${this.sessionId}: failed to read session info: ${error}`);
       return undefined;

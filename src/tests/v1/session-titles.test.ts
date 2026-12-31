@@ -221,6 +221,48 @@ describe("session titles", () => {
     expect(getSessionInfo).toHaveBeenCalledWith("test-session", { dir: "/test" });
   });
 
+  it("sends the time of the last message as updatedAt, not the mtime a resume moved", async () => {
+    const configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-resume-time-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    onTestFinished(() => rm(configDir, { recursive: true, force: true, maxRetries: 10 }));
+    const dir = path.join(configDir, "projects", "-test");
+    await mkdir(dir, { recursive: true });
+    const lastMessageAt = "2026-01-02T03:04:05.000Z";
+    // The records the CLI appends when it resumes a session carry no timestamp.
+    const records = [
+      { type: "user", sessionId: "test-session", timestamp: "2026-01-02T03:00:00.000Z" },
+      { type: "assistant", sessionId: "test-session", timestamp: lastMessageAt },
+      { type: "last-prompt", sessionId: "test-session", lastPrompt: "Fix the build" },
+      { type: "cost-state", sessionId: "test-session", totalCostUSD: 1 },
+    ];
+    await writeFile(
+      path.join(dir, "test-session.jsonl"),
+      records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+    );
+    const updates: any[] = [];
+    const agent = newAgent({
+      sessionUpdate: async (u: any) => {
+        updates.push(u.update);
+      },
+    } as unknown as AcpClient);
+    vi.mocked(getSessionInfo).mockResolvedValue({
+      sessionId: "test-session",
+      summary: "Fix the build",
+      lastModified: Date.now(),
+    } as any);
+    const input = new Pushable<any>();
+    agent.sessions["test-session"] = mockSessionState(
+      { query: wrapQuery(oneTurn(input)), input },
+      agent,
+    );
+
+    await publishCurrentSessionInfo(agent);
+
+    expect(updates).toEqual([
+      { sessionUpdate: "session_info_update", title: "Fix the build", updatedAt: lastMessageAt },
+    ]);
+  });
+
   it("sends the last published title without updatedAt when the session has no file", async () => {
     const { client, titles } = titleRecorder();
     const agent = newAgent(client);
