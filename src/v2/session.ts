@@ -34,6 +34,7 @@
  * {@link SessionOutput}).
  */
 import { randomUUID } from "node:crypto";
+import { explainAssistantError } from "../claude-cli.js";
 import { steeringPriority } from "../steering-priority.js";
 import {
   RequestError,
@@ -1254,7 +1255,7 @@ export class V2Session implements RequestTarget {
           this.wentOnPastApiError();
           this.reports.assistant(message);
         }
-        this.output.assistant(message);
+        this.output.assistant(explainAssistantError(message));
         return;
       case "user":
         // With `replay-user-messages`, Claude Code echoes each prompt it takes

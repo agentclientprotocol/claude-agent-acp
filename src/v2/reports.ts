@@ -11,6 +11,7 @@
  * session's v1-to-v2 translation. The session tells it where its turns start
  * and end.
  */
+import { explainModelVersionError } from "../claude-cli.js";
 import type { ContentBlock, PromptRequest } from "@agentclientprotocol/sdk/unstable";
 import type {
   ModelInfo,
@@ -261,7 +262,7 @@ export class SessionReports {
         sessionId: this.host.sessionId,
         update: noticeUpdate({
           severity: "error",
-          ...splitNoticeText(text, "Claude reported an API error"),
+          ...splitNoticeText(explainModelVersionError(text), "Claude reported an API error"),
         }),
       },
     ]);

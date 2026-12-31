@@ -13338,6 +13338,72 @@ describe("stop reason propagation", () => {
     expect(JSON.stringify(updates)).not.toContain("Claude request failed.");
   });
 
+  it.each([
+    {
+      name: "rewrites model version-gate remediation for AIR clients on the bundled CLI",
+      air: true,
+      cli: "",
+      expected: expect.stringContaining("Update @agentclientprotocol/claude-agent-acp"),
+    },
+    {
+      name: "rewrites model version-gate remediation for plain clients on the bundled CLI",
+      air: false,
+      cli: "",
+      expected: expect.stringContaining("Update @agentclientprotocol/claude-agent-acp"),
+    },
+    {
+      name: "keeps model version-gate remediation when CLAUDE_CODE_EXECUTABLE is set",
+      air: false,
+      cli: "/opt/claude",
+      expected: expect.stringContaining("Run 'claude update'"),
+    },
+  ])("$name", async ({ air, cli, expected }) => {
+    const text =
+      "API Error: 400 Claude Code 2.1.185 does not support this model; version 2.1.280 or newer is required. Run 'claude update', or update the Claude desktop app, then try again.";
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", cli);
+    try {
+      const updates: SessionNotification[] = [];
+      const agent = new ClaudeAcpAgent(
+        {
+          sessionUpdate: async (update: SessionNotification) => {
+            updates.push(update);
+          },
+        } as unknown as AcpClient,
+        {
+          log: () => {},
+          error: () => {},
+        },
+      );
+      await initializeClient(agent, air ? airSessionFailureCapabilities : {});
+      injectSession(agent, [
+        createAssistantError("invalid_request", text),
+        createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: text,
+        }),
+      ]);
+
+      if (air) {
+        const response = await agent.prompt({
+          sessionId: "test-session",
+          prompt: [{ type: "text", text: "test" }],
+        });
+        expect(sessionFailureFromResponse(response)).toEqual(
+          expect.objectContaining({ title: expected }),
+        );
+      } else {
+        await expect(
+          agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
+        ).rejects.toMatchObject({ message: expected });
+        expect(JSON.stringify(updates)).toEqual(expected);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("classifies a live synthetic spend limit as exhausted quota", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(

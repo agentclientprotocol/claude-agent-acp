@@ -189,6 +189,45 @@ describe("outdatedCliError", () => {
   });
 });
 
+describe("explainModelVersionError", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  const upstream =
+    "API Error: 400 Claude Code 2.1.185 does not support this model; version 2.1.280 or newer is required. Run 'claude update', or update the Claude desktop app, then try again.";
+
+  it("replaces 'claude update' guidance when using the bundled CLI", async () => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
+    const { explainModelVersionError } = await load();
+
+    expect(explainModelVersionError(upstream)).toBe(
+      "API Error: 400 Claude Code 2.1.185 does not support this model; version 2.1.280 or newer is required. Update @agentclientprotocol/claude-agent-acp or set CLAUDE_CODE_EXECUTABLE to the path of a newer, supported Claude Code executable.",
+    );
+  });
+
+  it("handles prerelease versions", async () => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
+    const { explainModelVersionError } = await load();
+    const prerelease = upstream
+      .replace("2.1.185", "2.1.185-rc.1")
+      .replace("2.1.280", "2.1.280-rc.2");
+
+    expect(explainModelVersionError(prerelease)).toContain(
+      "version 2.1.280-rc.2 or newer is required. Update @agentclientprotocol/claude-agent-acp",
+    );
+  });
+
+  it.each([
+    { name: "CLAUDE_CODE_EXECUTABLE is set", cli: "/opt/claude", text: upstream },
+    { name: "the text is another error", cli: "", text: "API Error: 400 invalid request" },
+    { name: "the message quotes the diagnostic", cli: "", text: "Details: " + upstream },
+  ])("leaves the text unchanged when $name", async ({ cli, text }) => {
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", cli);
+    const { explainModelVersionError } = await load();
+
+    expect(explainModelVersionError(text)).toBe(text);
+  });
+});
+
 describe("isRemoteSession", () => {
   it.each<{ extraArgs: Record<string, string | null> | undefined; remote: boolean }>([
     { extraArgs: undefined, remote: false },

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import { resultEnd, type ResultEnd } from "../result-end.js";
 
@@ -104,5 +104,37 @@ describe("resultEnd", () => {
   it("fails a limit error with its subtype when Claude Code lists no errors", () => {
     const limit = { ...result("error_max_turns", null, true), errors: [] } as SDKResultMessage;
     expect(resultEnd(limit)).toEqual(failure("error_max_turns"));
+  });
+
+  describe("model version-gate remediation", () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    const upstream =
+      "API Error: 400 Claude Code 2.1.185 does not support this model; version 2.1.280 or newer is required. Run 'claude update', or update the Claude desktop app, then try again.";
+
+    it.each(["success", "error_during_execution"] as const)(
+      "rewrites %s errors when CLAUDE_CODE_EXECUTABLE is unset",
+      (subtype) => {
+        vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "");
+        const message =
+          subtype === "success"
+            ? result(subtype, "end_turn", true, upstream)
+            : ({
+                ...result(subtype, "end_turn", true),
+                errors: [upstream],
+              } as unknown as SDKResultMessage);
+
+        const ended = resultEnd(message);
+        expect(ended).toMatchObject({
+          loginRequired: false,
+          error: expect.stringContaining("Update @agentclientprotocol/claude-agent-acp"),
+        });
+      },
+    );
+
+    it("keeps the CLI remediation when CLAUDE_CODE_EXECUTABLE is set", () => {
+      vi.stubEnv("CLAUDE_CODE_EXECUTABLE", "/opt/claude");
+      expect(resultEnd(result("success", "end_turn", true, upstream))).toEqual(failure(upstream));
+    });
   });
 });
