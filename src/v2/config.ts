@@ -88,9 +88,11 @@ import type { ProviderConfig } from "../providers.js";
 import {
   MODE_CONFIG_ID,
   SessionModeManager,
+  type ModeSource,
   type SessionMode,
   type StartMode,
 } from "../session-mode.js";
+import { type SessionModeWriter, waitForSessionModeWrites } from "../session-mode-persistence.js";
 import { noticeUpdate } from "../session-notices.js";
 import {
   createUltracodeConfigOption,
@@ -123,6 +125,7 @@ type ConfigSession = SessionMode & {
 
 /** What a session starts with besides its mode and models (see {@link SessionConfig.start}). */
 export interface ConfigSetup {
+  modeWriter: SessionModeWriter;
   /** The `fast_mode_state` and `fast_mode_disabled_reason` of the query's initialization. */
   fastMode: { state?: FastModeState; disabledReason?: FastModeDisabledReason };
   /** The client's `_meta.claudeCode.options`: its `effort` and `agent`. */
@@ -199,6 +202,7 @@ export class SessionConfig {
     private readonly logger: Logger,
     autoModeFallbackWarningPending: boolean,
     narrowsModels: boolean,
+    modeWriter: SessionModeWriter,
   ) {
     this.passUnlistedModels = !narrowsModels;
     this.session = {
@@ -219,10 +223,10 @@ export class SessionConfig {
     this.rules = new SessionModeManager<ConfigSession>({
       getSession: () => this.session,
       sessionEndedMessage: "The session ended",
-      updateConfigOption: async () => {},
       sessionUpdate: async (notification) => notify(notification),
       // Every v2 client takes `notice` updates.
       supportsNotices: () => true,
+      persistMode: (sessionId, mode) => modeWriter.write(sessionId, mode),
       logError: (...args) => logger.error(...args),
     });
   }
@@ -251,7 +255,6 @@ export class SessionConfig {
     const rules = new SessionModeManager({
       getSession: () => undefined,
       sessionEndedMessage: "",
-      updateConfigOption: async () => {},
       sessionUpdate: async () => {},
       logError: (...args) => logger.error(...args),
     });
@@ -344,6 +347,7 @@ export class SessionConfig {
       logger,
       autoModeFallbackWarningPending,
       setup.narrowsModels,
+      setup.modeWriter,
     );
   }
 
@@ -370,6 +374,10 @@ export class SessionConfig {
     return this.session.modes.currentModeId;
   }
 
+  modeToRestore(): PermissionMode {
+    return this.rules.modeToRestore(this.session);
+  }
+
   availableModeIds(): string[] {
     return this.session.modes.availableModes.map((mode) => mode.id);
   }
@@ -389,6 +397,18 @@ export class SessionConfig {
     if (this.session.autoModeFallbackWarningPending) {
       await this.rules.publishFallbackWarning(this.sessionId, this.session);
     }
+  }
+
+  promptQueued(): void {
+    this.rules.promptQueued(this.session);
+  }
+
+  messages(query: Query) {
+    return this.rules.messages(this.session, query[Symbol.asyncIterator]());
+  }
+
+  waitForQueuedReports(): Promise<void> {
+    return this.rules.waitForQueuedReports(this.session);
   }
 
   /**
@@ -439,10 +459,10 @@ export class SessionConfig {
       const model = previous.session.models.currentModelId;
       if (this.session.models.currentModelId !== model) await select(MODEL_CONFIG_ID, model);
       // After the model: the start falls back from `auto` on a model without Auto.
-      const mode = previous.session.modes.currentModeId;
-      if (this.session.modes.currentModeId !== mode) {
+      const mode = previous.modeToRestore();
+      if (this.modeToRestore() !== mode) {
         await select(MODE_CONFIG_ID, mode);
-        if (this.session.modes.currentModeId === mode) {
+        if (this.modeToRestore() === mode) {
           this.session.autoModeFallbackWarningPending = false;
         }
       }
@@ -475,7 +495,7 @@ export class SessionConfig {
    * fork's source). Outside plan mode there is nothing to return to.
    */
   keepPrePlanMode(prePlanMode: string | undefined): void {
-    if (this.session.modes.currentModeId === "plan") {
+    if (this.modeToRestore() === "plan") {
       this.session.prePlanMode = prePlanMode;
     }
   }
@@ -508,6 +528,7 @@ export class SessionConfig {
       this.passUnlistedModels = provider.listedModels === undefined;
       this.session.models = refreshed.models;
       await this.recordModel(refreshed.models.currentModelId);
+      await waitForSessionModeWrites(this.sessionId);
     });
   }
 
@@ -552,12 +573,13 @@ export class SessionConfig {
     const value = selected.value;
     switch (request.configId) {
       case MODE_CONFIG_ID:
-        await this.applyMode(value as PermissionMode, duringSetup);
-        return;
+        await this.rules.selectMode(this.sessionId, value, duringSetup);
+        return waitForSessionModeWrites(this.sessionId);
       case MODEL_CONFIG_ID:
         await setSelectedModel(this.session.query, selected);
         await this.recordModel(value, duringSetup);
-        return;
+        // A status frame may have selected the returned mode during the switch.
+        return waitForSessionModeWrites(this.sessionId);
       case EFFORT_CONFIG_ID:
         // Applied first, so a rejected control request leaves the option as it was.
         await this.session.query.applyFlagSettings(
@@ -581,26 +603,8 @@ export class SessionConfig {
     }
   }
 
-  private async applyMode(requested: PermissionMode, duringSetup = false): Promise<void> {
-    const asked = this.rules.effectiveMode(this.session, requested);
-    // The mode that Claude Code names in its answer, not always the one asked for.
-    this.rules.syncConfig(this.session, await this.rules.setQueryMode(this.session, asked));
-    if (asked !== requested) await this.warnOfFallback(duringSetup);
-  }
-
-  /** The notice of an Auto mode fallback: now, or with the next prompt during setup. */
-  private async warnOfFallback(duringSetup: boolean): Promise<void> {
-    if (duringSetup) this.rules.deferFallbackWarning(this.session);
-    else await this.rules.publishFallbackWarning(this.sessionId, this.session);
-  }
-
-  /** Claude Code switched the mode itself. Returns whether the option changed. */
-  modeChanged(mode: PermissionMode): boolean {
-    if (this.session.modes.currentModeId === mode || !this.availableModeIds().includes(mode)) {
-      return false;
-    }
-    this.rules.syncConfig(this.session, mode);
-    return true;
+  modeChanged(mode: PermissionMode, source: ModeSource = "change"): Promise<void> | undefined {
+    return this.rules.applyModeReport(this.sessionId, this.session, mode, source);
   }
 
   /**
@@ -733,7 +737,7 @@ export class SessionConfig {
   private async recordModel(value: string, duringSetup = false): Promise<void> {
     const info = this.modelInfos.find((model) => model.value === value);
     this.session.models = { ...this.session.models, currentModelId: value };
-    const modeDowngraded = await this.rules.reconcileForModel(this.session, info);
+    const modeChange = await this.rules.reconcileForModel(this.sessionId, this.session, info);
     // `model_not_allowed` described the model the session left. The other
     // reasons are account- or environment-scoped and stay true.
     if (this.fastModeDisabledReason === "model_not_allowed") {
@@ -778,12 +782,13 @@ export class SessionConfig {
       (settings) => this.session.query.applyFlagSettings(settings),
     );
     this.effort = effort.state;
-    this.session.configOptions = await withEffortInEffect(
+    const updated = await withEffortInEffect(
       this.session.query,
       options.flatMap((option) =>
         option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
       ),
     );
+    this.rules.setOptionsWithCurrentMode(this.session, updated);
     // The model switch already happened: a failed effort sync only logs.
     if ("error" in effort) {
       this.logger.error(
@@ -791,7 +796,9 @@ export class SessionConfig {
         effort.error,
       );
     }
-    if (modeDowngraded) await this.warnOfFallback(duringSetup);
+    if (modeChange) {
+      await this.rules.warnIfFallbackCurrent(this.sessionId, this.session, modeChange, duringSetup);
+    }
   }
 }
 

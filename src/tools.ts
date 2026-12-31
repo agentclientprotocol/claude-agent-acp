@@ -422,12 +422,12 @@ export function clearHookCallbacks(ownerId: string): void {
  * which they were sent, so no callback needs to wait.
  */
 export const createPostToolUseHook =
-  (options?: { onEnterPlanMode?: () => void }): HookCallback =>
+  (options?: { onEnterPlanMode?: () => void | Promise<void> }): HookCallback =>
   async (input: any, toolUseID: string | undefined): Promise<{ continue: boolean }> => {
     if (input.hook_event_name === "PostToolUse") {
       // Handle EnterPlanMode tool - notify client of mode change after successful execution
       if (input.tool_name === "EnterPlanMode" && !input.agent_id && options?.onEnterPlanMode) {
-        options.onEnterPlanMode();
+        await options.onEnterPlanMode();
       }
 
       if (toolUseID) {

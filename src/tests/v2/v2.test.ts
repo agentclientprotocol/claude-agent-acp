@@ -27,6 +27,7 @@ import { McpOverAcp } from "../../mcp-servers.js";
 import { acpProtocolRouter } from "../../serve.js";
 import { validateV2Notification } from "../acp-scenarios/schema.js";
 import { writeRewindPoint } from "../../session-rewind.js";
+import * as resumedSession from "../../resumed-session.js";
 import { SettingsManager } from "../../settings.js";
 import { sleep } from "../../utils.js";
 import type { AgentHandle } from "../../v2/agent.js";
@@ -35,9 +36,13 @@ import { V2Session } from "../../v2/session.js";
 import { SessionTasks } from "../../v2/tasks.js";
 import {
   appendSubagentTranscript,
+  autoModelListing,
+  autoModels,
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
+  modeStatus,
+  runEnterPlanModeHook,
   thinkingSignature,
   transcriptAssistant,
   transcriptCall,
@@ -65,7 +70,7 @@ type FakeClaudeCode = {
   setPermissionMode: ReturnType<typeof vi.fn>;
   setModel: ReturnType<typeof vi.fn>;
   stopTask: ReturnType<typeof vi.fn>;
-  close: ReturnType<typeof vi.fn>;
+  close: ReturnType<typeof vi.fn<() => void>>;
   applyFlagSettings: ReturnType<typeof vi.fn>;
   setMcpServers: ReturnType<typeof vi.fn>;
   /** The dry-run rewind of a prompt's checkpoint: the files it changed. */
@@ -418,6 +423,23 @@ function replaySession(agent: v2.ClientContext, sessionId: string) {
   });
 }
 
+/** Pause a real sidecar write after the adapter has accepted the mode. */
+function pauseModeSave() {
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const read = resumedSession.readModeAnchor;
+  const anchor = vi.spyOn(resumedSession, "readModeAnchor").mockImplementationOnce(async (file) => {
+    started.resolve();
+    await resume.promise;
+    return read(file);
+  });
+  onTestFinished(() => {
+    resume.resolve();
+    anchor.mockRestore();
+  });
+  return { started: started.promise, release: resume.resolve, anchor };
+}
+
 function lifecycle(prompt: SDKUserMessage, state: string) {
   return { type: "command_lifecycle", command_uuid: prompt.uuid, state, uuid: randomUUID() };
 }
@@ -441,10 +463,18 @@ function sessionState(state: "idle" | "running" | "requires_action") {
  * The first output of a turn: the `message_start` of its model's stream. It
  * opens a turn that no prompt started, such as after a background task ends.
  */
-function cycleStart() {
+function cycleStart(id: string = `msg_${randomUUID()}`) {
   return {
     type: "stream_event",
-    event: { type: "message_start", message: { id: `msg_${randomUUID()}`, content: [] } },
+    event: {
+      type: "message_start",
+      message: {
+        id,
+        role: "assistant",
+        content: [],
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    },
     parent_tool_use_id: null,
     uuid: randomUUID(),
   };
@@ -452,20 +482,7 @@ function cycleStart() {
 
 function textDelta(id: string, text: string) {
   return [
-    {
-      type: "stream_event",
-      event: {
-        type: "message_start",
-        message: {
-          id,
-          role: "assistant",
-          content: [],
-          usage: { input_tokens: 0, output_tokens: 0 },
-        },
-      },
-      parent_tool_use_id: null,
-      uuid: randomUUID(),
-    },
+    cycleStart(id),
     {
       type: "stream_event",
       event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
@@ -2026,14 +2043,18 @@ describe("ACP v2 core", () => {
     await client.connect(async (agent) => {
       const { claude } = await openSession(agent);
       claude.send({ ...frame, uuid: randomUUID(), mcp_servers: [] });
-      await vi.waitFor(() =>
-        expect(client.sessionUpdates).toContainEqual({
-          sessionUpdate: "config_option_update",
-          configOptions: expect.arrayContaining([
-            expect.objectContaining({ configId: "mode", currentValue: "plan" }),
-          ]),
-        }),
-      );
+      claude.send({ type: "system", subtype: "status", status: "requesting", uuid: randomUUID() });
+      await vi.waitFor(() => expect(client.states()).toEqual(["running"]));
+      expect(client.sessionUpdates.map((update) => update.sessionUpdate)).toEqual([
+        "config_option_update",
+        "state_update",
+      ]);
+      expect(client.sessionUpdates).toContainEqual({
+        sessionUpdate: "config_option_update",
+        configOptions: expect.arrayContaining([
+          expect.objectContaining({ configId: "mode", currentValue: "plan" }),
+        ]),
+      });
     });
   });
 
@@ -3507,6 +3528,562 @@ describe("ACP v2 core", () => {
 
       expect(values(fork.configOptions).mode).toBe("default");
     });
+
+    it.each(["EnterPlanMode", "status", "init"])(
+      "reports a mode from %s before running and finishes its save before close",
+      async (source) => {
+        const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+        const directory = path.join(tempDir, "claude", "projects", project);
+        await writeTranscript(directory, STORED, [
+          transcriptUser("u1", "hello", { permissionMode: "acceptEdits" }),
+        ]);
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          await initialize(agent);
+          const params = { sessionId: STORED, cwd };
+          await agent.request(v2.methods.agent.session.resume, params);
+          const claude = sdk.processes.at(-1)!;
+          const save = pauseModeSave();
+          const start = client.sessionUpdates.length;
+          try {
+            if (source === "EnterPlanMode") {
+              await runEnterPlanModeHook(
+                claude.options,
+                STORED,
+                cwd,
+                path.join(directory, STORED + ".jsonl"),
+              );
+            }
+            claude.send({
+              type: "system",
+              subtype: source === "init" ? "init" : "status",
+              permissionMode: "plan",
+              status: null,
+              mcp_servers: [],
+              uuid: randomUUID(),
+            });
+            claude.send({
+              type: "system",
+              subtype: "status",
+              status: "requesting",
+              uuid: randomUUID(),
+            });
+            await save.started;
+            const current = await agent.request(v2.methods.agent.session.options, params);
+            expect(values(current.configOptions).mode).toBe("plan");
+            expect(client.sessionUpdates.slice(start).map((u) => u.sessionUpdate)).toEqual([
+              "config_option_update",
+              "state_update",
+            ]);
+            let closed = false;
+            const close = agent
+              .request(v2.methods.agent.session.close, { sessionId: STORED })
+              .then(() => (closed = true));
+            await vi.waitFor(() => expect(claude.close).toHaveBeenCalled());
+            await agent.request(v2.methods.agent.session.list, {});
+            expect(closed).toBe(false);
+            save.release();
+            await close;
+            expect(save.anchor).toHaveBeenCalledOnce();
+            const resumed = await agent.request(v2.methods.agent.session.resume, params);
+            expect(values(resumed.configOptions).mode).toBe("plan");
+            expect(sdk.processes.at(-1)?.options.permissionMode).toBe("plan");
+          } finally {
+            save.release();
+          }
+        });
+      },
+    );
+
+    it.each(["close", "dispose"])(
+      "finishes saving the last reported mode on %s after the query ends",
+      async (end) => {
+        const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+        const directory = path.join(tempDir, "claude", "projects", project);
+        await writeTranscript(directory, STORED, [
+          transcriptUser("u1", "hello", { permissionMode: "acceptEdits" }),
+        ]);
+        await v2Client().connect(async (agent) => {
+          await initialize(agent);
+          await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+          const claude = sdk.processes.at(-1)!;
+          const save = pauseModeSave();
+          try {
+            claude.send({
+              type: "system",
+              subtype: "status",
+              permissionMode: "plan",
+              status: null,
+              uuid: randomUUID(),
+            });
+            claude.end();
+            await save.started;
+            await expect(
+              agent.request(v2.methods.agent.session.setConfigOption, {
+                sessionId: STORED,
+                configId: "mode",
+                type: "id",
+                value: "default",
+              }),
+            ).rejects.toThrow("Claude Code stopped");
+            let finished = false;
+            const closing = (
+              end === "close"
+                ? agent.request(v2.methods.agent.session.close, { sessionId: STORED })
+                : agents.at(-1)!.dispose()
+            ).then(() => (finished = true));
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(finished).toBe(false);
+            save.release();
+            await closing;
+            const file = path.join(directory, STORED, "session-mode.json");
+            expect(JSON.parse(await readFile(file, "utf8")).permissionMode).toBe("plan");
+          } finally {
+            save.release();
+          }
+        });
+      },
+    );
+
+    it("saves a new status immediately after the hook confirms a reported plan", async () => {
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      const directory = path.join(tempDir, "claude", "projects", project);
+      await writeTranscript(directory, STORED, [
+        transcriptUser("u1", "hello", { permissionMode: "acceptEdits" }),
+      ]);
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await initialize(agent);
+        const params = { sessionId: STORED, cwd };
+        await agent.request(v2.methods.agent.session.resume, params);
+        const claude = sdk.processes.at(-1)!;
+        const report = async (mode: "plan" | "default") => {
+          const start = client.sessionUpdates.length;
+          claude.send(modeStatus(STORED, mode));
+          await vi.waitFor(() =>
+            expect(client.sessionUpdates.slice(start)).toContainEqual({
+              sessionUpdate: "config_option_update",
+              configOptions: expect.arrayContaining([
+                expect.objectContaining({ configId: "mode", currentValue: mode }),
+              ]),
+            }),
+          );
+        };
+        await report("plan");
+        await runEnterPlanModeHook(
+          claude.options,
+          STORED,
+          cwd,
+          path.join(directory, STORED + ".jsonl"),
+        );
+        await report("default");
+        await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+        const resumed = await agent.request(v2.methods.agent.session.resume, params);
+        expect(values(resumed.configOptions).mode).toBe("default");
+        expect(sdk.processes.at(-1)?.options.permissionMode).toBe("default");
+      });
+    });
+
+    it("restores the latest persisted mode on a new session/resume", async () => {
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+        transcriptUser("u1", "hello", { permissionMode: "bypassPermissions" }),
+      ]);
+
+      const firstClient = v2Client();
+      await firstClient.connect(async (agent) => {
+        await initialize(agent);
+        await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+        await agent.request(v2.methods.agent.session.setConfigOption, {
+          sessionId: STORED,
+          configId: "mode",
+          type: "id",
+          value: "plan",
+        });
+      });
+      await Promise.all(agents.splice(0).map((agent) => agent.dispose()));
+
+      const resumed = await v2Client().connect(async (agent) => {
+        await initialize(agent);
+        return agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+      });
+
+      expect(sdk.processes.at(-1)?.options.permissionMode).toBe("plan");
+      expect(values(resumed.configOptions).mode).toBe("plan");
+      await Promise.all(agents.splice(0).map((agent) => agent.dispose()));
+
+      const explicit = await v2Client().connect(async (agent) => {
+        await initialize(agent);
+        return agent.request(v2.methods.agent.session.resume, {
+          sessionId: STORED,
+          cwd,
+          configOptions: [{ configId: "mode", type: "id", value: "default" }],
+        });
+      });
+      expect(values(explicit.configOptions).mode).toBe("default");
+    });
+
+    it.each(["close", "restart", "fork"])(
+      "keeps the last selection after a delayed status and %s",
+      async (action) => {
+        const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+        await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+          transcriptUser("u1", "hello", { permissionMode: "bypassPermissions" }),
+        ]);
+
+        const client = v2Client();
+        const resumed = await client.connect(async (agent) => {
+          await initialize(agent);
+          await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+          for (const value of ["acceptEdits", "plan"]) {
+            await agent.request(v2.methods.agent.session.setConfigOption, {
+              sessionId: STORED,
+              configId: "mode",
+              type: "id",
+              value,
+            });
+          }
+          // Start the next query between the two selections' echoes.
+          const claude = sdk.processes.at(-1)!;
+          const start = client.sessionUpdates.length;
+          claude.send({
+            type: "system",
+            subtype: "status",
+            status: null,
+            permissionMode: "acceptEdits",
+            uuid: randomUUID(),
+          });
+          await vi.waitFor(() =>
+            expect(client.sessionUpdates.slice(start)).toContainEqual({
+              sessionUpdate: "config_option_update",
+              configOptions: expect.arrayContaining([
+                expect.objectContaining({ configId: "mode", currentValue: "acceptEdits" }),
+              ]),
+            }),
+          );
+          if (action === "fork")
+            return agent.request(v2.methods.agent.session.fork, { sessionId: STORED, cwd });
+          if (action === "close")
+            await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+          return agent.request(v2.methods.agent.session.resume, {
+            sessionId: STORED,
+            cwd,
+            additionalDirectories:
+              action === "restart" ? [await mkdtemp(path.join(tempDir, "extra-"))] : [],
+          });
+        });
+
+        expect(sdk.processes.at(-1)?.setPermissionMode).not.toHaveBeenCalledWith("acceptEdits");
+        expect(sdk.processes.at(-1)?.options.permissionMode).toBe("plan");
+        expect(values(resumed.configOptions).mode).toBe("plan");
+      },
+    );
+
+    it("keeps the running prompt's mode snapshot when a steering prompt is withdrawn", async () => {
+      const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+      await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+        transcriptUser("u1", "hello", { permissionMode: "plan" }),
+      ]);
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await initialize(agent);
+        const params = { sessionId: STORED, cwd };
+        await agent.request(v2.methods.agent.session.resume, params);
+        const claude = sdk.processes.at(-1)!;
+        const input = { sessionId: STORED, prompt: PROMPT };
+        const first = agent.request(v2.methods.agent.session.prompt, input);
+        claude.send(sessionState("running"));
+        claude.send(lifecycle(await claude.prompt(0), "started"));
+        await first;
+        for (const value of ["acceptEdits", "plan"]) {
+          await agent.request(v2.methods.agent.session.setConfigOption, {
+            sessionId: STORED,
+            configId: "mode",
+            type: "id",
+            value,
+          });
+        }
+        const controller = new AbortController();
+        const queued = agent
+          .request(v2.methods.agent.session.prompt, input, {
+            cancellationSignal: controller.signal,
+          })
+          .catch((error: unknown) => error);
+        expect((await claude.prompt(1)).priority).toBe("next");
+        controller.abort();
+        expect(await queued).toMatchObject({ code: -32800 });
+
+        // The init belongs to the first prompt. Close after only the first selection's echo.
+        const start = client.sessionUpdates.length;
+        claude.send({
+          type: "system",
+          subtype: "init",
+          permissionMode: "plan",
+          mcp_servers: [],
+          uuid: randomUUID(),
+        });
+        claude.send({
+          type: "system",
+          subtype: "status",
+          status: null,
+          permissionMode: "acceptEdits",
+          uuid: randomUUID(),
+        });
+        await vi.waitFor(() =>
+          expect(client.sessionUpdates.slice(start)).toContainEqual({
+            sessionUpdate: "config_option_update",
+            configOptions: expect.arrayContaining([
+              expect.objectContaining({ configId: "mode", currentValue: "acceptEdits" }),
+            ]),
+          }),
+        );
+        await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+        const resumed = await agent.request(v2.methods.agent.session.resume, params);
+        expect(values(resumed.configOptions).mode).toBe("plan");
+      });
+    });
+
+    it.each(["reply", "matching report", "provider refresh"])(
+      "persists an auto-mode downgrade before replying (%s)",
+      async (source) => {
+        const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+        await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+          transcriptUser("u1", "hello", { permissionMode: "auto" }),
+        ]);
+        sdk.models = autoModels;
+        const client = v2Client();
+        const resumed = await client.connect(async (agent) => {
+          await initialize(agent);
+          const refresh = (revision: 1 | 2) => {
+            const { provider, response } = autoModelListing(revision);
+            vi.mocked(fetch).mockResolvedValueOnce(response);
+            return agent.request(v2.methods.agent.providers.set, provider);
+          };
+          if (source === "provider refresh") await refresh(1);
+          await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+          const claude = sdk.processes.at(-1)!;
+          const save = pauseModeSave();
+          if (source !== "reply") {
+            claude.setPermissionMode.mockImplementationOnce(async () => {
+              claude.send({
+                type: "system",
+                subtype: "status",
+                status: null,
+                permissionMode: "acceptEdits",
+                uuid: randomUUID(),
+              });
+              await save.started;
+              return { mode: "acceptEdits" };
+            });
+          }
+          const switching =
+            source === "provider refresh"
+              ? refresh(2)
+              : agent.request(v2.methods.agent.session.setConfigOption, {
+                  sessionId: STORED,
+                  configId: "model",
+                  type: "id",
+                  value: "claude-haiku-5",
+                });
+          try {
+            await save.started;
+            const replied = vi.fn();
+            void switching.then(replied, replied);
+            // A live session/options request waits for the provider refresh itself.
+            await agent.request(v2.methods.agent.session.list, {});
+            expect(replied).not.toHaveBeenCalled();
+          } finally {
+            save.release();
+          }
+          await switching;
+          expect(
+            client.sessionUpdates.filter(
+              (u) => u.sessionUpdate === "notice" && u.title === "Auto mode unavailable",
+            ),
+          ).toHaveLength(1);
+          expect(save.anchor).toHaveBeenCalledOnce();
+          await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+          return agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+        });
+
+        expect(sdk.processes.at(-1)?.options.permissionMode).toBe("acceptEdits");
+        expect(values(resumed.configOptions).mode).toBe("acceptEdits");
+      },
+    );
+
+    it.each(["reply", "newer report", "late reply"])(
+      "does not warn about Accept edits when Auto resolves to plan (%s)",
+      async (source) => {
+        const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+        await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+          transcriptUser("u1", "hello", { permissionMode: "default" }),
+        ]);
+        sdk.models = autoModels;
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          await initialize(agent);
+          await agent.request(v2.methods.agent.session.resume, { sessionId: STORED, cwd });
+          const set = (configId: string, value: string) =>
+            agent.request(v2.methods.agent.session.setConfigOption, {
+              sessionId: STORED,
+              configId,
+              type: "id",
+              value,
+            });
+          await set("model", "claude-haiku-5");
+          const claude = sdk.processes.at(-1)!;
+          if (source === "reply") claude.setPermissionMode.mockResolvedValueOnce({ mode: "plan" });
+          const reply = Promise.withResolvers<void>();
+          if (source === "late reply") {
+            claude.setPermissionMode.mockImplementationOnce(async () => {
+              claude.send({
+                type: "system",
+                subtype: "status",
+                status: null,
+                permissionMode: "acceptEdits",
+                uuid: randomUUID(),
+              });
+              await reply.promise;
+              return { mode: "acceptEdits" };
+            });
+          }
+          const save = pauseModeSave();
+          const selecting = set("mode", "auto");
+          try {
+            await save.started;
+            expect(claude.setPermissionMode).toHaveBeenLastCalledWith("acceptEdits");
+            if (source !== "reply") {
+              claude.send({
+                type: "system",
+                subtype: "status",
+                status: null,
+                permissionMode: "plan",
+                uuid: randomUUID(),
+              });
+              await vi.waitFor(() =>
+                expect(client.sessionUpdates).toContainEqual({
+                  sessionUpdate: "config_option_update",
+                  configOptions: expect.arrayContaining([
+                    expect.objectContaining({ configId: "mode", currentValue: "plan" }),
+                  ]),
+                }),
+              );
+            }
+          } finally {
+            reply.resolve();
+            save.release();
+          }
+          expect(values((await selecting).configOptions).mode).toBe("plan");
+          const file = path.join(
+            tempDir,
+            "claude",
+            "projects",
+            project,
+            STORED,
+            "session-mode.json",
+          );
+          expect(JSON.parse(await readFile(file, "utf8")).permissionMode).toBe("plan");
+          expect(client.sessionUpdates).not.toContainEqual(
+            expect.objectContaining({ sessionUpdate: "notice", title: "Auto mode unavailable" }),
+          );
+        });
+      },
+    );
+
+    it.each(["refusal", "close", "rebuilding options"])(
+      "keeps a newer plan report during an Auto downgrade (%s)",
+      async (phase) => {
+        const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+        await writeTranscript(path.join(tempDir, "claude", "projects", project), STORED, [
+          transcriptUser("u1", "hello", { permissionMode: "plan" }),
+        ]);
+        sdk.models = autoModels;
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          await initialize(agent);
+          const params = { sessionId: STORED, cwd };
+          await agent.request(v2.methods.agent.session.resume, params);
+          const claude = sdk.processes.at(-1)!;
+          const set = (configId: string, value: string) =>
+            agent.request(v2.methods.agent.session.setConfigOption, {
+              sessionId: STORED,
+              configId,
+              type: "id",
+              value,
+            });
+          expect(values((await set("mode", "auto")).configOptions).mode).toBe("auto");
+          const entered = Promise.withResolvers<void>();
+          const pending = Promise.withResolvers<void>();
+          if (phase === "rebuilding options") {
+            const effort = await import("../../session-effort.js");
+            const readEffort = effort.withEffortInEffect;
+            const spy = vi
+              .spyOn(effort, "withEffortInEffect")
+              .mockImplementationOnce(async (...args) => {
+                entered.resolve();
+                await pending.promise;
+                return readEffort(...args);
+              });
+            onTestFinished(() => spy.mockRestore());
+          } else {
+            claude.setPermissionMode.mockImplementationOnce(() => {
+              entered.resolve();
+              return pending.promise;
+            });
+          }
+          if (phase === "close") {
+            const close = claude.close.getMockImplementation()!;
+            claude.close.mockImplementationOnce(() => {
+              close();
+              pending.reject(
+                Object.assign(new Error("Query closed before response received"), {
+                  transportError: "query_closed",
+                }),
+              );
+            });
+          }
+          const start = client.sessionUpdates.length;
+          const switching = set("model", "claude-haiku-5");
+          try {
+            await entered.promise;
+            expect(claude.setPermissionMode).toHaveBeenLastCalledWith("acceptEdits");
+            claude.send({
+              type: "system",
+              subtype: "status",
+              status: null,
+              permissionMode: "plan",
+              uuid: randomUUID(),
+            });
+            await vi.waitFor(() =>
+              expect(client.sessionUpdates.slice(start)).toContainEqual({
+                sessionUpdate: "config_option_update",
+                configOptions: expect.arrayContaining([
+                  expect.objectContaining({ configId: "mode", currentValue: "plan" }),
+                ]),
+              }),
+            );
+            expect((await resumedSession.readResumedTail(STORED)).persistedMode).toBe("plan");
+            if (phase === "close")
+              await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+            else if (phase === "refusal") pending.reject(new Error("Mode control request failed"));
+            else pending.resolve();
+            const response = await switching;
+            expect(values(response.configOptions).mode).toBe("plan");
+            expect(client.sessionUpdates.slice(start)).not.toContainEqual(
+              expect.objectContaining({ sessionUpdate: "notice", title: "Auto mode unavailable" }),
+            );
+            if (phase !== "close")
+              await agent.request(v2.methods.agent.session.close, { sessionId: STORED });
+            expect((await resumedSession.readResumedTail(STORED)).persistedMode).toBe("plan");
+            const resumed = await agent.request(v2.methods.agent.session.resume, params);
+            expect(values(resumed.configOptions).mode).toBe("plan");
+            expect(sdk.processes.at(-1)?.options.permissionMode).toBe("plan");
+          } finally {
+            pending.resolve();
+          }
+        });
+      },
+    );
 
     it("sets the configOptions of a session/resume on the session, an active one too", async () => {
       const client = v2Client();
@@ -6053,6 +6630,55 @@ describe("ACP v2 core", () => {
         ["state_update", "session_message", "state_update"],
       );
     });
+
+    it.each(["status", "init"])(
+      "routes the next subagent's request after a cancel while saving the mode from %s",
+      async (subtype) => {
+        const client = v2Client();
+        await client.connect(async (agent) => {
+          const { response, claude } = await openSession(agent);
+          const { sessionId } = response;
+          const project = (await realpath(cwd)).replace(/[^a-zA-Z0-9]/g, "-");
+          await writeTranscript(path.join(tempDir, "claude", "projects", project), sessionId, [
+            transcriptUser("u1", "hello", { permissionMode: "default" }),
+          ]);
+          claude.send(cycleStart());
+          await vi.waitFor(() => expect(client.states()).toEqual(["running"]));
+          await agent.notify(v2.methods.agent.session.cancel, { sessionId });
+          await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalled());
+          claude.send(
+            result({
+              subtype: "error_during_execution",
+              is_error: true,
+              terminal_reason: "aborted_streaming",
+            }),
+          );
+          claude.send(sessionState("idle"));
+          await vi.waitFor(() => expect(client.states()).toEqual(["running", "idle"]));
+
+          const save = pauseModeSave();
+          try {
+            claude.send({
+              type: "system",
+              subtype,
+              permissionMode: "plan",
+              status: null,
+              mcp_servers: [],
+              uuid: randomUUID(),
+            });
+            claude.send(cycleStart());
+            await save.started;
+            const next = subagent("next", "toolu_next");
+            claude.send(next.launch());
+            claude.send(next.started());
+            await askPermission(claude, "Bash", { command: "make" }, { agentID: "next" });
+            expect(client.permissionRequests.map((r) => r.sessionId)).toEqual(["next"]);
+          } finally {
+            save.release();
+          }
+        });
+      },
+    );
 
     it("sends a subagent's request on its session when it is announced while the request is built", async () => {
       const client = v2Client({ answerPermission: () => new Promise(() => {}) });

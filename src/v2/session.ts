@@ -73,6 +73,7 @@ import { v1PromptRequest } from "./prompt.js";
 import { V2Background, stateUpdate as currentStateUpdate } from "./background.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
 import { isLocalCommandOutput } from "../message-filters.js";
+import { waitForSessionModeWrites } from "../session-mode-persistence.js";
 import { MODEL_CONFIG_ID } from "../session-model.js";
 import type { UnservedMcpServer } from "../mcp-servers.js";
 import type { ProviderConfig } from "../providers.js";
@@ -111,6 +112,7 @@ import { SessionAdapterCommands } from "./adapter-commands.js";
 import { RemoteControlAtStartup } from "../remote-control.js";
 import { TokenUsageReports } from "../token-usage.js";
 import { clearTaskState } from "../tools.js";
+import type { ModeSource } from "../session-mode.js";
 import { SessionTasks, type RequestTarget, type RequestContext } from "./tasks.js";
 
 /** What a session needs of its connection. */
@@ -737,6 +739,8 @@ export class V2Session implements RequestTarget {
             // A `next` prompt that Claude Code takes in after the cycle's
             // last tool call runs as a second cycle: the turn waits for it.
             if (message.priority !== "later") this.steeredPrompts.add(uuid);
+          } else {
+            this.config.promptQueued();
           }
           pending.pushed = true;
           this.adapterCommands.pushed(uuid);
@@ -812,6 +816,7 @@ export class V2Session implements RequestTarget {
             return;
           }
           this.adapterCommands.pushed(message.uuid);
+          this.config.promptQueued();
           this.input.push(message);
         });
     });
@@ -975,6 +980,7 @@ export class V2Session implements RequestTarget {
       this.input.end();
       this.query?.close();
       await Promise.race([this.processExit, timeout]);
+      await waitForSessionModeWrites(this.sessionId);
     })();
     return this.closing;
   }
@@ -1076,10 +1082,14 @@ export class V2Session implements RequestTarget {
     }
   }
 
-  modeChanged(mode: PermissionMode): void {
-    if (this.config.modeChanged(mode)) {
-      this.send({ sessionUpdate: "config_option_update", configOptions: this.config.options() });
-    }
+  modeChanged(mode: PermissionMode, source: ModeSource = "change"): Promise<void> | undefined {
+    if (this.closed) return;
+    const saving = this.config.modeChanged(mode, source);
+    if (!saving) return;
+    // Report the live mode before the next state update. Permission answers
+    // wait for the save, but SDK frames must keep announcing subagents.
+    this.send({ sessionUpdate: "config_option_update", configOptions: this.config.options() });
+    return saving;
   }
 
   prePlanMode(): string | undefined {
@@ -1164,10 +1174,13 @@ export class V2Session implements RequestTarget {
 
   private async consume(query: Query): Promise<void> {
     try {
-      for await (const message of query) {
+      for await (const message of this.config.messages(query)) {
         if (this.closed) break;
         try {
-          await this.handle(message);
+          // Yielding on a synchronous frame can let a permission request
+          // overtake the frame that announces its subagent.
+          const pending = this.handle(message);
+          if (pending) await pending;
           this.reportState(this.cancelledWork);
         } catch (error) {
           this.connection.logger.error(
@@ -1210,11 +1223,8 @@ export class V2Session implements RequestTarget {
   }
 
   /**
-   * Handles one message. Only a `/mcp` turn's result, a result whose turn
-   * reads file-change reports, the reads of a subagent's history and the
-   * usage read of a rejected rate limit are awaited (see {@link result},
-   * {@link endTurn}, `SessionTasks.handled` and
-   * `QuotaStatusReporter.noteRateLimit`).
+   * Return a promise only for work the next message must wait for, such as
+   * a subagent history read or a turn's file-change reports.
    */
   private handle(message: SDKMessage): void | Promise<void> {
     if ((message as { type: string }).type === "command_lifecycle") {
@@ -1281,7 +1291,7 @@ export class V2Session implements RequestTarget {
         switch (message.subtype) {
           case "init":
             // Claude Code's report of the mode at the start of the turn.
-            if (message.permissionMode) this.modeChanged(message.permissionMode);
+            if (message.permissionMode) void this.modeChanged(message.permissionMode, "init");
             if (message.capabilities?.includes("msg_lifecycle_v1")) this.lifecycleFrames = true;
             this.elicitations.init(message.capabilities);
             // A fresh init (such as after a reinitialize) can carry another Fast mode state.
@@ -1292,7 +1302,7 @@ export class V2Session implements RequestTarget {
             return;
           case "status":
             // Claude Code's report of the mode after a change, also one of its own.
-            if (message.permissionMode) this.modeChanged(message.permissionMode);
+            if (message.permissionMode) void this.modeChanged(message.permissionMode, "status");
             // Each model request of the main conversation starts with one, so a
             // cycle is reported while the model has not answered yet.
             if (message.status === "requesting") this.outputStarts();

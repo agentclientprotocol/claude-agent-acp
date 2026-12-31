@@ -13,6 +13,7 @@ import type {
   HookCallbackMatcher,
   ModelInfo,
   Options,
+  PermissionMode,
   SDKControlGetUsageResponse,
   Settings,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -26,6 +27,70 @@ import path from "node:path";
  *  DEFAULT_CONTEXT_WINDOW, so a test can tell a window that was read from the
  *  default. */
 export const DEFAULT_CONTEXT_USAGE = { totalTokens: 0, rawMaxTokens: 200000 };
+
+export function modeStatus(sessionId: string, permissionMode: PermissionMode) {
+  return {
+    type: "system",
+    subtype: "status",
+    permissionMode,
+    status: null,
+    session_id: sessionId,
+    uuid: randomUUID(),
+  } as const;
+}
+
+export async function runEnterPlanModeHook(
+  options: Options,
+  sessionId: string,
+  cwd: string,
+  transcript: string,
+) {
+  const hook = options.hooks!.PostToolUse!.at(-1)!.hooks.at(-1)!;
+  await hook(
+    {
+      hook_event_name: "PostToolUse",
+      tool_name: "EnterPlanMode",
+      tool_use_id: "toolu_plan",
+      tool_input: {},
+      tool_response: {},
+      session_id: sessionId,
+      cwd,
+      transcript_path: transcript,
+    },
+    "toolu_plan",
+    { signal: new AbortController().signal },
+  );
+}
+
+export const autoModels = [
+  {
+    value: "claude-opus-5",
+    displayName: "Opus 5",
+    description: "Supports auto",
+    supportsAutoMode: true,
+  },
+  {
+    value: "claude-haiku-5",
+    displayName: "Haiku 5",
+    description: "No auto",
+    supportsAutoMode: false,
+  },
+];
+
+/** The same provider drops its only Auto-capable model on the second refresh. */
+export function autoModelListing(revision: 1 | 2) {
+  const models =
+    revision === 1 ? autoModels : autoModels.filter((model) => !model.supportsAutoMode);
+  return {
+    response: Response.json({ data: models.map(({ value }) => ({ id: value })) }),
+    provider: {
+      providerId: "main",
+      apiType: "anthropic" as const,
+      baseUrl: "https://gateway.example.com",
+      _meta: { jetbrains: { air: { modelList: { revision } } } },
+    },
+  };
+}
 
 /** The catalog names of the models that the fake Claude Code of {@link catalogRows} knows. */
 const CATALOG: Record<string, string> = {

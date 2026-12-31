@@ -422,6 +422,7 @@ import {
   SessionModeManager,
   startModeUnderPolicy,
 } from "../session-mode.js";
+import { SessionModeWriter, waitForSessionModeWrites } from "../session-mode-persistence.js";
 import {
   getAvailableModels,
   MODEL_CONFIG_ID,
@@ -1755,6 +1756,7 @@ export class ClaudeAcpAgent {
   private toolCallCapabilities = new ToolCallClientCapabilities();
   logger: Logger;
   private readonly sessionModes: SessionModeManager<Session>;
+  private readonly modeWriter = new SessionModeWriter();
   gatewayAuthRequest?: GatewayAuthRequest;
   /** Set while ACP overrides the agent's native provider configuration. */
   providerConfig?: ProviderConfig;
@@ -1902,11 +1904,10 @@ export class ClaudeAcpAgent {
       getSession: (sessionId) => this.sessions[sessionId],
       airClient: () => this.toolCallCapabilities.air.client,
       sessionEndedMessage: SESSION_ENDED_MESSAGE,
-      updateConfigOption: (sessionId, configId, value) =>
-        this.updateConfigOption(sessionId, configId, value),
       sessionUpdate: (params: SessionNotification) => this.client.sessionUpdate(params),
       // Capabilities arrive at initialize, after this constructor runs.
       supportsNotices: () => clientSupportsNotices(this.clientCapabilities),
+      persistMode: (sessionId, mode) => this.modeWriter.write(sessionId, mode),
       logError: (...args: unknown[]) => this.logger.error(...args),
     });
   }
@@ -2222,7 +2223,7 @@ export class ClaudeAcpAgent {
     const source = this.sessions[params.sessionId];
     // `session/set_mode` and the `mode` option reach the transcript only with
     // the next prompt, so the copy can record a mode that the user has left.
-    const sourcePermissionMode = source?.modes.currentModeId as PermissionMode | undefined;
+    const sourcePermissionMode = source && this.sessionModes.modeToRestore(source);
     const sourcePrePlanMode = source?.prePlanMode;
     const { sessionId, copied } = await forkSession(params, {
       liveMessageIdToUuid: source?.messageIdToUuid,
@@ -2997,6 +2998,7 @@ export class ClaudeAcpAgent {
     session.turnQueue ??= [];
     session.turnQueue.push(turn);
     (session.sentUserUuids ??= new Set()).add(promptUuid);
+    this.sessionModes.promptQueued(session);
     session.input.push(userMessage);
     this.ensureConsumer(session, params.sessionId);
     if (origin === "client") session.titles.onPromptQueued(session, params.prompt);
@@ -5065,6 +5067,7 @@ export class ClaudeAcpAgent {
     // settle "cancelled" even when query.next() is wedged (issue #680). Re-armed
     // after each fire so the consumer keeps serving later turns.
     let cancelController = session.cancelController!;
+    const messages = this.sessionModes.messages(session, session.query);
 
     // The in-flight query.next(), kept across abort wake-ups that don't
     // consume a message, so no yielded message is ever dropped — async
@@ -5085,9 +5088,7 @@ export class ClaudeAcpAgent {
         // pulled only after the pause.
         const pause = messageLoopYielder.maybeYield();
         if (pause) await pause;
-        pendingNext ??= session.query
-          .next()
-          .then((result) => ({ kind: "message" as const, result }));
+        pendingNext ??= messages.next().then((result) => ({ kind: "message" as const, result }));
         const nextMessage = pendingNext;
         // Fresh abort listener per iteration, removed when next() wins, so a
         // long-lived session doesn't accumulate listeners on one signal. An
@@ -5413,6 +5414,7 @@ export class ClaudeAcpAgent {
                     params.sessionId,
                     session,
                     message.permissionMode,
+                    "init",
                   );
                 }
                 // Latch the lifecycle capability so cancel() routes orphan
@@ -8440,7 +8442,8 @@ export class ClaudeAcpAgent {
   private async teardownSession(sessionId: string): Promise<void> {
     const session = this.sessions[sessionId];
     if (!session) {
-      return;
+      // A process error can evict the session before its last mode report reaches disk.
+      return waitForSessionModeWrites(sessionId);
     }
     session.tornDown = true;
     const turns = [...(session.turnQueue ?? [])];
@@ -8504,6 +8507,7 @@ export class ClaudeAcpAgent {
       const owner = this.foregroundWork.get(sessionId);
       if (owner) this.endForeground(sessionId, owner);
     }
+    await waitForSessionModeWrites(sessionId);
   }
 
   /** Tear down all active sessions. Called when the ACP connection closes. */
@@ -8512,6 +8516,7 @@ export class ClaudeAcpAgent {
     this.sessionReads.dispose();
     this.sessionIndex.dispose();
     await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
+    await this.modeWriter.flush();
   }
 
   /**
@@ -8563,9 +8568,11 @@ export class ClaudeAcpAgent {
   }
 
   setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
-    return this.serializeConfigurationChange(params.sessionId, () =>
-      this.sessionModes.setSessionMode(params),
-    );
+    return this.serializeConfigurationChange(params.sessionId, async () => {
+      const response = await this.sessionModes.setSessionMode(params);
+      await waitForSessionModeWrites(params.sessionId);
+      return response;
+    });
   }
 
   setSessionConfigOption(
@@ -8620,15 +8627,19 @@ export class ClaudeAcpAgent {
     }
     const resolvedValue = selected.value;
 
-    let effectiveValue = resolvedValue;
     if (params.configId === MODE_CONFIG_ID) {
-      effectiveValue = await this.sessionModes.selectMode(
+      const effectiveMode = await this.sessionModes.selectMode(
         params.sessionId,
         resolvedValue,
         duringSetup,
       );
-      if (!duringSetup) await this.sessionModes.publishCurrent(params.sessionId, effectiveValue);
-    } else if (params.configId === MODEL_CONFIG_ID) {
+      if (!duringSetup && session.modes.currentModeId === effectiveMode) {
+        await this.sessionModes.publishCurrent(params.sessionId, effectiveMode);
+      }
+      await waitForSessionModeWrites(params.sessionId);
+      return { configOptions: session.configOptions };
+    }
+    if (params.configId === MODEL_CONFIG_ID) {
       await setSelectedModel(this.sessions[params.sessionId].query, selected);
     }
     // Effort SDK sync is handled inside applyConfigOptionValue so that direct
@@ -8639,10 +8650,11 @@ export class ClaudeAcpAgent {
       params.sessionId,
       session,
       params.configId,
-      effectiveValue,
+      resolvedValue,
       duringSetup,
     );
-
+    // A status frame may have selected the returned mode during the switch.
+    if (params.configId === MODEL_CONFIG_ID) await waitForSessionModeWrites(params.sessionId);
     return { configOptions: session.configOptions };
   }
 
@@ -10106,8 +10118,8 @@ export class ClaudeAcpAgent {
         );
         if (modeUpdate?.type === "setMode") {
           try {
-            await this.sessionModes.publishCurrent(sessionId, modeUpdate.mode);
-            await this.updateConfigOption(sessionId, MODE_CONFIG_ID, modeUpdate.mode);
+            await this.sessionModes.recordMode(sessionId, session, modeUpdate.mode);
+            await this.sessionModes.publishModeChange(sessionId, session, modeUpdate.mode);
           } catch (error) {
             // The user already approved the plan; a failed notification must not
             // turn that approval into a failed permission request.
@@ -10451,9 +10463,7 @@ export class ClaudeAcpAgent {
     /** See {@link selectSessionConfigOption}. */
     duringSetup = false,
   ): Promise<void> {
-    if (configId === MODE_CONFIG_ID) {
-      this.sessionModes.syncConfig(session, value);
-    } else if (configId === MODEL_CONFIG_ID) {
+    if (configId === MODEL_CONFIG_ID) {
       // `ModelInfo.supportsAutoMode` is the canonical SDK signal for applying
       // the Auto fallback below.
       const newModelInfo = session.modelInfos.find((m) => m.value === value);
@@ -10473,7 +10483,11 @@ export class ClaudeAcpAgent {
       }
       session.models = { ...session.models, currentModelId: value };
 
-      const modeDowngraded = await this.sessionModes.reconcileForModel(session, newModelInfo);
+      const modeChange = await this.sessionModes.reconcileForModel(
+        sessionId,
+        session,
+        newModelInfo,
+      );
 
       // `model_not_allowed` described the model we just left, so it must not
       // follow us onto the new one; the remaining reasons are account- or
@@ -10540,12 +10554,13 @@ export class ClaudeAcpAgent {
       );
       session.effortPinnedLevel = effort.state.pinned;
       session.appliedEffortLevel = effort.state.applied;
-      session.configOptions = await withEffortInEffect(
+      const options = await withEffortInEffect(
         session.query,
         session.configOptions.flatMap((option) =>
           option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
         ),
       );
+      this.sessionModes.setOptionsWithCurrentMode(session, options);
       if ("error" in effort) {
         this.logger.error(
           `Failed to synchronize effort after model switch to "${value}":`,
@@ -10559,9 +10574,8 @@ export class ClaudeAcpAgent {
       // a clamped currentModeId but stale configOptions, and the notification
       // still precedes the caller's config_option_update so order-sensitive
       // clients update currentModeId before re-rendering the option list.
-      if (modeDowngraded) {
-        if (duringSetup) this.sessionModes.deferFallbackWarning(session);
-        else await this.sessionModes.publishFallbackState(sessionId, session);
+      if (modeChange) {
+        await this.sessionModes.publishModelModeChange(sessionId, session, modeChange, duringSetup);
       }
       // Last, so the switch's own control requests don't queue behind it.
       if (modelChanged) void this.refreshContextUsage(sessionId, session);
@@ -10752,7 +10766,7 @@ export class ClaudeAcpAgent {
     clientSystemPrompt(params.systemPrompt);
     const existingSession = this.sessions[params.sessionId];
     // A recreated live session keeps its mode, not the mode of the transcript.
-    const livePermissionMode = existingSession?.modes.currentModeId as PermissionMode | undefined;
+    const livePermissionMode = existingSession && this.sessionModes.modeToRestore(existingSession);
     if (existingSession) {
       // `session/options` cannot supply MCP servers or a system prompt. Their
       // absence in a probe is not a request to replace the held session's.
@@ -10968,12 +10982,12 @@ export class ClaudeAcpAgent {
     // getContextUsage control request.
     // The same tail read gives the permission mode of the resumed session.
     let resumedModelHint = creationOpts.resumedModelHint;
-    let resumedPermissionMode: string | undefined;
+    let resumedModes: { resumed?: string; persisted?: string } = {};
     if (creationOpts.resume !== undefined) {
       const withModel = !Object.prototype.hasOwnProperty.call(creationOpts, "resumedModelHint");
       const tail = await readResumedTail(creationOpts.resume, this.logger, withModel);
       if (withModel) resumedModelHint = tail.model;
-      resumedPermissionMode = tail.permissionMode;
+      resumedModes = { resumed: tail.permissionMode, persisted: tail.persistedMode };
       timing.phase("resume-transcript");
     }
 
@@ -11021,7 +11035,7 @@ export class ClaudeAcpAgent {
       resolveInitialPermissionMode(
         {
           explicit: creationOpts.permissionMode,
-          resumed: resumedPermissionMode,
+          ...resumedModes,
           defaultMode: spawnSettings.permissions?.defaultMode,
         },
         this.logger,
@@ -11283,11 +11297,7 @@ export class ClaudeAcpAgent {
                 onEnterPlanMode: () => {
                   const entered = this.sessions[sessionId];
                   if (!entered) return;
-                  this.sessionModes
-                    .modeReported(sessionId, entered, "plan")
-                    .catch((error) =>
-                      this.logger.error(`Session ${sessionId}: failed to report plan mode:`, error),
-                    );
+                  return this.sessionModes.modeReported(sessionId, entered, "plan", "change");
                 },
               }),
             ],
@@ -11464,7 +11474,7 @@ export class ClaudeAcpAgent {
           mode: initialPermissionMode,
           builtInDefault: builtInPermissionMode,
         },
-        { explicit: creationOpts.permissionMode, resumed: resumedPermissionMode },
+        { explicit: creationOpts.permissionMode, ...resumedModes },
         { atStart: spawnSettings, withPolicy: settingsManager.getSettings() },
         this.logger,
       );
@@ -11865,8 +11875,8 @@ export class ClaudeAcpAgent {
   }
 
   /** Gives the running query of the session the model list of `config` (`refreshSessionModelList`). */
-  private refreshModelList(sessionId: string, config: ProviderConfig): Promise<void> {
-    return refreshSessionModelList(sessionId, config, {
+  private async refreshModelList(sessionId: string, config: ProviderConfig): Promise<void> {
+    await refreshSessionModelList(sessionId, config, {
       current: () => this.sessions[sessionId],
       applyModel: (modelId) =>
         this.applyConfigOptionValue(sessionId, this.sessions[sessionId], MODEL_CONFIG_ID, modelId),
@@ -11878,6 +11888,7 @@ export class ClaudeAcpAgent {
         }),
       logger: this.logger,
     });
+    await waitForSessionModeWrites(sessionId);
   }
 
   /** Starts a new query for the session under the new provider and restores its choices. */
@@ -11914,7 +11925,7 @@ export class ClaudeAcpAgent {
     // Keep the old record visible so closeSession and dispose can mark it torn down.
     // Without the creation-time effort: restoreSessionChoices restores the current pin instead.
     await this.recreateLiveSession(withoutEffort(creationParams), sessionId, {
-      permissionMode: session.modes.currentModeId as PermissionMode,
+      permissionMode: this.sessionModes.modeToRestore(session),
       replacingSession: session,
       ...resumeAt,
       ...(keepState ? { replayState: keepState } : {}),
@@ -11981,13 +11992,14 @@ export class ClaudeAcpAgent {
       await select(MODEL_CONFIG_ID, previous.models.currentModelId);
     }
     // After the model: creation falls back from "auto" to acceptEdits on a model without Auto.
-    if (session.modes.currentModeId !== previous.modes.currentModeId) {
-      await select(MODE_CONFIG_ID, previous.modes.currentModeId);
-      if (session.modes.currentModeId === previous.modes.currentModeId) {
+    const mode = this.sessionModes.modeToRestore(previous);
+    if (this.sessionModes.modeToRestore(session) !== mode) {
+      await select(MODE_CONFIG_ID, mode);
+      if (this.sessionModes.modeToRestore(session) === mode) {
         session.autoModeFallbackWarningPending = false;
       }
     }
-    if (session.modes.currentModeId === "plan") {
+    if (this.sessionModes.modeToRestore(session) === "plan") {
       session.prePlanMode = previous.prePlanMode;
     }
     // Compare intent, not the option: the option is hidden on a model without support.
