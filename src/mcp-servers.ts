@@ -17,6 +17,11 @@ import type {
   McpServerConfig,
 } from "@anthropic-ai/claude-agent-sdk";
 import { AnnouncedChildren } from "./acp-subagents.js";
+import {
+  applyOptInClaudeMemMcpServer,
+  CLAUDE_MEM_SERVER_NAME,
+  isClaudeMemEnabled,
+} from "./claude-mem.js";
 import { startupFailureReasonOf } from "./startup-failure.js";
 import { isFinalToolCallStatus } from "./tool-calls/renderer.js";
 
@@ -129,6 +134,7 @@ export async function sdkMcpServers(
       };
     }
   }
+  applyOptInClaudeMemMcpServer(configs);
   return { configs, unserved };
 }
 
@@ -147,13 +153,17 @@ export function mcpServerNames(
   servers: readonly object[] | null | undefined,
   sdkServers: Record<string, unknown> | undefined,
 ): string[] {
-  return [
+  const names = [
     // A v2 server of an extension transport (`type: "_…"`) needs no name.
     ...(servers ?? []).flatMap((server) =>
       "name" in server && typeof server.name === "string" ? [server.name] : [],
     ),
     ...Object.keys(sdkServers ?? {}),
   ];
+  if (isClaudeMemEnabled() && !names.includes(CLAUDE_MEM_SERVER_NAME)) {
+    names.push(CLAUDE_MEM_SERVER_NAME);
+  }
+  return names;
 }
 
 /**
