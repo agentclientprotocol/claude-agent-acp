@@ -27,7 +27,9 @@ export class SessionCommands {
 
   constructor(
     private readonly query: Query,
-    private readonly remoteSession = false,
+    private readonly remoteSession: boolean,
+    /** The session cwd of an AIR client, undefined for others: only AIR gets skill marks. */
+    private readonly airSkillCwd: string | undefined,
   ) {}
 
   /** The session's commands, in v2 form. */
@@ -87,7 +89,7 @@ export class SessionCommands {
       getAvailableSlashCommands(
         commands,
         this.terminalCommands,
-        undefined,
+        this.airSkillCwd,
         undefined,
         this.query,
         undefined,

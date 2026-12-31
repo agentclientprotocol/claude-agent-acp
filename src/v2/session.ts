@@ -459,7 +459,11 @@ export class V2Session implements RequestTarget {
     this.resumedFromHistory = resumed;
     this.mcpServers = JSON.stringify(mcpServers);
     this.mcpServersRefused = mcpServersRefused;
-    this.commands = new SessionCommands(query, this.adapter.remoteSession);
+    this.commands = new SessionCommands(
+      query,
+      this.adapter.remoteSession,
+      this.airClient ? this.cwd : undefined,
+    );
     void this.consume(query);
   }
 

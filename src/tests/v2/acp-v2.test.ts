@@ -1855,6 +1855,68 @@ describe("ACP v2 sessions", () => {
     ]);
   });
 
+  it.each([
+    ["marks the commands that have a SKILL.md for an AIR client", true],
+    ["gives the commands of a client that is not AIR no _meta", false],
+  ])("%s", async (_name, air) => {
+    const home = path.join(tempDir, "home");
+    vi.stubEnv("HOME", home);
+    const addSkill = async (base: string, name: string) => {
+      const skillPath = path.join(base, ".claude", "skills", name, "SKILL.md");
+      await mkdir(path.dirname(skillPath), { recursive: true });
+      await writeFile(skillPath, `# ${name}\n`);
+      return air ? { jetbrains: { air: { version: 1, kind: "skill", skillPath } } } : undefined;
+    };
+    const expected = {
+      "user-skill": await addSkill(home, "user-skill"),
+      "project-skill": await addSkill(cwd, "project-skill"),
+      "later-skill": undefined,
+      prompt: undefined,
+    };
+    const commands = Object.keys(expected).map((name) => ({
+      name,
+      description: name,
+      argumentHint: "",
+    }));
+    sdk.supportedCommands = async () => commands;
+    const changed = Promise.withResolvers<void>();
+    sdk.run = async function* (prompts, options) {
+      await changed.promise;
+      const session_id = options.sessionId ?? options.resume;
+      yield { type: "system", subtype: "commands_changed", session_id, commands };
+      yield* sdkDefaults.run(prompts, options);
+    };
+    const marks = ({ availableCommands }: { availableCommands?: v2.AvailableCommand[] | null }) =>
+      Object.fromEntries(availableCommands!.map(({ name, _meta }) => [name, _meta]));
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(
+        agent,
+        air ? { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } } : {},
+      );
+      const { session } = v2.methods.agent;
+      const created = await agent.request(session.new, { cwd });
+      const setups = {
+        options: await agent.request(session.options, { cwd }),
+        created,
+        resumed: await agent.request(session.resume, { sessionId: randomUUID(), cwd }),
+        forked: await agent.request(session.fork, { sessionId: created.sessionId, cwd }),
+      };
+      for (const [setup, response] of Object.entries(setups)) {
+        expect(marks(response), setup).toMatchObject(expected);
+      }
+
+      const later = await addSkill(cwd, "later-skill");
+      changed.resolve();
+      // One of each session: the new, the resumed and the forked one.
+      await vi.waitFor(() => expect(client.updates("available_commands_update")).toHaveLength(3));
+      for (const update of client.updates("available_commands_update")) {
+        expect(marks(update)).toMatchObject({ ...expected, "later-skill": later });
+      }
+      await client.authUpdate(1);
+    });
+  });
+
   it("starts Remote Control after the response when Claude Code asks for it", async () => {
     const initialization = sdkDefaults.initializationResult;
     sdk.initializationResult = async () => ({

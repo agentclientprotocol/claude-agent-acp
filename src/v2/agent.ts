@@ -1002,10 +1002,12 @@ class V2Agent implements AgentHandle, SessionConnection {
       optionsOnly: true,
     });
     try {
-      return fields(
-        probe.config,
-        await listed(new SessionCommands(probe.query, sessionAdapterOptions(setup).remoteSession)),
+      const commands = new SessionCommands(
+        probe.query,
+        sessionAdapterOptions(setup).remoteSession,
+        this.air.client ? params.cwd : undefined,
       );
+      return fields(probe.config, await listed(commands));
     } finally {
       probe.query.close();
       probe.settings.dispose();
