@@ -19,6 +19,8 @@ import {
   getSessionInfo,
   getSessionMessages,
   type Options,
+  type Query,
+  type SDKSystemMessage,
   type Settings,
   type SDKUserMessage,
   type SessionMessage,
@@ -30,6 +32,7 @@ import { writeRewindPoint } from "../../session-rewind.js";
 import { SettingsManager } from "../../settings.js";
 import { sleep } from "../../utils.js";
 import type { AgentHandle } from "../../v2/agent.js";
+import { SessionCommands } from "../../v2/commands.js";
 import { v2ElicitationRequest } from "../../v2/elicitation.js";
 import { V2Session } from "../../v2/session.js";
 import { SessionTasks } from "../../v2/tasks.js";
@@ -38,6 +41,7 @@ import {
   cliSettingsReport,
   controlRequestRefusal,
   isCursorBeforeMessage,
+  makeMockQuery,
   thinkingSignature,
   transcriptAssistant,
   transcriptCall,
@@ -1437,6 +1441,74 @@ describe("ACP v2 core", () => {
           }),
         ).rejects.toMatchObject({ code: -32002 });
       });
+    });
+  });
+
+  it("keeps an init restriction as the setup command read finishes", async () => {
+    const query = makeMockQuery({
+      supportedCommands: async () => [{ name: "review", description: "Review", argumentHint: "" }],
+    });
+    const commands = new SessionCommands(query as unknown as Query);
+    const setup = commands.setup();
+    // The SDK has answered supportedCommands, but the caller has not received the response.
+    await Promise.resolve();
+    commands.init({ terminal_slash_commands: ["review"] } as SDKSystemMessage);
+    const update = commands.afterInit();
+    const visible = (await update) ?? (await setup);
+    expect(visible.map((command) => command.name)).not.toContain("review");
+  });
+
+  it("sends a command update only when init changes the visible list", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude, response } = await openSession(agent);
+      const lists = () =>
+        client.sessionUpdates.flatMap((update) =>
+          update.sessionUpdate === "available_commands_update" ? [update.availableCommands] : [],
+        );
+      const init = (terminal: string[]) =>
+        claude.send({
+          type: "system",
+          subtype: "init",
+          uuid: randomUUID(),
+          mcp_servers: [],
+          terminal_slash_commands: terminal,
+        });
+      // The adapter supplies /mcp even when the CLI marks it terminal-only.
+      init(["doctor", "mcp"]);
+      // Let the first command read finish before another init can supersede it.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      init(["doctor", "mcp", "review"]);
+      const restricted = response.availableCommands!.filter((command) => command.name !== "review");
+      await vi.waitFor(() => expect(lists()).toContainEqual(restricted));
+      init([]);
+      await vi.waitFor(() => expect(lists().at(-1)).toEqual(response.availableCommands));
+      expect(lists()).toEqual([restricted, response.availableCommands]);
+    });
+  });
+
+  it("keeps a commands_changed list that follows init", async () => {
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      const { claude } = await openSession(agent);
+      claude.send({
+        type: "system",
+        subtype: "init",
+        uuid: randomUUID(),
+        mcp_servers: [],
+        terminal_slash_commands: ["review"],
+      });
+      claude.send({
+        type: "system",
+        subtype: "commands_changed",
+        uuid: randomUUID(),
+        commands: [{ name: "new", description: "New command", argumentHint: "" }],
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const lists = client.sessionUpdates.flatMap((update) =>
+        update.sessionUpdate === "available_commands_update" ? [update.availableCommands] : [],
+      );
+      expect(lists.at(-1)).toContainEqual(expect.objectContaining({ name: "new" }));
     });
   });
 

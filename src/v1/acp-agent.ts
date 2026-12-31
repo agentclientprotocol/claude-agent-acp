@@ -211,6 +211,7 @@ import {
 import { claudeCliPath, cliDelivery, cliProbeOptions } from "../claude-cli.js";
 import { ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { steeringPriority } from "../steering-priority.js";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -1040,6 +1041,8 @@ export type Session = {
    *  terminal (e.g. /doctor, /color). ACP clients aren't that terminal, so
    *  these are filtered out of `available_commands_update` payloads. */
   terminalSlashCommands?: string[];
+  /** The list the client has, including skill metadata and adapter commands. */
+  advertisedCommands?: AvailableCommand[];
   /** The uuids of the user messages this adapter pushed whose echo has not come
    *  back yet. The echo of a client's prompt or steer has the same human origin
    *  as a message typed in another client, so the uuid is what tells the two
@@ -1894,6 +1897,10 @@ export class ClaudeAcpAgent {
         // Before the client can name the child that a `subagent_update` announces.
         this.announcedChildren.sending(update);
         this.mcp.sending(update);
+        if (update.update.sessionUpdate === "available_commands_update") {
+          const session = this.sessions[update.sessionId];
+          if (session) session.advertisedCommands = update.update.availableCommands;
+        }
         this.lastEntities.sending(update as Parameters<LastReportedEntity["sending"]>[0]);
       },
     );
@@ -5449,8 +5456,8 @@ export class ClaudeAcpAgent {
                 }
                 // Terminal-bound slash commands (absent when none, and on
                 // older CLIs). The session/new advertisement runs before any
-                // init frame can be observed, so the first latch (or a
-                // genuine change) re-publishes the now-filtered list.
+                // init frame can be observed. Some built-ins are already
+                // hidden, so the first report need not change the list.
                 if (
                   message.terminal_slash_commands &&
                   JSON.stringify(message.terminal_slash_commands) !==
@@ -5458,7 +5465,7 @@ export class ClaudeAcpAgent {
                 ) {
                   session.terminalSlashCommands = message.terminal_slash_commands;
                   try {
-                    await this.sendAvailableCommandsUpdate(params.sessionId);
+                    await this.sendAvailableCommandsUpdate(params.sessionId, "init");
                   } catch (error) {
                     // Advisory reconcile only — the client keeps its current
                     // (unfiltered) list; never fail the turn over it.
@@ -10270,14 +10277,17 @@ export class ClaudeAcpAgent {
     }
   }
 
-  async sendAvailableCommandsUpdate(sessionId: string): Promise<void> {
-    if (!this.sessions[sessionId]) return;
+  async sendAvailableCommandsUpdate(sessionId: string, source?: "init"): Promise<void> {
+    const session = this.sessions[sessionId];
+    if (!session) return;
+    const availableCommands = await this.availableCommands(sessionId);
+    if (this.sessions[sessionId] !== session) return;
+    if (source === "init" && isDeepStrictEqual(session.advertisedCommands, availableCommands)) {
+      return;
+    }
     await this.client.sessionUpdate({
       sessionId,
-      update: {
-        sessionUpdate: "available_commands_update",
-        availableCommands: await this.availableCommands(sessionId),
-      },
+      update: { sessionUpdate: "available_commands_update", availableCommands },
     });
   }
 

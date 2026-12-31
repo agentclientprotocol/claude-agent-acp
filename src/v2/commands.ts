@@ -17,6 +17,7 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
 import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { Query, SDKSystemMessage, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
+import { isDeepStrictEqual } from "node:util";
 import { getAvailableSlashCommands } from "../slash-commands.js";
 import { parseMcpCommand, runMcpCommand, type McpCommand } from "../mcp-command.js";
 import { v2AvailableCommands } from "./session-requests.js";
@@ -24,6 +25,7 @@ import { v2AvailableCommands } from "./session-requests.js";
 export class SessionCommands {
   /** Claude Code's terminal-bound commands, from the turn's `system/init`. */
   private terminalCommands: string[] | undefined;
+  private advertised?: v2.AvailableCommand[];
 
   constructor(
     private readonly query: Query,
@@ -35,14 +37,42 @@ export class SessionCommands {
     return this.render(await this.query.supportedCommands());
   }
 
+  /** A setup response establishes the client's list. A session/options read does not. */
+  async setup(): Promise<v2.AvailableCommand[]> {
+    // Render and record in the same step. An init in between would see the old list.
+    const previous = this.advertised;
+    const commands = await this.query.supportedCommands();
+    if (this.advertised && previous !== this.advertised) return this.advertised;
+    this.advertised = this.render(commands);
+    return this.advertised;
+  }
+
+  async afterInit(): Promise<v2.AvailableCommand[] | undefined> {
+    const previous = this.advertised;
+    const terminal = this.terminalCommands;
+    const commands = await this.query.supportedCommands();
+    // A later init or commands_changed can supersede this read.
+    if (terminal !== this.terminalCommands || previous !== this.advertised) return;
+    const visible = this.render(commands);
+    if (isDeepStrictEqual(previous, visible)) return;
+    this.advertised = visible;
+    return visible;
+  }
+
+  /** A commands_changed can arrive before the caller resumes to send the update. */
+  isCurrent(commands: v2.AvailableCommand[]): boolean {
+    return commands === this.advertised;
+  }
+
   /** The `available_commands_update` of Claude Code's `commands_changed` list. */
   changed(commands: SlashCommand[]): v2.SessionUpdate {
-    return { sessionUpdate: "available_commands_update", availableCommands: this.render(commands) };
+    this.advertised = this.render(commands);
+    return { sessionUpdate: "available_commands_update", availableCommands: this.advertised };
   }
 
   /**
    * Records the terminal-bound commands of a `system/init`. Returns whether
-   * they changed, so the list must go out again.
+   * they changed, so the visible list needs checking.
    */
   init(message: SDKSystemMessage): boolean {
     const terminal = message.terminal_slash_commands;

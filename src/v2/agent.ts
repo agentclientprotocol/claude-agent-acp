@@ -1204,7 +1204,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     configOptions: v2.SessionConfigOption[];
     availableCommands?: v2.AvailableCommand[];
   }> {
-    const commands = await session.commands.list().catch((error: unknown) => {
+    const commands = await session.commands.setup().catch((error: unknown) => {
       this.logger.error(`Session ${session.sessionId}: failed to read its commands`, error);
       // After the response, which the SDK sends once this handler returns.
       setTimeout(() => {
