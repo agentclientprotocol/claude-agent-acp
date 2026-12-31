@@ -40,6 +40,12 @@ export const SUPPORTED_PROMPT_CONTENT_TYPES: readonly string[] = [
  * read `human` only on text that a person typed (SDK 0.3.337). It runs such a
  * message as it runs one with the origin.
  */
+function isAssistantVisible(chunk: PromptRequest["prompt"][number]): boolean {
+  const audience = chunk.annotations?.audience;
+  if (!audience || audience.length === 0) return true;
+  return audience.includes("assistant");
+}
+
 export function promptToClaude(
   prompt: PromptRequest,
   author: "client" | "adapter" = "client",
@@ -47,8 +53,9 @@ export function promptToClaude(
   const content: any[] = [];
   const context: any[] = [];
 
-  const firstText = prompt.prompt.find((chunk) => chunk.type === "text");
-  for (const chunk of prompt.prompt) {
+  const visible = prompt.prompt.filter(isAssistantVisible);
+  const firstText = visible.find((chunk) => chunk.type === "text");
+  for (const chunk of visible) {
     switch (chunk.type) {
       case "text": {
         let text = chunk.text;
