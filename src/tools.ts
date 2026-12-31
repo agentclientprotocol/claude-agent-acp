@@ -7,6 +7,9 @@ import type {
   TaskUpdateInput,
   TaskUpdateOutput,
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools.js";
+import type { Logger } from "./logger.js";
+import type { ToolCallFieldTracker } from "./tool-calls/field-tracker.js";
+import type { AcpToolCallRenderer } from "./tool-calls/renderer.js";
 
 export { markdownEscape, toDisplayPath } from "./tool-calls/content.js";
 
@@ -422,7 +425,15 @@ export function clearHookCallbacks(ownerId: string): void {
  * which they were sent, so no callback needs to wait.
  */
 export const createPostToolUseHook =
-  (options?: { onEnterPlanMode?: () => void }): HookCallback =>
+  (options?: {
+    onEnterPlanMode?: () => void;
+    logger?: Logger;
+    earlyHookTarget?: (agentId?: string) => Promise<{
+      fields: ToolCallFieldTracker;
+      renderer: AcpToolCallRenderer;
+      cwd: string;
+    }>;
+  }): HookCallback =>
   async (input: any, toolUseID: string | undefined): Promise<{ continue: boolean }> => {
     if (input.hook_event_name === "PostToolUse") {
       // Handle EnterPlanMode tool - notify client of mode change after successful execution
@@ -431,13 +442,38 @@ export const createPostToolUseHook =
       }
 
       if (toolUseID) {
-        const onPostToolUseHook = toolUseCallbacks.get(toolUseID)?.onPostToolUseHook;
-        try {
-          if (onPostToolUseHook) {
-            await onPostToolUseHook(toolUseID, input.tool_input, input.tool_response);
+        // A control request can overtake the stream consumer. Render while Claude
+        // is still waiting for the hook, before another edit changes the file.
+        if (!toolUseCallbacks.has(toolUseID) && options?.earlyHookTarget) {
+          try {
+            const { fields, renderer, cwd } = await options.earlyHookTarget(input.agent_id);
+            if (!toolUseCallbacks.has(toolUseID)) {
+              await fields.stageHook(
+                toolUseID,
+                input.tool_name,
+                renderer.hookResult(
+                  { id: toolUseID, name: input.tool_name },
+                  input.tool_response,
+                  cwd,
+                ),
+              );
+              // A callback registered during rendering can report the result now.
+              if (!toolUseCallbacks.has(toolUseID)) return { continue: true };
+              fields.takeHook(toolUseID, input.tool_name);
+            }
+          } catch (error) {
+            options.logger?.error(
+              `Failed to prepare the PostToolUse update for ${toolUseID}:`,
+              error,
+            );
+            return { continue: true };
           }
+        }
+        const callback = toolUseCallbacks.get(toolUseID);
+        try {
+          await callback?.onPostToolUseHook?.(toolUseID, input.tool_input, input.tool_response);
         } finally {
-          unregisterHookCallback(toolUseID);
+          if (toolUseCallbacks.get(toolUseID) === callback) unregisterHookCallback(toolUseID);
         }
       }
     }

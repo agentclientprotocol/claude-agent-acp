@@ -9037,6 +9037,50 @@ describe("ACP v2 requests that subagents make", () => {
       ),
     ];
 
+    it("reports an early PostToolUse patch on the child's tool call", async () => {
+      const id = "toolu_early";
+      const parent = "toolu_agent-1";
+      const filePath = path.join(cwd, "new.ts");
+      scriptTurns(async function* (options) {
+        yield toolUseMessage(options, parent, "Agent", { prompt: "Write a file" });
+        yield taskStarted(options, "agent-1", { prompt: "Write a file" });
+        const input = { file_path: filePath, content: "export const x = 1;\n" };
+        await writeFile(filePath, input.content);
+        await runHooks(options, "PostToolUse", {
+          agent_id: "agent-1",
+          tool_name: "Write",
+          tool_input: input,
+          tool_response: {
+            type: "create",
+            filePath,
+            content: input.content,
+            structuredPatch: [],
+            originalFile: null,
+          },
+          tool_use_id: id,
+        });
+        yield toolUseMessage(options, id, "Write", input, parent);
+        yield childMessage(options, toolResultMessage(options, id, {}), parent);
+        yield taskNotification(options, "agent-1", {});
+        yield result(options);
+        yield idleState(options);
+      });
+      const client = await promptToIdle(v2Client());
+      expect(
+        client.sessionUpdates.flatMap(({ sessionId, update }) => {
+          if (update.sessionUpdate !== "tool_call_update" || update.toolCallId !== id) return [];
+          return ((update as v2.ToolCallUpdate).content ?? []).flatMap((block) =>
+            block.type === "diff" ? [{ sessionId, block }] : [],
+          );
+        }),
+      ).toMatchObject([
+        {
+          sessionId: "agent-1",
+          block: { patch: { text: expect.stringContaining("+export const x = 1;") } },
+        },
+      ]);
+    });
+
     it("reports the mode, effort and agent type of a subagent's hooks, with its model, as its configuration", async () => {
       scriptTurns(async function* (options) {
         yield toolUseMessage(options, "toolu_agent-1", "Agent", {

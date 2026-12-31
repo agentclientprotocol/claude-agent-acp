@@ -20,7 +20,15 @@ const REPLACED_FIELDS = [
 type ReplacedField = (typeof REPLACED_FIELDS)[number];
 
 /** Hooks also report workflow tools that never appear in the SDK stream. */
-const MAX_STAGED_PREVIEWS = 64;
+function stage<T>(pending: Map<string, T>, id: string, value: T): void {
+  pending.set(id, value);
+  if (pending.size > 64) pending.delete(pending.keys().next().value!);
+}
+
+interface EarlyHook {
+  toolName: string;
+  update?: SessionUpdate;
+}
 
 interface SentToolCall {
   /** The JSON of each replaced field that the client holds now. */
@@ -49,6 +57,7 @@ interface SentToolCall {
  */
 export class ToolCallFieldTracker {
   private readonly calls = new Map<string, SentToolCall>();
+  private readonly earlyResults = new Map<string, EarlyHook>();
   private readonly previews = new Map<string, ToolCallContent[]>();
 
   /**
@@ -123,10 +132,31 @@ export class ToolCallFieldTracker {
    * discarded when the limit is exceeded.
    */
   stagePreview(toolCallId: string, content: ToolCallContent[]): void {
-    this.previews.set(toolCallId, content);
-    if (this.previews.size > MAX_STAGED_PREVIEWS) {
-      this.previews.delete(this.previews.keys().next().value!);
+    stage(this.previews, toolCallId, content);
+  }
+
+  /** Reserve the entry before rendering finishes so that deleting the call or
+   * clearing the session while a patch is read also discards its report. */
+  async stageHook(
+    toolCallId: string,
+    toolName: string,
+    rendering: Promise<SessionUpdate | undefined>,
+  ): Promise<void> {
+    const entry: EarlyHook = { toolName };
+    stage(this.earlyResults, toolCallId, entry);
+    try {
+      entry.update = await rendering;
+    } finally {
+      if (!entry.update && this.earlyResults.get(toolCallId) === entry) {
+        this.earlyResults.delete(toolCallId);
+      }
     }
+  }
+
+  takeHook(toolCallId: string, toolName: string): SessionUpdate | undefined {
+    const result = this.earlyResults.get(toolCallId);
+    this.earlyResults.delete(toolCallId);
+    return result?.toolName === toolName ? result.update : undefined;
   }
 
   /**
@@ -166,12 +196,14 @@ export class ToolCallFieldTracker {
   delete(toolCallId: string): void {
     this.calls.delete(toolCallId);
     this.previews.delete(toolCallId);
+    this.earlyResults.delete(toolCallId);
   }
 
   /** Forgets every tool call, when the session is torn down. */
   clear(): void {
     this.calls.clear();
     this.previews.clear();
+    this.earlyResults.clear();
   }
 }
 

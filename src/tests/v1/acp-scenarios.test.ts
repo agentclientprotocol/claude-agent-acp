@@ -492,6 +492,38 @@ describe.skipIf(baselineDir)("ACP scenarios", () => {
       }
     });
 
+    it("reports a PostToolUse hook that beats the tool use to the stream consumer", async () => {
+      const id = "toolu_early";
+      const input = { command: "echo hello" };
+      const response = { stdout: "hello", stderr: "", interrupted: false, isImage: false };
+      resetIds();
+      const { raw } = await runScenario(Agent, PROFILES.zed, {
+        name: "early-post-tool-use",
+        turns: [
+          async function* (ctx) {
+            // The SDK handles control requests independently of the message iterator.
+            await ctx.postToolUse("toolu_hidden", "Bash", input, response);
+            await ctx.postToolUse("toolu_failed", "Bash", input, response);
+            await ctx.postToolUse(id, "Bash", input, response);
+            yield* assistantTurn("msg_early", [
+              { type: "tool_use", id: "toolu_failed", name: "Bash", input },
+              { type: "tool_use", id, name: "Bash", input },
+            ]);
+            yield toolResult("toolu_failed", "Interrupted", { isError: true });
+            yield toolResult(id, "hello");
+            yield result();
+          },
+        ],
+      });
+      expect(toolCallReports(raw, "toolu_hidden")).toEqual([]);
+      expect(
+        toolCallReports(raw, "toolu_failed").some((r) => r._meta?.claudeCode?.toolResponse),
+      ).toBe(false);
+      const reports = toolCallReports(raw, id);
+      expect(reports[0].sessionUpdate).toBe("tool_call");
+      expect(reports.flatMap((r) => r._meta?.claudeCode?.toolResponse ?? [])).toEqual([response]);
+    });
+
     it("keeps the upstream claudeCode keys and the full PostToolUse toolResponse", () => {
       const reports = toolCallReports(zed("bash-foreground"), "toolu_bash");
       expect(reports[0]._meta.claudeCode).toEqual({ toolName: "Bash" });

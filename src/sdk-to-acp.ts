@@ -332,12 +332,19 @@ export function toAcpNotifications(
   // Unlike `tool_use_result`, entries carry their own tool_use_id, so batched
   // messages need no single-block guard.
   const toolResultMeta = parseToolResultMeta(options?.toolResultMeta);
+  // Both a live hook and one that arrived ahead of the tool use can replace
+  // a pinned approval patch. Both need the parent id for subagent routing.
+  function showHook(update: SessionNotification["update"]): boolean {
+    if (options?.parentToolUseId) stampParentToolUseId(update, options.parentToolUseId);
+    return options?.toolCallFields?.apply(update, { replacePinnedContent: true }) ?? true;
+  }
   const output = [];
   // Only handle the first chunk for streaming; extend as needed for batching
   for (const chunk of content) {
     let update: SessionNotification["update"] | null = null;
     // The tool call that this chunk finishes, if it is a tool result.
     let finishedToolCallId: string | undefined;
+    let earlyHook: SessionNotification["update"] | undefined;
     // The plan that this chunk approves, if it is an ExitPlanMode result.
     let approvedPlanUpdate: SessionNotification["update"] | undefined;
     switch (chunk.type) {
@@ -416,6 +423,7 @@ export function toAcpNotifications(
             // (or pinning) the cache entry's lifetime.
             const toolName = chunk.name;
             const hookToolCallId = chunk.id;
+            let released = false;
             registerHookCallback(
               chunk.id,
               {
@@ -429,17 +437,7 @@ export function toAcpNotifications(
                     toolResponse,
                     options?.cwd,
                   );
-                  if (!update) return;
-                  if (options?.parentToolUseId) {
-                    stampParentToolUseId(update, options.parentToolUseId);
-                  }
-                  // The final result may replace a pinned approval patch.
-                  if (
-                    options?.toolCallFields &&
-                    !options.toolCallFields.apply(update, { replacePinnedContent: true })
-                  ) {
-                    return;
-                  }
+                  if (released || !update || !showHook(update)) return;
                   // Not awaited: a client that stopped reading must not hold the
                   // hook (see `createPostToolUseHook`).
                   client
@@ -448,7 +446,10 @@ export function toAcpNotifications(
                       logger.error(`Session ${sessionId}: failed to send a tool update:`, error),
                     );
                 },
-                onRelease: () => options?.toolCallFields?.finishHook(hookToolCallId),
+                onRelease: () => {
+                  released = true;
+                  options?.toolCallFields?.finishHook(hookToolCallId);
+                },
               },
               sessionId,
             );
@@ -531,7 +532,20 @@ export function toAcpNotifications(
       case "mcp_tool_result": {
         const wasEmitted = options?.emittedToolCalls?.has(chunk.tool_use_id) === true;
         options?.emittedToolCalls?.delete(chunk.tool_use_id);
-        if (registerHooks) completeHookCallback(chunk.tool_use_id);
+        const toolUse = toolUseCache[chunk.tool_use_id];
+        if (registerHooks) {
+          const staged =
+            toolUse && options?.toolCallFields?.takeHook(chunk.tool_use_id, toolUse.name);
+          if (staged) unregisterHookCallback(chunk.tool_use_id);
+          else completeHookCallback(chunk.tool_use_id);
+          if (
+            toolUse &&
+            shouldEmitToolCall(toolUse.name) &&
+            !("is_error" in chunk && chunk.is_error)
+          ) {
+            earlyHook = staged;
+          }
+        }
         finishedToolCallId = chunk.tool_use_id;
         // Why this is_error result carries harness prose instead of tool
         // output (user-rejected / interrupted / …), when the SDK said so.
@@ -539,7 +553,6 @@ export function toAcpNotifications(
         // untracked-tool fallback can't carry it (claudeCode metas always
         // carry `toolName`, which is unknown there).
         const nonExecution = toolResultMeta?.get(chunk.tool_use_id);
-        const toolUse = toolUseCache[chunk.tool_use_id];
         if (!toolUse) {
           // The permission flow may have surfaced this tool_call even though
           // its tool_use never reached the cache (e.g. the assistant message
@@ -718,6 +731,7 @@ export function toAcpNotifications(
         output.push({ sessionId, update });
       }
     }
+    if (earlyHook && showHook(earlyHook)) output.push({ sessionId, update: earlyHook });
     if (approvedPlanUpdate) output.push({ sessionId, update: approvedPlanUpdate });
     if (finishedToolCallId !== undefined) {
       // The PostToolUse hook can still send the final diff, so the fields
