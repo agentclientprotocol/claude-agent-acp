@@ -5841,6 +5841,73 @@ describe("permission requests", () => {
       },
     ]);
   });
+
+  it("resends an Edit change a PreToolUse hook rewrote before the approval", async () => {
+    // An AIR client without diffPatch gets no change in an Edit's permission
+    // request; it relies on the tool call it already holds (issue #1968). When a
+    // PreToolUse hook rewrites the input with updatedInput, that held change is
+    // stale, so the agent must resend it before the request.
+    const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-hook-rewrite-"));
+    const filePath = path.join(directory, "terms.txt");
+    await writeFile(filePath, "three years\n");
+    const sessionUpdates: { sessionId: string; update: any }[] = [];
+    const requestPermission = vi.fn(async (_request: RequestPermissionRequest) => ({
+      outcome: { outcome: "selected", optionId: "reject" },
+    }));
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (notification: { sessionId: string; update: any }) => {
+          sessionUpdates.push(notification);
+        },
+        requestPermission,
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    // AIR without diffPatch: the permission request carries no change of its own.
+    (agent as any).toolCallCapabilities = ToolCallCapabilities.from({
+      _meta: { jetbrains: { air: { version: 1, capabilities: [] } } },
+    });
+    // The streamed tool_use reported the Edit as three -> two, and the tool call
+    // is already emitted, so only the hook's rewrite can still refresh it.
+    agent.sessions["session-1"] = mockSessionState({
+      toolUseCache: {
+        toolu_edit: {
+          type: "tool_use",
+          id: "toolu_edit",
+          name: "Edit",
+          input: {
+            file_path: filePath,
+            old_string: "three",
+            new_string: "two",
+            replace_all: false,
+          },
+        },
+      },
+      emittedToolCalls: new Set(["toolu_edit"]),
+    });
+
+    // The hook rewrote new_string to "ten"; canUseTool now sees the rewritten input.
+    await agent.canUseTool("session-1")(
+      "Edit",
+      { file_path: filePath, old_string: "three", new_string: "ten", replace_all: false },
+      { signal: new AbortController().signal, suggestions: [], toolUseID: "toolu_edit" } as any,
+    );
+    await rm(directory, { recursive: true });
+
+    // A tool_call_update carrying the rewritten change must reach the client, so
+    // the approval does not keep showing three -> two.
+    const correction = sessionUpdates.find(
+      (n) =>
+        n.update.sessionUpdate === "tool_call_update" &&
+        n.update.toolCallId === "toolu_edit" &&
+        Array.isArray(n.update.content) &&
+        n.update.content.some(
+          (c: any) => c.type === "diff" && c.oldText === "three" && c.newText === "ten",
+        ),
+    );
+    expect(correction).toBeDefined();
+    expect(requestPermission).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("permission request cancellation", () => {
