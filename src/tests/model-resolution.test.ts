@@ -12,7 +12,12 @@ import {
   modelEntryFor,
   modelToAlias,
 } from "../session-model.js";
-import { effortFlagSettings, settingsEffortForModel } from "../session-effort.js";
+import {
+  effortFlagSettings,
+  mergeEffortSettings,
+  mergeModelSettings,
+  settingsEffortForModel,
+} from "../session-effort.js";
 
 // Mirrors a real `supportedModels()` response: alias rows carry
 // `resolvedModel`, and "Sonnet 5" has no `major.minor` dot unlike older
@@ -566,6 +571,44 @@ describe("settingsEffortForModel", () => {
   it("returns undefined when neither layer sets an effort", () => {
     expect(settingsEffortForModel({}, SONNET)).toBeUndefined();
     expect(settingsEffortForModel({ modelSettings: {} }, undefined)).toBeUndefined();
+  });
+});
+
+describe("mergeEffortSettings and mergeModelSettings", () => {
+  it("preserves file-backed per-model effort when programmatic modelSettings only sets autoCompactWindow", () => {
+    const merged = mergeEffortSettings(
+      {
+        effortLevel: "xhigh",
+        modelSettings: {
+          "claude-opus-5-5": { effortLevel: "high" },
+          "claude-sonnet-5[1m]": { effortLevel: "medium" },
+        },
+      },
+      {
+        modelSettings: {
+          "claude-opus-5-5": { autoCompactWindow: 1_000_000 },
+          "claude-sonnet-5-1m": { maxEffortLevel: "high", effortLevel: undefined },
+        },
+      },
+    );
+
+    expect(merged.modelSettings).toEqual({
+      "claude-opus-5-5": { effortLevel: "high", autoCompactWindow: 1_000_000 },
+      "claude-sonnet-5-1m": { effortLevel: "medium", maxEffortLevel: "high" },
+    });
+    expect(settingsEffortForModel(merged, undefined, "claude-opus-5-5")).toBe("high");
+  });
+
+  it("lets programmatic per-model fields override matching file-backed fields", () => {
+    expect(
+      mergeModelSettings(
+        { "claude-opus-5-5": { effortLevel: "high", autoCompactWindow: 500_000 } },
+        { "claude-opus-5-5": { effortLevel: "low" } },
+        { includeBase: false },
+      ),
+    ).toEqual({
+      "claude-opus-5-5": { effortLevel: "low", autoCompactWindow: 500_000 },
+    });
   });
 });
 

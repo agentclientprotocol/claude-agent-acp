@@ -38,6 +38,7 @@ import {
 } from "./model-list.js";
 import type { ProbeOptions } from "./known-models.js";
 import { hasAllowlist } from "./session-model.js";
+import { mergeModelSettings } from "./session-effort.js";
 import type { SettingsManager } from "./settings.js";
 
 export { PROVIDER_ID };
@@ -369,14 +370,32 @@ export function refreshesModelsInPlace(
  * The `settings` option of a session under `route`: the `configured` settings
  * merged with the route (`routedSettings`), whose listed ids join an
  * allowlist of the settings files or of `configured` (`hasAllowlist`).
- * `configured` as is without a route.
+ * Partial programmatic `modelSettings` entries (e.g. setting only
+ * `autoCompactWindow`) inherit unspecified fields such as `effortLevel` from
+ * `settings.getSettings().modelSettings` so the SDK's tier replacement does
+ * not drop them. `configured` with that merge applied is returned without a
+ * route.
  */
 export function sessionSettings(
   configured: Settings | undefined,
   route: ProviderRouteSettings | undefined,
-  settings: Pick<SettingsManager, "getModelSelectionSettings">,
+  settings: Pick<SettingsManager, "getModelSelectionSettings"> &
+    Partial<Pick<SettingsManager, "getSettings">>,
 ): Settings | undefined {
-  return route ? routedSettings(configured, route, hasAllowlist(settings, configured)) : configured;
+  let effectiveConfigured = configured;
+  if (configured?.modelSettings) {
+    const mergedModelSettings = mergeModelSettings(
+      settings.getSettings?.().modelSettings,
+      configured.modelSettings,
+      { includeBase: false },
+    );
+    if (mergedModelSettings) {
+      effectiveConfigured = { ...configured, modelSettings: mergedModelSettings };
+    }
+  }
+  return route
+    ? routedSettings(effectiveConfigured, route, hasAllowlist(settings, effectiveConfigured))
+    : effectiveConfigured;
 }
 
 /**
