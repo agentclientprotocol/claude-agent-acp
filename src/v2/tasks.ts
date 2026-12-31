@@ -101,6 +101,7 @@ import {
   type SubagentModels,
 } from "../native-subagents.js";
 import { subagentLineage } from "../subagent-history.js";
+import type { SubagentUsageReport } from "../token-usage.js";
 import {
   streamedTerminals,
   withRunningToolCall,
@@ -245,6 +246,8 @@ type Child = {
   handedBack: Set<string>;
   /** Its tool calls that ended with a stop of its run: Claude Code's later results are dropped. */
   stopped: Set<string>;
+  /** Cumulative token usage waiting to be attached to the child's terminal idle update. */
+  pendingSubagentUsage?: SubagentUsageReport;
 };
 
 /** How a task ended. */
@@ -1295,10 +1298,13 @@ export class SessionTasks {
    */
   private endReported(taskId: string, status: EndStatus, error?: string): void {
     if (!this.agents.has(taskId)) return this.taskEnded(taskId, status, error);
+    const launchToolUseId =
+      this.children.get(taskId)?.launchToolUseId ?? this.started.get(taskId)?.toolUseId;
     this.handling = this.host.tokenUsage.subagentCalls(taskId, status).then((updates) => {
       const sessionId = this.childSession(taskId) ?? this.host.sessionId;
       for (const update of updates) this.host.send({ sessionId, update });
-      this.taskEnded(taskId, status, error);
+      const subagentUsage = this.host.tokenUsage.takeSubagentUsage(taskId, launchToolUseId);
+      this.taskEnded(taskId, status, error, subagentUsage);
     });
   }
 
@@ -1307,13 +1313,19 @@ export class SessionTasks {
    * terminal `task_updated` and a `task_notification`), so a second is a
    * no-op, unless it gives the error text of a failure that the first lacked.
    */
-  private taskEnded(taskId: string, status: EndStatus, error?: string): void {
+  private taskEnded(
+    taskId: string,
+    status: EndStatus,
+    error?: string,
+    subagentUsage?: SubagentUsageReport,
+  ): void {
     const child = this.children.get(taskId);
     const foreground = this.agents.get(taskId)?.background === false;
     if (this.agents.delete(taskId)) this.host.foregroundRequestsChanged();
     if (child && !child.announced) {
       this.withdrawChild(child);
     } else if (child) {
+      if (subagentUsage) child.pendingSubagentUsage = subagentUsage;
       const outcome: IdleOutcome =
         status === "completed"
           ? { stopReason: "end_turn" }
@@ -2098,6 +2110,9 @@ export class SessionTasks {
   ): void {
     child.reportedState = state;
     const snapshot = stateObject(state, state === "idle" ? child.outcome : undefined);
+    const subagentUsage = state === "idle" ? child.pendingSubagentUsage : undefined;
+    if (state === "idle") child.pendingSubagentUsage = undefined;
+    const meta = subagentUsage ? { _meta: { claudeCode: { subagentUsage } } } : {};
     this.host.send({
       sessionId: child.parentSessionId,
       update: {
@@ -2105,11 +2120,12 @@ export class SessionTasks {
         sessionId: child.sessionId,
         ...capabilities,
         state: snapshot,
+        ...meta,
       },
     });
     this.host.send({
       sessionId: child.sessionId,
-      update: { sessionUpdate: "state_update", ...snapshot } as v2.SessionUpdate,
+      update: { sessionUpdate: "state_update", ...snapshot, ...meta } as v2.SessionUpdate,
     });
   }
 
