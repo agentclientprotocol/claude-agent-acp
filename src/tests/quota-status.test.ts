@@ -290,6 +290,22 @@ describe("QuotaStatusReporter", () => {
     expect((await quota.status()).pools[0]?.meters[0]?.usedPercent).toBe(93);
   });
 
+  it("keeps the last snapshot when Claude Code reports a new window type", async () => {
+    const { quota, pushed } = reporter();
+    quota.noteRateLimit({ status: "allowed", rateLimitType: "five_hour" });
+    const before = await quota.status();
+
+    const event = {
+      status: "allowed_warning",
+      rateLimitType: "seven_day_future",
+      resetsAt: 1700000000,
+    };
+    quota.noteRateLimit(event as SDKRateLimitInfo);
+
+    expect(await quota.status()).toEqual(before);
+    expect(pushed).toEqual([before]);
+  });
+
   it("takes each window of unifiedWindows when the read has no plan windows", async () => {
     const { query } = usageQuery(async () => usageRead(null));
     const { quota } = reporter(() => query);
@@ -445,6 +461,33 @@ describe("QuotaStatusReporter", () => {
     utilization,
     resets_at: iso(resetsAt),
   });
+
+  it.each(["seven_day_future", "constructor"])(
+    "ignores the unknown window %s but keeps the rest of the event",
+    async (rateLimitType) => {
+      const { quota } = reporter();
+      const rateLimit = {
+        status: "rejected",
+        rateLimitType,
+        resetsAt: EARLY,
+        unifiedWindows: { five_hour: { utilization: 0.25, resetsAt: LATE } },
+        overageStatus: "allowed",
+      } as SDKRateLimitInfo;
+
+      await quota.noteRateLimit(rateLimit);
+
+      expect((await quota.status()).pools).toMatchObject([
+        { poolId: "plan", meters: [{ meterId: "five_hour", usedPercent: 25 }] },
+        { poolId: "extra_usage", meters: [{ status: "ok" }] },
+      ]);
+      expect(quota.exceededError(rateLimit).data).toEqual({
+        errorKind: "rate_limit",
+        rateLimit,
+        resetsAt: iso(EARLY),
+      });
+    },
+  );
+
   it.each([
     [
       "a full weekly window that resets after the rejected one",
