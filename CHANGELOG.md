@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.120.2](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.120.1...v0.120.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* drop the blank line after narration in the reply ([#1962](https://github.com/agentclientprotocol/claude-agent-acp/issues/1962)) ([04ecb2e](https://github.com/agentclientprotocol/claude-agent-acp/commit/04ecb2e5fa8823ebca776acb054a4e19686f2ded))
+* keep payload-free gateway authentication as a no-op ([#1954](https://github.com/agentclientprotocol/claude-agent-acp/issues/1954)) ([79e1bc3](https://github.com/agentclientprotocol/claude-agent-acp/commit/79e1bc38ed4b7552bcf69ea5ad5fc36848da48e3))
+* **providers:** report a rejected gateway token without dropping the 4xx fallback ([#1673](https://github.com/agentclientprotocol/claude-agent-acp/issues/1673)) ([5e1261e](https://github.com/agentclientprotocol/claude-agent-acp/commit/5e1261eac6962bdd5b06840d9a8857e691f58a6e))
+* update to @anthropic-ai/claude-agent-sdk 0.3.358 and @agentclientprotocol/sdk 2.16.1 ([#1961](https://github.com/agentclientprotocol/claude-agent-acp/issues/1961)) ([d786d31](https://github.com/agentclientprotocol/claude-agent-acp/commit/d786d311bd19b8dfa91c9492e646b0f648e8d7dc))
+* **v1:** do not log Claude Code's internal messages as unexpected ([#1942](https://github.com/agentclientprotocol/claude-agent-acp/issues/1942)) ([67f911a](https://github.com/agentclientprotocol/claude-agent-acp/commit/67f911a86be5303a21af4501a7a6066b45dce0b7))
+* **v1:** do not make Claude Code's hooks wait for the client to read updates ([#1944](https://github.com/agentclientprotocol/claude-agent-acp/issues/1944)) ([5e8ca9e](https://github.com/agentclientprotocol/claude-agent-acp/commit/5e8ca9e6c5f94e0239dddb592bb6f5cf5cf8d065))
+* **v2:** answer a prompt that Claude Code started before a cancel or close ([#1956](https://github.com/agentclientprotocol/claude-agent-acp/issues/1956)) ([fb74471](https://github.com/agentclientprotocol/claude-agent-acp/commit/fb744712f9608c08337a5ab005f2ee26bc61f869))
+* **v2:** give each prompt insertion a distinct message ID ([#1959](https://github.com/agentclientprotocol/claude-agent-acp/issues/1959)) ([7a55c27](https://github.com/agentclientprotocol/claude-agent-acp/commit/7a55c27e10cc31eaa7d84949129dfbe22f5f8412))
+* **v2:** report Claude Code's own turn as running from its model request ([#1931](https://github.com/agentclientprotocol/claude-agent-acp/issues/1931)) ([42a48ed](https://github.com/agentclientprotocol/claude-agent-acp/commit/42a48edb29f43c9807a3f5ec9a184c3b1b66fcc6))
+
 ## [0.120.1](https://github.com/agentclientprotocol/claude-agent-acp/compare/v0.120.0...v0.120.1) (2026-12-26)
 
 
