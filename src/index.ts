@@ -4,6 +4,7 @@ import { cliArgs } from "./agent-command.js";
 import { claudeCliPath } from "./claude-cli.js";
 import { applyManagedPolicyEnv } from "./managed-policy.js";
 import { acpProtocolsFromEnv, serveAcp } from "./serve.js";
+import { captureTokenFileDescriptors, prepareTokenFdSpawn } from "./token-file-descriptors.js";
 import packageJson from "../package.json" with { type: "json" };
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -13,8 +14,14 @@ import { join } from "node:path";
 // handler below. Our version flag only applies when not delegating.
 if (process.argv.includes("--cli")) {
   const { spawn } = await import("node:child_process");
+  captureTokenFileDescriptors();
   const args = cliArgs();
-  const child = spawn(await claudeCliPath(), args, { stdio: "inherit" });
+  const prepared = prepareTokenFdSpawn(["inherit", "inherit", "inherit"], process.env);
+  const child = spawn(await claudeCliPath(), args, {
+    stdio: prepared ? prepared.stdio : "inherit",
+    env: prepared ? prepared.env : process.env,
+  });
+  prepared?.writePipes(child);
 
   const signals =
     process.platform === "win32"
@@ -50,6 +57,7 @@ if (process.argv.includes("--cli")) {
   // failure leaves the agent running with no policy env instead of aborting
   // module evaluation here, before any ACP traffic.
   await applyManagedPolicyEnv();
+  captureTokenFileDescriptors();
 
   // stdout is used to send messages to the client
   // we redirect everything else to stderr to make sure it doesn't interfere with ACP

@@ -190,6 +190,27 @@ describe("createSession options merging", () => {
     agent = new ClaudeAcpAgent(createMockClient());
   });
 
+  it("wires token file descriptor spawning into v1 query options when configured (#1701)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "v1-token-fd-"));
+    const tokenFile = path.join(dir, "token.txt");
+    fs.writeFileSync(tokenFile, "sk-ant-oat01-v1-test\n", "utf8");
+    const fd = fs.openSync(tokenFile, "r");
+    const prev = process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR;
+    process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = String(fd);
+    const tokenFds = await import("../../token-file-descriptors.js");
+    onTestFinished(() => {
+      tokenFds.resetTokenFileDescriptors();
+      if (prev === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR;
+      else process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = prev;
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    tokenFds.captureTokenFileDescriptors(process.env);
+    await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+
+    expect(capturedOptions?.spawnClaudeCodeProcess).toBeTypeOf("function");
+  });
+
   for (const method of ["resumeSession", "loadSession"] as const) {
     for (const limit of ["maxTurns", "maxBudgetUsd"] as const) {
       it(`${method} applies added, tightened and removed ${limit} to the SDK query`, async () => {

@@ -9,6 +9,7 @@
  * `session_state_changed`.
  */
 import { randomUUID } from "node:crypto";
+import { openSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -28,6 +29,10 @@ import { acpProtocolRouter } from "../../serve.js";
 import { validateV2Notification } from "../acp-scenarios/schema.js";
 import { writeRewindPoint } from "../../session-rewind.js";
 import { SettingsManager } from "../../settings.js";
+import {
+  captureTokenFileDescriptors,
+  resetTokenFileDescriptors,
+} from "../../token-file-descriptors.js";
 import { sleep } from "../../utils.js";
 import type { AgentHandle } from "../../v2/agent.js";
 import { v2ElicitationRequest } from "../../v2/elicitation.js";
@@ -684,6 +689,33 @@ describe("ACP v2 core", () => {
     expect((response.authMethods ?? []).map((method) => method.methodId)).toContain(
       "console-login",
     );
+  });
+
+  it("wires token file descriptor spawning into v2 query options when configured (#1701)", async () => {
+    const tokenFile = path.join(tempDir, "oauth-token.txt");
+    writeFileSync(tokenFile, "sk-ant-oat01-v2-test\n", "utf8");
+    const fd = openSync(tokenFile, "r");
+    const prev = process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR;
+    process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = String(fd);
+    onTestFinished(() => {
+      resetTokenFileDescriptors();
+      if (prev === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR;
+      else process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = prev;
+    });
+
+    resetTokenFileDescriptors();
+    captureTokenFileDescriptors(process.env);
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+        capabilities: {},
+      });
+      await agent.request(v2.methods.agent.session.new, { cwd: tempDir, mcpServers: [] });
+    });
+
+    expect(sdk.processes[0]?.options.spawnClaudeCodeProcess).toBeTypeOf("function");
   });
 
   describe("under a policy that only Claude Code reports", () => {
