@@ -8,7 +8,13 @@ const usesRealCli =
 // initialize and prompt. Pointing it at a CLI that exits at once keeps
 // tests off the machine's real CLI and Claude config, and stops a run
 // from outliving its test (it wrote into temp config dirs being deleted).
-const env: Record<string, string> = usesRealCli ? {} : { CLAUDE_CODE_EXECUTABLE: "/usr/bin/false" };
+const env: Record<string, string> = {
+  ...(usesRealCli ? {} : { CLAUDE_CODE_EXECUTABLE: "/usr/bin/false" }),
+  // The tool card settings change rendered output; a value exported in the
+  // developer's shell must not change test results. Empty reads as unset.
+  CLAUDE_ACP_TOOL_PREVIEW_LINES: "",
+  CLAUDE_ACP_SHORT_COMMAND_TITLES: "",
+};
 
 export default defineConfig({
   resolve: {
