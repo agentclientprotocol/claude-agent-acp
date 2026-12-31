@@ -352,6 +352,57 @@ describe.each(["rfd", "air", "v2"] as const)("child _session/read (%s)", (form) 
     },
   );
 
+  /** The SDK's `SessionMessage` does not declare `timestamp`, so this reads
+   *  the transcripts through the real SDK. */
+  it("sends when each message was stored with its text and thoughts, and not with tool calls", async () => {
+    const at = (minute: number) => `2026-10-11T14:${minute}:00.000Z`;
+    const reply = transcriptAssistant("a1", "Launched");
+    reply.message.content.unshift({ type: "thinking", thinking: "Both run" } as never);
+    await writeTranscript(
+      project,
+      sessionId,
+      [
+        { ...transcriptUser("u1", "Start"), timestamp: at(10) },
+        { ...launch("l1", "toolu_a", "Check A"), timestamp: at(11) },
+        { ...reply, timestamp: at(12) },
+        { ...transcriptUser("u2", "A record without a time"), timestamp: undefined },
+      ].map((record) => ({ cwd, ...record })),
+    );
+    const [prompt, call, result, report] = childRecords("a", 1);
+    await writeTranscript(
+      directory,
+      `agent-${childA}`,
+      [
+        prompt,
+        { ...call, timestamp: at(20) },
+        { ...result, timestamp: at(21) },
+        { ...report, timestamp: at(22) },
+      ].map((record) => ({ sessionId, cwd, agentId: childA, isSidechain: true, ...record })),
+    );
+    const { read, dispose } = await reader(form);
+    const { frames } = await read({ sessionId, replayFrom: start });
+
+    const timestampOf = ({ update }: SessionReadFrame) =>
+      (update._meta as { claudeCode?: { timestamp?: string } } | null | undefined)?.claudeCode
+        ?.timestamp;
+    const messages = frames.filter((f) => /_(message|thought)_chunk$/.test(f.update.sessionUpdate));
+    expect(
+      messages.map((f) => [(f.update.content as { text: string }).text, timestampOf(f)]),
+    ).toEqual(
+      expect.arrayContaining([
+        ["Start", at(10)],
+        ["Both run", at(12)],
+        ["Launched", at(12)],
+        ["A record without a time", undefined],
+        ["Report a 0", at(22)],
+      ]),
+    );
+    const others = frames.filter((f) => !messages.includes(f));
+    expect(others.some((f) => f.update.toolCallId === "toolu_a0")).toBe(true);
+    expect(others.map(timestampOf).filter(Boolean)).toEqual([]);
+    await dispose();
+  });
+
   it("reads a nested child through its ancestors only, with the frames of a full read", async () => {
     const nested = "c3333333333333333";
     // A launches the nested child; its metadata names A as its parent.

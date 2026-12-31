@@ -530,6 +530,7 @@ import { isAbortedResult } from "../result-end.js";
 import {
   messageIdForGrouping,
   stampParentToolUseId,
+  storedAt,
   streamEventToAcpNotifications,
   toAcpNotifications,
   type StreamedToolInputCache,
@@ -9171,6 +9172,7 @@ export class ClaudeAcpAgent {
           taskState,
           subagentChecklists: replayState()?.subagentChecklists,
           messageId: replayMessageId,
+          timestamp: storedAt(message),
           parentToolUseId,
           // A load of the active session can find a command still running.
           commandRuns: (toolCallId) => this.sessions[sessionId]?.background.runs(toolCallId),

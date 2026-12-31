@@ -6,7 +6,7 @@
  * protocol versions use it; v2 converts the v1 updates it returns.
  */
 import type { ClientCapabilities, SessionNotification } from "@agentclientprotocol/sdk/unstable";
-import type { SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { SDKPartialAssistantMessage, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import type {
   BetaContentBlock,
@@ -46,11 +46,19 @@ export function stampParentToolUseId(
   update: SessionNotification["update"],
   parentToolUseId: string,
 ) {
+  stampClaudeCodeMeta(update, { parentToolUseId });
+}
+
+/** Adds `fields` to the `_meta.claudeCode` of `update`. */
+function stampClaudeCodeMeta(
+  update: SessionNotification["update"],
+  fields: { parentToolUseId: string } | { timestamp: string },
+) {
   update._meta = {
     ...update._meta,
     claudeCode: {
       ...((update._meta?.claudeCode as Record<string, unknown> | undefined) ?? {}),
-      parentToolUseId,
+      ...fields,
     },
   };
 }
@@ -175,21 +183,32 @@ export function messageIdForGrouping(message: {
 }
 
 /**
- * Stamps an ACP `messageId` onto a session update, but only on the message/
- * thought chunk variants that carry one — tool_call/plan/etc. updates never do.
- * No-op when `messageId` is falsy, so callers can pass it through unconditionally.
+ * When Claude Code stored `message`, a message of a transcript, as an ISO 8601
+ * string. The SDK returns the `timestamp` of the transcript entry, but its
+ * `SessionMessage` type does not declare it.
  */
-function applyMessageId(
+export function storedAt(message: SessionMessage): string | undefined {
+  const { timestamp } = message as { timestamp?: unknown };
+  return typeof timestamp === "string" && timestamp ? timestamp : undefined;
+}
+
+/**
+ * Stamps an ACP `messageId` and the `timestamp` of a replayed message onto a
+ * session update, but only on the message/thought chunk variants —
+ * tool_call/plan/etc. updates never carry them. A falsy one is left out, so
+ * callers can pass them through unconditionally.
+ */
+function applyMessageFields(
   update: SessionNotification["update"],
-  messageId: string | undefined,
+  fields: { messageId?: string; timestamp?: string } | undefined,
 ): void {
   if (
-    messageId &&
-    (update.sessionUpdate === "agent_message_chunk" ||
-      update.sessionUpdate === "user_message_chunk" ||
-      update.sessionUpdate === "agent_thought_chunk")
+    update.sessionUpdate === "agent_message_chunk" ||
+    update.sessionUpdate === "user_message_chunk" ||
+    update.sessionUpdate === "agent_thought_chunk"
   ) {
-    update.messageId = messageId;
+    if (fields?.messageId) update.messageId = fields.messageId;
+    if (fields?.timestamp) stampClaudeCodeMeta(update, { timestamp: fields.timestamp });
   }
 }
 
@@ -273,6 +292,10 @@ export function toAcpNotifications(
     // into a single message. Omit it (leave undefined) when unknown — never send
     // an explicit `null`.
     messageId?: string;
+    // When the replayed message was stored (see `storedAt`), for its message
+    // and thought chunks. Tool calls go without: on v2, the first `_meta` of a
+    // replayed tool call costs a second update (see `V2ToolCallMeta.apply`).
+    timestamp?: string;
     // The SDK user message's `tool_use_result`: the structured Output object of
     // the tool_result this message carries (shape is per-tool). Used to render
     // Agent/Task results from the structured subagent report instead of the raw
@@ -311,7 +334,7 @@ export function toAcpNotifications(
         text: content,
       },
     };
-    applyMessageId(update, options?.messageId);
+    applyMessageFields(update, options);
 
     if (options?.parentToolUseId) stampParentToolUseId(update, options.parentToolUseId);
 
@@ -706,7 +729,7 @@ export function toAcpNotifications(
     }
     if (update) {
       if (options?.parentToolUseId) stampParentToolUseId(update, options.parentToolUseId);
-      applyMessageId(update, options?.messageId);
+      applyMessageFields(update, options);
       // A tool result is final, so it may replace a pinned approval patch,
       // for example with the error text of a rejected Edit.
       if (
@@ -833,7 +856,7 @@ export function streamEventToAcpNotifications(
           options?.cwd,
         );
         if (message.parent_tool_use_id) stampParentToolUseId(update, message.parent_tool_use_id);
-        applyMessageId(update, options?.messageId);
+        applyMessageFields(update, options);
         // A refinement resends only what changed: rawInput grows with every
         // field, and title, kind, and locations usually stay the same.
         if (options?.toolCallFields && !options.toolCallFields.apply(update)) return [];
