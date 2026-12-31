@@ -78,6 +78,7 @@ import {
   query,
   SDKAssistantMessageError,
   SDKRateLimitInfo,
+  SDKResultMessage,
   SDKActiveGoalMessage,
   SDKMessage,
   SDKMessageOrigin,
@@ -173,6 +174,7 @@ import {
   clientSupportsAsyncTasks,
 } from "../async-tasks.js";
 import { SessionBackgroundWork } from "./background-work.js";
+import { AutonomousSteers } from "./autonomous-steering.js";
 import {
   ASYNC_TASK_STOP_METHOD,
   parseAsyncTaskStopRequest,
@@ -306,6 +308,7 @@ import {
   isSyntheticUsageLimitMessage,
   type PublishedSessionFailure,
   providerFailureCategory,
+  resultFailureKind,
   SessionFailureController,
   type SessionFailureState,
   sessionFailureMeta,
@@ -506,7 +509,13 @@ import {
   providerCacheKeyFor,
   readContextUsage,
 } from "../context-window.js";
-import { isFailedResult, isLoginRequiredText, resultEnd, turnErrorData } from "../result-end.js";
+import {
+  isFailedResult,
+  isLoginRequiredText,
+  resultEnd,
+  type ResultEnd,
+  turnErrorData,
+} from "../result-end.js";
 import {
   STARTUP_FAILURE_RESULTS_ENV,
   rejectSkippedSettings,
@@ -1460,6 +1469,7 @@ export type Session = {
    *  yields none, and a pre-counted debt that never drains would mask one
    *  future issue-#825 detection. */
   lastSessionState?: "idle" | "running" | "requires_action";
+  autonomousSteers?: AutonomousSteers;
   /** How many trailing `session_state_changed: idle` messages are already
    *  accounted for: every result is followed by one (user-turn results that
    *  terminate a turn — settle, reject, or orphan skip — and autonomous
@@ -1635,13 +1645,6 @@ function isTaskNotificationRecord(message: unknown): boolean {
     { kind?: unknown; subkind?: unknown } | null | undefined;
   return origin?.kind === "task-notification" && origin.subkind === undefined;
 }
-
-/** The session failure of an error result at one of Claude Code's limits. */
-const LIMIT_FAILURE_CATEGORY = {
-  error_max_budget_usd: "budget_exhausted",
-  error_max_turns: "context_exhausted",
-  error_max_structured_output_retries: "provider_error",
-} as const satisfies Record<string, ClaudeFailureKind>;
 
 function raceWithAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -3577,13 +3580,18 @@ export class ClaudeAcpAgent {
       if (command) this.adapterCommandsOf(sessionId, session).assertCanStart(command);
     }
 
-    // "A turn is running" = the queue holds an unsettled turn. This covers both
-    // the activated turn and one just submitted but not yet echoed/activated,
-    // which is exactly the window in which steering is meaningful. This check
-    // and the active-path push below stay in one synchronous section so the
-    // turn cannot settle in the gap between deciding to inject and enqueueing.
+    // "A turn is running" = the queue holds an unsettled turn, or Claude Code
+    // is running an autonomous cycle of its own (e.g. a task-notification
+    // follow-up). Keep this check and the push below in one synchronous
+    // section so the cycle cannot settle between deciding to inject and
+    // enqueueing.
     const turnInFlight = (session.turnQueue ?? []).find((turn) => !turn.settled);
-    if (!turnInFlight) {
+    const autonomousCycleInFlight =
+      !turnInFlight &&
+      !session.cancelled &&
+      (this.runsAutonomousCycle(sessionId) ||
+        session.asyncTaskRuntime?.autonomousTurnOpen === true);
+    if (!turnInFlight && !autonomousCycleInFlight) {
       const failed = (error: unknown) =>
         this.logger.error(`Session ${sessionId}: steered new turn failed: ${error}`);
       const promptRequest: PromptRequest = {
@@ -3640,16 +3648,20 @@ export class ClaudeAcpAgent {
     // time the consumer next runs, and an unmarked result would settle the turn
     // (see Turn.steeredEchoes).
     session.idleCompaction?.disarm("steer");
-    (turnInFlight.steeredEchoes ??= new Set()).add(steeredUuid);
-    (turnInFlight.steeredUuids ??= new Set()).add(steeredUuid);
-    // A turn already held for background subagents has a recorded outcome the
-    // steer supersedes: move it into the steer lane so one lane owns settlement.
-    // The idle handler re-applies the hold through the subagent gate.
-    if (turnInFlight.deferredSettle !== undefined) {
-      turnInFlight.steeredSettle = turnInFlight.deferredSettle;
-      turnInFlight.deferredSettle = undefined;
-      // The held turn's work had ended at its result; the steer resumes it.
-      this.startForeground(sessionId, turnInFlight);
+    if (turnInFlight) {
+      (turnInFlight.steeredEchoes ??= new Set()).add(steeredUuid);
+      (turnInFlight.steeredUuids ??= new Set()).add(steeredUuid);
+      // A turn already held for background subagents has a recorded outcome the
+      // steer supersedes: move it into the steer lane so one lane owns settlement.
+      // The idle handler re-applies the hold through the subagent gate.
+      if (turnInFlight.deferredSettle !== undefined) {
+        turnInFlight.steeredSettle = turnInFlight.deferredSettle;
+        turnInFlight.deferredSettle = undefined;
+        // The held turn's work had ended at its result; the steer resumes it.
+        this.startForeground(sessionId, turnInFlight);
+      }
+    } else {
+      (session.autonomousSteers ??= new AutonomousSteers()).add(steeredUuid);
     }
     (session.sentUserUuids ??= new Set()).add(steeredUuid);
     session.input.push(userMessage);
@@ -4117,19 +4129,88 @@ export class ClaudeAcpAgent {
       return turn.localCommandMarkdown;
     };
 
+    const resetFailureScratch = () => {
+      lastAssistantError = undefined;
+      lastAssistantWasUsageLimit = false;
+      lastAssistantFailureTitle = undefined;
+      lastRefusalExplanation = null;
+    };
+
+    /** Claude Code took `uuid` in. If that is a steer of an autonomous cycle,
+     *  its answer starts here: what the cycle sent before is not part of it. A
+     *  local command's output comes after the `started` frame but before the
+     *  echo, so the first of the two counts. */
+    const autonomousSteerTaken = (uuid: string) => {
+      if (!session.autonomousSteers?.taken(uuid) || session.activeTurn) return;
+      resetFailureScratch();
+      session.emittedAssistantText = false;
+    };
+
+    /** The session failure of a result that failed its work. */
+    const resultFailure = (
+      message: SDKResultMessage,
+      ended: Extract<ResultEnd, { error: string }>,
+    ) => {
+      const kind = resultFailureKind(
+        message,
+        ended,
+        lastAssistantError,
+        lastAssistantWasUsageLimit,
+      );
+      // The text and the reset of a refused request. At one of Claude Code's
+      // own limits only the result tells.
+      return message.subtype === "success" || message.subtype === "error_during_execution"
+        ? {
+            kind,
+            title: lastAssistantFailureTitle ?? ended.error,
+            resetsAt: turnQuotaResetsAt(),
+          }
+        : { kind, title: ended.error };
+    };
+
+    /** Tell the client how a steer of an autonomous cycle ended, as far as the
+     *  stream did not: no prompt response carries its outcome. */
+    const reportAutonomousSteerEnd = async (message: SDKResultMessage, answerShown: boolean) => {
+      const ended = resultEnd(message);
+      let text: string | null = null;
+      if ("error" in ended) {
+        if (supportsAirSessionFailures(this.clientCapabilities)) {
+          const { kind, ...failure } = resultFailure(message, ended);
+          await publishSessionFailure(kind, { turnScoped: false, ...failure });
+          return;
+        }
+        // An API error usually came as an assistant message already.
+        if (!answerShown || lastAssistantFailureTitle !== ended.error) text = ended.error;
+      } else if (ended.stopReason === "refusal") {
+        text = lastRefusalExplanation;
+      } else if (
+        message.subtype === "success" &&
+        !answerShown &&
+        (message.usage.output_tokens ?? 0) === 0
+      ) {
+        text = message.result;
+      }
+      if (!text) return;
+      await sendUpdate({
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text },
+          messageId: messageIdForGrouping(message),
+        },
+      });
+    };
+
     const resetTurnScratch = () => {
       lastAssistantTotalUsage = null;
       lastAssistantUsage = null;
       lastAssistantModel = null;
-      lastAssistantError = undefined;
+      resetFailureScratch();
       // Do NOT reset turnRateLimit here. With --replay-user-messages, Claude
       // Code emits `rate_limit_event` before the replayed `user` echo when a
       // turn hits a quota limit, so clearing it on activation drops `-32003`
       // and `resetsAt`. It is cleared when a turn ends instead (result
       // `finally`, `failActive`, and the cancelled-on-idle settle).
-      lastAssistantWasUsageLimit = false;
-      lastAssistantFailureTitle = undefined;
-      lastRefusalExplanation = null;
       // Do NOT reset currentStreamMessageId or the streamed blocks here. Turn
       // activation can fire mid-message (the replayed user echo with
       // --replay-user-messages lands between a message's blocks); clearing the
@@ -5026,6 +5107,22 @@ export class ClaudeAcpAgent {
       );
     };
 
+    /** Fail the active turn with the error of its result. */
+    const failActiveByResult = async (
+      message: SDKResultMessage,
+      ended: Extract<ResultEnd, { error: string }>,
+    ) => {
+      const { kind, title, resetsAt } = resultFailure(message, ended);
+      await failActiveWithSessionFailure(
+        kind,
+        ended.loginRequired
+          ? RequestError.authRequired()
+          : turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
+        title,
+        resetsAt,
+      );
+    };
+
     /** Reject every in-flight turn — used when the stream dies. After a
      *  cancel, the active turn and an autonomous cycle end "cancelled"
      *  instead: the abort the cancel started can kill the stream, and that
@@ -5266,6 +5363,7 @@ export class ClaudeAcpAgent {
             wakeup_source?: string;
             scheduled_for?: number;
           };
+          if (frame.state !== "queued") autonomousSteerTaken(frame.command_uuid);
           switch (frame.state) {
             case "started": {
               // CLIs 2.1.307+ (capability lifecycle_wakeup_source_v1) mark a
@@ -6331,7 +6429,13 @@ export class ClaudeAcpAgent {
             // aborted result, which has no origin after a scheduler fire.
             const answersPrompt = answersPendingPrompt(message);
             const startedByClaudeCode = asyncTasks.startedByClaudeCode(message, answersPrompt);
-            const isAutonomousResult = startedByClaudeCode && !answersPrompt;
+            const resultUserUuids =
+              message.user_message_uuids ??
+              (message.user_message_uuid !== undefined ? [message.user_message_uuid] : []);
+            const answeredSteers = session.autonomousSteers?.answered(resultUserUuids) ?? [];
+            const answersAutonomousSteer = answeredSteers.length > 0;
+            const isAutonomousResult =
+              (startedByClaudeCode || answersAutonomousSteer) && !answersPrompt;
             // A result with no turn to claim it also ends the cycle that
             // Claude Code started on its own, whatever its origin says. A
             // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
@@ -6342,10 +6446,16 @@ export class ClaudeAcpAgent {
             // and the #825 detector, which needs an unsettled turn, work as
             // before.
             const endsOwnCycle = isAutonomousResult || noTurnOwnsCycle();
+            const autonomousSteerPending =
+              !session.cancelled &&
+              endsOwnCycle &&
+              session.autonomousSteers?.pending === true &&
+              !answersAutonomousSteer;
             // A placeholder result (`num_turns: 0`, see below) comes before
             // the followup that answers it, so the autonomous turn goes on. If
-            // no followup comes, the idle ends it.
-            if (endsOwnCycle && asyncTasks.autonomousTurnOpen) {
+            // no followup comes, the idle ends it. An interrupted autonomous
+            // cycle whose steer still waits also keeps the cycle open.
+            if (endsOwnCycle && asyncTasks.autonomousTurnOpen && !autonomousSteerPending) {
               if (message.num_turns > 0 || message.is_error) {
                 await asyncTasks.autonomousTurnEnded(
                   isFailedResult(message) ? "failed" : "completed",
@@ -6417,22 +6527,28 @@ export class ClaudeAcpAgent {
                     leaveSteerLane(steeredTurn);
                   }
                 }
-                // Once the submitted goal command has produced its own result,
-                // no older runtime update can still precede it in the ordered
-                // SDK stream. Stop suppressing updates even when this runtime
-                // omitted the matching active_goal notification entirely.
-                if (session.pendingGoalUpdate?.started) {
-                  const pendingGoalUpdate = session.pendingGoalUpdate;
-                  session.pendingGoalUpdate = undefined;
-                  const goalCommandFailed =
-                    isFailedResult(message) ||
-                    message.stop_reason === "refusal" ||
-                    ("result" in message &&
-                      message.is_error &&
-                      isLoginRequiredText(message.result));
-                  if (goalCommandFailed) {
-                    await this.publishGoal(params.sessionId, pendingGoalUpdate.previous ?? null);
-                  }
+              }
+
+              // Once the submitted goal command has produced its own result,
+              // no older runtime update can still precede it in the ordered
+              // SDK stream. Stop suppressing updates even when this runtime
+              // omitted the matching active_goal notification entirely. A goal
+              // steered into an autonomous cycle ends at the result that names
+              // it, so that a later prompt's failure does not roll it back.
+              const pendingGoalUpdate = session.pendingGoalUpdate;
+              if (
+                pendingGoalUpdate &&
+                (isAutonomousResult
+                  ? answeredSteers.includes(pendingGoalUpdate.commandUuid)
+                  : pendingGoalUpdate.started)
+              ) {
+                session.pendingGoalUpdate = undefined;
+                const goalCommandFailed =
+                  isFailedResult(message) ||
+                  message.stop_reason === "refusal" ||
+                  ("result" in message && message.is_error && isLoginRequiredText(message.result));
+                if (goalCommandFailed) {
+                  await this.publishGoal(params.sessionId, pendingGoalUpdate.previous ?? null);
                 }
               }
 
@@ -6483,7 +6599,9 @@ export class ClaudeAcpAgent {
               // does a cancelled steered turn's result, which settles it at the
               // `session.cancelled` guard below.
               const owesTrailingIdle =
-                isAutonomousResult || !isSteering(session.activeTurn) || session.cancelled;
+                ((isAutonomousResult || !isSteering(session.activeTurn)) &&
+                  !autonomousSteerPending) ||
+                session.cancelled;
               if (owesTrailingIdle) {
                 session.owedTrailingIdles++;
               }
@@ -6583,7 +6701,7 @@ export class ClaudeAcpAgent {
               // placeholder result (`num_turns: 0`, see the autonomous lane
               // below) comes before the shared followup runs, so it ends
               // nothing.
-              if (!(isAutonomousResult && message.num_turns === 0)) {
+              if (!(isAutonomousResult && message.num_turns === 0) && !autonomousSteerPending) {
                 await closeCycleToolCalls();
                 this.endAutonomousCycle(params.sessionId);
               }
@@ -6649,6 +6767,11 @@ export class ClaudeAcpAgent {
                     await settleOrDefer({ ...heldTurn.deferredSettle, stopReason: "cancelled" });
                     break;
                   }
+                } else if (answersAutonomousSteer && !isAbortedResult(message)) {
+                  await reportAutonomousSteerEnd(
+                    message,
+                    deliveredAssistantText || deliveredCompactionOutput,
+                  );
                 }
                 // CLI 2.1.274+ answers background-task completions that were
                 // already queued with ONE model call: every queued
@@ -6671,8 +6794,12 @@ export class ClaudeAcpAgent {
                 // QUEUED turn's: with mid-message echo lag its deltas stream
                 // before the echo activates it (activeTurn still null), and
                 // clearing then would re-emit that answer via the fallback,
-                // the duplicate direction the flag's doc forbids.
-                if (!session.activeTurn && !firstUnsettledQueuedTurn()) {
+                // the duplicate direction the flag's doc forbids. Not after a
+                // steer's result: a prompt behind the steer starts only now.
+                if (
+                  !session.activeTurn &&
+                  (answersAutonomousSteer || !firstUnsettledQueuedTurn())
+                ) {
                   session.emittedAssistantText = false;
                   turnRateLimit = undefined;
                 }
@@ -6815,23 +6942,7 @@ export class ClaudeAcpAgent {
               switch (message.subtype) {
                 case "success": {
                   if ("error" in ended) {
-                    if (ended.loginRequired) {
-                      await failActiveWithSessionFailure(
-                        "auth_required",
-                        RequestError.authRequired(),
-                        ended.error,
-                      );
-                      break;
-                    }
-                    await failActiveWithSessionFailure(
-                      providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit, {
-                        status: message.api_error_status,
-                        text: ended.error,
-                      }),
-                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
-                      lastAssistantFailureTitle ?? ended.error,
-                      turnQuotaResetsAt(),
-                    );
+                    await failActiveByResult(message, ended);
                     break;
                   }
                   // `end_turn` keeps the stop reason as it was.
@@ -6857,7 +6968,8 @@ export class ClaudeAcpAgent {
                   // count as the replay signature rather than silently disabling
                   // the fallback there. (Autonomous results never get here —
                   // they exit at the early break above — so no background
-                  // prose can be injected into the feed.)
+                  // prose can be injected into the feed. A steer's answer has
+                  // the same fallback in `reportAutonomousSteerEnd`.)
                   const shouldForwardResult =
                     session.activeTurn?.isLocalOnlyCommand ||
                     (!deliveredAssistantText &&
@@ -6887,12 +6999,7 @@ export class ClaudeAcpAgent {
                 }
                 case "error_during_execution":
                   if ("error" in ended) {
-                    await failActiveWithSessionFailure(
-                      providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
-                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
-                      lastAssistantFailureTitle ?? ended.error,
-                      turnQuotaResetsAt(),
-                    );
+                    await failActiveByResult(message, ended);
                     break;
                   }
                   stopReason = ended.stopReason;
@@ -6901,11 +7008,7 @@ export class ClaudeAcpAgent {
                 case "error_max_turns":
                 case "error_max_structured_output_retries":
                   if ("error" in ended) {
-                    await failActiveWithSessionFailure(
-                      LIMIT_FAILURE_CATEGORY[message.subtype],
-                      turnFailureErrorForClient(lastAssistantError, turnRateLimit, ended.error),
-                      ended.error,
-                    );
+                    await failActiveByResult(message, ended);
                     break;
                   }
                   stopReason = ended.stopReason;
@@ -7281,6 +7384,7 @@ export class ClaudeAcpAgent {
                 ) {
                   session.activeTurn.steeredAwaitingResult = true;
                 }
+                autonomousSteerTaken(message.uuid);
                 // A message typed in another client of the session (Remote
                 // Control from claude.ai or the mobile app). The prompts and
                 // steers of this adapter's client are stamped human too, so
@@ -8047,6 +8151,7 @@ export class ClaudeAcpAgent {
       session.cancelledPrompts.add(turn.promptUuid);
       for (const uuid of turn.steeredUuids ?? []) session.cancelledPrompts.add(uuid);
     }
+    for (const uuid of session.autonomousSteers?.uuids ?? []) session.cancelledPrompts.add(uuid);
     for (const turn of session.turnQueue ?? []) turn.localCommandAbort?.abort();
     session.pendingExitPlanModeInterruption = undefined;
     // The stream already ended (see closeQueryStream): every in-flight turn was
@@ -8102,6 +8207,10 @@ export class ClaudeAcpAgent {
         this.trackOrphanCommand(session, uuid, "pending");
         abandoned.push(uuid);
       }
+    }
+    for (const uuid of session.autonomousSteers?.abandon() ?? []) {
+      this.trackOrphanCommand(session, uuid, "pending");
+      abandoned.push(uuid);
     }
     // Capture the orphan-accounting lane before anything can await: the
     // consumer latches msgLifecycleV1 when it drains the first system/init,

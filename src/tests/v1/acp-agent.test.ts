@@ -30042,6 +30042,481 @@ describe("turn steering (_session/steering)", () => {
     expect(res.outcome).toBe("injected");
     expect(captured[0]?.priority).toBe("next");
   });
+
+  it.each(["promptRequired", undefined] as const)(
+    "injects into a running autonomous cycle instead of falling back (%s)",
+    async (idleBehavior) => {
+      const timeline: string[] = [];
+      const updates: any[] = [];
+      const agent = new ClaudeAcpAgent(
+        {
+          sessionUpdate: async (notification: any) => {
+            updates.push(notification);
+            if (notification.update?.sessionUpdate === "agent_message_chunk") {
+              timeline.push(notification.update.content?.text);
+            } else if (notification.update?.sessionUpdate === "user_message_chunk") {
+              timeline.push(`user:${notification.update.content?.text}`);
+            }
+          },
+        } as unknown as AcpClient,
+        { log: () => {}, error: () => {} },
+      );
+      const promptSpy = vi.spyOn(agent, "prompt");
+      const captured: any[] = [];
+      let releaseFollowup!: () => void;
+      const followupReady = new Promise<void>((resolve) => (releaseFollowup = resolve));
+      const finish = Promise.withResolvers<void>();
+
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          const u1 = await iter.next();
+          yield userEcho(u1.value);
+          yield createAssistantText("initial prompt done");
+          yield createResultMessage();
+          yield idleMessage();
+
+          yield { type: "system", subtype: "session_state_changed", state: "running" };
+          yield createAssistantText("working on task notification");
+          releaseFollowup();
+          const steered = await iter.next();
+          captured.push(steered.value);
+          yield userEcho(steered.value);
+          yield createAssistantText("STEERED-AUTONOMOUS");
+          yield {
+            ...createResultMessage(),
+            origin: { kind: "task-notification" },
+            user_message_uuid: steered.value.uuid,
+            user_message_uuids: [steered.value.uuid],
+          };
+          yield idleMessage();
+          await finish.promise;
+        }
+        return messageGenerator();
+      });
+
+      await agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "initial" }],
+      });
+
+      await followupReady;
+      await waitFor(() => timeline.includes("working on task notification"));
+
+      const response = await agent.steer({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "steer autonomous" }],
+        ...(idleBehavior ? { _meta: { steering: { idleBehavior } } } : {}),
+      });
+
+      expect(response).toEqual({ outcome: "injected" });
+      expect(promptSpy).toHaveBeenCalledTimes(1);
+      expect(captured[0]?.priority).toBe("next");
+
+      await waitFor(
+        () =>
+          !(agent as any).runsAutonomousCycle("test-session") &&
+          agent.sessions["test-session"].owedTrailingIdles === 0,
+      );
+
+      expect(timeline).toEqual([
+        "initial prompt done",
+        "working on task notification",
+        "STEERED-AUTONOMOUS",
+      ]);
+      expect(updates.some((n) => n.update?.sessionUpdate === "user_message_chunk")).toBe(false);
+
+      await expect(
+        agent.steer({
+          sessionId: "test-session",
+          prompt: [{ type: "text", text: "after idle" }],
+          _meta: { steering: { idleBehavior: "promptRequired" } },
+        }),
+      ).resolves.toEqual({ outcome: "promptRequired", reason: "noRunningTurn" });
+
+      finish.resolve();
+      await agent.sessions["test-session"]?.consumer;
+    },
+  );
+
+  it("keeps an interrupting steer alive across the aborted autonomous cycle result", async () => {
+    const timeline: string[] = [];
+    const agent = new ClaudeAcpAgent(timelineClient(timeline), {
+      log: () => {},
+      error: () => {},
+    });
+    const captured: any[] = [];
+    let releaseAbortedResult!: () => void;
+    const autonomousStarted = Promise.withResolvers<void>();
+    const preEchoResultHandled = Promise.withResolvers<void>();
+    const resumeSteerEcho = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+
+    injectGeneratorSession(agent, (input) => {
+      async function* messageGenerator() {
+        const iter = input[Symbol.asyncIterator]();
+        const u1 = await iter.next();
+        yield userEcho(u1.value);
+        yield createAssistantText("initial done");
+        yield createResultMessage();
+        yield idleMessage();
+
+        yield { type: "system", subtype: "session_state_changed", state: "running" };
+        yield createAssistantText("autonomous start");
+        autonomousStarted.resolve();
+        const steered = await iter.next();
+        captured.push(steered.value);
+        await new Promise<void>((resolve) => (releaseAbortedResult = resolve));
+        // Interrupted autonomous cycle ends before the steered echo lands.
+        yield {
+          ...interruptedCycleResult(),
+          origin: { kind: "task-notification" },
+        };
+        preEchoResultHandled.resolve();
+        await resumeSteerEcho.promise;
+        yield userEcho(steered.value);
+        yield createAssistantText("INTERRUPTED-STEER-OK");
+        yield {
+          ...createResultMessage(),
+          origin: { kind: "human" },
+          user_message_uuid: steered.value.uuid,
+          user_message_uuids: [steered.value.uuid],
+        };
+        yield idleMessage();
+        await finish.promise;
+      }
+      return messageGenerator();
+    });
+
+    await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "initial" }],
+    });
+
+    await autonomousStarted.promise;
+    await waitFor(() => timeline.includes("autonomous start"));
+
+    const res = await agent.steer(
+      {
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "interrupt autonomous" }],
+        _meta: { steering: { idleBehavior: "promptRequired" } },
+      },
+      { interrupt: true },
+    );
+    expect(res).toEqual({ outcome: "injected" });
+    expect(captured[0]?.priority).toBe("now");
+
+    releaseAbortedResult();
+    await preEchoResultHandled.promise;
+    // Allow consumer microtask after pre-echo result to finish before checking.
+    await Promise.resolve();
+
+    // Still running while awaiting the steered echo/result.
+    expect((agent as any).runsAutonomousCycle("test-session")).toBe(true);
+
+    resumeSteerEcho.resolve();
+    await waitFor(
+      () =>
+        !(agent as any).runsAutonomousCycle("test-session") &&
+        agent.sessions["test-session"].owedTrailingIdles === 0,
+    );
+
+    expect(timeline).toEqual(["initial done", "autonomous start", "INTERRUPTED-STEER-OK"]);
+    await expect(
+      agent.steer({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "after idle" }],
+        _meta: { steering: { idleBehavior: "promptRequired" } },
+      }),
+    ).resolves.toEqual({ outcome: "promptRequired", reason: "noRunningTurn" });
+
+    finish.resolve();
+    await agent.sessions["test-session"]?.consumer;
+  });
+
+  it.each([
+    ["interrupts the cycle", { interrupt: true, idleBetween: false }],
+    ["runs after the cycle's result", { interrupt: false, idleBetween: false }],
+    ["runs after the cycle's idle", { interrupt: false, idleBetween: true }],
+  ])(
+    "does not settle a queued prompt with the answer to a steer that %s",
+    async (_name, { interrupt, idleBetween }) => {
+      const timeline: string[] = [];
+      const agent = new ClaudeAcpAgent(timelineClient(timeline), {
+        log: () => {},
+        error: () => {},
+      });
+      const cycleStarted = Promise.withResolvers<void>();
+      const running = { type: "system", subtype: "session_state_changed", state: "running" };
+      const answerTo = (message: any) => ({
+        ...createResultMessage(),
+        origin: { kind: "human" },
+        user_message_uuid: message.uuid,
+        user_message_uuids: [message.uuid],
+      });
+
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          const initial = await iter.next();
+          yield userEcho(initial.value);
+          yield createResultMessage();
+          yield idleMessage();
+
+          yield running;
+          yield createAssistantText("cycle");
+          cycleStarted.resolve();
+          const steered = await iter.next();
+          const queued = await iter.next();
+          yield {
+            ...(interrupt ? interruptedCycleResult() : createResultMessage()),
+            origin: { kind: "task-notification" },
+          };
+          if (idleBetween) {
+            yield idleMessage();
+            yield running;
+          }
+          yield userEcho(steered.value);
+          yield createAssistantText("steer answer");
+          yield answerTo(steered.value);
+          // Time for a wrongly settled prompt to resolve.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          yield userEcho(queued.value);
+          yield createAssistantText("prompt answer");
+          yield answerTo(queued.value);
+          yield idleMessage();
+        }
+        return messageGenerator();
+      });
+
+      const send = (text: string) => ({
+        sessionId: "test-session",
+        prompt: [{ type: "text" as const, text }],
+      });
+      await agent.prompt(send("initial"));
+      await cycleStarted.promise;
+      await waitFor(() => timeline.includes("cycle"));
+      await expect(agent.steer(send("steer"), { interrupt })).resolves.toEqual({
+        outcome: "injected",
+      });
+      const response = await agent.prompt(send("queued"));
+      timeline.push("prompt resolved");
+      await agent.sessions["test-session"]?.consumer;
+
+      expect(response.stopReason).toBe("end_turn");
+      expect(timeline).toEqual(["cycle", "steer answer", "prompt answer", "prompt resolved"]);
+    },
+  );
+
+  describe("the outcome of a steer in an autonomous cycle", () => {
+    const boom = "API Error: 500 boom";
+    const failedResult = { is_error: true, stop_reason: null, result: boom };
+    const resultOnly = { result: "cached answer", usage: { input_tokens: 0, output_tokens: 0 } };
+
+    /** Runs a steer in an autonomous cycle that already sent text, with a prompt
+     *  waiting behind it. `answer` gives the frames between the steer's echo and
+     *  its result, and what its result overrides. */
+    async function runSteer(options: {
+      steer?: string;
+      capabilities?: string[];
+      /** A local command's output, which Claude Code sends before the echo. */
+      beforeEcho?: any[];
+      answer?: any[];
+      result: Record<string, unknown>;
+      promptResult?: Record<string, unknown>;
+    }) {
+      const updates: any[] = [];
+      const agent = new ClaudeAcpAgent(
+        { sessionUpdate: async (n: any) => void updates.push(n.update) } as unknown as AcpClient,
+        { log: () => {}, error: () => {} },
+      );
+      if (options.capabilities) {
+        await initializeClient(agent, {
+          _meta: { jetbrains: { air: { version: 1, capabilities: options.capabilities } } },
+        });
+      }
+      const cycleStarted = Promise.withResolvers<void>();
+      const answerTo = (message: any, overrides: Record<string, unknown> = {}) => ({
+        ...createResultMessage(),
+        origin: { kind: "human" },
+        user_message_uuid: message.uuid,
+        user_message_uuids: [message.uuid],
+        ...overrides,
+      });
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          const initial = await iter.next();
+          yield userEcho(initial.value);
+          yield {
+            type: "active_goal",
+            value: { condition: "Original", iterations: 2, set_at: 1, tokens_at_start: 0 },
+            uuid: randomUUID(),
+            session_id: "test-session",
+          };
+          yield answerTo(initial.value);
+          yield idleMessage();
+
+          yield { type: "system", subtype: "session_state_changed", state: "running" };
+          yield createAssistantText("cycle");
+          cycleStarted.resolve();
+          const steered = await iter.next();
+          const queued = await iter.next();
+          yield { ...createResultMessage(), origin: { kind: "task-notification" } };
+          yield { type: "command_lifecycle", command_uuid: steered.value.uuid, state: "started" };
+          yield* options.beforeEcho ?? [];
+          yield userEcho(steered.value);
+          yield* options.answer ?? [];
+          yield answerTo(steered.value, options.result);
+          yield userEcho(queued.value);
+          yield answerTo(queued.value, options.promptResult);
+          yield idleMessage();
+        }
+        return messageGenerator();
+      });
+
+      const send = (text: string) => ({
+        sessionId: "test-session",
+        prompt: [{ type: "text" as const, text }],
+      });
+      await agent.prompt(send("/goal Original"));
+      await cycleStarted.promise;
+      await waitFor(() => updates.some((update) => update.content?.text === "cycle"));
+      await expect(agent.steer(send(options.steer ?? "steer"))).resolves.toEqual({
+        outcome: "injected",
+      });
+      const [prompt] = await Promise.allSettled([agent.prompt(send("queued"))]);
+      await agent.sessions["test-session"]?.consumer;
+
+      const air = updates.map((update) => update._meta?.jetbrains?.air).filter(Boolean);
+      return {
+        prompt,
+        texts: updates
+          .filter((update) => update.sessionUpdate === "agent_message_chunk")
+          .map((update) => update.content.text),
+        failures: air.map((meta) => meta.sessionFailure).filter(Boolean),
+        goals: air.map((meta) => meta.goal).filter((goal) => goal !== undefined),
+      };
+    }
+
+    const apiError = { ...createAssistantText(boom), error: "server_error" };
+    const refusal = createAssistantText("");
+    Object.assign(refusal.message, {
+      content: [],
+      stop_reason: "refusal",
+      stop_details: { type: "refusal", explanation: "refused" },
+    });
+
+    it.each<[string, Omit<Parameters<typeof runSteer>[0], "capabilities">, string[]]>([
+      [
+        "a local command's output, once",
+        { beforeEcho: [createAssistantText("cached answer")], result: resultOnly },
+        ["cached answer"],
+      ],
+      ["an error that only its result has", { result: failedResult }, [boom]],
+      [
+        "an error after a part of its answer",
+        {
+          answer: [createAssistantText("part")],
+          result: failedResult,
+        },
+        ["part", boom],
+      ],
+      ["an API error, once", { answer: [apiError], result: failedResult }, [boom]],
+      ["an answer that only its result has", { result: resultOnly }, ["cached answer"]],
+      ["a refusal", { answer: [refusal], result: { stop_reason: "refusal" } }, ["refused"]],
+      [
+        "nothing for an aborted answer",
+        {
+          result: { ...failedResult, terminal_reason: "aborted_streaming" },
+        },
+        [],
+      ],
+    ])("shows %s", async (_name, options, expected) => {
+      const { texts, prompt } = await runSteer({ ...options, promptResult: resultOnly });
+
+      // The prompt's own result-only answer still comes after it.
+      expect(texts).toEqual(["cycle", ...expected, "cached answer"]);
+      expect(prompt).toMatchObject({ status: "fulfilled", value: { stopReason: "end_turn" } });
+    });
+
+    it("reports a failed steer to AIR as a session failure", async () => {
+      const { texts, failures, prompt } = await runSteer({
+        capabilities: ["sessionFailure"],
+        answer: [apiError],
+        result: failedResult,
+      });
+
+      expect(failures[0]).toMatchObject({ severity: "error", title: boom });
+      expect(texts).toEqual(["cycle"]);
+      expect(prompt).toMatchObject({ status: "fulfilled", value: { stopReason: "end_turn" } });
+    });
+
+    it.each([
+      ["rolls back the goal of a steer that failed", failedResult, {}, "Original"],
+      ["keeps the goal of a steer when a later prompt fails", {}, failedResult, "Replacement"],
+    ])("%s", async (_name, result, promptResult, objective) => {
+      const { goals } = await runSteer({
+        capabilities: [],
+        steer: "/goal Replacement",
+        result,
+        promptResult,
+      });
+
+      expect(goals).toContainEqual(expect.objectContaining({ objective: "Replacement" }));
+      expect(goals.at(-1)).toMatchObject({ objective });
+    });
+  });
+
+  it("records a pending autonomous-cycle steer as cancelled on session/cancel", async () => {
+    const agent = createMockAgent();
+    const autonomousStarted = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+
+    injectGeneratorSession(agent, (input) => {
+      async function* messageGenerator() {
+        const iter = input[Symbol.asyncIterator]();
+        const u1 = await iter.next();
+        yield userEcho(u1.value);
+        yield createResultMessage();
+        yield idleMessage();
+
+        yield { type: "system", subtype: "session_state_changed", state: "running" };
+        yield createAssistantText("autonomous start");
+        autonomousStarted.resolve();
+        await finish.promise;
+        yield idleMessage();
+      }
+      return messageGenerator();
+    });
+
+    await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "initial" }],
+    });
+
+    await autonomousStarted.promise;
+    await waitFor(() => (agent as any).runsAutonomousCycle("test-session"));
+
+    await expect(
+      agent.steer({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "cancel me" }],
+      }),
+    ).resolves.toEqual({ outcome: "injected" });
+
+    const pendingUuid = [...(agent.sessions["test-session"].autonomousSteers?.uuids ?? [])][0];
+    expect(pendingUuid).toBeDefined();
+
+    await agent.cancel({ sessionId: "test-session" });
+
+    expect(agent.sessions["test-session"].autonomousSteers?.pending).toBe(false);
+    expect(agent.sessions["test-session"].cancelledPrompts?.has(pendingUuid!)).toBe(true);
+
+    finish.resolve();
+    await agent.sessions["test-session"]?.consumer;
+  });
 });
 
 describe("session/cancel wedge recovery (issue #680)", () => {
