@@ -5004,6 +5004,42 @@ describe("ACP v2 prompts", () => {
     ]);
   });
 
+  it.each([
+    { answer: "allows", optionId: "allow-once", status: "completed" },
+    { answer: "rejects", optionId: "reject", status: "failed" },
+  ])(
+    "shows a plugin's own tool call and ends it as $status when the client $answer it",
+    async ({ optionId, status }) => {
+      const toolUseID = "toolu_plugin_6fafa7a43c3542f695f71d426a6d390f";
+      // No tool_use and no tool_result of the stream carry the id.
+      scriptTurns(async function* (options) {
+        await options.canUseTool!("Bash", { command: "ls" }, {
+          signal: new AbortController().signal,
+          toolUseID,
+          suggestions: [],
+        } as unknown as Parameters<NonNullable<Options["canUseTool"]>>[2]);
+        yield result(options);
+      });
+      const client = v2Client({
+        answerPermission: () => ({ outcome: { outcome: "selected", optionId } }),
+      });
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        await initializeV2(agent);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("hi") });
+        await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
+        await client.authUpdate(1);
+      });
+
+      expect(
+        client.sessionUpdates
+          .map(({ update }) => update)
+          .filter((update) => "toolCallId" in update && update.toolCallId === toolUseID)
+          .map((update) => ("status" in update ? update.status : undefined)),
+      ).toEqual(["pending", status]);
+    },
+  );
+
   it("asks for permission with a title of its own, and reads the answer back", async () => {
     const decisions: unknown[] = [];
     scriptTurns(async function* (options) {

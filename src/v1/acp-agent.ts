@@ -222,7 +222,6 @@ import {
   answerUserDialog,
   ElicitationSupport,
   elicitUnlessWithdrawn,
-  isConfirmQuestion,
   REFUSAL_FALLBACK_DIALOG_KIND,
 } from "../elicitation.js";
 import {
@@ -295,6 +294,7 @@ import {
   permissionToolCallMeta,
 } from "../permissions/presentation.js";
 import { decodeClaudePermissionResponse } from "../permissions/response.js";
+import { isUnstreamedToolCall } from "../permissions/unstreamed-calls.js";
 import { SettingsManager } from "../settings.js";
 import {
   activeUsageLimitMessage,
@@ -9668,11 +9668,9 @@ export class ClaudeAcpAgent {
   }
 
   /** Settle the tool call `ensureToolCallEmitted` emitted for a request that
-   *  no tool use of the stream stands for, once the request is answered: a
-   *  SandboxNetworkAccess request, or a question that Claude Code asks on its
-   *  own (see `isConfirmQuestion`). The callback asks and runs nothing, so the
-   *  SDK never sends a `tool_result` for its synthetic id, and the call would
-   *  otherwise stay pending in the client. */
+   *  no tool use of the stream stands for (see `isUnstreamedToolCall`), once
+   *  the request is answered. The SDK never sends a `tool_result` for its
+   *  synthetic id, and the call would otherwise stay pending in the client. */
   private async settlePermissionOnlyCall(
     sessionId: string,
     toolCallSessionId: string,
@@ -9749,14 +9747,8 @@ export class ClaudeAcpAgent {
     if (parentToolUseId) recordToolCallParent(session, toolCallId, parentToolUseId);
     // A subagent's tool call is not the turn's foreground work, even when no
     // parent was found for it: a workflow agent's tool_result never streams on
-    // the root query. SandboxNetworkAccess is a permission-only callback, not
-    // an executing tool: the SDK does not send a tool_result for its synthetic id.
-    if (
-      !agentID &&
-      toolName !== "SandboxNetworkAccess" &&
-      // Neither does it send one for a question that Claude Code asks on its own.
-      !isConfirmQuestion(toolCallId)
-    ) {
+    // the root query. Neither does one for the calls of `isUnstreamedToolCall`.
+    if (!agentID && !isUnstreamedToolCall(toolName, toolCallId)) {
       recordForegroundToolCall(session, toolCallId);
     }
     (session.eagerToolCallSessions ??= new Map()).set(toolCallId, notificationSessionId);
@@ -9961,7 +9953,7 @@ export class ClaudeAcpAgent {
           signal,
           agentID,
         );
-        if (!isConfirmQuestion(toolUseID)) return answer;
+        if (!isUnstreamedToolCall(toolName, toolUseID)) return answer;
         // No tool_result ends the tool call of such a question, so its answer
         // does: also a declined form, which answers with nothing selected.
         let answered = false;
@@ -10089,7 +10081,7 @@ export class ClaudeAcpAgent {
         ),
       );
       const permissionResult = autoFallback.permissionResult;
-      if (toolName === "SandboxNetworkAccess") {
+      if (isUnstreamedToolCall(toolName, toolUseID)) {
         await this.settlePermissionOnlyCall(
           sessionId,
           permissionSessionId,

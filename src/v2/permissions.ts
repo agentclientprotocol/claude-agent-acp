@@ -20,6 +20,7 @@ import {
   type AcpPermissionRequest,
 } from "../permissions/presentation.js";
 import { decodeClaudePermissionResponse } from "../permissions/response.js";
+import { isUnstreamedToolCall } from "../permissions/unstreamed-calls.js";
 import { ClientCapabilities } from "../tool-calls/client-capabilities.js";
 import type { RequestTarget } from "./tasks.js";
 import { v2ToolCallPatch } from "./tool-call.js";
@@ -132,10 +133,10 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       availableModes: host.availableModes(),
       prePlanMode: host.prePlanMode(),
     });
-    // The stream never shows SandboxNetworkAccess's tool call: the client
-    // gets it before the request, and its status after the answer.
-    const networkAccess = toolName === "SandboxNetworkAccess";
-    if (networkAccess) target.output.permissionToolCall(toolName, toolUseID, toolInput);
+    // The stream never shows such a tool call: the client gets it before the
+    // request, and its status after the answer.
+    const unstreamed = isUnstreamedToolCall(toolName, toolUseID);
+    if (unstreamed) target.output.permissionToolCall(toolName, toolUseID, toolInput);
     host.requestShows(target, toolName, toolUseID);
     const toolCall = host.toolCallSubject(target.sessionId, presentation.toolCall);
     const response = v1PermissionResponse(
@@ -168,7 +169,7 @@ export function canUseTool(host: PermissionHost): CanUseTool {
       host.exitPlanInterrupting(toolUseID);
     }
     const permissionResult = await host.permissionAllowed(decoded);
-    if (networkAccess) {
+    if (unstreamed) {
       target.output.toolCallStatus(
         toolUseID,
         permissionResult.behavior === "allow" ? "completed" : "failed",

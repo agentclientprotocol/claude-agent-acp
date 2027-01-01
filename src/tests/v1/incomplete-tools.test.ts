@@ -26,6 +26,8 @@ const sessionId = "test-session";
 const toolCallId = "unfinished-bash";
 /** The id of a question that Claude Code's confirmWithUser asks. */
 const confirmId = "confirm_0b7c5f3e-5a7e-4d55-9a54-2f7f0a1c9e11";
+/** The id of a tool call that a Claude Code plugin makes itself. */
+const pluginCallId = "toolu_plugin_6fafa7a43c3542f695f71d426a6d390f";
 
 afterEach(() => clearHookCallbacks(sessionId));
 
@@ -101,6 +103,28 @@ describe("incomplete foreground tools", () => {
       // No tool_result comes for the question, so its answer ends the tool call.
       expect(
         updates.filter((update) => update.toolCallId === confirmId).map((update) => update.status),
+      ).toEqual(["pending", toolCall]);
+    },
+  );
+
+  it.each([
+    { answer: "allows", optionId: "allow-once", toolCall: "completed" },
+    { answer: "rejects", optionId: "reject", toolCall: "failed" },
+  ])(
+    "ends the turn after a plugin's tool call that the client $answer, with the call $toolCall",
+    async ({ optionId, toolCall }) => {
+      const { prompt, updates } = createTestSession(pluginToolCallMessages, {
+        requestPermission: (async () => ({
+          outcome: { outcome: "selected", optionId },
+        })) as unknown as AcpClient["requestPermission"],
+      });
+
+      await expect(prompt()).resolves.toMatchObject({ stopReason: "end_turn" });
+      // No tool_result comes for the call, so the answer ends it.
+      expect(
+        updates
+          .filter((update) => update.toolCallId === pluginCallId)
+          .map((update) => update.status),
       ).toEqual(["pending", toolCall]);
     },
   );
@@ -2246,6 +2270,18 @@ function askConfirmQuestion(agent: ClaudeAcpAgent, signal = new AbortController(
     { questions, metadata: { source: "mcp_connector_download" } },
     { toolUseID: confirmId, signal, suggestions: [] } as any,
   );
+}
+
+/** A tool call of a plugin: it asks for permission, and no tool_use or
+ *  tool_result of the stream carries its id. */
+async function* pluginToolCallMessages(input: Pushable<any>, agent: ClaudeAcpAgent) {
+  yield* echoNextPrompt(input);
+  await agent.canUseTool(sessionId)("Bash", { command: "git status" }, {
+    toolUseID: pluginCallId,
+    signal: new AbortController().signal,
+    suggestions: [],
+  } as any);
+  yield successfulResultMessage();
 }
 
 async function* confirmQuestionMessages(input: Pushable<any>, agent: ClaudeAcpAgent) {
