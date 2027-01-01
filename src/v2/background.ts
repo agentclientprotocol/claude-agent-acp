@@ -12,10 +12,9 @@ import type * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { V2Terminals } from "./terminal.js";
 
 /** An item of a `background` list. */
-export type BackgroundItem = Extract<
-  v2.BackgroundWork,
-  { type: "terminal" | "tool_call" | "subagent" }
->;
+export type BackgroundItem =
+  | Extract<v2.BackgroundWork, { type: "terminal" | "tool_call" | "subagent" }>
+  | { type: "_claude/scheduled"; scheduleId?: string };
 
 /** The work state of a session, as its `state_update` names it. */
 export type WorkStateName = "idle" | "running" | "requires_action" | "unknown";

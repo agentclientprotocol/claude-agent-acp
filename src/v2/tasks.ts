@@ -113,6 +113,7 @@ import type { V2UpdateTranslator } from "./update-translator.js";
 import type { TokenUsageReports } from "../token-usage.js";
 import { type WorkflowCardProgress, workflowCard, workflowSnapshot } from "../workflow-progress.js";
 import { childTaskState } from "../tools.js";
+import { SessionSchedules } from "../session-schedules.js";
 import { ChildConfigurations } from "./child-config.js";
 import { SessionOutput } from "./stream.js";
 import { REPLAY_COMPLETE } from "./setup.js";
@@ -291,6 +292,7 @@ const FINAL_STATUSES = new Set<unknown>(["completed", "failed", "cancelled"]);
 const V2_RENDERER = new AcpToolCallRenderer(ClientCapabilities.from(undefined, { v2: true }));
 
 export class SessionTasks {
+  readonly schedules = new SessionSchedules();
   /** The subagents, by agent id. */
   private readonly children = new Map<string, Child>();
   /** The child of each Agent call that launched or resumed one. */
@@ -1057,6 +1059,7 @@ export class SessionTasks {
       if (child.announced && child.working) this.endRun(child, outcome);
     }
     this.level = new Map();
+    this.schedules.clear();
     this.publish();
   }
 
@@ -2295,7 +2298,12 @@ export class SessionTasks {
    * returns, and is not listed.
    */
   private lists(): Map<string, BackgroundItem[]> {
-    const lists = new Map<string, BackgroundItem[]>([[this.host.sessionId, []]]);
+    const root: BackgroundItem[] = [...this.schedules.ids].sort().map((scheduleId) => ({
+      type: "_claude/scheduled",
+      scheduleId,
+    }));
+    if (this.schedules.pendingWakeup) root.push({ type: "_claude/scheduled" });
+    const lists = new Map<string, BackgroundItem[]>([[this.host.sessionId, root]]);
     const children = this.parentsFirst();
     for (const child of children) lists.set(child.sessionId, []);
     for (const [taskId, task] of this.level) {
