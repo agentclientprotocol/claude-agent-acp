@@ -2265,6 +2265,29 @@ describe("stripLocalCommandMetadata", () => {
     ).toEqual([{ type: "text", text: "is that right?" }]);
   });
 
+  it.each([
+    ["an embedded resource's text", '\n<context ref="file:///a.ts">\nconst a = 1;\n</context>'],
+    [
+      "one whose file holds a closing tag",
+      '\n<context ref="file:///a.xml">\n<a>\n</context>\n</a>\n</context>',
+    ],
+    [
+      "one with a reminder appended",
+      '\n<context ref="file:///a.ts">\nconst a = 1;\n</context>\n<system-reminder>be nice</system-reminder>',
+    ],
+  ])("drops %s, keeping the prompt", (_, text) => {
+    const prompt = { type: "text", text: "Explain [@a.ts](file:///a.ts)" };
+    expect(stripLocalCommandMetadata([prompt, { type: "text", text }])).toEqual([prompt]);
+  });
+
+  it.each([
+    'What does <context ref="a">\nb\n</context> mean?',
+    '\n<context ref="a">\nb\n</context>\nWhat does this mean?',
+  ])("keeps context tags that are part of the user's text: %j", (text) => {
+    const content = [{ type: "text", text }];
+    expect(stripLocalCommandMetadata(content)).toEqual(content);
+  });
+
   it("drops marker-only blocks from mixed arrays, keeping real blocks", () => {
     const result = stripLocalCommandMetadata([
       { type: "text", text: "<command-name>/model</command-name>" },
@@ -2860,6 +2883,49 @@ describe("synthetic login message (issue #863)", () => {
     ).toBe(true);
     // …without the instruction the CLI appended to it.
     expect(JSON.stringify(updates)).not.toContain("system-reminder");
+  });
+
+  it("loadSession replay shows an embedded resource as its link, without the file's text", async () => {
+    const updates: SessionNotification[] = [];
+    const client = {
+      sessionUpdate: async (u: SessionNotification) => {
+        updates.push(u);
+      },
+    } as unknown as AcpClient;
+    const agent = new ClaudeAcpAgent(client, { log: () => {}, error: () => {} });
+    const { message } = promptToClaude({
+      sessionId: "s1",
+      prompt: [
+        { type: "text", text: "Explain " },
+        {
+          type: "resource",
+          resource: { uri: "file:///work/a.ts", text: "const a = 1;", mimeType: "text/plain" },
+        },
+      ],
+    });
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([
+      {
+        type: "user",
+        uuid: "u1",
+        session_id: "s1",
+        parent_tool_use_id: null,
+        parent_agent_id: null,
+        message,
+      },
+    ] as Awaited<ReturnType<typeof getSessionMessages>>);
+
+    await (
+      agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+    ).replaySessionHistory("s1");
+
+    expect(
+      updates.flatMap(({ update }) =>
+        update.sessionUpdate === "user_message_chunk" ? [update.content] : [],
+      ),
+    ).toEqual([
+      { type: "text", text: "Explain " },
+      { type: "text", text: "[@a.ts](file:///work/a.ts)" },
+    ]);
   });
 
   it("loadSession replay skips the synthetic login message but keeps the rest", async () => {

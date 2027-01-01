@@ -4,6 +4,7 @@
  * the synthetic `/login` message and meta messages from other agents. The live
  * stream and the `session/load` replay both filter with these.
  */
+import { isEmbeddedResourceText } from "./prompt-to-claude.js";
 import { isLoginRequiredText } from "./result-end.js";
 import { isSyntheticUsageLimitMessage } from "./session-failure-extension.js";
 import { markerTagText, TASK_NOTIFICATION_TAG } from "./task-notifications.js";
@@ -126,7 +127,9 @@ function stripLocalCommandMetadataText(text: string): string | null {
  * tags removed, or `null` if nothing meaningful remains (caller should skip
  * the message). Preserves real prose that's mixed in alongside the markers —
  * e.g. a message like `<command-name>…</command-name>hi` becomes `hi`, and
- * `hi<system-reminder>…</system-reminder>` becomes `hi`.
+ * `hi<system-reminder>…</system-reminder>` becomes `hi`. A block that holds
+ * the text of an embedded resource goes too: the client sent the file, not
+ * that text, and the resource's link stays.
  */
 // Changes transcript text search: bump PROJECTION_VERSION in session-index/transcript-text.ts.
 export function stripLocalCommandMetadata(content: unknown): unknown | null {
@@ -146,7 +149,7 @@ export function stripLocalCommandMetadata(content: unknown): unknown | null {
       typeof (block as { text: unknown }).text === "string"
     ) {
       const stripped = stripLocalCommandMetadataText((block as { text: string }).text);
-      if (stripped === null) continue;
+      if (stripped === null || isEmbeddedResourceText(stripped)) continue;
       kept.push({ ...(block as object), text: stripped });
     } else {
       kept.push(block);
