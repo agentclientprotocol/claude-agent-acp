@@ -29795,6 +29795,112 @@ describe("turn steering (_session/steering)", () => {
     await agent.sessions["test-session"]?.consumer;
   });
 
+  // A prompt sent while Claude Code runs a cycle of its own (a task notification's) waits in its
+  // queue; a steer sent meanwhile joins that running cycle. The turn of the prompt has not begun
+  // then, so neither the steer's echo nor the cycle's result reached it: the turn waited forever for
+  // an answer to a steer that was answered before it, and took every later message as a steer.
+  it.each([
+    { name: "echoed", echo: true, stamped: true },
+    { name: "echoed, in a result without uuids", echo: true, stamped: false },
+    { name: "named by the result only", echo: false, stamped: true },
+  ])(
+    "settles a queued prompt whose steers a cycle of Claude Code's own read first ($name)",
+    async ({ echo, stamped }) => {
+      const timeline: string[] = [];
+      const agent = new ClaudeAcpAgent(timelineClient(timeline), {
+        log: () => {},
+        error: () => {},
+      });
+      let releaseEnd = () => {};
+      const ended = new Promise<void>((resolve) => (releaseEnd = resolve));
+
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          const prompt = (await iter.next()).value;
+          const steers = [(await iter.next()).value, (await iter.next()).value];
+          if (echo) for (const steer of steers) yield userEcho(steer);
+          yield createAssistantText("OWN-CYCLE");
+          yield {
+            ...createResultMessage(),
+            origin: { kind: "task-notification" },
+            ...(stamped && { user_message_uuids: steers.map((steer) => steer.uuid) }),
+          };
+          yield userEcho(prompt);
+          yield createAssistantText("PROMPT-OK");
+          yield {
+            ...createResultMessage(),
+            origin: { kind: "human" },
+            user_message_uuids: [prompt.uuid],
+          };
+          yield idleMessage();
+          // Held open: no teardown may rescue the turn.
+          await ended;
+        }
+        return messageGenerator();
+      });
+
+      const turn = agent
+        .prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "start" }] })
+        .then((response) => {
+          timeline.push(`prompt:${response.stopReason}`);
+          return response;
+        });
+      await waitFor(() => agent.sessions["test-session"]?.turnQueue?.length === 1);
+      for (const text of ["also X", "and Y"]) {
+        await expect(
+          agent.steer({ sessionId: "test-session", prompt: [{ type: "text", text }] }),
+        ).resolves.toEqual({ outcome: "injected" });
+      }
+
+      await waitFor(() => timeline.length === 3);
+      expect(timeline).toEqual(["OWN-CYCLE", "PROMPT-OK", "prompt:end_turn"]);
+      // The prompt's own cycle, not the one that read its steers.
+      expect((await turn).usage?.inputTokens).toBe(10);
+      releaseEnd();
+      await agent.sessions["test-session"]?.consumer;
+      expect(agent.sessions["test-session"].turnQueue).toHaveLength(0);
+    },
+  );
+
+  it("does not settle a queued prompt at the result of a steer that ran ahead of it", async () => {
+    const timeline: string[] = [];
+    const agent = new ClaudeAcpAgent(timelineClient(timeline), {
+      log: () => {},
+      error: () => {},
+    });
+    injectGeneratorSession(agent, (input) => {
+      async function* messageGenerator() {
+        const iter = input[Symbol.asyncIterator]();
+        const prompt = (await iter.next()).value;
+        const steer = (await iter.next()).value;
+        for (const [message, text] of [
+          [steer, "STEER-OK"],
+          [prompt, "PROMPT-OK"],
+        ]) {
+          yield userEcho(message);
+          yield createAssistantText(text);
+          yield {
+            ...createResultMessage(),
+            origin: { kind: "human" },
+            user_message_uuids: [message.uuid],
+          };
+        }
+        yield idleMessage();
+      }
+      return messageGenerator();
+    });
+
+    const turn = agent
+      .prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "start" }] })
+      .then((response) => timeline.push(`prompt:${response.stopReason}`));
+    await waitFor(() => agent.sessions["test-session"]?.turnQueue?.length === 1);
+    await agent.steer({ sessionId: "test-session", prompt: [{ type: "text", text: "also X" }] });
+    await turn;
+    await agent.sessions["test-session"]?.consumer;
+    expect(timeline).toEqual(["STEER-OK", "PROMPT-OK", "prompt:end_turn"]);
+  });
+
   // CLI 2.1.286: a steer that lands during a foreground tool call moves the tool
   // to the background and joins the running cycle instead of aborting it, so
   // the turn ends in ONE result stamped with both the prompt and the steer.
