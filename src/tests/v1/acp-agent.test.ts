@@ -29901,6 +29901,110 @@ describe("turn steering (_session/steering)", () => {
     expect(timeline).toEqual(["STEER-OK", "PROMPT-OK", "prompt:end_turn"]);
   });
 
+  // The cancel settles the queued prompt at once, and the next prompt can arrive before the stopped
+  // cycle's result. That result names only the steer the cycle read (and has no origin when a
+  // schedule started the cycle): it must not end the next prompt.
+  it.each([
+    { name: "no origin", origin: undefined },
+    { name: "a human origin", origin: { kind: "human" } },
+    { name: "a task notification's origin", origin: { kind: "task-notification" } },
+  ])(
+    "does not end the next prompt at the stopped result of a cycle that read a queued prompt's steer ($name)",
+    async ({ origin }) => {
+      const timeline: string[] = [];
+      const agent = new ClaudeAcpAgent(timelineClient(timeline), {
+        log: () => {},
+        error: () => {},
+      });
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          yield markersInit;
+          const prompt = (await iter.next()).value;
+          const steer = (await iter.next()).value;
+          yield userEcho(steer);
+          yield createAssistantText("OWN-CYCLE");
+          // The next prompt is there before the stopped cycle's result.
+          const next = (await iter.next()).value;
+          yield lifecycleFrame(prompt.uuid, "cancelled");
+          yield {
+            ...createExecutionErrorResult([]),
+            terminal_reason: "aborted_streaming",
+            ...(origin && { origin }),
+            user_message_uuids: [steer.uuid],
+          };
+          yield idleMessage();
+          yield userEcho(next);
+          yield createAssistantText("NEXT-OK");
+          yield {
+            ...createResultMessage(),
+            origin: { kind: "human" },
+            user_message_uuids: [next.uuid],
+          };
+          yield idleMessage();
+        }
+        return messageGenerator();
+      });
+      vi.mocked(agent.sessions["test-session"]!.query.interrupt).mockResolvedValue({
+        still_queued: [],
+      });
+
+      const prompt = agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "start" }],
+      });
+      await waitFor(() => agent.sessions["test-session"]?.turnQueue?.length === 1);
+      await agent.steer({ sessionId: "test-session", prompt: [{ type: "text", text: "also X" }] });
+      await waitFor(() => timeline.length === 1);
+      await agent.cancel({ sessionId: "test-session" });
+      await expect(prompt).resolves.toMatchObject({ stopReason: "cancelled" });
+
+      await agent
+        .prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "next" }] })
+        .then(
+          (response) => timeline.push(`next:${response.stopReason}`),
+          (error) => timeline.push(`next:${error.message}`),
+        );
+      await agent.sessions["test-session"]?.consumer;
+      expect(timeline).toEqual(["OWN-CYCLE", "NEXT-OK", "next:end_turn"]);
+    },
+  );
+
+  it("drops a queued prompt's unread steers with it on a cancel", async () => {
+    const agent = new ClaudeAcpAgent(timelineClient([]), { log: () => {}, error: () => {} });
+    const sent: string[] = [];
+    let echoed = false;
+    injectGeneratorSession(agent, (input) => {
+      async function* messageGenerator() {
+        const iter = input[Symbol.asyncIterator]();
+        for (let i = 0; i < 3; i++) {
+          const message = (await iter.next()).value;
+          sent.push(message.uuid);
+          if (i === 1) yield userEcho(message); // the first steer is read
+        }
+        echoed = true;
+        await iter.next();
+      }
+      return messageGenerator();
+    });
+    const cancelAsyncMessage = vi.fn(async () => true);
+    Object.assign(agent.sessions["test-session"]!.query, { cancelAsyncMessage });
+
+    const prompt = agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "start" }],
+    });
+    await waitFor(() => agent.sessions["test-session"]?.turnQueue?.length === 1);
+    for (const text of ["also X", "and Y"]) {
+      await agent.steer({ sessionId: "test-session", prompt: [{ type: "text", text }] });
+    }
+    await waitFor(() => echoed);
+    await agent.cancel({ sessionId: "test-session" });
+
+    await expect(prompt).resolves.toMatchObject({ stopReason: "cancelled" });
+    expect(cancelAsyncMessage.mock.calls).toEqual([[sent[0]], [sent[2]]]);
+  });
+
   // CLI 2.1.286: a steer that lands during a foreground tool call moves the tool
   // to the background and joins the running cycle instead of aborting it, so
   // the turn ends in ONE result stamped with both the prompt and the steer.

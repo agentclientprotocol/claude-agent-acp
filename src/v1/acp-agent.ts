@@ -8090,6 +8090,8 @@ export class ClaudeAcpAgent {
       if (turn.settled || turn.received > cancelledThrough) continue;
       session.cancelledPrompts.add(turn.promptUuid);
       for (const uuid of turn.steeredUuids ?? []) session.cancelledPrompts.add(uuid);
+      // Read by a cycle that this cancel stops too: its result names them.
+      for (const uuid of turn.steersReadEarlier ?? []) session.cancelledPrompts.add(uuid);
     }
     for (const turn of session.turnQueue ?? []) turn.localCommandAbort?.abort();
     session.pendingExitPlanModeInterruption = undefined;
@@ -8170,6 +8172,12 @@ export class ClaudeAcpAgent {
           turn.resolve({ stopReason: "cancelled" });
           orphanedTurns.push(turn);
           abandoned.push(turn.promptUuid);
+          // Its steers that Claude Code has not read go with it, as the active
+          // turn's do above.
+          for (const uuid of turn.steeredEchoes ?? []) {
+            this.trackOrphanCommand(session, uuid, "pending");
+            abandoned.push(uuid);
+          }
         }
       }
       // Each removed queued turn's user message was already pushed to the SDK.
