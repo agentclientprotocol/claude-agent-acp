@@ -27,6 +27,7 @@ import { McpOverAcp } from "../../mcp-servers.js";
 import { acpProtocolRouter } from "../../serve.js";
 import { validateV2Notification } from "../acp-scenarios/schema.js";
 import { writeRewindPoint } from "../../session-rewind.js";
+import { promptToClaude } from "../../prompt-to-claude.js";
 import { SettingsManager } from "../../settings.js";
 import { sleep } from "../../utils.js";
 import type { AgentHandle } from "../../v2/agent.js";
@@ -3653,6 +3654,51 @@ describe("ACP v2 core", () => {
       { sessionUpdate: "replay_complete" },
       // A snapshot, not a completion: no stop reason.
       { sessionUpdate: "state_update", state: "idle", background: [] },
+    ]);
+  });
+
+  it("replays an embedded resource as its link, without the file's text", async () => {
+    const { message } = promptToClaude({
+      sessionId: "s",
+      prompt: [
+        { type: "text", text: "Explain " },
+        {
+          type: "resource",
+          resource: { uri: "file:///work/a.ts", text: "const a = 1;", mimeType: "text/plain" },
+        },
+      ],
+    });
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([
+      {
+        type: "user",
+        uuid: "u1",
+        session_id: "s",
+        parent_tool_use_id: null,
+        parent_agent_id: null,
+        message,
+      },
+    ]);
+    const client = v2Client();
+    await client.connect(async (agent) => {
+      await agent.request(v2.methods.agent.initialize, {
+        protocolVersion: v2.PROTOCOL_VERSION,
+        info: { name: "v2-test-client", version: "1.0.0" },
+        capabilities: {},
+      });
+      await agent.request(v2.methods.agent.session.resume, {
+        sessionId: randomUUID(),
+        cwd,
+        replayFrom: { type: "start" },
+      });
+    });
+
+    expect(
+      client.sessionUpdates.flatMap((update) =>
+        update.sessionUpdate === "user_message_chunk" ? [update.content] : [],
+      ),
+    ).toEqual([
+      { type: "text", text: "Explain " },
+      { type: "text", text: "[@a.ts](file:///work/a.ts)" },
     ]);
   });
 

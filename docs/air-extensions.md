@@ -1928,7 +1928,7 @@ replay's visibility rules: messages from other agents, sessions or channels
 `slack-ping` or `voice-call`) are hidden. The snapshot also leaves out subagent messages
 (`parent_tool_use_id` set), synthetic assistant messages (model `<synthetic>`),
 local command tags and output (a slash command shows as `/name args`) and injected `system-reminder` / `task-notification` tags
-in user text, and non-text blocks (tool calls, tool results, thinking).
+in user text, the text of files embedded in a prompt (their links stay), and non-text blocks (tool calls, tool results, thinking).
 
 Search excludes messages discarded by the session's rewind point, using the
 same selection rule as replay, resume and fork. The point belongs to the first

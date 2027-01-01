@@ -24,7 +24,7 @@ type TranscriptText = {
 // Bump when visibility, grouping or compaction-summary projection changes, including
 // REPLAY_HIDDEN_META_ORIGIN_KINDS, stripLocalCommandMetadata (message-filters.ts),
 // shownUserMessageContent (session-cursors.ts) and compactionSummaryText (context-compaction.ts).
-const PROJECTION_VERSION = "1";
+const PROJECTION_VERSION = "2";
 
 const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 const MAX_PROJECTION_JSON_BYTES = 4 * 1024 * 1024;

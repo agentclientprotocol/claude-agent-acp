@@ -31,6 +31,17 @@ export const SUPPORTED_PROMPT_CONTENT_TYPES: readonly string[] = [
   "resource",
 ];
 
+const CONTEXT_OPEN = '\n<context ref="';
+const CONTEXT_CLOSE = "\n</context>";
+
+/**
+ * Whether `text` is the block that {@link promptToClaude} adds for the text of
+ * an embedded resource. The prompt also holds the resource's link.
+ */
+export function isEmbeddedResourceText(text: string): boolean {
+  return text.startsWith(CONTEXT_OPEN) && text.trimEnd().endsWith(CONTEXT_CLOSE);
+}
+
 /**
  * The Claude Code user message of `prompt`.
  *
@@ -90,7 +101,7 @@ export function promptToClaude(
           content.push({ type: "text", text: formatUriAsLink(uri) });
           context.push({
             type: "text",
-            text: `\n<context ref="${uri}">\n${text}\n</context>`,
+            text: `${CONTEXT_OPEN}${uri}">\n${text}${CONTEXT_CLOSE}`,
           });
         }
         break;
