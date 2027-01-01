@@ -884,6 +884,13 @@ type Turn = {
   /** Every steer this turn has taken, echoed or not: a stamped result naming one
    *  answers the steer even after its echo drained `steeredEchoes`. */
   steeredUuids?: Set<string>;
+  /** Steers of this turn that Claude Code read before the turn began. A prompt
+   *  sent while Claude Code runs a cycle of its own (a task notification's) waits
+   *  in its queue, but a steer sent meanwhile joins that running cycle, or runs
+   *  ahead of the prompt. Such a steer is that cycle's work: it must not keep this
+   *  turn in the steer lane, where no result of the turn would ever answer it, and
+   *  a result that names only such steers is not this turn's. */
+  steersReadEarlier?: Set<string>;
   /** Set when a steered echo drains and cleared when a result records
    *  `steeredSettle`. `steeredSettle` can already hold the interrupted cycle's
    *  outcome (or a held turn's, moved over by `steer()`) when the echo lands, so
@@ -4385,6 +4392,40 @@ export class ClaudeAcpAgent {
     const findUnsettledTurn = (uuid: string) =>
       (session.turnQueue ?? []).find((t) => t.promptUuid === uuid && !t.settled);
 
+    /** Take a steer that Claude Code read, by its echo or by a result that names
+     *  it, off the turn that owns it while that turn has not begun (see
+     *  Turn.steersReadEarlier). The active turn's steers are not touched here. */
+    const noteSteerReadEarly = (uuid: string) => {
+      const owner = (session.turnQueue ?? []).find(
+        (turn) => turn !== session.activeTurn && !turn.settled && turn.steeredUuids?.has(uuid),
+      );
+      if (!owner?.steeredUuids) return;
+      (owner.steersReadEarlier ??= new Set()).add(uuid);
+      owner.steeredUuids.delete(uuid);
+      owner.steeredEchoes?.delete(uuid);
+      if (owner.steeredUuids.size === 0) leaveSteerLane(owner);
+    };
+
+    /** The prompts and steers that a result says it answered. Newer CLIs list
+     *  every one, older ones name only the last. */
+    const resultStamps = (message: {
+      user_message_uuid?: string;
+      user_message_uuids?: string[];
+    }): string[] =>
+      message.user_message_uuids ??
+      (message.user_message_uuid !== undefined ? [message.user_message_uuid] : []);
+
+    /** Whether a result answers only steers that Claude Code read before their
+     *  turn began: the turn's own result is still to come. */
+    const answersOnlyEarlierSteers = (stamps: string[]): boolean =>
+      stamps.length > 0 &&
+      stamps.every((uuid) =>
+        (session.turnQueue ?? []).some(
+          (turn) =>
+            turn !== session.activeTurn && !turn.settled && turn.steersReadEarlier?.has(uuid),
+        ),
+      );
+
     /** Whether this result is the answer to a prompt that is still waiting.
      *
      *  Claude Code can start a turn on its own, for example when a background
@@ -6329,9 +6370,14 @@ export class ClaudeAcpAgent {
             // ran, so its result answers the prompt (see answersPendingPrompt).
             // A stop that interrupted an autonomous turn owes that turn's
             // aborted result, which has no origin after a scheduler fire.
+            const stamps = resultStamps(message);
+            for (const uuid of stamps) noteSteerReadEarly(uuid);
             const answersPrompt = answersPendingPrompt(message);
             const startedByClaudeCode = asyncTasks.startedByClaudeCode(message, answersPrompt);
-            const isAutonomousResult = startedByClaudeCode && !answersPrompt;
+            // So is the result of a steer that ran ahead of its own, still queued
+            // prompt: it must not settle that prompt.
+            const isAutonomousResult =
+              (startedByClaudeCode && !answersPrompt) || answersOnlyEarlierSteers(stamps);
             // A result with no turn to claim it also ends the cycle that
             // Claude Code started on its own, whatever its origin says. A
             // scheduler fire (a ScheduleWakeup or cron prompt) is one: its
@@ -6406,10 +6452,7 @@ export class ClaudeAcpAgent {
                 // cancel()'s to account for.
                 const steeredTurn = session.activeTurn;
                 if (!session.cancelled && isSteering(steeredTurn)) {
-                  const consumed =
-                    message.user_message_uuids ??
-                    (message.user_message_uuid !== undefined ? [message.user_message_uuid] : []);
-                  for (const uuid of consumed) {
+                  for (const uuid of stamps) {
                     steeredTurn.steeredEchoes.delete(uuid);
                     if (steeredTurn.steeredUuids?.has(uuid)) answersSteer = true;
                   }
@@ -7269,6 +7312,7 @@ export class ClaudeAcpAgent {
                 break;
               }
               if ("isReplay" in message && message.isReplay) {
+                noteSteerReadEarly(message.uuid);
                 // A steered message's echo matches no turn (steer() creates
                 // none), but it marks the steered cycle as running — how the idle
                 // lane tells "the answer is still ahead" from "the turn is over"
@@ -8046,6 +8090,8 @@ export class ClaudeAcpAgent {
       if (turn.settled || turn.received > cancelledThrough) continue;
       session.cancelledPrompts.add(turn.promptUuid);
       for (const uuid of turn.steeredUuids ?? []) session.cancelledPrompts.add(uuid);
+      // Read by a cycle that this cancel stops too: its result names them.
+      for (const uuid of turn.steersReadEarlier ?? []) session.cancelledPrompts.add(uuid);
     }
     for (const turn of session.turnQueue ?? []) turn.localCommandAbort?.abort();
     session.pendingExitPlanModeInterruption = undefined;
@@ -8126,6 +8172,12 @@ export class ClaudeAcpAgent {
           turn.resolve({ stopReason: "cancelled" });
           orphanedTurns.push(turn);
           abandoned.push(turn.promptUuid);
+          // Its steers that Claude Code has not read go with it, as the active
+          // turn's do above.
+          for (const uuid of turn.steeredEchoes ?? []) {
+            this.trackOrphanCommand(session, uuid, "pending");
+            abandoned.push(uuid);
+          }
         }
       }
       // Each removed queued turn's user message was already pushed to the SDK.
