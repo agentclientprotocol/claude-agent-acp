@@ -4,6 +4,7 @@
  * the synthetic `/login` message and meta messages from other agents. The live
  * stream and the `session/load` replay both filter with these.
  */
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { isLoginRequiredText } from "./result-end.js";
 import { isSyntheticUsageLimitMessage } from "./session-failure-extension.js";
 import { markerTagText, TASK_NOTIFICATION_TAG } from "./task-notifications.js";
@@ -230,4 +231,31 @@ export function isReplayHiddenMetaMessage(message: unknown): boolean {
     typeof origin?.kind === "string" &&
     REPLAY_HIDDEN_META_ORIGIN_KINDS.has(origin.kind)
   );
+}
+
+/** The update that shows a message another Claude Code session sent with
+ *  `SendMessage`, which starts a turn. A subagent's hand-back (`senderTaskId`)
+ *  and a message without `body` (whose text is the envelope) stay hidden. */
+export function crossSessionMessageUpdate(
+  sessionId: string,
+  message: unknown,
+  messageId: string | undefined,
+): SessionNotification | undefined {
+  const { type, parent_tool_use_id, origin } = (message ?? {}) as {
+    type?: unknown;
+    parent_tool_use_id?: unknown;
+    origin?: Record<string, unknown> | null;
+  };
+  if (type !== "user" || parent_tool_use_id != null || origin?.kind !== "peer") return undefined;
+  if (origin.senderTaskId !== undefined || typeof origin.body !== "string") return undefined;
+  const sender = typeof origin.name === "string" ? origin.name : String(origin.from);
+  return {
+    sessionId,
+    update: {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: `Message from ${sender}:\n\n${origin.body}` },
+      ...(messageId !== undefined && { messageId }),
+      _meta: { "_claude/origin": origin },
+    },
+  };
 }

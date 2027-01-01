@@ -2,7 +2,13 @@ import { describe, it, expect, vi } from "vitest";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
 import type { AcpClient } from "../../acp-client.js";
 import { Pushable } from "../../utils.js";
-import { initializeClient, isCursorBeforeMessage } from "../helpers.js";
+import {
+  CROSS_SESSION_ORIGIN,
+  CROSS_SESSION_TEXT,
+  crossSessionMessageShown,
+  initializeClient,
+  isCursorBeforeMessage,
+} from "../helpers.js";
 import { AIR_SESSION_REWIND_CAPABILITY } from "../../air-extension.js";
 import { mockSessionState, successfulResultMessage, wrapQuery } from "./session-doubles.js";
 
@@ -80,6 +86,14 @@ describe("user messages typed in another client of the session", () => {
     ["comes from a subagent", { origin: HUMAN, parent_tool_use_id: "toolu_1" }],
   ])("ignores a replayed message that %s", async (_description, extra) => {
     expect(await promptWith(() => [userReplay("other-1", "not a person", extra)])).toEqual([]);
+  });
+
+  it("shows a message from another Claude Code session as its sender and body", async () => {
+    const chunks = await promptWithChunks(() => [
+      userReplay("peer", CROSS_SESSION_TEXT, { origin: CROSS_SESSION_ORIGIN }),
+    ]);
+
+    expect(chunks).toEqual([crossSessionMessageShown("peer")]);
   });
 
   it("does not repeat a steer the adapter sent while a turn was running", async () => {
