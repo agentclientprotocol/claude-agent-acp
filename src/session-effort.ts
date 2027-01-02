@@ -1,4 +1,7 @@
-import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
+import type {
+  SessionConfigOption,
+  SessionConfigSelectOptions,
+} from "@agentclientprotocol/sdk/unstable";
 import type { EffortLevel, ModelInfo, Settings } from "@anthropic-ai/claude-agent-sdk";
 import {
   AIR_REASONING_EFFORTS_KEY,
@@ -9,6 +12,36 @@ import { readQuerySettings } from "./query-settings.js";
 import { EFFORT_CONFIG_ID } from "./session-config-ids.js";
 
 export { EFFORT_CONFIG_ID } from "./session-config-ids.js";
+
+export function isEffortCommand(text: string): boolean {
+  return /^\/effort(?:\s|$)/.test(text);
+}
+
+/** `configOptions` with `description` on the effort option's "Default" row. */
+export function describeDefaultEffort(
+  configOptions: SessionConfigOption[],
+  description?: string,
+): SessionConfigOption[] {
+  const option = configOptions.find((entry) => entry.id === EFFORT_CONFIG_ID);
+  if (
+    option?.type !== "select" ||
+    option.options.every(
+      (entry) =>
+        !("value" in entry) || entry.value !== "default" || entry.description === description,
+    )
+  )
+    return configOptions;
+  return configOptions.map((entry) =>
+    entry === option
+      ? {
+          ...option,
+          options: option.options.map((item) =>
+            "value" in item && item.value === "default" ? { ...item, description } : item,
+          ) as SessionConfigSelectOptions,
+        }
+      : entry,
+  );
+}
 
 // The SDK drops `undefined` during JSON transport and only clears a flag-layer
 // setting when it receives an explicit `null`. Map both an absent picker and
@@ -37,20 +70,24 @@ export function effortFlagSettings(
  * every level there: 2.1.337 and 2.1.341 ignore a top-level `effortLevel` of
  * the user settings and run the model's own level.
  *
- * "Default" stays: it names no level, and Claude Code is asked only for an
- * option that shows one. Nothing changes either when Claude Code reports no
- * level, or one that the option does not list.
+ * "Default" stays selected and describes the level when it is listed; a
+ * missing, unlisted, or unreadable level clears its description. Nothing
+ * changes for any other missing or unlisted level, or when the selection
+ * changed while Claude Code answered.
  */
 export async function withEffortInEffect(
   query: object,
-  configOptions: SessionConfigOption[],
+  currentOptions: () => SessionConfigOption[],
 ): Promise<SessionConfigOption[]> {
-  const option = configOptions.find((candidate) => candidate.id === EFFORT_CONFIG_ID);
-  if (option?.type !== "select" || option.currentValue === "default") return configOptions;
+  const selected = currentOptions().find((option) => option.id === EFFORT_CONFIG_ID)?.currentValue;
+  if (selected === undefined) return currentOptions();
   const inEffect = (await readQuerySettings(query))?.applied?.effort;
-  if (!option.options.some((entry) => "value" in entry && entry.value === inEffect)) {
-    return configOptions;
-  }
+  const configOptions = currentOptions();
+  const option = configOptions.find((candidate) => candidate.id === EFFORT_CONFIG_ID);
+  if (option?.type !== "select" || option.currentValue !== selected) return configOptions;
+  const level = option.options.find((entry) => "value" in entry && entry.value === inEffect);
+  if (selected === "default") return describeDefaultEffort(configOptions, level?.name);
+  if (!level || selected === inEffect) return configOptions;
   return configOptions.map((candidate) =>
     candidate === option ? { ...option, currentValue: inEffect as string } : candidate,
   );

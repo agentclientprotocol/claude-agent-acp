@@ -438,6 +438,37 @@ describe("session config options", () => {
       );
     });
 
+    it("keeps a concurrent mode change while reading the new model's effort", async () => {
+      const session = (agent as unknown as { sessions: Record<string, any> }).sessions[SESSION_ID];
+      let release!: () => void;
+      let reading!: () => void;
+      const started = new Promise<void>((resolve) => (reading = resolve));
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      session.query.getSettings = async () => {
+        reading();
+        await gate;
+        return { applied: { effort: "high" } };
+      };
+      const switching = agent.setSessionConfigOption({
+        sessionId: SESSION_ID,
+        configId: "model",
+        value: "claude-sonnet-4-6",
+      });
+      await started;
+      await (agent as any).sessionModes.modeReported(SESSION_ID, session, "plan");
+      release();
+      const response = await switching;
+      expect(response.configOptions.find((option) => option.id === "mode")?.currentValue).toBe(
+        "plan",
+      );
+      expect(response.configOptions.find((option) => option.id === "effort")).toMatchObject({
+        currentValue: "default",
+        options: expect.arrayContaining([
+          { value: "default", name: "Default", description: "High" },
+        ]),
+      });
+    });
+
     it("updates stored configOptions currentValue when model changes", async () => {
       await agent.setSessionConfigOption({
         sessionId: SESSION_ID,
@@ -1060,6 +1091,29 @@ describe("session config options", () => {
       expect(effortOption?.currentValue).toBe("low");
       // applyFlagSettings was called once for the effort change, but not again for the model switch
       expect(applyFlagSettingsSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears Default's description when selecting low", async () => {
+      const session = agent.sessions[SESSION_ID];
+      (session.query as any).getSettings = async () => ({ applied: { effort: "medium" } });
+      const initial = await agent.setSessionConfigOption({
+        sessionId: SESSION_ID,
+        configId: "effort",
+        value: "default",
+      });
+      expect(initial.configOptions.find((option) => option.id === "effort")).toMatchObject({
+        options: expect.arrayContaining([
+          { value: "default", name: "Default", description: "Medium" },
+        ]),
+      });
+      const response = await agent.setSessionConfigOption({
+        sessionId: SESSION_ID,
+        configId: "effort",
+        value: "low",
+      });
+      const updated = response.configOptions.find((option) => option.id === "effort");
+      if (updated?.type !== "select" || !("value" in updated.options[0])) throw new Error();
+      expect(updated.options[0].description).toBeUndefined();
     });
 
     it("seeds effort from the new model's persisted modelSettings entry on an unpinned switch", async () => {
