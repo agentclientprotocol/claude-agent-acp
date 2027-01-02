@@ -137,6 +137,8 @@ export class SessionOutput {
   private readonly detached: boolean;
   /** The client can rewind the session: a replayed cursor carries `rewind` where the rewind can act. */
   private readonly rewind: boolean;
+  /** The client asks for tool inputs while they stream. A child session's output takes it over. */
+  readonly partialToolInput: boolean;
 
   constructor(
     readonly sessionId: string,
@@ -149,18 +151,21 @@ export class SessionOutput {
       detached = false,
       taskState = new Map(),
       rewind = false,
+      partialToolInput = false,
     }: {
       subagent?: boolean;
       detached?: boolean;
       /** A child session's own list (see `childTaskState`). */
       taskState?: TaskState;
       rewind?: boolean;
+      partialToolInput?: boolean;
     } = {},
   ) {
     this.subagent = subagent;
     this.detached = detached;
     this.taskState = taskState;
     this.rewind = rewind;
+    this.partialToolInput = partialToolInput;
   }
 
   /** Tool updates that a hook callback sends outside the stream (an Edit's diff). */
@@ -196,6 +201,7 @@ export class SessionOutput {
           toolCallFields: this.toolCallFields,
           messageId: this.streamingMessageId,
           streamedToolInputs: this.streamedToolInputs,
+          partialToolInput: this.partialToolInput,
           streamedBlocks: this.streamedBlocks,
         },
       ),
