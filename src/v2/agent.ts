@@ -34,7 +34,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import packageJson from "../../package.json" with { type: "json" };
 import { sessionAdapterOptions } from "../adapter-command.js";
-import { messageIdForGrouping } from "../sdk-to-acp.js";
+import { clientTakesPartialToolInput, messageIdForGrouping } from "../sdk-to-acp.js";
 import type { Logger } from "../logger.js";
 import { customAgents } from "../session-config-options.js";
 import { startsWithRemoteControl } from "../remote-control.js";
@@ -315,6 +315,8 @@ class V2Agent implements AgentHandle, SessionConnection {
   promptSuggestions: PromptSuggestionForms = { meta: false, update: false };
   /** Whether the client declared `session.rewind`, read at `initialize`. */
   rewind = false;
+  /** Whether the client asks for tool inputs while they stream, read at `initialize`. */
+  partialToolInput = false;
 
   constructor(
     private readonly ctx: v2.AgentContext,
@@ -531,6 +533,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       update: clientTakesPromptSuggestions(request.capabilities?.session),
     };
     this.rewind = request.capabilities?.session?.rewind != null;
+    this.partialToolInput = clientTakesPartialToolInput(request.capabilities);
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
     const airMeta = airInitializeMeta(this.air, ...this.sessionIndex.capabilities());
     return {

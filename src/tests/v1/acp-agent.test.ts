@@ -35,6 +35,7 @@ import type { SteerRequest } from "../../v1/steering.js";
 import { buildConfigOptions, discoverCustomAgents } from "../../session-config-options.js";
 import { createFastModeConfigOption } from "../../session-fast-mode.js";
 import {
+  clientTakesPartialToolInput,
   toAcpNotifications,
   streamEventToAcpNotifications,
   messageIdForGrouping,
@@ -31089,6 +31090,83 @@ describe("streamEventToAcpNotifications", () => {
       locations: [{ path: "/Users/test/project/big.txt" }],
     });
     expect(streamedToolInputs.size).toBe(0);
+  });
+
+  describe("partial_tool_input", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** What a Write's stream sends as `_meta.partial_tool_input`, with `ms` between its parts. */
+    function partials(capabilities: ClientCapabilities, parts: string[], name = "Write", ms = 500) {
+      vi.useFakeTimers({ now: 1_000_000 });
+      const streamedToolInputs: StreamedToolInputCache = new Map();
+      const stream = (event: unknown) =>
+        streamEventToAcpNotifications(
+          {
+            type: "stream_event",
+            parent_tool_use_id: "toolu_parent",
+            uuid: randomUUID(),
+            session_id: "test-session",
+            event,
+          } as Parameters<typeof streamEventToAcpNotifications>[0],
+          "test-session",
+          {},
+          {} as AcpClient,
+          console,
+          { streamedToolInputs, partialToolInput: clientTakesPartialToolInput(capabilities) },
+        );
+      stream({
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "tool_use", id: "toolu_partial", name, input: {} },
+      });
+      return parts
+        .flatMap((partial_json) => {
+          vi.advanceTimersByTime(ms);
+          return stream({
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "input_json_delta", partial_json },
+          });
+        })
+        .filter(({ update }) => update._meta && "partial_tool_input" in update._meta);
+    }
+    const CLIENT: ClientCapabilities = { _meta: { partial_tool_input: true } };
+    const PARTS = ["", '{"file_path":"/a.md",', '"content":"# A', "\\nmore", '"}'];
+
+    it("sends the input so far, then null when it is complete", () => {
+      const sent = partials(CLIENT, PARTS);
+      expect(sent.map(({ update }) => update._meta?.partial_tool_input)).toEqual([
+        '{"file_path":"/a.md","content":"# A',
+        '{"file_path":"/a.md","content":"# A\\nmore',
+        null,
+      ]);
+      expect(sent[0].update).toEqual({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "toolu_partial",
+        _meta: {
+          claudeCode: { toolName: "Write", parentToolUseId: "toolu_parent" },
+          partial_tool_input: '{"file_path":"/a.md","content":"# A',
+        },
+      });
+    });
+
+    it("waits 400 ms between two of them", () => {
+      const sent = partials(CLIENT, ['{"content":"', "a", "b", "c", "d"], "Write", 200);
+      expect(sent.map(({ update }) => update._meta?.partial_tool_input)).toEqual([
+        '{"content":"',
+        '{"content":"ab',
+        '{"content":"abcd',
+      ]);
+    });
+
+    it.each([
+      ["a client that does not declare it", {}, "Write"],
+      ["a tool without a tool call", CLIENT, "TodoWrite"],
+    ])("sends nothing for %s", (_, capabilities, name) => {
+      expect(partials(capabilities, PARTS, name)).toEqual([]);
+    });
   });
 
   describe("partial tool input coverage", () => {

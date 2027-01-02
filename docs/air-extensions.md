@@ -282,6 +282,9 @@ An AIR client that declares `terminal_output_delta` gets appends instead of `ter
 - A client that declares neither `terminal_output` nor `terminal_output_delta` gets no terminal.
   The command output is a `console` code block in `content`.
 - A client that declares `clientCapabilities._meta["terminal-auth"]: true` gets `_meta["terminal-auth"] = {command, args, label}` on the terminal login methods.
+- A client that declares `clientCapabilities._meta.partial_tool_input: true` gets a tool input while Claude writes it, for example to show a file as a Write fills it in.
+  `_meta.partial_tool_input` on a `tool_call_update` is the JSON text so far, cut off anywhere.
+  Each one replaces the one before, at most every 400 ms for a tool call. `null` says that the input is complete; the whole input then follows as usual.
 - The upstream `_meta.claudeCode.*` keys stay as they are.
   Examples are `claudeCode.toolName`, `claudeCode.parentToolUseId`, `claudeCode.toolResponse`, `claudeCode.nonExecutionKind`, and `claudeCode.options` on `session/new`.
   A client that is not AIR gets the full PostToolUse `toolResponse`. AIR gets only its `status` and `isAsync` markers.
@@ -314,10 +317,11 @@ Rules:
   An AIR client merges these `_meta` keys into the tool call.
   A client that is not AIR gets the full `_meta` on each update.
 - `rawInput` goes out only when the input is complete. A partial input can refine the title, the kind, and the locations.
-- Input is never copied into `title` or `_meta`, with two exceptions.
+- Input is never copied into `title` or `_meta`, with three exceptions.
   The `title` of a command, a read, a search, or a fetch names the command, the path, the query, or the URL.
   Zed shows the title as that label.
   `_meta.jetbrains.air.commandTitle` carries the description of a shell command for AIR.
+  `_meta.partial_tool_input` carries an unfinished input for a client that declares it.
 - Some input is text that the user reads: a plan to approve, a subagent prompt, a question, a command description, a fetch prompt.
   A client that declares `rawInputRendering` gets no copy of it in `content`.
   Every other client gets one display copy of that input in `content`, so Zed keeps its rendering.

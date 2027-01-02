@@ -78,7 +78,24 @@ type StreamedToolInput = {
   /** The comma offset the last emitted refinement was sliced at (-1 before the
    *  first), so a field boundary only triggers one recovery attempt. */
   emittedThroughComma: number;
+  /** When `_meta.partial_tool_input` last went out (unset before the first). */
+  partialSentAt?: number;
 };
+
+/** The client capability, and the tool call `_meta` key, for a tool input that
+ *  is still streaming. */
+const PARTIAL_TOOL_INPUT = "partial_tool_input";
+
+/** Whether the client asks for the input of a tool call while it streams. */
+export function clientTakesPartialToolInput(
+  capabilities: Pick<ClientCapabilities, "_meta"> | null | undefined,
+): boolean {
+  return capabilities?._meta?.[PARTIAL_TOOL_INPUT] === true;
+}
+
+/** The least time between two partial inputs of one tool call. Each one repeats
+ *  the input so far, so one per delta would send a large Write thousands of times. */
+const PARTIAL_TOOL_INPUT_INTERVAL_MS = 400;
 
 export type StreamedToolInputCache = Map<string, Map<number, StreamedToolInput>>;
 
@@ -749,6 +766,8 @@ export function streamEventToAcpNotifications(
     toolCallFields?: ToolCallFieldTracker;
     messageId?: string;
     streamedToolInputs?: StreamedToolInputCache;
+    // See clientTakesPartialToolInput.
+    partialToolInput?: boolean;
     // The stream's record for unstreamedRemainder, updated in place. With it,
     // a thinking block is held while it can be narration (see releasedDelta).
     streamedBlocks?: StreamedBlock[];
@@ -807,6 +826,18 @@ export function streamEventToAcpNotifications(
       if (event.delta.type === "input_json_delta") {
         const streamedInput = streamedToolInputs?.get(streamKey)?.get(event.index);
         if (!streamedInput) return [];
+        const partialToolInput = (json: string | null): SessionNotification[] => {
+          const update: SessionNotification["update"] = {
+            sessionUpdate: "tool_call_update",
+            toolCallId: streamedInput.id,
+            _meta: {
+              claudeCode: { toolName: streamedInput.name },
+              [PARTIAL_TOOL_INPUT]: json,
+            },
+          };
+          if (message.parent_tool_use_id) stampParentToolUseId(update, message.parent_tool_use_id);
+          return [{ sessionId, update }];
+        };
 
         if (scanStreamedToolInput(streamedInput, event.delta.partial_json)) {
           // Input complete: the consolidated assistant message replays the
@@ -815,10 +846,22 @@ export function streamEventToAcpNotifications(
           const inputsForMessage = streamedToolInputs?.get(streamKey);
           inputsForMessage?.delete(event.index);
           if (inputsForMessage?.size === 0) streamedToolInputs?.delete(streamKey);
-          return [];
+          // A v2 client keeps a `_meta` key until it is `null`.
+          return streamedInput.partialSentAt === undefined ? [] : partialToolInput(null);
         }
         if (streamedInput.lastTopLevelComma <= streamedInput.emittedThroughComma) {
-          return [];
+          const now = Date.now();
+          if (
+            !options?.partialToolInput ||
+            // The stream starts with an empty part.
+            !streamedInput.partialJson ||
+            !shouldEmitToolCall(streamedInput.name) ||
+            now - (streamedInput.partialSentAt ?? 0) < PARTIAL_TOOL_INPUT_INTERVAL_MS
+          ) {
+            return [];
+          }
+          streamedInput.partialSentAt = now;
+          return partialToolInput(streamedInput.partialJson);
         }
         streamedInput.emittedThroughComma = streamedInput.lastTopLevelComma;
         const input = recoveredToolInput(

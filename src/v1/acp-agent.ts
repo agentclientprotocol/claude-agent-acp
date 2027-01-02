@@ -528,6 +528,7 @@ import { computeSessionFingerprint } from "./session-fingerprint.js";
 import { promptToClaude, SUPPORTED_PROMPT_CONTENT_TYPES } from "../prompt-to-claude.js";
 import { isAbortedResult } from "../result-end.js";
 import {
+  clientTakesPartialToolInput,
   messageIdForGrouping,
   stampParentToolUseId,
   streamEventToAcpNotifications,
@@ -7113,6 +7114,7 @@ export class ClaudeAcpAgent {
                 toolCallFields: toolCallFieldsOf(session),
                 messageId: currentStreamMessageId,
                 streamedToolInputs,
+                partialToolInput: clientTakesPartialToolInput(this.clientCapabilities),
                 // Each stream (top level or one subagent) keeps its own
                 // record, so a subagent cannot attribute content to another.
                 streamedBlocks: streamedBlocksOf(message.parent_tool_use_id),

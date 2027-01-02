@@ -6014,6 +6014,48 @@ describe("ACP v2 prompts", () => {
     expect(client.updates("user_message").map((update) => update.messageId)).toEqual(echoed);
   });
 
+  it.each([
+    [
+      "sends",
+      { _meta: { partial_tool_input: true } },
+      ['{"file_path":"/a.md","content":"# A', null],
+    ],
+    ["does not send", {}, []],
+  ])("%s a tool input while it streams", async (_, capabilities, partials) => {
+    scriptTurns(async function* (options) {
+      yield stream(options, {
+        type: "message_start",
+        message: { id: "msg_write", role: "assistant", content: [], usage: {} },
+      });
+      yield stream(options, {
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "tool_use", id: "toolu_write", name: "Write", input: {} },
+      });
+      for (const partial_json of ['{"file_path":"/a.md",', '"content":"# A', '"}']) {
+        yield stream(options, {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "input_json_delta", partial_json },
+        });
+      }
+      yield result(options);
+    });
+    const client = v2Client();
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent, capabilities);
+      const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+      await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("write") });
+      await vi.waitFor(() => expect(turnTrace(client.sessionUpdates)).toContain("idle end_turn"));
+    });
+    const sent = client
+      .updates("tool_call_update")
+      .flatMap(({ _meta }) =>
+        _meta && "partial_tool_input" in _meta ? [_meta.partial_tool_input] : [],
+      );
+    expect(sent).toEqual(partials);
+  });
+
   it("cancels the running turn after its last output", async () => {
     const interrupted = Promise.withResolvers<void>();
     sdk.interrupt = async () => interrupted.resolve();

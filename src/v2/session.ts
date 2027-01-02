@@ -134,6 +134,8 @@ export interface SessionConnection {
   readonly promptSuggestions: PromptSuggestionForms;
   /** Whether the client declared `session.rewind`: its cursors then carry `rewind`. */
   readonly rewind: boolean;
+  /** Whether the client asks for tool inputs while they stream. */
+  readonly partialToolInput: boolean;
   createElicitation(
     request: CreateElicitationRequest,
     signal: AbortSignal,
@@ -333,7 +335,7 @@ export class V2Session implements RequestTarget {
       connection.translator,
       (update) => this.send(update),
       connection.logger,
-      { rewind: connection.rewind },
+      { rewind: connection.rewind, partialToolInput: connection.partialToolInput },
     );
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const session = this;
